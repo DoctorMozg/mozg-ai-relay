@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import selectors
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +16,8 @@ from mz_relay.managed.contracts import AttemptRef, WorkspaceMode, WorkspaceSpec
 
 log = logging.getLogger(__name__)
 _CHANGE_LIMIT = 200
+_STATUS_BYTES = 2 * 1024 * 1024
+_GIT_TIMEOUT = 20
 _OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
 
@@ -58,30 +62,75 @@ class WorkspaceView:
     changes_truncated: bool
 
 
-def _git(path: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+def _git(
+    path: Path,
+    *args: str,
+    stdout_limit: int | None = None,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.CompletedProcess[bytes]:
     # Inherited Git overrides can silently redirect commands to another index or repository.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    command = [
+        "git",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-C",
+        str(path),
+        *args,
+    ]
     try:
+        if stdout_limit is not None:
+            with subprocess.Popen(
+                command,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                try:
+                    return _read_git_prefix(process, stdout_limit)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
         return subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.fsmonitor=false",
-                "-C",
-                str(path),
-                *args,
-            ],
+            command,
             env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            pass_fds=pass_fds,
             check=False,
+            timeout=_GIT_TIMEOUT,
         )
+    except (TimeoutError, subprocess.TimeoutExpired):
+        log.warning("Git timed out for managed workspace")
+        raise WorkspaceError("Git timed out for the workspace") from None
     except OSError:
         log.warning("could not run Git for managed workspace")
         raise WorkspaceError("could not run Git for the workspace") from None
+
+
+def _read_git_prefix(
+    process: subprocess.Popen[bytes], limit: int
+) -> subprocess.CompletedProcess[bytes]:
+    assert process.stdout is not None
+    deadline = time.monotonic() + _GIT_TIMEOUT
+    output = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while len(output) <= limit:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not selector.select(remaining):
+                raise TimeoutError
+            chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(output)))
+            if not chunk:
+                code = process.wait(timeout=max(0.0, deadline - time.monotonic()))
+                return subprocess.CompletedProcess(process.args, code, bytes(output), b"")
+            output.extend(chunk)
+    # The extra byte tells the caller the listing was incomplete.
+    return subprocess.CompletedProcess(process.args, 0, bytes(output), b"")
 
 
 def _output(result: subprocess.CompletedProcess[bytes], message: str) -> str:
@@ -195,23 +244,45 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     ):
         log.debug("reusing managed worktree reservation")
         return workspace
-    if (
-        recorded is not None
-        or path.exists()
-        or path.is_symlink()
-        or _read_ref(repo, ref) is not None
-    ):
+    if path.exists() or path.is_symlink() or _read_ref(repo, ref) is not None:
         raise WorkspaceError("reserved path or branch conflicts; local work retained", path)
 
-    if _git(repo, "worktree", "add", "-b", branch, "--", str(path), base).returncode:
+    # Record intent first so an interruption before creation can be retried.
+    if recorded is None:
+        reservation = _git(repo, "update-ref", "--no-deref", receipt, base, "0" * len(base))
+        if reservation.returncode:
+            log.warning("could not record managed worktree base")
+            raise WorkspaceError("could not record worktree base; local work retained", path)
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise WorkspaceError("could not open reserved worktree root", path) from None
+    try:
+        # Pin the directory while Git creates the checkout so a renamed root cannot redirect it.
+        pinned_root = Path(f"/proc/self/fd/{root_fd}")
+        _canonical_dir(root, "worktree root changed during preparation")
+        if not pinned_root.samefile(root):
+            raise WorkspaceError("worktree root changed during preparation", path)
+        result = _git(
+            repo,
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            "--",
+            str(pinned_root / path.name),
+            base,
+            pass_fds=(root_fd,),
+        )
+    except OSError:
+        raise WorkspaceError("could not verify reserved worktree root", path) from None
+    finally:
+        os.close(root_fd)
+    if result.returncode:
         log.warning("Git declined managed worktree creation")
         raise WorkspaceError("could not create reserved Git worktree; local work retained", path)
     if not _matches_worktree(repo, workspace, ref) or _commit(path, "HEAD") != base:
         raise WorkspaceError("could not verify created worktree; local work retained", path)
-    # Create-only: an interrupted or competing reservation must never be overwritten.
-    if _git(repo, "update-ref", "--no-deref", receipt, base, "0" * len(base)).returncode:
-        log.warning("could not record managed worktree base")
-        raise WorkspaceError("could not record worktree base; local work retained", path)
     log.info("created managed worktree reservation")
     return workspace
 
@@ -223,10 +294,19 @@ def inspect_workspace(workspace: PreparedWorkspace) -> WorkspaceView:
         raise WorkspaceError("workspace Git common directory changed", path)
     head = _commit(path, "HEAD")
     ref = _working_ref(path)
-    status = _output(
-        _git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"),
-        "could not read workspace status",
+    result = _git(
+        path,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--renames",
+        stdout_limit=_STATUS_BYTES,
     )
+    status = _output(result, "could not read workspace status")
+    truncated = len(result.stdout) > _STATUS_BYTES
+    if truncated:
+        status = os.fsdecode(result.stdout[:_STATUS_BYTES]).rpartition("\0")[0]
     entries = iter(status.split("\0", 2 * _CHANGE_LIMIT + 1))
     files: list[ChangedFile] = []
     for entry in entries:
@@ -235,6 +315,10 @@ def inspect_workspace(workspace: PreparedWorkspace) -> WorkspaceView:
         if len(files) == _CHANGE_LIMIT:
             return WorkspaceView(workspace, head, ref, tuple(files), changes_truncated=True)
         code = entry[:2]
-        previous = next(entries) if "R" in code or "C" in code else None
+        previous = None
+        if "R" in code or "C" in code:
+            previous = next(entries, None)
+            if not previous and truncated:
+                break
         files.append(ChangedFile(entry[3:], code, previous))
-    return WorkspaceView(workspace, head, ref, tuple(files), changes_truncated=False)
+    return WorkspaceView(workspace, head, ref, tuple(files), changes_truncated=truncated)
