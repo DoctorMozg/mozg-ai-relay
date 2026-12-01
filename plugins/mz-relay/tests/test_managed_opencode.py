@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -11,7 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.identity import ManagedIdentity
+from mz_relay.managed.config import HarnessProfile, ProfileScope, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, SkillMode
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
@@ -24,8 +26,14 @@ from mz_relay.managed.driver import (
 from mz_relay.managed.opencode_driver import OpenCodeDriver
 from mz_relay.managed.resources import ResolvedGuide, ResolvedResources, ResolvedSkill
 from mz_relay.managed.workspace import PreparedWorkspace
+from mz_relay.paths import Paths, user_home
 from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
 from mz_relay.roster import Harness, Label, ToolMode
+from relay_rig import ServiceRig
+from test_managed_identity import PROOF, add_worker
+from test_managed_identity import launch as register_attempt
+from test_managed_identity import managed_rig as managed_rig
+from test_managed_mcp import auth_file, service_wire
 
 FAKE = r"""
 import base64
@@ -277,3 +285,62 @@ def test_v1_and_implicit_model_are_rejected(
     monkeypatch.setenv("FAKE_OC_VERSION", "v1.19.5")
     with pytest.raises(ValueError, match=r"2\.4\.2"):
         driver.validate(launch.profile)
+
+
+@pytest.mark.live_opencode
+def test_live_managed_opencode_exact_profile(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Opt in with MZ_U11_PROFILE, MZ_U11_ACCOUNT and MZ_U11_MODEL from managed.toml."""
+    profile_id, account, model = (
+        os.environ.get(name) for name in ("MZ_U11_PROFILE", "MZ_U11_ACCOUNT", "MZ_U11_MODEL")
+    )
+    if not profile_id or not account or not model:
+        pytest.skip("set MZ_U11_PROFILE, MZ_U11_ACCOUNT and MZ_U11_MODEL to authorize live use")
+    config = load_managed_config(Paths.from_env(os.environ, uid=os.getuid(), pw_home=user_home()))
+    assert config is not None, "missing managed profile configuration"
+    assert profile_id in config.profiles, "unknown approved profile"
+    profile = config.profiles[profile_id]
+    assert (account, model) == (profile.account, profile.model), "approved profile facts changed"
+    assert any(profile.executable.is_relative_to(root) for root in config.executable_roots), (
+        "profile executable is outside trusted roots"
+    )
+    rig, identity = managed_rig
+    monkeypatch.setenv("MZ_RELAY_HOME", str(rig.home))
+    worker = add_worker(identity, "opencode-probe")
+    attempt = register_attempt(identity, worker, rig.home)
+    proof = auth_file(rig.home / "worker.auth", worker, attempt.attempt_id, PROOF)
+    request = LaunchRequest(
+        attempt,
+        profile,
+        PreparedWorkspace(rig.home, rig.home / ".git", "a" * 40, None),
+        ResolvedResources(
+            skills=(
+                ResolvedSkill(
+                    "probe",
+                    rig.home / "fixture.md",
+                    "---\nname: probe\ndescription: Scoped probe skill\n---\n"
+                    "For the probe, call the requested peers tool and finish.\n",
+                    SkillMode.PRELOAD,
+                    True,
+                ),
+            ),
+        ),
+        auth_file=proof,
+        probe_timeout_s=90,
+    )
+    driver = OpenCodeDriver()
+    with service_wire(rig):
+        session = driver.start(request)
+        try:
+            assert driver.attach(session)
+            for refresh in (False, True):
+                assert driver.probe(ProbeRequest(session, time.monotonic() + 90, refresh))
+                assert worker in rig.store.ready_names({worker: attempt.attempt_id})
+            assert DriverEvent("tool.completed", "mz_relay_peers") in driver.inspect(session).events
+            print(
+                f"OpenCode profile={profile_id} account={account} model={model} "
+                f"session={session.reference}"
+            )
+        finally:
+            driver.stop(session)
