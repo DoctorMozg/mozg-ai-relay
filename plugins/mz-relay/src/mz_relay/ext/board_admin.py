@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
@@ -10,6 +11,46 @@ from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+def insert_project(
+    db: sqlite3.Connection, name: str, title: str, now: float, *, access: str = "none"
+) -> None:
+    """Insert a board project in the caller's transaction."""
+    if not isinstance(name, str) or PROJECT_RE.fullmatch(name) is None:
+        raise ExtensionError("invalid_args", f"project name must match {PROJECT_RE.pattern}")
+    board_args({"title": title}, {"title"}).text("title")
+    if access not in data.ACCESS:
+        raise ExtensionError("invalid_args", "invalid default project access")
+    if db.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone():
+        raise ExtensionError("conflict", f"project {name} exists")
+    db.execute(
+        "INSERT INTO projects(name, title, default_access, created_at) VALUES(?, ?, ?, ?)",
+        (name, title, access, now),
+    )
+
+
+def write_grant(db: sqlite3.Connection, project: str, agent: str | None, access: str) -> None:
+    """Write a board grant in the caller's transaction."""
+    args = board_args({"project": project, "agent": agent}, {"project", "agent"})
+    args.text("project")
+    args.optional_text("agent")
+    if access not in (*data.ACCESS, "inherit"):
+        raise ExtensionError("invalid_args", "invalid project access")
+    if not db.execute("SELECT 1 FROM projects WHERE name = ?", (project,)).fetchone():
+        raise data.not_found(f"project {project}")
+    if agent is None:
+        if access == "inherit":
+            raise ExtensionError("invalid_args", "the default access cannot inherit")
+        db.execute("UPDATE projects SET default_access = ? WHERE name = ?", (access, project))
+    elif access == "inherit":
+        db.execute("DELETE FROM grants WHERE project = ? AND agent = ?", (project, agent))
+    else:
+        db.execute(
+            "INSERT INTO grants(project, agent, access) VALUES(?, ?, ?) "
+            "ON CONFLICT(project, agent) DO UPDATE SET access = excluded.access",
+            (project, agent, access),
+        )
 
 
 class BoardAdmin:
@@ -30,15 +71,10 @@ class BoardAdmin:
     def create_project(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"name", "title", "default_access"})
         name = args.text("name")
-        if PROJECT_RE.fullmatch(name) is None:
-            raise ExtensionError("invalid_args", f"project name must match {PROJECT_RE.pattern}")
         access = args.choice("default_access", data.ACCESS, "none")
         with data.transaction(call.db):
-            if call.db.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone():
-                raise ExtensionError("conflict", f"project {name} exists")
-            call.db.execute(
-                "INSERT INTO projects(name, title, default_access, created_at) VALUES(?, ?, ?, ?)",
-                (name, args.optional_text("title") or name, access, call.now),
+            insert_project(
+                call.db, name, args.optional_text("title") or name, call.now, access=access
             )
         return {"text": f"created project {name}, default access {access}"}
 
@@ -57,23 +93,9 @@ class BoardAdmin:
         access = args.choice("access", [*data.ACCESS, "inherit"])
         db = call.db
         with data.transaction(db):
-            if not db.execute("SELECT 1 FROM projects WHERE name = ?", (project,)).fetchone():
-                raise data.not_found(f"project {project}")
-            if agent is None:
-                if access == "inherit":
-                    raise ExtensionError("invalid_args", "the default access cannot inherit")
-                db.execute(
-                    "UPDATE projects SET default_access = ? WHERE name = ?", (access, project)
-                )
-                return {"text": f"{project} default access is now {access}"}
-            if access == "inherit":
-                db.execute("DELETE FROM grants WHERE project = ? AND agent = ?", (project, agent))
-            else:
-                db.execute(
-                    "INSERT INTO grants(project, agent, access) VALUES(?, ?, ?) "
-                    "ON CONFLICT(project, agent) DO UPDATE SET access = excluded.access",
-                    (project, agent, access),
-                )
+            write_grant(db, project, agent, access)
+        if agent is None:
+            return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}
 
     def move(self, call: HumanCall) -> dict[str, object]:

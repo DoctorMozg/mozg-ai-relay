@@ -1,0 +1,303 @@
+"""Managed records share the board transaction and its principal scope."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from mz_relay.errors import RelayError
+from mz_relay.ext.board import Board
+from mz_relay.ext.board_data import access
+from mz_relay.managed.config import ControlSelection
+from mz_relay.managed.contracts import (
+    AttemptRef,
+    GrantSet,
+    NativeSessionState,
+    ProcessState,
+    ProjectSpec,
+    SkillRef,
+    WorkerAction,
+    WorkerSpec,
+)
+from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
+from mz_relay.managed.team_data import current_attempt
+from mz_relay.roster import NAME_RE, Harness
+
+PROJECT = ProjectSpec("managed", "Managed project", "main")
+WORKER = WorkerSpec(
+    "build",
+    Harness.CODEX,
+    "primary",
+    "implement",
+    GrantSet(True, True, frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE})),
+    initial_prompt="Build the feature",
+    guides=("development",),
+    skills=(SkillRef("build"),),
+)
+
+
+@contextmanager
+def connect(path: Path) -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        yield db
+
+
+@pytest.fixture
+def board_db(tmp_path: Path) -> Path:
+    path = tmp_path / "board.db"
+    with connect(path) as db:
+        Board().migrate(db, 0)
+        db.execute("PRAGMA user_version=1")
+        db.execute("INSERT INTO projects VALUES ('legacy', 'Old project', 'write', 0, 0)")
+    return path
+
+
+@pytest.fixture
+def records(board_db: Path) -> ManagedRecords:
+    with connect(board_db) as db:
+        migrate_managed(db)
+    return ManagedRecords(board_db)
+
+
+class Authority:
+    allowed = True
+    profiles = frozenset({"primary"})
+
+    def permits(self, selection: ControlSelection) -> bool:
+        return (
+            self.allowed
+            and selection.repo_alias == PROJECT.repo_alias
+            and selection.profile_ids <= self.profiles
+        )
+
+
+@pytest.fixture
+def authority() -> Authority:
+    return Authority()
+
+
+@pytest.fixture
+def scope(authority: Authority) -> MutationScope:
+    return MutationScope("planner", authority.permits)
+
+
+def test_migration_preserves_legacy_and_managed_uses_board_identity(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    assert records.create_project(PROJECT, scope=scope, operation_id="create-1") == 0
+    with connect(board_db) as db:
+        migrate_managed(db)
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        projects = db.execute("SELECT name, default_access FROM projects ORDER BY name")
+        assert [tuple(row) for row in projects] == [("legacy", "write"), ("managed", "none")]
+    project = records.project(PROJECT.slug)
+    assert project is not None
+    assert project.spec == PROJECT
+    assert project.revision == 0
+    assert records.project("legacy") is None
+
+
+def test_creation_rolls_back_board_and_receipt(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    with connect(board_db) as db:
+        db.execute(
+            "CREATE TRIGGER reject_managed BEFORE INSERT ON managed_projects "
+            "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+            records.create_project(PROJECT, scope=scope, operation_id="create-1")
+        assert db.execute("SELECT name FROM projects WHERE name = 'managed'").fetchone() is None
+        db.execute("DROP TRIGGER reject_managed")
+    assert records.create_project(PROJECT, scope=scope, operation_id="create-1") == 0
+
+
+def test_concurrent_duplicates_and_current_authority(
+    records: ManagedRecords, authority: Authority, scope: MutationScope
+) -> None:
+    barrier = Barrier(2)
+
+    def create() -> int:
+        barrier.wait(timeout=5)
+        return records.create_project(PROJECT, scope=scope, operation_id="create-1")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(create) for _ in range(2))
+        assert first.result(timeout=10) == second.result(timeout=10) == 0
+
+    with pytest.raises(RelayError, match="operation ID"):
+        records.create_project(
+            replace(PROJECT, title="Different"), scope=scope, operation_id="create-1"
+        )
+    with pytest.raises(RelayError, match="exists"):
+        records.create_project(
+            PROJECT, scope=replace(scope, principal="other"), operation_id="create-1"
+        )
+    authority.allowed = False
+    with pytest.raises(RelayError, match="not authorized"):
+        records.create_project(PROJECT, scope=scope, operation_id="create-1")
+
+
+def test_team_uses_board_grants_and_preserves_revoked_identity(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    assert (worker.project, worker.slot_key, worker.spec) == (slug, WORKER.slot_key, WORKER)
+    assert worker.worker_id.startswith("mzr-")
+    assert NAME_RE.fullmatch(worker.worker_id)
+    assert records.worker_specs(slug) == (WORKER,)
+
+    other = replace(PROJECT, slug="other")
+    records.create_project(other, workers=(WORKER,), scope=scope, operation_id="create-2")
+    (other_worker,) = records.team(other.slug)
+    assert other_worker.worker_id != worker.worker_id
+
+    with connect(board_db) as db:
+        assert access(db, slug, worker.worker_id) == "write"
+        db.execute("UPDATE projects SET default_access = 'write' WHERE name = ?", (slug,))
+        assert (
+            records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
+            == 1
+        )
+        assert access(db, slug, worker.worker_id) == "none"
+        assert access(db, other.slug, other_worker.worker_id) == "write"
+    assert records.team(slug) == ()
+    assert records.worker(worker.worker_id) == replace(worker, spec=None)
+    records.save_team(slug, (WORKER,), expected_revision=1, scope=scope, operation_id="save-002")
+    assert records.team(slug) == (worker,)
+
+
+def test_team_save_rolls_back_grant_spec_and_revision(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    with connect(board_db) as db:
+        db.execute(
+            "CREATE TRIGGER reject_revision BEFORE UPDATE OF revision ON managed_projects "
+            "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+            records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
+        assert records.team(slug) == (worker,)
+        assert access(db, slug, worker.worker_id) == "write"
+        db.execute("DROP TRIGGER reject_revision")
+    assert (
+        records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001") == 1
+    )
+
+
+def test_distinct_team_saves_race_on_expected_revision(
+    records: ManagedRecords, scope: MutationScope
+) -> None:
+    records.create_project(PROJECT, scope=scope, operation_id="create-1")
+    barrier = Barrier(2)
+
+    def save(slot: str) -> int | str:
+        barrier.wait(timeout=5)
+        try:
+            return records.save_team(
+                PROJECT.slug,
+                (replace(WORKER, slot_key=slot),),
+                expected_revision=0,
+                scope=scope,
+                operation_id=f"save-{slot}",
+            )
+        except RelayError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(save, slot) for slot in ("build", "review"))
+        assert {first.result(timeout=10), second.result(timeout=10)} == {1, "conflict"}
+    assert len(records.team(PROJECT.slug)) == 1
+
+
+def test_team_retry_is_canonical_and_rechecks_recorded_profile_scope(
+    records: ManagedRecords, scope: MutationScope, authority: Authority
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, scope=scope, operation_id="create-1")
+    workers = (WORKER, replace(WORKER, slot_key="review"))
+    save = partial(records.save_team, slug, scope=scope)
+    barrier = Barrier(2)
+
+    def race(desired: tuple[WorkerSpec, ...]) -> int:
+        barrier.wait(timeout=5)
+        return save(desired, expected_revision=0, operation_id="save-001")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(race, order) for order in (workers, workers[::-1]))
+        assert first.result(timeout=10) == second.result(timeout=10) == 1
+
+    with pytest.raises(RelayError, match="operation ID"):
+        save((), expected_revision=0, operation_id="save-001")
+    assert save((), expected_revision=1, operation_id="save-002") == 2
+    assert save(workers[::-1], expected_revision=0, operation_id="save-001") == 1
+    assert records.team(slug) == ()
+    authority.profiles = frozenset()
+    with pytest.raises(RelayError, match="not authorized"):
+        save((), expected_revision=1, operation_id="save-002")
+
+
+def test_active_attempt_fences_launch_changes_and_keeps_public_metadata(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    ref = AttemptRef(worker.worker_id, "attempt-1")
+    save = partial(records.save_team, slug, scope=scope)
+    changed = replace(WORKER, role="reviewer", grants=GrantSet())
+    with connect(board_db) as db:
+        db.execute(
+            "INSERT INTO managed_attempts"
+            "(attempt_id, worker_id, revision, process_state, native_state,"
+            " native_session_id, workspace_path) VALUES (?, ?, 0, 'running', 'bound', ?, ?)",
+            (ref.attempt_id, ref.worker_id, "native-1", "/work/managed"),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            db.execute(
+                "INSERT INTO managed_attempts (attempt_id, worker_id, revision) VALUES (?, ?, 1)",
+                ("attempt-2", ref.worker_id),
+            )
+        attempt = current_attempt(db, ref.worker_id)
+        assert attempt is not None
+        assert attempt.ref == ref
+        assert attempt.revision == 0
+        assert attempt.process_state is ProcessState.RUNNING
+        assert attempt.native_state is NativeSessionState.BOUND
+        assert attempt.native_session_id == "native-1"
+        assert attempt.workspace_path == "/work/managed"
+        for workers in ((changed,), ()):
+            with pytest.raises(RelayError, match="active attempt"):
+                save(workers, expected_revision=0, operation_id="save-001")
+        assert records.team(slug) == (worker,)
+        assert (
+            save(
+                (replace(WORKER, grants=GrantSet()),), expected_revision=0, operation_id="revoke-1"
+            )
+            == 1
+        )
+        assert access(db, slug, worker.worker_id) == "none"
+        db.execute(
+            "UPDATE managed_attempts SET process_state='exited' WHERE attempt_id=?",
+            (ref.attempt_id,),
+        )
+        assert save((changed,), expected_revision=1, operation_id="save-001") == 2
+        assert save((), expected_revision=2, operation_id="save-002") == 3
+        assert current_attempt(db, worker.worker_id) == replace(
+            attempt, process_state=ProcessState.EXITED
+        )
+    assert records.worker(worker.worker_id) == replace(worker, spec=None)
