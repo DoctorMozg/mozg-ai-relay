@@ -172,16 +172,26 @@ def test_local_aliases_and_harnesses(paths: Paths, config_file: Path) -> None:
         config.resolve_profile(replace(worker, harness=Harness.PI))
 
 
-def test_unavailable_executable_preserves_operator_access(paths: Paths, config_file: Path) -> None:
+@pytest.mark.parametrize("resource", ["executable", "repository"])
+@pytest.mark.parametrize("symlink_loop", [False, True])
+def test_unavailable_resource_preserves_operator_access(
+    paths: Paths, config_file: Path, resource: str, symlink_loop: bool
+) -> None:
     config = load_managed_config(paths)
     assert config is not None
-    executable = config_file.with_name("runner")
-    executable.unlink()
+    target = config_file.with_name("runner" if resource == "executable" else "repo-link")
+    target.unlink()
+    if symlink_loop:
+        target.symlink_to(target.name)
 
     authorized = config.authorize_operator(OPERATOR_PROOF)
     assert authorized is not None
-    with pytest.raises(ManagedConfigError, match="executable"):
-        authorized.resolve_profile(WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer"))
+    if resource == "executable":
+        with pytest.raises(ManagedConfigError, match=resource):
+            authorized.resolve_profile(WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer"))
+    else:
+        with pytest.raises(ManagedConfigError, match=resource):
+            authorized.resolve_repository(ProjectSpec("demo-a", "Demo", "main"))
 
 
 def test_spec_rejects_invalid_identifiers_and_defaults_to_no_grants() -> None:

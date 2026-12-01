@@ -240,11 +240,15 @@ class _ConfigParser:
         # Resource availability must not decide whether the operator can inspect or recover.
         try:
             path = self.paths.expand(self.string(value, key))
-            if path.is_absolute() and ".." not in path.parts:
-                return path.resolve(strict=False)
-        except (OSError, PathError, RuntimeError):
-            pass
-        raise ManagedConfigError(f"{key} must reference a valid absolute path")
+        except PathError:
+            raise ManagedConfigError(f"{key} must reference a valid absolute path") from None
+        if not path.is_absolute() or ".." in path.parts:
+            raise ManagedConfigError(f"{key} must reference a valid absolute path")
+        try:
+            return path.resolve(strict=False)
+        except (OSError, RuntimeError):
+            log.debug("managed resource path could not be resolved: %s", key)
+            return path
 
     def capability(self, value: object) -> bytes | None:
         key = "managed capability"
