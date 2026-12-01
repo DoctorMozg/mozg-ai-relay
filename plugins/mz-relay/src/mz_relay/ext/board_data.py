@@ -7,7 +7,8 @@ import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
-from mz_relay.extensions import ExtArgs, ExtensionError
+from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
+from mz_relay.managed.contracts import ProcessState, WorkerAction
 from mz_relay.roster import AgentSpec
 
 log = logging.getLogger(__name__)
@@ -96,10 +97,52 @@ def require(db: sqlite3.Connection, me: AgentSpec, project: str, need: str) -> N
         raise ExtensionError("not_allowed", f"{me.name} may read {project} but not change it")
 
 
-def task_for(db: sqlite3.Connection, me: AgentSpec, task_id: str, need: str) -> sqlite3.Row:
+def managed_schema(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_list WHERE name = 'managed_workers' "
+            "AND schema IN ('main', 'board')"
+        ).fetchone()
+        is not None
+    )
+
+
+def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -> None:
+    # Team records already depend on board storage and its admin helpers.
+    from mz_relay.managed.team_data import current_attempt, worker_record
+
+    scope = call.managed
+    db, name = call.db, call.caller.name
+    if scope is None:
+        if name.startswith("mzr-") and managed_schema(db) and worker_record(db, name):
+            raise ExtensionError("not_allowed", "managed worker requires an attempt")
+        return
+    if project != scope.project:
+        raise not_found(f"project {project}")
+    if name != scope.attempt.worker_id or not scope.permits(action):
+        raise ExtensionError("not_allowed", "managed action is not allowed")
+    worker = worker_record(db, name) if managed_schema(db) else None
+    if worker is None or worker.spec is None or worker.project != project:
+        raise not_found(f"project {project}")
+    require(db, call.caller, project, "read" if action is None else "write")
+    if action is not None and action not in worker.spec.grants.actions:
+        raise ExtensionError("not_allowed", "managed action grant was revoked")
+    current = current_attempt(db, name)
+    if (
+        current is None
+        or current.ref != scope.attempt
+        or current.process_state not in (ProcessState.STARTING, ProcessState.RUNNING)
+    ):
+        raise ExtensionError("not_allowed", "managed attempt is no longer active")
+
+
+def task_for(call: ToolCall, task_id: str, need: str) -> sqlite3.Row:
     """The task as the agent may see it; a hidden project reads as a missing task."""
+    db, me = call.db, call.caller
     project, _, _ = task_id.rpartition("-")
-    if access(db, project, me.name) == "none":
+    if (call.managed is not None and project != call.managed.project) or (
+        access(db, project, me.name) == "none"
+    ):
         raise not_found(f"task {task_id}")
     task = any_task(db, task_id)
     require(db, me, project, need)

@@ -17,6 +17,7 @@ from mz_relay.extensions import (
     ToolCall,
     object_schema,
 )
+from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, ToolMode
 from mz_relay.store import Event
 
@@ -142,8 +143,10 @@ class Board:
         with data.transaction(call.db):
             self._tick(call)
             if project is None:
-                text = self._project_lines(call.db, call.caller)
+                text = self._project_lines(call)
             else:
+                if call.managed is not None and call.managed.project != project:
+                    raise data.not_found(f"project {project}")
                 text = self._task_lines(call.db, call.caller, project, args)
             return self._answer(call, text)
 
@@ -151,10 +154,12 @@ class Board:
         task_id = board_args(call.args, {"id"}).text("id")
         with data.transaction(call.db):
             self._tick(call)
-            task = data.task_for(call.db, call.caller, task_id, "read")
+            task = data.task_for(call, task_id, "read")
             return self._answer(call, data.task_text(call.db, task, call.now))
 
     def post(self, call: ToolCall) -> dict[str, object]:
+        if call.managed is not None:
+            raise ExtensionError("not_allowed", "managed workers cannot post tickets")
         args = board_args(
             call.args, {"project", "title", "body", "acceptance", "priority", "depends_on"}
         )
@@ -171,7 +176,7 @@ class Board:
                 raise ExtensionError(
                     "cap_reached", f"{me.name} has {active} unfinished tasks, the cap is {OPEN_CAP}"
                 )
-            deps = [data.task_for(db, me, dep, "read")["id"] for dep in args.strings("depends_on")]
+            deps = [data.task_for(call, dep, "read")["id"] for dep in args.strings("depends_on")]
             n = db.execute(
                 "SELECT coalesce(max(n), 0) + 1 FROM tasks WHERE project = ?", (project,)
             ).fetchone()[0]
@@ -207,15 +212,17 @@ class Board:
             raise ExtensionError("invalid_args", "claim takes either id or project")
         db, me = call.db, call.caller
         with data.transaction(db):
-            self._tick(call)
+            self._tick(call, WorkerAction.CLAIM)
             if task_id is not None:
-                task = data.task_for(db, me, task_id, "write")
+                task = data.task_for(call, task_id, "write")
                 if task["state"] != "open":
                     holder = f" by {task['assignee']}" if task["assignee"] else ""
                     raise ExtensionError("conflict", f"{task_id} is {task['state']}{holder}")
                 if not data.ready(db, task_id):
                     raise ExtensionError("conflict", f"{task_id} waits on unfinished dependencies")
             else:
+                if call.managed is not None and call.managed.project != project:
+                    raise data.not_found(f"project {project}")
                 data.require(db, me, str(project), "write")
                 top = data.top_ready(db, str(project))
                 if top is None:
@@ -241,8 +248,8 @@ class Board:
             raise ExtensionError("invalid_args", "update needs a note, a state or both")
         db, me = call.db, call.caller
         with data.transaction(db):
-            self._tick(call)
-            task = data.task_for(db, me, args.text("id"), "write")
+            self._tick(call, WorkerAction.UPDATE)
+            task = data.task_for(call, args.text("id"), "write")
             if task["state"] != "in_progress" or task["assignee"] != me.name:
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
             if note is not None:
@@ -260,15 +267,15 @@ class Board:
         decision = args.choice("decision", ["approve", "reject"])
         note = args.optional_text("note")
         db, me = call.db, call.caller
-        if me.role != REVIEWER_ROLE:
+        if call.managed is None and me.role != REVIEWER_ROLE:
             raise ExtensionError(
                 "not_allowed", f"only an agent with role {REVIEWER_ROLE!r} reviews"
             )
         if decision == "reject" and note is None:
             raise ExtensionError("invalid_args", "a rejection needs a note saying what is missing")
         with data.transaction(db):
-            self._tick(call)
-            task = data.task_for(db, me, args.text("id"), "write")
+            self._tick(call, WorkerAction.REVIEW)
+            task = data.task_for(call, args.text("id"), "write")
             if task["state"] != "review":
                 raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
             if task["assignee"] == me.name:
@@ -288,7 +295,9 @@ class Board:
             log.info("%s %sd %s", me.name, decision, task["id"])
             return self._answer(call, f"{decision}d {task['id']}")
 
-    def _tick(self, call: ToolCall) -> None:
+    def _tick(self, call: ToolCall, action: WorkerAction | None = None) -> None:
+        project = "" if call.managed is None else call.managed.project
+        data.require_managed(call, project, action)
         data.reclaim(call.db, call.now)
         # Any board call by the holder keeps its claims alive.
         call.db.execute(
@@ -306,9 +315,15 @@ class Board:
             text += "\n\nboard notices:\n" + "\n".join(f"- {n['text']}" for n in notices)
         return {"text": text, **extra}
 
-    def _project_lines(self, db: sqlite3.Connection, me: AgentSpec) -> str:
+    def _project_lines(self, call: ToolCall) -> str:
+        db, me = call.db, call.caller
+        query = "SELECT name, title FROM projects"
+        params: tuple[str, ...] = ()
+        if call.managed is not None:
+            query += " WHERE name = ?"
+            params = (call.managed.project,)
         lines: list[str] = []
-        for project in db.execute("SELECT name, title FROM projects ORDER BY name"):
+        for project in db.execute(query + " ORDER BY name", params):
             access = data.access(db, project["name"], me.name)
             if access == "none":
                 continue
