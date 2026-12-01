@@ -78,6 +78,8 @@ def test_directional_edges_and_dedupe_follow_current_scope(
     assert {p["name"] for p in peers if p["may_receive_from_me"]} == {"bob", "carol", first}
     assert rig.send(caller, alice, first, id=msg_id)["status"] == "queued"
     assert rig.send(caller, alice, first, id=msg_id)["id"] == msg_id
+    with pytest.raises(RelayError, match="different message"):
+        rig.send(caller, alice, first, id=msg_id, context_id=msg_id)
     with pytest.raises(PolicyViolation, match="may not send"):
         rig.send(caller, alice, second)
     with pytest.raises(PolicyViolation, match="may not send"):
@@ -101,6 +103,8 @@ def test_worker_peer_grants_cannot_cross_projects(
     managed_rig: tuple[ServiceRig, ManagedIdentity],
 ) -> None:
     rig, identity = managed_rig
+    configure_dispatch(rig)
+    identity.config = lambda: load_managed_config(rig.paths)
     first = add_worker(identity, "first")
     second = add_worker(identity, "second")
     reviewer = replace(WORKER, slot_key="review")
@@ -123,6 +127,44 @@ def test_worker_peer_grants_cannot_cross_projects(
     )
     with pytest.raises(PolicyViolation, match="may not send"):
         rig.send(conn, token, peer)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_invalid_profile_disables_peer_routes(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], missing: bool
+) -> None:
+    rig, identity = managed_rig
+    configure_dispatch(rig)
+    config = load_managed_config(rig.paths)
+    assert config is not None
+    profile = config.profiles["test"]
+    reviewer = replace(WORKER, slot_key="review", profile_id="review")
+    first = add_worker(identity, "first")
+    identity.records.save_team(
+        "first", (WORKER, reviewer), expected_revision=0, scope=SCOPE, operation_id="reviewer"
+    )
+    peer = next(w.worker_id for w in identity.records.team("first") if w.slot_key == "review")
+    builder = replace(WORKER, grants=replace(WORKER.grants, send_peers=frozenset({"bob", peer})))
+    reviewer = replace(reviewer, grants=replace(reviewer.grants, send_peers=frozenset({first})))
+    identity.records.save_team(
+        "first", (builder, reviewer), expected_revision=1, scope=SCOPE, operation_id="grant-peer"
+    )
+    profiles = {"test": profile, "review": replace(profile, id="review")}
+    identity.config = lambda: replace(config, profiles=profiles)
+    roster = rig.service.effective_roster()
+    assert roster.get(first).may_send_to == {"bob", peer}
+    assert roster.get(peer).may_send_to == {first}
+
+    if missing:
+        del profiles["test"]
+    else:
+        profiles["test"] = replace(profile, harness=Harness.PI)
+    roster = rig.service.effective_roster()
+    assert roster.get(first).label.value == "local"
+    assert roster.get(first).tools.value == "read_only"
+    assert roster.get(first).may_send_to == set()
+    assert roster.get(peer).may_send_to == set()
+    assert first not in roster.get("alice").may_send_to
 
 
 @pytest.mark.parametrize("phase", ["deliver", "confirm"])

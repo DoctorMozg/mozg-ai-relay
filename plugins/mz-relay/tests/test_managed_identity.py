@@ -140,7 +140,7 @@ def test_current_presence_and_ready_are_connection_and_attempt_scoped(
 
     with pytest.raises(RelayError, match="probe"):
         rig.call(mcp, "mcp_ready", token=token)
-    rig.call(rig.hello(), "peers", token=token)
+    rig.call(mcp, "peers", token=token)
     with pytest.raises(RelayError, match="MCP connection"):
         rig.call(rig.hello(), "mcp_ready", token=token)
     with pytest.raises(RelayError, match="MCP connection"):

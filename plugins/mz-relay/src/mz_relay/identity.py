@@ -202,6 +202,7 @@ class ManagedIdentity:
 
     def roster(self, static: Roster) -> Roster:
         config = self.config()
+        configured_profiles = {} if config is None else config.profiles
         agents = dict(static.agents)
         attempts: dict[str, str] = {}
         projects: dict[str, str] = {}
@@ -210,7 +211,14 @@ class ManagedIdentity:
             for row in db.execute("SELECT project, repo_alias FROM managed_projects"):
                 project, repo_alias = row
                 team = team_records(db, project)
-                peer_ids = frozenset(w.worker_id for w in team) | static.agents.keys()
+                profiles = {
+                    member.worker_id: matched
+                    for member in team
+                    if member.spec is not None
+                    and (matched := configured_profiles.get(member.spec.profile_id)) is not None
+                    and matched.harness is member.spec.harness
+                }
+                peer_ids = static.agents.keys() | profiles.keys()
                 for worker in team:
                     spec = worker.spec
                     assert spec is not None
@@ -218,12 +226,8 @@ class ManagedIdentity:
                     if attempt is not None:
                         attempts[worker.worker_id] = attempt.ref.attempt_id
                     projects[worker.worker_id] = project
-                    profile = None if config is None else config.profiles.get(spec.profile_id)
-                    if (
-                        config is not None
-                        and profile is not None
-                        and profile.harness is spec.harness
-                    ):
+                    profile = profiles.get(worker.worker_id)
+                    if config is not None and profile is not None:
                         selection = ControlSelection(
                             ControlAction.DISPATCH, project, repo_alias, frozenset({profile.id})
                         )
@@ -239,9 +243,9 @@ class ManagedIdentity:
                         label=Label.LOCAL if profile is None else profile.label,
                         role=spec.role,
                         description=f"{worker.project}/{worker.slot_key}",
-                        may_send_to=frozenset(
-                            spec.grants.send_peers & peer_ids - {worker.worker_id}
-                        ),
+                        may_send_to=frozenset()
+                        if profile is None
+                        else frozenset(spec.grants.send_peers & peer_ids - {worker.worker_id}),
                         tools=ToolMode.READ_ONLY if profile is None else profile.tools,
                         cwd=None
                         if attempt is None or attempt.workspace_path is None
