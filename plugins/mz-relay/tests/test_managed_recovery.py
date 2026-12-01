@@ -1,0 +1,400 @@
+"""Supervisor crashes, keeper observations, and readiness through fake runners."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+from mz_relay.delivery import DeliveryEngine, DeliveryJob, DeliveryResult, EngineDeps
+from mz_relay.envelope import Status
+from mz_relay.errors import RelayError
+from mz_relay.identity import ManagedIdentity
+from mz_relay.ids import new_id
+from mz_relay.managed.config import ManagedConfig, load_managed_config
+from mz_relay.managed.contracts import AttemptRef, JobState, PresenceState, ProcessState
+from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState
+from mz_relay.managed.keeper_client import (
+    KeeperClient,
+    KeeperError,
+    KeeperPhase,
+    KeeperStatus,
+    ProcessIdentity,
+)
+from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest
+from mz_relay.presence import AttemptAuth
+from mz_relay.roster import Harness
+from relay_rig import ServiceRig
+from test_managed_identity import SCOPE, add_worker
+from test_managed_identity import managed_rig as managed_rig
+from test_managed_routing import configure_dispatch
+
+if TYPE_CHECKING:
+    from mz_relay.managed.supervisor import ManagedSupervisor
+
+
+class FakeKeeper(KeeperClient):
+    def __init__(self, root: Path, ref: AttemptRef) -> None:
+        super().__init__(root, ref)
+        self.state = KeeperStatus(ref, KeeperPhase.INTENT)
+        self.starts = 0
+        self.refreshes = 0
+        self.busy = False
+
+    def start(self) -> bool:
+        self.starts += 1
+        self.state = KeeperStatus(
+            self.attempt,
+            KeeperPhase.RUNNING,
+            ProcessIdentity.capture(os.getpid()),
+            NativeSession("same-session"),
+            probe=ProbeState.PENDING,
+        )
+        return True
+
+    def snapshot(self) -> KeeperStatus:
+        return self.state
+
+    def attach(self) -> KeeperStatus:
+        if self.state.keeper is None or not self.state.keeper.is_current():
+            raise KeeperError("wrong process birth")
+        return self.state
+
+    def inspect(self) -> KeeperStatus:
+        return self.attach()
+
+    def probe(self) -> ProbeState:
+        self.refreshes += 1
+        if self.busy:
+            return ProbeState.BUSY
+        self.state = replace(self.state, probe=ProbeState.PENDING)
+        return ProbeState.PENDING
+
+
+type Runtime = tuple[
+    Callable[[], ManagedSupervisor],
+    ServiceRig,
+    dict[AttemptRef, FakeKeeper],
+    dict[AttemptRef, str],
+    list[JobState],
+]
+
+
+@pytest.fixture
+def runtime(managed_rig: tuple[ServiceRig, ManagedIdentity]) -> Runtime:
+    from mz_relay.managed.attempts import AttemptRecords
+    from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+
+    rig, identity = managed_rig
+    configure_dispatch(rig)
+    add_worker(identity, "first")
+    attempts = AttemptRecords(identity.records)
+    keepers: dict[AttemptRef, FakeKeeper] = {}
+    epochs: dict[AttemptRef, str] = {}
+    notified: list[JobState] = []
+
+    def config() -> ManagedConfig:
+        result = load_managed_config(rig.paths)
+        assert result is not None
+        return result
+
+    def keeper(ref: AttemptRef) -> FakeKeeper:
+        return keepers.setdefault(ref, FakeKeeper(rig.home / "keepers", ref))
+
+    def workspace(request: WorkspaceRequest) -> PreparedWorkspace:
+        return PreparedWorkspace(request.repository, request.repository, "base", None)
+
+    deps = SupervisorDeps(
+        config=config,
+        worktree_root=rig.home / "worktrees",
+        keeper=keeper,
+        set_credential=identity.set_credential,
+        mcp_epoch=epochs.get,
+        authorize_restart=lambda approval: approval.receipt_id == "approved-1",
+        notify=lambda project: notified.append(attempts.status(project)[0].job),
+        prepare=workspace,
+        now=rig.clock.now,
+        monotonic=rig.clock.now,
+        online=lambda ref: ref.worker_id in rig.store.online_names({ref.worker_id: ref.attempt_id}),
+    )
+    return (
+        lambda: ManagedSupervisor(identity.records, attempts, deps),
+        rig,
+        keepers,
+        epochs,
+        notified,
+    )
+
+
+def test_restart_does_not_replay_queued_launch(runtime: Runtime) -> None:
+    from mz_relay.managed.attempts import RestartApproval
+
+    make, _, keepers, _, notified = runtime
+    first = make()
+    (job,) = first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    assert notified == [JobState.PENDING]
+    second = make()
+    second.reconcile("first")
+    stopped = second.status("first")[0]
+    assert stopped.job_id == job
+    assert stopped.attempt.process_state is ProcessState.LOST
+    count = len(notified)
+    assert second.start_team("first", 0, operation_id="start-first", scope=SCOPE) == (job,)
+    assert len(notified) == count
+    with pytest.raises(RelayError, match="approval"):
+        second.restart_attempt(RestartApproval("forged-01", "first", stopped.attempt.ref, 0))
+    fresh = second.restart_attempt(RestartApproval("approved-1", "first", stopped.attempt.ref, 0))
+    assert fresh != job
+    second.reconcile("first")
+    assert sum(keeper.starts for keeper in keepers.values()) == 1
+
+
+def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> None:
+    make, rig, keepers, epochs, _ = runtime
+    first = make()
+    first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    first.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    first.reconcile("first")
+    epochs[ref] = "epoch-1"
+    first.reconcile("first")
+    assert first.status("first")[0].ready
+    epochs[ref] = "epoch-2"
+    second = make()
+    keeper.busy = True
+    second.reconcile("first")
+    assert not second.status("first")[0].ready
+    assert keeper.refreshes == 1
+    keeper.busy = False
+    second.reconcile("first")
+    assert keeper.refreshes == 1
+    rig.clock.advance(1)
+    second.reconcile("first")
+    assert keeper.refreshes == 2
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    second.reconcile("first")
+    final = second.status("first")[0]
+    assert final.ready
+    assert final.attempt.native_session_id == "same-session"
+    assert keeper.starts == 1
+
+
+@pytest.mark.parametrize(
+    ("phase", "expected"),
+    [
+        (KeeperPhase.START_FAILED, ProcessState.EXITED),
+        (KeeperPhase.START_UNKNOWN, ProcessState.STARTING),
+    ],
+)
+def test_failed_launch_retains_unknown_native_work(
+    runtime: Runtime, phase: KeeperPhase, expected: ProcessState
+) -> None:
+    make, rig, keepers, _, _ = runtime
+    first = make()
+    first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    first.reconcile("first")
+    _, keeper = next(iter(keepers.items()))
+    keeper.state = replace(keeper.state, phase=phase, native=None)
+    rig.clock.advance(60)
+    recovered = make()
+    recovered.reconcile("first")
+    observation = recovered.status("first")[0]
+    assert observation.attempt.process_state is expected
+    assert observation.attempt.workspace_path == str(rig.paths.config_dir)
+    assert observation.job is JobState.FAILED
+
+
+def test_pid_reuse_does_not_bind_native_session(runtime: Runtime) -> None:
+    make, rig, keepers, epochs, _ = runtime
+    first = make()
+    first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    first.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    process = keeper.state.keeper
+    assert process is not None
+    keeper.state = replace(
+        keeper.state, keeper=replace(process, birth_ticks=process.birth_ticks + 1)
+    )
+    rig.clock.advance(60)
+    epochs[ref] = "stale"
+    recovered = make()
+    recovered.reconcile("first")
+    assert not recovered.status("first")[0].ready
+    assert recovered.status("first")[0].attempt.native_session_id is None
+
+
+@pytest.mark.parametrize("after_spawn", [False, True])
+def test_handoff_crash_never_replays_native_start(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    after_spawn: bool,
+) -> None:
+    make, rig, keepers, _, _ = runtime
+    original_prepare, original_start = FakeKeeper.prepare, FakeKeeper.start
+
+    def prepare(keeper: FakeKeeper, request: LaunchRequest) -> AttemptAuth:
+        original_prepare(keeper, request)
+        raise KeyboardInterrupt
+
+    def start(keeper: FakeKeeper) -> bool:
+        original_start(keeper)
+        raise KeyboardInterrupt
+
+    if after_spawn:
+        monkeypatch.setattr(FakeKeeper, "start", start)
+    else:
+        monkeypatch.setattr(FakeKeeper, "prepare", prepare)
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    with pytest.raises(KeyboardInterrupt):
+        supervisor.reconcile("first")
+    recovered = make()
+    recovered.reconcile("first")
+    status = recovered.status("first")[0]
+    assert status.attempt.workspace_path == str(rig.paths.config_dir)
+    assert status.attempt.process_state is (
+        ProcessState.RUNNING if after_spawn else ProcessState.LOST
+    )
+    assert next(iter(keepers.values())).starts == int(after_spawn)
+
+
+def test_late_provider_success_cannot_pass_expired_registration(runtime: Runtime) -> None:
+    make, rig, keepers, epochs, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    supervisor.reconcile("first")
+    rig.clock.advance(60)
+    supervisor.reconcile("first")
+    expired = supervisor.status("first")[0]
+    assert expired.job is JobState.FAILED
+    assert expired.reason == "registration_timeout"
+    assert expired.attempt.process_state is ProcessState.RUNNING
+    epochs[ref] = "late-epoch"
+    supervisor.reconcile("first")
+    assert not supervisor.status("first")[0].ready
+
+
+def test_replacement_during_delivery_fences_late_result(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mz_relay.managed.attempts import RestartApproval
+
+    make, rig, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    auth = keeper.read_auth(keeper.directory)
+    rig.register(
+        rig.hello(client="opencode"),
+        ref.worker_id,
+        cwd=str(rig.paths.config_dir),
+        managed_attempt=ref.attempt_id,
+        managed_credential=auth.credential,
+        delivery={"socket": "old"},
+    )
+    status = supervisor.status("first")[0]
+    assert status.presence is PresenceState.ONLINE
+    assert status.job is JobState.RUNNING
+    assert not status.ready
+    msg_id = new_id()
+    rig.call(
+        rig.hello(client="cli"),
+        "send_as_user",
+        id=msg_id,
+        to=ref.worker_id,
+        kind="request",
+        body="work",
+    )
+    engine = DeliveryEngine(
+        EngineDeps(
+            rig.store, rig.service.effective_roster, {Harness.OPENCODE: rig.adapter}, rig.clock
+        )
+    )
+    deliver = rig.adapter.deliver
+
+    def replacing(job: DeliveryJob) -> DeliveryResult:
+        keeper.state = replace(keeper.state, phase=KeeperPhase.EXITED)
+        supervisor.reconcile("first")
+        supervisor.restart_attempt(RestartApproval("approved-1", "first", ref, 0))
+        return deliver(job)
+
+    monkeypatch.setattr(rig.adapter, "deliver", replacing)
+    engine.run_once(Harness.OPENCODE)
+    assert len(rig.adapter.delivered) == 1
+    assert supervisor.status("first")[0].attempt.ref != ref
+    message = rig.store.get("user", msg_id)
+    assert message is not None
+    assert message.status is Status.QUEUED
+
+
+def test_missing_spawn_receipt_can_be_restarted_with_approval(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mz_relay.managed.attempts import RestartApproval
+
+    make, _, keepers, _, _ = runtime
+
+    def before_spawn(keeper: FakeKeeper) -> bool:
+        raise KeyboardInterrupt
+
+    def missing(keeper: FakeKeeper) -> KeeperStatus:
+        raise KeeperError("keeper has no launch intent")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(FakeKeeper, "start", before_spawn)
+        supervisor = make()
+        supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+        with pytest.raises(KeyboardInterrupt):
+            supervisor.reconcile("first")
+    monkeypatch.setattr(FakeKeeper, "snapshot", missing)
+    recovered = make()
+    recovered.reconcile("first")
+    stopped = recovered.status("first")[0]
+    assert stopped.attempt.process_state is ProcessState.LOST
+    assert keepers[stopped.attempt.ref].starts == 0
+    recovered.restart_attempt(RestartApproval("approved-1", "first", stopped.attempt.ref, 0))
+
+
+def test_uncertain_start_preserves_claim_until_expiry(runtime: Runtime) -> None:
+    make, rig, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    with supervisor.records.connect() as db:
+        for n, state in enumerate(("in_progress", "review"), 1):
+            db.execute(
+                "INSERT INTO tasks (id, project, n, title, body, acceptance, state, creator, "
+                "assignee, lease_until, created_at, updated_at, attempt_id) "
+                "VALUES (?, 'first', ?, 'Task', '', '', ?, 'alice', ?, ?, 0, 0, ?)",
+                (f"first-{n}", n, state, ref.worker_id, rig.clock.now() + 120, ref.attempt_id),
+            )
+            db.execute(
+                "INSERT INTO task_events (task, at, actor, kind, note) VALUES "
+                "(?, 0, ?, 'note', 'report')",
+                (f"first-{n}", ref.worker_id),
+            )
+    keeper.state = replace(keeper.state, phase=KeeperPhase.START_UNKNOWN, native=None)
+    recovered = make()
+    recovered.reconcile("first")
+    with supervisor.records.connect() as db:
+        assert db.execute("SELECT state FROM tasks WHERE n=1").fetchone()[0] == "in_progress"
+    rig.clock.advance(120)
+    recovered.reconcile("first")
+    with supervisor.records.connect() as db:
+        assert [row[0] for row in db.execute("SELECT state FROM tasks ORDER BY n")] == [
+            "open",
+            "review",
+        ]
+        assert db.execute("SELECT count(*) FROM task_events WHERE note='report'").fetchone()[0] == 2
