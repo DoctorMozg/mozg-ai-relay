@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 from mz_relay.clock import iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, StoreError
-from mz_relay.roster import Harness, Label
+from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ CREATE TABLE registrations(token TEXT PRIMARY KEY, name TEXT NOT NULL, harness T
 MESSAGE_COLUMNS = (
     "source, id, recipient, kind, context_id, in_reply_to, hop, created_at, ttl_s, label, "
     "ack_required, body, status, reason, via, attempts, next_attempt_at, handed_off_at, "
-    "lease_until, updated_at"
+    "lease_until, updated_at, delivery_attempt_id"
 )
 EVENTS_KEPT = 10_000
 EVENT_COLUMNS = "seq, at, kind, source, id, recipient, status, agent, online"
@@ -60,19 +60,21 @@ EVENT_STATEMENTS = (
     "WHEN NEW.status IS NOT OLD.status BEGIN "
     "INSERT INTO events(at, kind, source, id, recipient, status) "
     "VALUES(NEW.updated_at, 'message', NEW.source, NEW.id, NEW.recipient, NEW.status); END",
-    # online is the agent's state over all its registrations, not this one row's.
+    # A managed disconnect writes its event explicitly under the board attempt fence.
     "CREATE TRIGGER IF NOT EXISTS events_presence_insert AFTER INSERT ON registrations "
     "WHEN NEW.online = 1 BEGIN INSERT INTO events(at, kind, agent, online) "
     "VALUES(NEW.last_seen, 'presence', NEW.name, 1); END",
     "CREATE TRIGGER IF NOT EXISTS events_presence_update AFTER UPDATE OF online ON registrations "
-    "WHEN NEW.online IS NOT OLD.online BEGIN INSERT INTO events(at, kind, agent, online) "
+    "WHEN NEW.online IS NOT OLD.online AND NEW.attempt_id IS NULL "
+    "BEGIN INSERT INTO events(at, kind, agent, online) "
     "VALUES(NEW.last_seen, 'presence', NEW.name, EXISTS(SELECT 1 FROM registrations "
-    "WHERE name = NEW.name AND online = 1)); END",
+    "WHERE name = NEW.name AND online = 1 AND attempt_id IS NULL)); END",
     f"CREATE TRIGGER IF NOT EXISTS events_prune AFTER INSERT ON events BEGIN "
     f"DELETE FROM events WHERE seq <= NEW.seq - {EVENTS_KEPT}; END",
 )
 REGISTRATION_COLUMNS = (
-    "token, name, harness, client, delivery_mode, binding, pid, created_at, last_seen, online"
+    "token, name, harness, client, delivery_mode, binding, pid, created_at, last_seen, online, "
+    "attempt_id"
 )
 OPEN_STATUSES = (
     Status.QUEUED,
@@ -101,11 +103,12 @@ class StoredMessage:
     lease_until: float | None
     created_at: float
     updated_at: float
+    delivery_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
 class StatusChange:
-    """A status write; None keeps via, attempts and handed_off_at, and clears the rest."""
+    """A status write; None preserves delivery metadata and clears transient scheduling."""
 
     status: Status
     reason: str | None = None
@@ -114,6 +117,7 @@ class StatusChange:
     next_attempt_at: float | None = None
     handed_off_at: float | None = None
     lease_until: float | None = None
+    delivery_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +139,7 @@ class Registration:
     created_at: float
     last_seen: float
     online: bool
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -234,6 +239,7 @@ def _message(row: sqlite3.Row) -> StoredMessage:
         lease_until=row["lease_until"],
         created_at=created_at,
         updated_at=float(row["updated_at"]),
+        delivery_attempt_id=row["delivery_attempt_id"],
     )
 
 
@@ -269,6 +275,7 @@ def _registration(row: sqlite3.Row) -> Registration:
         created_at=float(row["created_at"]),
         last_seen=float(row["last_seen"]),
         online=bool(row["online"]),
+        attempt_id=row["attempt_id"],
     )
 
 
@@ -310,6 +317,7 @@ class Store:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
+                self._migrate_managed_columns(conn)
                 for statement in EVENT_STATEMENTS:
                     conn.execute(statement)
                 conn.execute(
@@ -330,15 +338,28 @@ class Store:
                 )
             if version < 2:
                 conn.execute(CONTEXT_INDEX)
-            if version < 3:
-                for statement in EVENT_STATEMENTS:
-                    conn.execute(statement)
+            self._migrate_managed_columns(conn)
+            for statement in EVENT_STATEMENTS:
+                conn.execute(statement)
             if version < SCHEMA_VERSION:
                 conn.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                     (str(SCHEMA_VERSION),),
                 )
                 log.info("migrated store schema %d to %d in %s", version, SCHEMA_VERSION, self.path)
+
+    @staticmethod
+    def _migrate_managed_columns(db: sqlite3.Connection) -> None:
+        # The managed columns are an additive extension of the legacy message schema.
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(registrations)")}
+        if "attempt_id" not in columns:
+            db.execute("ALTER TABLE registrations ADD COLUMN attempt_id TEXT")
+            db.execute("ALTER TABLE registrations ADD COLUMN mcp_probe INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE registrations ADD COLUMN mcp_ready INTEGER NOT NULL DEFAULT 0")
+            db.execute("DROP TRIGGER IF EXISTS events_presence_update")
+        message_columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+        if "delivery_attempt_id" not in message_columns:
+            db.execute("ALTER TABLE messages ADD COLUMN delivery_attempt_id TEXT")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -478,11 +499,12 @@ class Store:
         now: float,
         *,
         expected: Status | frozenset[Status],
+        expected_attempt: str | None = None,
     ) -> bool:
-        """Writes change only while the row's status is in expected; False when it no longer is."""
+        """Compare and set the row's status and, for managed outcomes, its delivery attempt."""
         allowed = _check_change(change, expected)
         with self._transaction():
-            return self._apply(source, msg_id, change, now, allowed)
+            return self._apply(source, msg_id, change, now, allowed, expected_attempt)
 
     def update_closing_context(
         self,
@@ -505,7 +527,13 @@ class Store:
         return True
 
     def _apply(
-        self, source: str, msg_id: str, change: StatusChange, now: float, allowed: tuple[str, ...]
+        self,
+        source: str,
+        msg_id: str,
+        change: StatusChange,
+        now: float,
+        allowed: tuple[str, ...],
+        expected_attempt: str | None = None,
     ) -> bool:
         sets = [
             "status = ?",
@@ -524,16 +552,17 @@ class Store:
             change.lease_until,
             now,
         ]
-        for column in ("via", "attempts", "handed_off_at"):
+        for column in ("via", "attempts", "handed_off_at", "delivery_attempt_id"):
             value = getattr(change, column)
             if value is not None:
                 sets.append(f"{column} = ?")
                 params.append(value)
-        cursor = self._conn.execute(
-            f"UPDATE messages SET {', '.join(sets)} "
-            f"WHERE source = ? AND id = ? AND status IN ({_placeholders(len(allowed))})",
-            (*params, source, msg_id, *allowed),
-        )
+        where = f"source = ? AND id = ? AND status IN ({_placeholders(len(allowed))})"
+        params.extend((source, msg_id, *allowed))
+        if expected_attempt is not None:
+            where += " AND delivery_attempt_id = ?"
+            params.append(expected_attempt)
+        cursor = self._conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE {where}", params)
         return cursor.rowcount == 1
 
     def due(self, now: float, recipients: Collection[str], limit: int = 50) -> list[StoredMessage]:
@@ -653,7 +682,9 @@ class Store:
             log.info("inbox pulled %d messages for %s", len(pulled), recipient)
         return pulled
 
-    def lease_fallback(self, recipient: str, now: float, lease_s: float) -> StoredMessage | None:
+    def lease_fallback(
+        self, recipient: str, now: float, lease_s: float, *, attempt_id: str | None = None
+    ) -> StoredMessage | None:
         """Leases the oldest FALLBACK row to the rewake waiter, in one transaction."""
         _check_name(recipient, "recipient")
         if not lease_s > 0:
@@ -668,7 +699,9 @@ class Store:
             if key is None:
                 return None
             source, msg_id = key
-            change = StatusChange(Status.LEASED, lease_until=now + lease_s)
+            change = StatusChange(
+                Status.LEASED, lease_until=now + lease_s, delivery_attempt_id=attempt_id
+            )
             if not self._apply(source, msg_id, change, now, fallback):
                 return None
             [leased] = self._select("source = ? AND id = ?", (source, msg_id))
@@ -768,12 +801,13 @@ class Store:
         binding = None if reg.binding is None else json.dumps(reg.binding, sort_keys=True)
         with self._transaction() as conn:
             conn.execute(
-                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(10)}) "
+                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(11)}) "
                 "ON CONFLICT(token) DO UPDATE SET name = excluded.name, "
                 "harness = excluded.harness, "
                 "client = excluded.client, delivery_mode = excluded.delivery_mode, "
                 "binding = excluded.binding, pid = excluded.pid, created_at = excluded.created_at, "
-                "last_seen = excluded.last_seen, online = excluded.online",
+                "last_seen = excluded.last_seen, online = excluded.online, "
+                "attempt_id = excluded.attempt_id, mcp_probe = 0, mcp_ready = 0",
                 (
                     reg.token,
                     reg.name,
@@ -785,6 +819,7 @@ class Store:
                     reg.created_at,
                     reg.last_seen,
                     int(reg.online),
+                    reg.attempt_id,
                 ),
             )
         log.info(
@@ -800,13 +835,15 @@ class Store:
         found = self._registrations("token = ?", (token,))
         return found[0] if found else None
 
-    def latest_delivery_registration(self, name: str) -> Registration | None:
+    def latest_delivery_registration(
+        self, name: str, attempt_id: str | None = None
+    ) -> Registration | None:
         """The online binding to deliver through; a waiter's fallback never beats a live one."""
         _check_name(name, "name")
         found = self._registrations(
-            "name = ? AND online = 1 AND delivery_mode IS NOT NULL",
-            (name, FALLBACK_MODE),
-            "ORDER BY delivery_mode = ?, created_at DESC LIMIT 1",
+            "name = ? AND attempt_id IS ? AND online = 1 AND delivery_mode IS NOT NULL",
+            (name, attempt_id, FALLBACK_MODE),
+            "ORDER BY delivery_mode = ?, created_at DESC, rowid DESC LIMIT 1",
         )
         return found[0] if found else None
 
@@ -819,13 +856,29 @@ class Store:
             ).fetchall()
         return [_registration(row) for row in rows]
 
-    def set_online(self, token: str, online: bool, now: float) -> None:
+    def set_online(
+        self, token: str, online: bool, now: float, *, current_attempt: str | None = None
+    ) -> None:
         _check_name(token, "token")
-        with self._transaction() as conn:
-            conn.execute(
-                "UPDATE registrations SET online = ?, last_seen = ? WHERE token = ?",
-                (int(online), now, token),
-            )
+        with self._transaction() as db:
+            row = db.execute(
+                "UPDATE registrations SET online=?, last_seen=?, "
+                "mcp_probe=CASE WHEN ? THEN mcp_probe ELSE 0 END, "
+                "mcp_ready=CASE WHEN ? THEN mcp_ready ELSE 0 END WHERE token=? "
+                "RETURNING name, attempt_id",
+                (int(online), now, int(online), int(online), token),
+            ).fetchone()
+            if (
+                row is not None
+                and current_attempt is not None
+                and row["attempt_id"] == current_attempt
+            ):
+                db.execute(
+                    "INSERT INTO events(at, kind, agent, online) "
+                    "VALUES(?, 'presence', ?, EXISTS(SELECT 1 FROM registrations "
+                    "WHERE name=? AND attempt_id=? AND online=1))",
+                    (now, row["name"], row["name"], current_attempt),
+                )
 
     def record_ext_change(self, ext: str, actor: str, now: float) -> None:
         """An `ext` event: an extension changed its own state, so watchers reload it."""
@@ -838,15 +891,54 @@ class Store:
 
     def mark_all_offline(self) -> None:
         with self._transaction() as conn:
-            changed = conn.execute("UPDATE registrations SET online = 0 WHERE online = 1").rowcount
+            changed = conn.execute(
+                "UPDATE registrations SET online=0, mcp_probe=0, mcp_ready=0 WHERE online=1"
+            ).rowcount
         log.info("marked %d registrations offline", changed)
 
-    def online_names(self) -> set[str]:
+    def record_mcp_probe(self, token: str) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE registrations SET mcp_probe=1 WHERE token=? "
+                "AND online=1 AND client='mcp' AND attempt_id IS NOT NULL",
+                (token,),
+            )
+
+    def mark_mcp_ready(self, token: str, now: float) -> bool:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT name, mcp_ready FROM registrations WHERE token=? "
+                "AND online=1 AND client='mcp' AND mcp_probe=1 AND attempt_id IS NOT NULL",
+                (token,),
+            ).fetchone()
+            if row is None:
+                return False
+            if not row["mcp_ready"]:
+                db.execute("UPDATE registrations SET mcp_ready=1 WHERE token=?", (token,))
+                db.execute(
+                    "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', 'managed', ?)",
+                    (now, row["name"]),
+                )
+            return True
+
+    def online_names(self, attempts: Mapping[str, str] | None = None) -> set[str]:
+        return self._present_names(attempts or {}, ready=False)
+
+    def ready_names(self, attempts: Mapping[str, str]) -> set[str]:
+        return self._present_names(attempts, ready=True)
+
+    def _present_names(self, attempts: Mapping[str, str], *, ready: bool) -> set[str]:
+        where = "online=1 AND mcp_ready=1" if ready else "online=1"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT name FROM registrations WHERE online = 1"
+                f"SELECT DISTINCT name, attempt_id FROM registrations WHERE {where}"
             ).fetchall()
-        return {str(row[0]) for row in rows}
+        return {
+            name
+            for name, attempt in rows
+            if (attempt is not None and attempts.get(name) == attempt)
+            or (attempt is None and not name.startswith(MANAGED_PREFIX) and not ready)
+        }
 
     def context_state(self, context_id: str) -> ContextState:
         """Turns, turn-cap override and closer; a context never written has no turns."""

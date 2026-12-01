@@ -11,7 +11,7 @@ from typing import Protocol, assert_never
 from mz_relay.clock import Clock
 from mz_relay.envelope import Status, render_text
 from mz_relay.errors import BindingError
-from mz_relay.roster import USER_NAME, AgentSpec, Harness, Roster
+from mz_relay.roster import MANAGED_PREFIX, USER_NAME, AgentSpec, Harness, Roster
 from mz_relay.store import (
     UNREACHABLE_PREFIX,
     Registration,
@@ -65,6 +65,7 @@ class DeliveryJob:
     spec: AgentSpec
     binding: DeliveryBinding
     now: float
+    attempt_id: str | None = None
 
 
 class HarnessAdapter(Protocol):
@@ -120,6 +121,7 @@ class _Attempt:
     adapter: HarnessAdapter
     registration: Registration | None
     binding: DeliveryBinding | None
+    attempt_id: str | None
 
 
 class DeliveryEngine:
@@ -223,26 +225,38 @@ class DeliveryEngine:
         if attempt is None:
             return 1
         env = row.envelope
-        if attempt.binding is None:
-            change = StatusChange(Status.QUEUED, reason=pull_only_reason(env.to))
-            if self._write(row, change, Status.QUEUED, "pull-only parking"):
-                log.info("%s to %s is pull-only: no wake-up channel", env.id, env.to)
-                self._rearm_if_registered(row, attempt.registration)
-            return 1
-        text = render_text(env, roster)
-        now = self._deps.clock.now()
-        claim = StatusChange(Status.DELIVERING, lease_until=now + CLAIM_S)
-        if not self._write(row, claim, Status.QUEUED, "claim"):
-            return 0
+        binding = attempt.binding
+        text = render_text(env, roster) if binding is not None else ""
+        with roster.fence_for(env.to) as current:
+            if current != attempt.attempt_id:
+                return 0
+            if binding is None:
+                change = StatusChange(Status.QUEUED, reason=pull_only_reason(env.to))
+                if self._write(row, change, Status.QUEUED, "pull-only parking"):
+                    log.info("%s to %s is pull-only: no wake-up channel", env.id, env.to)
+                    self._rearm_if_registered(attempt, attempt.registration)
+                return 1
+            now = self._deps.clock.now()
+            claim = StatusChange(
+                Status.DELIVERING, lease_until=now + CLAIM_S, delivery_attempt_id=current
+            )
+            if not self._write(row, claim, Status.QUEUED, "claim"):
+                return 0
+            attempt = replace(attempt, row=replace(row, delivery_attempt_id=current))
         job = DeliveryJob(
-            message=row, text=text, spec=attempt.spec, binding=attempt.binding, now=now
+            message=row,
+            text=text,
+            spec=attempt.spec,
+            binding=binding,
+            now=now,
+            attempt_id=current,
         )
         try:
             result = adapter.deliver(job)
         except Exception as exc:
             log.exception("adapter %s raised delivering %s to %s", adapter.via, env.id, env.to)
             result = DeliveryResult(Outcome.NOT_CONFIRMED, f"internal: {type(exc).__name__}")
-        self._apply(attempt, result, Status.DELIVERING)
+        self._commit_outcome(roster, attempt, result, Status.DELIVERING)
         return 1
 
     def _confirm(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
@@ -250,32 +264,49 @@ class DeliveryEngine:
         if attempt is None:
             return 1
         env = row.envelope
-        if attempt.binding is None:
-            self._unreachable(attempt, NO_BINDING_DETAIL, Status.HANDED_OFF)
-            return 1
-        text = render_text(env, roster)
+        with roster.fence_for(env.to) as current:
+            if current != attempt.attempt_id:
+                self._requeue_stale(row, Status.HANDED_OFF)
+                return 1
+            if attempt.binding is None:
+                self._unreachable(attempt, NO_BINDING_DETAIL, Status.HANDED_OFF)
+                return 1
         job = DeliveryJob(
             message=row,
-            text=text,
+            text=render_text(env, roster),
             spec=attempt.spec,
             binding=attempt.binding,
             now=self._deps.clock.now(),
+            attempt_id=current,
         )
         try:
             result = adapter.confirm(job)
         except Exception as exc:
             log.exception("adapter %s raised confirming %s to %s", adapter.via, env.id, env.to)
             result = DeliveryResult(Outcome.NOT_CONFIRMED, f"internal: {type(exc).__name__}")
-        self._apply(attempt, result, Status.HANDED_OFF)
+        self._commit_outcome(roster, attempt, result, Status.HANDED_OFF)
         return 1
 
     def _bind(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> _Attempt | None:
         """The attempt with its binding; None when a stale stored binding already parked the row."""
         spec = roster.get(row.envelope.to)
-        reg = self._deps.store.latest_delivery_registration(spec.name)
-        attempt = _Attempt(row=row, spec=spec, adapter=adapter, registration=reg, binding=None)
+        managed = spec.name.startswith(MANAGED_PREFIX)
+        if managed and roster.attempt_scope is None:
+            return None
+        with roster.fence_for(spec.name) as current:
+            if managed and row.status is Status.HANDED_OFF and row.delivery_attempt_id != current:
+                self._requeue_stale(row, Status.HANDED_OFF)
+                return None
+            if current != roster.attempts.get(spec.name):
+                return None
+            reg = self._deps.store.latest_delivery_registration(spec.name, current)
+        attempt = _Attempt(row, spec, adapter, reg, None, current)
         if reg is None:
-            return replace(attempt, binding=adapter.validate_binding(spec, None))
+            return (
+                attempt
+                if managed
+                else replace(attempt, binding=adapter.validate_binding(spec, None))
+            )
         try:
             return replace(attempt, binding=adapter.validate_binding(spec, reg.binding))
         except BindingError as exc:
@@ -286,8 +317,24 @@ class DeliveryEngine:
                 row.envelope.id,
                 exc,
             )
-            self._unreachable(attempt, str(exc), row.status)
+            self._commit_outcome(
+                roster, attempt, DeliveryResult(Outcome.UNREACHABLE, str(exc)), row.status
+            )
             return None
+
+    def _commit_outcome(
+        self, roster: Roster, attempt: _Attempt, result: DeliveryResult, expected: Status
+    ) -> None:
+        with roster.fence_for(attempt.spec.name) as current:
+            if current == attempt.attempt_id:
+                self._apply(attempt, result, expected)
+            elif expected in {Status.DELIVERING, Status.HANDED_OFF}:
+                self._requeue_stale(attempt.row, expected)
+
+    def _requeue_stale(self, row: StoredMessage, expected: Status) -> None:
+        change = StatusChange(Status.QUEUED, next_attempt_at=self._deps.clock.now())
+        if self._write(row, change, expected, "superseded attempt"):
+            log.info("requeued %s after delivery attempt changed", row.envelope.id)
 
     def _apply(self, attempt: _Attempt, result: DeliveryResult, expected: Status) -> None:
         row, now = attempt.row, self._deps.clock.now()
@@ -351,29 +398,26 @@ class DeliveryEngine:
     def _unreachable(self, attempt: _Attempt, detail: str, expected: Status) -> None:
         store, now = self._deps.store, self._deps.clock.now()
         env = attempt.row.envelope
+        change = StatusChange(Status.QUEUED, reason=unreachable_reason(env.to, detail))
+        if not self._write(attempt.row, change, expected, f"outcome {Outcome.UNREACHABLE}"):
+            return
         if attempt.registration is not None:
-            store.set_online(attempt.registration.token, False, now)
+            store.set_online(
+                attempt.registration.token, False, now, current_attempt=attempt.attempt_id
+            )
             log.info(
                 "%s registration of %s is unreachable; marked offline",
                 attempt.registration.delivery_mode,
                 env.to,
             )
-        # Each UNREACHABLE takes one registration offline, so re-arming at once cannot loop.
-        if store.latest_delivery_registration(env.to) is not None:
-            change = StatusChange(Status.QUEUED, next_attempt_at=now)
-        else:
-            change = StatusChange(Status.QUEUED, reason=unreachable_reason(env.to, detail))
-        if self._write(attempt.row, change, expected, f"outcome {Outcome.UNREACHABLE}"):
-            parked = change.next_attempt_at is None
-            log.info("%s to %s unreachable; %s", env.id, env.to, "parked" if parked else "re-armed")
-            if parked:
-                # The bound registration is offline now, so any registration found is a new one.
-                self._rearm_if_registered(attempt.row, None)
+        log.info("%s to %s unreachable", env.id, env.to)
+        self._rearm_if_registered(attempt, None)
 
-    def _rearm_if_registered(self, row: StoredMessage, seen: Registration | None) -> None:
+    def _rearm_if_registered(self, attempt: _Attempt, seen: Registration | None) -> None:
         # A register that committed before the park woke nothing, since the row was not parked yet.
+        row = attempt.row
         env = row.envelope
-        latest = self._deps.store.latest_delivery_registration(env.to)
+        latest = self._deps.store.latest_delivery_registration(env.to, attempt.attempt_id)
         if latest is None or (seen is not None and _same_route(latest, seen)):
             return
         change = StatusChange(Status.QUEUED, next_attempt_at=self._deps.clock.now())
@@ -412,7 +456,23 @@ class DeliveryEngine:
     def _write(self, row: StoredMessage, change: StatusChange, expected: Status, what: str) -> bool:
         env = row.envelope
         now = self._deps.clock.now()
-        if self._deps.store.update(env.source, env.id, change, now, expected=expected):
+        store = self._deps.store
+        if row.delivery_attempt_id is not None and expected in {
+            Status.DELIVERING,
+            Status.HANDED_OFF,
+            Status.LEASED,
+        }:
+            changed = store.update(
+                env.source,
+                env.id,
+                change,
+                now,
+                expected=expected,
+                expected_attempt=row.delivery_attempt_id,
+            )
+        else:
+            changed = store.update(env.source, env.id, change, now, expected=expected)
+        if changed:
             return True
         current = self._deps.store.get(env.source, env.id)
         status = current.status if current is not None else "missing"
