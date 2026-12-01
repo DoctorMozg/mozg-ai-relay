@@ -107,6 +107,24 @@ def test_dedicated_workspace_resumes_recorded_intent(repo: Path, branch_created:
     assert prepare_workspace(request) == workspace
 
 
+def test_failed_git_checkout_can_retry_same_attempt(repo: Path) -> None:
+    git(repo, "config", "filter.example.required", "true")
+    git(repo, "config", "filter.example.clean", "cat")
+    git(repo, "config", "filter.example.smudge", "false")
+    (repo / ".gitattributes").write_text("tracked filter=example\n")
+    git(repo, "add", ".gitattributes")
+    git(repo, "commit", "-m", "configure filter")
+    request = worktree_request(repo)
+
+    with pytest.raises(WorkspaceError, match="could not create"):
+        prepare_workspace(request)
+    git(repo, "config", "filter.example.smudge", "cat")
+
+    workspace = prepare_workspace(request)
+    assert (workspace.path / "tracked").read_text() == "base"
+    assert prepare_workspace(request) == workspace
+
+
 def test_invalid_refs_and_non_roots_leave_git_unchanged(repo: Path) -> None:
     nested = repo / "nested"
     nested.mkdir()
@@ -179,6 +197,23 @@ def test_checkout_rejects_an_empty_target_created_during_reservation(
     with pytest.raises(WorkspaceError):
         prepare_workspace(request)
     assert target.is_dir()
+    assert list(target.iterdir()) == []
+
+
+def test_checkout_rejects_replaced_destination(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = os.open
+    request = worktree_request(repo)
+    target = repo.parent / "worker.attempt-01"
+
+    def replace_target(path: str | Path, flags: int, *, dir_fd: int | None = None) -> int:
+        if path == target.name and dir_fd is not None:
+            target.rename(repo.parent / "reserved")
+            target.mkdir()
+        return original(path, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", replace_target)
+    with pytest.raises(WorkspaceError, match="reserved checkout changed"):
+        prepare_workspace(request)
     assert list(target.iterdir()) == []
 
 

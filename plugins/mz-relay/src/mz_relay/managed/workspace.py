@@ -214,6 +214,16 @@ def _matches_worktree(repo: Path, workspace: PreparedWorkspace, ref: str) -> boo
         return False
 
 
+def _discard_empty_checkout(root_fd: int, name: str, checkout_fd: int) -> None:
+    try:
+        reserved = os.fstat(checkout_fd)
+        current = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        if os.path.samestat(reserved, current):
+            os.rmdir(name, dir_fd=root_fd)
+    except OSError:
+        log.debug("failed managed checkout left no safely removable directory")
+
+
 def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     """Snapshot the current checkout or prepare an attempt-specific worktree."""
     repo = request.repository
@@ -267,9 +277,12 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
             raise WorkspaceError("worktree root changed during preparation", path)
         # A checkout may use an empty directory. Only reserve a name we created ourselves.
         os.mkdir(path.name, mode=0o700, dir_fd=root_fd)
+        reserved = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         checkout_fd = os.open(path.name, directory_flags, dir_fd=root_fd)
         try:
+            if not os.path.samestat(reserved, os.fstat(checkout_fd)):
+                raise WorkspaceError("reserved checkout changed; local work retained", path)
             destination = f"/proc/self/fd/{checkout_fd}"
             # A failed Git checkout can leave the attempt branch at the reserved base.
             add: tuple[str, ...]
@@ -277,7 +290,13 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
                 add = ("--", destination, branch)
             else:
                 add = ("-b", branch, "--", destination, base)
-            result = _git(repo, "worktree", "add", *add, pass_fds=(checkout_fd,))
+            try:
+                result = _git(repo, "worktree", "add", *add, pass_fds=(checkout_fd,))
+            except WorkspaceError:
+                _discard_empty_checkout(root_fd, path.name, checkout_fd)
+                raise
+            if result.returncode:
+                _discard_empty_checkout(root_fd, path.name, checkout_fd)
         finally:
             os.close(checkout_fd)
     except OSError:
