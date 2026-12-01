@@ -12,7 +12,10 @@ from mz_relay.errors import RelayError
 from mz_relay.ext.board_admin import write_grant
 from mz_relay.ids import new_id
 from mz_relay.managed.contracts import (
+    AttemptRef,
     GrantSet,
+    NativeSessionState,
+    ProcessState,
     SkillMode,
     SkillRef,
     WorkerAction,
@@ -24,11 +27,28 @@ from mz_relay.roster import Harness
 
 TEAM_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS managed_workers(
-        worker_id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES managed_projects(project),
+        worker_id TEXT NOT NULL PRIMARY KEY,
+        project TEXT NOT NULL REFERENCES managed_projects(project),
         slot_key TEXT NOT NULL, profile_id TEXT, launch_spec TEXT, limits TEXT,
         UNIQUE(project, slot_key),
+        CHECK (worker_id GLOB 'mzr-?*' AND length(worker_id) <= 32
+            AND worker_id NOT GLOB '*[^a-z0-9-]*'),
         CHECK ((profile_id IS NULL) = (launch_spec IS NULL)),
         CHECK ((profile_id IS NULL) = (limits IS NULL)))""",
+    """CREATE TABLE IF NOT EXISTS managed_attempts(
+        attempt_id TEXT NOT NULL PRIMARY KEY,
+        worker_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
+        revision INTEGER NOT NULL CHECK(revision >= 0),
+        is_current INTEGER NOT NULL DEFAULT 1 CHECK(is_current IN (0, 1)),
+        process_state TEXT NOT NULL DEFAULT 'starting'
+            CHECK(process_state IN ('starting', 'running', 'exited', 'lost')),
+        native_state TEXT NOT NULL DEFAULT 'unbound' CHECK(native_state IN ('unbound', 'bound')),
+        native_session_id TEXT, workspace_path TEXT,
+        CHECK(is_current = 1 OR process_state IN ('exited', 'lost')),
+        CHECK((native_state = 'bound') = (native_session_id IS NOT NULL)),
+        CHECK(native_session_id IS NULL OR length(trim(native_session_id)) > 0))""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS managed_current_attempt
+        ON managed_attempts(worker_id) WHERE is_current = 1""",
 )
 
 _WORKER_SELECT = """
@@ -43,6 +63,18 @@ class ManagedWorker:
     worker_id: str
     slot_key: str
     spec: WorkerSpec | None
+
+
+@dataclass(frozen=True)
+class CurrentAttempt:
+    """The latest attempt's public identity and independent lifecycle states."""
+
+    ref: AttemptRef
+    revision: int
+    process_state: ProcessState
+    native_state: NativeSessionState
+    native_session_id: str | None
+    workspace_path: str | None
 
 
 class _LaunchData(TypedDict):
@@ -67,6 +99,8 @@ class _Limits(TypedDict):
 
 
 def ordered_workers(workers: Sequence[WorkerSpec]) -> tuple[WorkerSpec, ...]:
+    if not isinstance(workers, Sequence):
+        raise RelayError("invalid_args", "workers must be a sequence")
     supplied = tuple(workers)
     if not all(isinstance(worker, WorkerSpec) for worker in supplied):
         raise RelayError("invalid_args", "invalid worker specification")
@@ -140,6 +174,7 @@ def worker_record(db: sqlite3.Connection, worker_id: str) -> ManagedWorker | Non
 
 
 def team_records(db: sqlite3.Connection, project: str) -> tuple[ManagedWorker, ...]:
+    """Read desired workers with their configured board grants."""
     return tuple(
         _worker(row)
         for row in db.execute(
@@ -150,14 +185,45 @@ def team_records(db: sqlite3.Connection, project: str) -> tuple[ManagedWorker, .
     )
 
 
+def current_attempt(db: sqlite3.Connection, worker_id: str) -> CurrentAttempt | None:
+    """Read the current fence and public metadata on the caller's board connection."""
+    row = db.execute(
+        "SELECT * FROM managed_attempts WHERE worker_id = ? AND is_current = 1", (worker_id,)
+    ).fetchone()
+    if row is None:
+        return None
+    return CurrentAttempt(
+        AttemptRef(worker_id, row["attempt_id"]),
+        row["revision"],
+        ProcessState(row["process_state"]),
+        NativeSessionState(row["native_state"]),
+        row["native_session_id"],
+        row["workspace_path"],
+    )
+
+
 def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec, ...]) -> None:
     """Replace desired slots and their board grants in the caller's write transaction."""
-    desired_slots = {worker.slot_key for worker in workers}
+    desired = {worker.slot_key: worker for worker in workers}
     identities: dict[str, str] = {}
-    for row in db.execute("SELECT * FROM managed_workers WHERE project = ?", (project,)).fetchall():
+    rows = db.execute(
+        "SELECT w.*, a.process_state FROM managed_workers w LEFT JOIN managed_attempts a "
+        "ON a.worker_id = w.worker_id AND a.is_current = 1 WHERE w.project = ?",
+        (project,),
+    ).fetchall()
+    for row in rows:
         slot, worker_id = row["slot_key"], row["worker_id"]
         identities[slot] = worker_id
-        if slot not in desired_slots and row["profile_id"] is not None:
+        worker = desired.get(slot)
+        if row["process_state"] in (ProcessState.STARTING, ProcessState.RUNNING) and (
+            worker is None
+            or row["profile_id"] != worker.profile_id
+            or json.loads(row["launch_spec"]) != _launch(worker)
+        ):
+            raise RelayError(
+                "conflict", f"resolve the active attempt for {slot} before changing it"
+            )
+        if worker is None and row["profile_id"] is not None:
             db.execute(
                 "UPDATE managed_workers SET profile_id=NULL, launch_spec=NULL, limits=NULL "
                 "WHERE worker_id = ?",

@@ -16,8 +16,18 @@ from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import access
 from mz_relay.managed.config import ControlSelection
-from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillRef, WorkerAction, WorkerSpec
+from mz_relay.managed.contracts import (
+    AttemptRef,
+    GrantSet,
+    NativeSessionState,
+    ProcessState,
+    ProjectSpec,
+    SkillRef,
+    WorkerAction,
+    WorkerSpec,
+)
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
+from mz_relay.managed.team_data import current_attempt
 from mz_relay.roster import NAME_RE, Harness
 
 PROJECT = ProjectSpec("managed", "Managed project", "main")
@@ -221,10 +231,73 @@ def test_team_retry_is_canonical_and_rechecks_recorded_profile_scope(
     records.create_project(PROJECT, scope=scope, operation_id="create-1")
     workers = (WORKER, replace(WORKER, slot_key="review"))
     save = partial(records.save_team, slug, scope=scope)
-    assert save(workers, expected_revision=0, operation_id="save-001") == 1
+    barrier = Barrier(2)
+
+    def race(desired: tuple[WorkerSpec, ...]) -> int:
+        barrier.wait(timeout=5)
+        return save(desired, expected_revision=0, operation_id="save-001")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(race, order) for order in (workers, workers[::-1]))
+        assert first.result(timeout=10) == second.result(timeout=10) == 1
+
+    with pytest.raises(RelayError, match="operation ID"):
+        save((), expected_revision=0, operation_id="save-001")
     assert save((), expected_revision=1, operation_id="save-002") == 2
     assert save(workers[::-1], expected_revision=0, operation_id="save-001") == 1
     assert records.team(slug) == ()
     authority.profiles = frozenset()
     with pytest.raises(RelayError, match="not authorized"):
         save((), expected_revision=1, operation_id="save-002")
+
+
+def test_active_attempt_fences_launch_changes_and_keeps_public_metadata(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    ref = AttemptRef(worker.worker_id, "attempt-1")
+    save = partial(records.save_team, slug, scope=scope)
+    changed = replace(WORKER, role="reviewer", grants=GrantSet())
+    with connect(board_db) as db:
+        db.execute(
+            "INSERT INTO managed_attempts"
+            "(attempt_id, worker_id, revision, process_state, native_state,"
+            " native_session_id, workspace_path) VALUES (?, ?, 0, 'running', 'bound', ?, ?)",
+            (ref.attempt_id, ref.worker_id, "native-1", "/work/managed"),
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            db.execute(
+                "INSERT INTO managed_attempts (attempt_id, worker_id, revision) VALUES (?, ?, 1)",
+                ("attempt-2", ref.worker_id),
+            )
+        attempt = current_attempt(db, ref.worker_id)
+        assert attempt is not None
+        assert attempt.ref == ref
+        assert attempt.revision == 0
+        assert attempt.process_state is ProcessState.RUNNING
+        assert attempt.native_state is NativeSessionState.BOUND
+        assert attempt.native_session_id == "native-1"
+        assert attempt.workspace_path == "/work/managed"
+        for workers in ((changed,), ()):
+            with pytest.raises(RelayError, match="active attempt"):
+                save(workers, expected_revision=0, operation_id="save-001")
+        assert records.team(slug) == (worker,)
+        assert (
+            save(
+                (replace(WORKER, grants=GrantSet()),), expected_revision=0, operation_id="revoke-1"
+            )
+            == 1
+        )
+        assert access(db, slug, worker.worker_id) == "none"
+        db.execute(
+            "UPDATE managed_attempts SET process_state='exited' WHERE attempt_id=?",
+            (ref.attempt_id,),
+        )
+        assert save((changed,), expected_revision=1, operation_id="save-001") == 2
+        assert save((), expected_revision=2, operation_id="save-002") == 3
+        assert current_attempt(db, worker.worker_id) == replace(
+            attempt, process_state=ProcessState.EXITED
+        )
+    assert records.worker(worker.worker_id) == replace(worker, spec=None)

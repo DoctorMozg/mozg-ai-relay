@@ -131,7 +131,8 @@ def migrate_managed(db: sqlite3.Connection) -> None:
             db.execute(statement)
 
 
-def _project(db: sqlite3.Connection, slug: str) -> ManagedProject | None:
+def project_record(db: sqlite3.Connection, slug: str) -> ManagedProject | None:
+    """Read the board identity and team revision on the caller's connection."""
     row = db.execute(
         "SELECT p.title, m.repo_alias, m.revision FROM managed_projects m "
         "JOIN projects p ON p.name = m.project WHERE m.project = ?",
@@ -160,7 +161,7 @@ class ManagedRecords:
 
     def project(self, slug: str) -> ManagedProject | None:
         with self.connect() as db:
-            return _project(db, slug)
+            return project_record(db, slug)
 
     def team(self, project: str) -> tuple[ManagedWorker, ...]:
         with self.connect() as db:
@@ -231,7 +232,7 @@ class ManagedRecords:
             replay = mutation.replay(db)
             if replay is not None:
                 return replay
-            current = _project(db, project)
+            current = project_record(db, project)
             if current is None:
                 raise RelayError("not_found", f"no managed project {project}")
             profiles = {worker.profile_id for worker in ordered}

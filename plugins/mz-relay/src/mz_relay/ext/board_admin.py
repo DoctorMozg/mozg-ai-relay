@@ -32,6 +32,9 @@ def insert_project(
 
 def write_grant(db: sqlite3.Connection, project: str, agent: str | None, access: str) -> None:
     """Write a board grant in the caller's transaction."""
+    args = board_args({"project": project, "agent": agent}, {"project", "agent"})
+    args.text("project")
+    args.optional_text("agent")
     if access not in (*data.ACCESS, "inherit"):
         raise ExtensionError("invalid_args", "invalid project access")
     if not db.execute("SELECT 1 FROM projects WHERE name = ?", (project,)).fetchone():
