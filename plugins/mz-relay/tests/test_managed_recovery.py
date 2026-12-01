@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -257,6 +258,27 @@ def test_provider_session_exit_does_not_confirm_live_transport_dead(runtime: Run
     with pytest.raises(RelayError, match="confirmed dead"):
         first.restart_attempt(RestartApproval("approved-1", "first", ref, 0))
     assert keeper.starts == 1
+
+
+def test_exited_unreaped_transport_allows_replacement(runtime: Runtime) -> None:
+    from mz_relay.managed.attempts import RestartApproval
+
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+
+    with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+        identity = ProcessIdentity.capture(child.pid)
+        assert identity is not None
+        assert child.stdin is not None
+        child.stdin.close()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        keeper.state = replace(keeper.state, phase=KeeperPhase.EXITED, native_process=identity)
+        supervisor.reconcile("first")
+        assert supervisor.status("first")[0].attempt.process_state is ProcessState.EXITED
+        supervisor.restart_attempt(RestartApproval("approved-1", "first", ref, 0))
 
 
 def test_invalid_keeper_snapshot_is_unverified(

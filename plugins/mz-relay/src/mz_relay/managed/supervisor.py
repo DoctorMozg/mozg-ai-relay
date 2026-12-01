@@ -90,6 +90,14 @@ def _confirmed_dead(identity: ProcessIdentity) -> bool:
     if current is not None:
         return current != identity
     try:
+        stat = Path(f"/proc/{identity.pid}/stat").read_bytes()
+        # The process name may contain parentheses. kill(pid, 0) also succeeds for zombies.
+        state = stat.rsplit(b") ", 1)[1].split(maxsplit=1)[0]
+    except (OSError, IndexError):
+        state = None
+    if state in (b"Z", b"X"):
+        return True
+    try:
         os.kill(identity.pid, 0)
     except ProcessLookupError:
         return True
