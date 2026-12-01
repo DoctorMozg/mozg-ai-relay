@@ -319,7 +319,16 @@ class Presence {
     }
     log.info(`relayd unreachable; spawning ${bin} daemon --ensure`);
     try {
-      const child = spawn(bin, ["daemon", "--ensure"], { detached: true, stdio: "ignore" });
+      // Keep this allowlist aligned with launcher.daemon_env; the daemon outlives this session.
+      const allowed = new Set([
+        "PATH", "LANG", "TZ", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+        "MZ_RELAY_HOME", "MZ_RELAY_PYTHON",
+      ]);
+      const env = Object.fromEntries(
+        Object.entries(process.env).filter(([name]) => allowed.has(name) || name.startsWith("LC_")),
+      );
+      env.HOME = os.userInfo().homedir;
+      const child = spawn(bin, ["daemon", "--ensure"], { detached: true, stdio: "ignore", env });
       child.on("error", (err) => log.error(`spawn of ${bin} failed: ${errorCode(err)}`));
       child.unref();
     } catch (err) {
