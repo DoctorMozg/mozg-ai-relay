@@ -33,7 +33,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 1
+    schema_version = 2
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -42,6 +42,9 @@ class Board:
         if from_version < 1:
             for statement in data.SCHEMA:
                 db.execute(statement)
+        if from_version < 2:
+            db.execute("ALTER TABLE tasks ADD COLUMN attempt_id TEXT")
+            db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -155,7 +158,8 @@ class Board:
         with data.transaction(call.db):
             self._tick(call)
             task = data.task_for(call, task_id, "read")
-            return self._answer(call, data.task_text(call.db, task, call.now))
+            text = data.task_text(call.db, task, call.now, scoped=call.managed is not None)
+            return self._answer(call, text)
 
     def post(self, call: ToolCall) -> dict[str, object]:
         if call.managed is not None:
@@ -229,9 +233,17 @@ class Board:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
             claimed = db.execute(
-                "UPDATE tasks SET state = 'in_progress', assignee = ?, lease_until = ?, "
-                "version = version + 1, updated_at = ? WHERE id = ? AND version = ?",
-                (me.name, call.now + data.LEASE_S, call.now, task["id"], task["version"]),
+                "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
+                "lease_until = ?, version = version + 1, updated_at = ? "
+                "WHERE id = ? AND version = ? AND state = 'open' AND attempt_id IS NULL",
+                (
+                    me.name,
+                    self._attempt_id(call),
+                    call.now + data.LEASE_S,
+                    call.now,
+                    task["id"],
+                    task["version"],
+                ),
             ).rowcount
             if not claimed:
                 raise ExtensionError("conflict", f"{task['id']} changed while claiming; try again")
@@ -250,15 +262,27 @@ class Board:
         with data.transaction(db):
             self._tick(call, WorkerAction.UPDATE)
             task = data.task_for(call, args.text("id"), "write")
-            if task["state"] != "in_progress" or task["assignee"] != me.name:
+            attempt_id = self._attempt_id(call)
+            if (
+                task["state"] != "in_progress"
+                or task["assignee"] != me.name
+                or task["attempt_id"] != attempt_id
+            ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
+            if state is not None or attempt_id is not None:
+                data.set_state(
+                    db,
+                    task["id"],
+                    state or "in_progress",
+                    call.now,
+                    keep_assignee=state != "open",
+                    expected=task if attempt_id is not None else None,
+                )
             if note is not None:
                 data.add_event(db, task["id"], call.now, me.name, "note", note)
             if state == "review":
-                data.set_state(db, task["id"], "review", call.now, keep_assignee=True)
                 data.add_event(db, task["id"], call.now, me.name, "to_review")
             elif state == "open":
-                data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
                 data.add_event(db, task["id"], call.now, me.name, "released")
             return self._answer(call, f"updated {task['id']}" + (f": now {state}" if state else ""))
 
@@ -282,36 +306,61 @@ class Board:
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
-            else:
+            elif data.can_resume_claim(db, task):
                 db.execute(
                     "UPDATE tasks SET state = 'in_progress', lease_until = ?, "
                     "version = version + 1, updated_at = ? WHERE id = ?",
                     (call.now + data.LEASE_S, call.now, task["id"]),
                 )
                 data.add_notice(
-                    db, str(task["assignee"]), f"{task['id']} came back from review: {note}"
+                    db,
+                    task["project"],
+                    str(task["assignee"]),
+                    f"{task['id']} came back from review: {note}",
                 )
+            else:
+                data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
             data.add_event(db, task["id"], call.now, me.name, decision, note)
             log.info("%s %sd %s", me.name, decision, task["id"])
             return self._answer(call, f"{decision}d {task['id']}")
 
     def _tick(self, call: ToolCall, action: WorkerAction | None = None) -> None:
-        project = "" if call.managed is None else call.managed.project
-        data.require_managed(call, project, action)
+        scope = call.managed
+        project = "" if scope is None else scope.project
+        grants = data.require_managed(call, project, action)
         data.reclaim(call.db, call.now)
-        # Any board call by the holder keeps its claims alive.
-        call.db.execute(
-            "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress'",
-            (call.now + data.LEASE_S, call.caller.name),
-        )
+        if scope is None:
+            call.db.execute(
+                "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
+                "AND attempt_id IS NULL",
+                (call.now + data.LEASE_S, call.caller.name),
+            )
+        elif (
+            grants is not None
+            and scope.permits(WorkerAction.CLAIM)
+            and WorkerAction.CLAIM in grants.actions
+            and data.access(call.db, project, call.caller.name) == "write"
+        ):
+            call.db.execute(
+                "UPDATE tasks SET lease_until = max(lease_until, ?) WHERE "
+                "project = ? AND assignee = ? AND attempt_id = ? AND state = 'in_progress'",
+                (call.now + data.LEASE_S, project, call.caller.name, scope.attempt.attempt_id),
+            )
+
+    @staticmethod
+    def _attempt_id(call: ToolCall) -> str | None:
+        return None if call.managed is None else call.managed.attempt.attempt_id
 
     def _answer(self, call: ToolCall, text: str, **extra: object) -> dict[str, object]:
         """The tool text, with the caller's pending notices appended and cleared."""
-        notices = call.db.execute(
-            "SELECT id, text FROM notices WHERE agent = ? ORDER BY id", (call.caller.name,)
-        ).fetchall()
+        sql = "FROM notices WHERE agent = ?"
+        params: tuple[str, ...] = (call.caller.name,)
+        if call.managed is not None:
+            sql += " AND project = ?"
+            params += (call.managed.project,)
+        notices = call.db.execute(f"SELECT text {sql} ORDER BY id", params).fetchall()
         if notices:
-            call.db.execute("DELETE FROM notices WHERE agent = ?", (call.caller.name,))
+            call.db.execute(f"DELETE {sql}", params)
             text += "\n\nboard notices:\n" + "\n".join(f"- {n['text']}" for n in notices)
         return {"text": text, **extra}
 

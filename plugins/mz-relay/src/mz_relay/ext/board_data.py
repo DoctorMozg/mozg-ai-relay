@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
-from mz_relay.managed.contracts import ProcessState, WorkerAction
+from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.roster import AgentSpec
 
 log = logging.getLogger(__name__)
@@ -54,6 +54,12 @@ SCHEMA = (
     "CREATE TABLE notices(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL)",
     "CREATE INDEX tasks_ready ON tasks(project, state, priority DESC, n)",
 )
+
+LIVE_CLAIM = """
+    EXISTS (SELECT 1 FROM managed_attempts a WHERE a.worker_id = tasks.assignee
+        AND a.attempt_id = tasks.attempt_id AND a.is_current = 1
+        AND a.process_state IN ('starting', 'running'))
+"""
 
 
 def board_args(args: Mapping[str, object], allowed: set[str]) -> ExtArgs:
@@ -107,7 +113,15 @@ def managed_schema(db: sqlite3.Connection) -> bool:
     )
 
 
-def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -> None:
+def managed_project(db: sqlite3.Connection, project: str) -> bool:
+    return (
+        managed_schema(db)
+        and db.execute("SELECT 1 FROM managed_projects WHERE project = ?", (project,)).fetchone()
+        is not None
+    )
+
+
+def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -> GrantSet | None:
     # Team records already depend on board storage and its admin helpers.
     from mz_relay.managed.team_data import current_attempt, worker_record
 
@@ -116,7 +130,7 @@ def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -
     if scope is None:
         if name.startswith("mzr-") and managed_schema(db) and worker_record(db, name):
             raise ExtensionError("not_allowed", "managed worker requires an attempt")
-        return
+        return None
     if project != scope.project:
         raise not_found(f"project {project}")
     if name != scope.attempt.worker_id or not scope.permits(action):
@@ -134,6 +148,7 @@ def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -
         or current.process_state not in (ProcessState.STARTING, ProcessState.RUNNING)
     ):
         raise ExtensionError("not_allowed", "managed attempt is no longer active")
+    return worker.spec.grants
 
 
 def task_for(call: ToolCall, task_id: str, need: str) -> sqlite3.Row:
@@ -145,6 +160,8 @@ def task_for(call: ToolCall, task_id: str, need: str) -> sqlite3.Row:
     ):
         raise not_found(f"task {task_id}")
     task = any_task(db, task_id)
+    if task["project"] != project:
+        raise not_found(f"task {task_id}")
     require(db, me, project, need)
     return task
 
@@ -173,14 +190,26 @@ def top_ready(db: sqlite3.Connection, project: str) -> sqlite3.Row | None:
 
 
 def set_state(
-    db: sqlite3.Connection, task_id: str, state: str, now: float, *, keep_assignee: bool
+    db: sqlite3.Connection,
+    task_id: str,
+    state: str,
+    now: float,
+    *,
+    keep_assignee: bool,
+    expected: sqlite3.Row | None = None,
 ) -> None:
-    db.execute(
+    sql = (
         "UPDATE tasks SET state = ?, assignee = CASE WHEN ? THEN assignee END, "
+        "attempt_id = CASE WHEN ? AND ? IN ('in_progress', 'review') THEN attempt_id END, "
         "lease_until = CASE WHEN ? = 'in_progress' THEN lease_until END, "
-        "version = version + 1, updated_at = ? WHERE id = ?",
-        (state, keep_assignee, state, now, task_id),
+        "version = version + 1, updated_at = ? WHERE id = ?"
     )
+    params = [state, keep_assignee, keep_assignee, state, state, now, task_id]
+    if expected is not None:
+        sql += " AND state = 'in_progress' AND version = ? AND attempt_id = ?"
+        params += [expected["version"], expected["attempt_id"]]
+    if not db.execute(sql, params).rowcount:
+        raise ExtensionError("conflict", f"{task_id} claim changed")
 
 
 def add_event(
@@ -197,33 +226,81 @@ def add_event(
     )
 
 
-def add_notice(db: sqlite3.Connection, agent: str, text: str) -> None:
-    db.execute("INSERT INTO notices(agent, text) VALUES(?, ?)", (agent, text))
+def add_notice(db: sqlite3.Connection, project: str, agent: str, text: str) -> None:
+    db.execute("INSERT INTO notices(project, agent, text) VALUES(?, ?, ?)", (project, agent, text))
+
+
+def release_attempt_claims(db: sqlite3.Connection, attempt: AttemptRef, now: float) -> None:
+    """Release this attempt's dead or expired claims inside the caller's board transaction."""
+    if not db.in_transaction:
+        raise ValueError("releasing attempt claims requires a board transaction")
+    if managed_schema(db):
+        _reclaim(db, now, attempt)
 
 
 def reclaim(db: sqlite3.Connection, now: float) -> None:
-    expired = db.execute(
-        "SELECT id, title, creator, assignee FROM tasks "
-        "WHERE state = 'in_progress' AND lease_until < ?",
-        (now,),
-    ).fetchall()
+    _reclaim(db, now, None)
+
+
+def _reclaim(db: sqlite3.Connection, now: float, attempt: AttemptRef | None) -> None:
+    condition = "lease_until < ?"
+    params: list[object] = [now]
+    if managed_schema(db):
+        condition += f" OR (attempt_id IS NOT NULL AND (lease_until <= ? OR NOT {LIVE_CLAIM}))"
+        params.append(now)
+    query = f"SELECT * FROM tasks WHERE state = 'in_progress' AND ({condition})"
+    if attempt is not None:
+        query += " AND assignee = ? AND attempt_id = ?"
+        params += [attempt.worker_id, attempt.attempt_id]
+    expired = db.execute(query, params).fetchall()
     for task in expired:
-        set_state(db, task["id"], "open", now, keep_assignee=False)
-        add_event(db, task["id"], now, "board", "reclaimed", f"lease of {task['assignee']} expired")
+        fenced = task if task["attempt_id"] is not None else None
+        set_state(db, task["id"], "open", now, keep_assignee=False, expected=fenced)
+        lease = task["lease_until"]
+        reason = "expired" if lease is not None and lease <= now else "ended"
+        add_event(
+            db, task["id"], now, "board", "reclaimed", f"lease of {task['assignee']} {reason}"
+        )
         add_notice(
             db,
+            task["project"],
             task["creator"],
-            f"{task['id']} went back to open: {task['assignee']}'s claim expired",
+            f"{task['id']} went back to open: {task['assignee']}'s claim {reason}",
         )
         log.info("reclaimed %s from %s", task["id"], task["assignee"])
 
 
-def task_text(db: sqlite3.Connection, task: sqlite3.Row, now: float) -> str:
+def can_resume_claim(db: sqlite3.Connection, task: sqlite3.Row) -> bool:
+    if task["attempt_id"] is None:
+        return not managed_project(db, task["project"])
+    if not db.execute(
+        f"SELECT 1 FROM tasks WHERE id = ? AND {LIVE_CLAIM}", (task["id"],)
+    ).fetchone():
+        return False
+    return may_claim(db, task["project"], task["assignee"])
+
+
+def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
+    from mz_relay.managed.team_data import worker_record
+
+    worker = worker_record(db, worker_id)
+    return (
+        worker is not None
+        and worker.project == project
+        and worker.spec is not None
+        and WorkerAction.CLAIM in worker.spec.grants.actions
+        and access(db, project, worker_id) == "write"
+    )
+
+
+def task_text(
+    db: sqlite3.Connection, task: sqlite3.Row, now: float, *, scoped: bool = False
+) -> str:
     """One task whole as text: state, holder, claim, dependencies, body and recent events."""
     deps = db.execute(
         "SELECT t.id, t.state FROM task_deps d JOIN tasks t ON t.id = d.depends_on "
-        "WHERE d.task = ? ORDER BY t.n",
-        (task["id"],),
+        "WHERE d.task = ? AND (NOT ? OR t.project = ?) ORDER BY t.n",
+        (task["id"], scoped, task["project"]),
     ).fetchall()
     events = db.execute(
         "SELECT actor, kind, note FROM task_events WHERE task = ? ORDER BY id DESC LIMIT ?",

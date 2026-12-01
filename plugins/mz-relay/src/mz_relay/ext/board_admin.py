@@ -142,7 +142,9 @@ class BoardAdmin:
                     "updated_at = ? WHERE id = ?",
                     (agent, call.now + data.LEASE_S, call.now, task["id"]),
                 )
-                data.add_notice(db, agent, f"your user gave you {task['id']}: {task['title']}")
+                data.add_notice(
+                    db, task["project"], agent, f"your user gave you {task['id']}: {task['title']}"
+                )
             data.add_event(db, task["id"], call.now, "user", "reassigned", agent)
         return {"text": f"{task['id']} is now with {agent or 'nobody'}"}
 
