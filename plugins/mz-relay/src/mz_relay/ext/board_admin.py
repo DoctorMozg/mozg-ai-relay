@@ -94,6 +94,14 @@ class BoardAdmin:
         db = call.db
         with data.transaction(db):
             write_grant(db, project, agent, access)
+            # A stale team save must not overwrite the owner's newer grant decision.
+            managed_schema = db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_projects'"
+            ).fetchone()
+            if managed_schema is not None:
+                db.execute(
+                    "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (project,)
+                )
         if agent is None:
             return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}

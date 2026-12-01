@@ -15,7 +15,9 @@ from typing import cast
 import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
+from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import access
+from mz_relay.extensions import HumanCall
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import (
     AttemptRef,
@@ -174,6 +176,25 @@ def test_board_write_normalizes_read_access(records: ManagedRecords, scope: Muta
         records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
         == 0
     )
+
+
+def test_human_grant_change_fences_stale_team_save(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(PROJECT.slug)
+    with connect(board_db) as db:
+        change = HumanCall(
+            {"project": PROJECT.slug, "agent": worker.worker_id, "access": "none"}, 1.0, db
+        )
+        BoardAdmin().set_access(change)
+
+    with pytest.raises(RelayError, match="revision"):
+        records.save_team(
+            PROJECT.slug, (WORKER,), expected_revision=0, scope=scope, operation_id="save-001"
+        )
+    with connect(board_db) as db:
+        assert access(db, PROJECT.slug, worker.worker_id) == "none"
 
 
 def test_team_uses_board_grants_and_preserves_revoked_identity(
