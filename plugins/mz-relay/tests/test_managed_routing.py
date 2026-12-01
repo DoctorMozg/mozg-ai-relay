@@ -1,0 +1,201 @@
+"""Scoped routing and delivery outcomes across managed attempt replacement."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from mz_relay.delivery import (
+    CONFIRM_EVERY_S,
+    DeliveryEngine,
+    DeliveryJob,
+    DeliveryResult,
+    EngineDeps,
+    Outcome,
+)
+from mz_relay.envelope import Status
+from mz_relay.errors import PolicyViolation
+from mz_relay.identity import ManagedIdentity
+from mz_relay.ids import new_id
+from mz_relay.managed.config import load_managed_config
+from mz_relay.roster import Harness
+from mz_relay.service import ProjectDispatch
+from relay_rig import ServiceRig
+from test_managed_identity import SCOPE, WORKER, add_worker, launch, register
+from test_managed_identity import managed_rig as managed_rig
+
+
+def configure_dispatch(rig: ServiceRig) -> None:
+    root = rig.paths.config_dir
+    runner = root / "runner"
+    runner.touch(mode=0o700)
+    proof = root / "alice.key"
+    proof.write_text("alice-fixture-proof\n")
+    proof.chmod(0o600)
+    config = root / "managed.toml"
+    config.write_text(f"""
+executable_roots = ["{root}"]
+[repositories]
+repo = "{root}"
+[profiles.test]
+harness = "opencode"
+executable = "{runner}"
+account = "fixture"
+model = "fixture"
+label = "personal"
+tools = "full"
+scope = "workspace"
+[orchestrators.alice]
+capability = "alice.key"
+projects = ["first"]
+profiles = ["test"]
+repositories = ["repo"]
+actions = ["dispatch"]
+""")
+    config.chmod(0o600)
+
+
+def test_directional_edges_and_dedupe_follow_current_scope(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    configure_dispatch(rig)
+    identity.config = lambda: load_managed_config(rig.paths)
+    first = add_worker(identity, "first")
+    second = add_worker(identity, "second")
+    caller, alice = rig.connect("alice")
+    bob_conn, bob = rig.connect("bob")
+    msg_id = new_id()
+
+    roster = rig.service.effective_roster()
+    assert roster.get("alice").may_send_to == {"bob", "carol", first}
+    assert roster.get(first).may_send_to == set()
+    peers = rig.call(caller, "peers", token=alice)["agents"]
+    assert {p["name"] for p in peers if p["may_receive_from_me"]} == {"bob", "carol", first}
+    assert rig.send(caller, alice, first, id=msg_id)["status"] == "queued"
+    assert rig.send(caller, alice, first, id=msg_id)["id"] == msg_id
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.send(caller, alice, second)
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.send(bob_conn, bob, first)
+
+    dispatch = ProjectDispatch("alice", "first", first, new_id(), "named work")
+    assert rig.service.dispatch_to_worker(dispatch)["status"] == "queued"
+    assert rig.service.dispatch_to_worker(dispatch)["id"] == dispatch.message_id
+    with pytest.raises(PolicyViolation, match="project"):
+        rig.service.dispatch_to_worker(replace(dispatch, project="second"))
+
+    (rig.paths.config_dir / "alice.key").unlink()
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.service.dispatch_to_worker(dispatch)
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.send(caller, alice, first, id=msg_id)
+    assert rig.send(caller, alice, "bob")["status"] == "queued"
+
+
+def test_worker_peer_grants_cannot_cross_projects(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    first = add_worker(identity, "first")
+    second = add_worker(identity, "second")
+    reviewer = replace(WORKER, slot_key="review")
+    identity.records.save_team(
+        "first", (WORKER, reviewer), expected_revision=0, scope=SCOPE, operation_id="reviewer"
+    )
+    peer = next(w.worker_id for w in identity.records.team("first") if w.slot_key == "review")
+    granted = replace(WORKER, grants=replace(WORKER.grants, send_peers=frozenset({peer, second})))
+    identity.records.save_team(
+        "first", (granted, reviewer), expected_revision=1, scope=SCOPE, operation_id="grant-peer"
+    )
+    conn = rig.hello()
+    token = register(rig, conn, launch(identity, first, rig.home))
+    assert rig.send(conn, token, peer)["status"] == "queued"
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.send(conn, token, second)
+
+    identity.records.save_team(
+        "first", (WORKER, reviewer), expected_revision=2, scope=SCOPE, operation_id="revoke-peer"
+    )
+    with pytest.raises(PolicyViolation, match="may not send"):
+        rig.send(conn, token, peer)
+
+
+@pytest.mark.parametrize("phase", ["deliver", "confirm"])
+def test_replacement_in_flight_cannot_finish_delivery(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    rig, identity = managed_rig
+    worker = add_worker(identity, "first")
+    first = launch(identity, worker, rig.home)
+    register(rig, rig.hello(client="opencode"), first, delivery={"socket": "old"})
+    msg_id = rig.call(
+        rig.hello(client="cli"),
+        "send_as_user",
+        id=new_id(),
+        to=worker,
+        kind="request",
+        body="work",
+    )["id"]
+    engine = DeliveryEngine(
+        EngineDeps(
+            rig.store, rig.service.effective_roster, {Harness.OPENCODE: rig.adapter}, rig.clock
+        )
+    )
+    outcome = rig.adapter.deliver if phase == "deliver" else rig.adapter.confirm
+    fresh = None
+
+    def replacing(job: DeliveryJob) -> DeliveryResult:
+        nonlocal fresh
+        fresh = launch(identity, worker, rig.home)
+        register(rig, rig.hello(client="opencode"), fresh, delivery={"socket": "new"})
+        return outcome(job)
+
+    monkeypatch.setattr(rig.adapter, phase, replacing)
+    if phase == "confirm":
+        rig.adapter.outcomes.append(DeliveryResult(Outcome.HANDED_OFF))
+        engine.run_once(Harness.OPENCODE)
+        handed_off = rig.store.get("user", msg_id)
+        assert handed_off is not None
+        assert handed_off.status is Status.HANDED_OFF
+        rig.clock.advance(CONFIRM_EVERY_S)
+    engine.run_once(Harness.OPENCODE)
+    row = rig.store.get("user", msg_id)
+    assert row is not None
+    assert row.status is Status.QUEUED
+
+    monkeypatch.undo()
+    engine.run_once(Harness.OPENCODE)
+    assert [job.binding.data["socket"] for job in rig.adapter.delivered] == ["old", "new"]
+    row = rig.store.get("user", msg_id)
+    assert row is not None
+    assert row.status is Status.DELIVERED
+    assert fresh is not None
+    conn = rig.hello()
+    token = register(rig, conn, fresh)
+    assert rig.call(conn, "ack", token=token, id=msg_id)["status"] == "acked"
+
+
+def test_binding_rechecks_liveness_of_roster_snapshot(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    worker = add_worker(identity, "first")
+    attempt = launch(identity, worker, rig.home)
+    register(rig, rig.hello(client="opencode"), attempt, delivery={"socket": "stale"})
+    rig.call(
+        rig.hello(client="cli"),
+        "send_as_user",
+        id=new_id(),
+        to=worker,
+        kind="request",
+        body="work",
+    )
+    snapshot = rig.service.effective_roster()
+    rig.adapter.roster_binding = True
+    launch(identity, worker, rig.home)
+    engine = DeliveryEngine(
+        EngineDeps(rig.store, lambda: snapshot, {Harness.OPENCODE: rig.adapter}, rig.clock)
+    )
+    engine.run_once(Harness.OPENCODE)
+    assert not rig.adapter.delivered

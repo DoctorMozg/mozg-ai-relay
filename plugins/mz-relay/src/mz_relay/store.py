@@ -44,7 +44,7 @@ CREATE TABLE registrations(token TEXT PRIMARY KEY, name TEXT NOT NULL, harness T
 MESSAGE_COLUMNS = (
     "source, id, recipient, kind, context_id, in_reply_to, hop, created_at, ttl_s, label, "
     "ack_required, body, status, reason, via, attempts, next_attempt_at, handed_off_at, "
-    "lease_until, updated_at"
+    "lease_until, updated_at, delivery_attempt_id"
 )
 EVENTS_KEPT = 10_000
 EVENT_COLUMNS = "seq, at, kind, source, id, recipient, status, agent, online"
@@ -102,6 +102,7 @@ class StoredMessage:
     lease_until: float | None
     created_at: float
     updated_at: float
+    delivery_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,7 @@ class StatusChange:
     next_attempt_at: float | None = None
     handed_off_at: float | None = None
     lease_until: float | None = None
+    delivery_attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -236,6 +238,7 @@ def _message(row: sqlite3.Row) -> StoredMessage:
         lease_until=row["lease_until"],
         created_at=created_at,
         updated_at=float(row["updated_at"]),
+        delivery_attempt_id=row["delivery_attempt_id"],
     )
 
 
@@ -352,6 +355,9 @@ class Store:
                 db.execute("ALTER TABLE registrations ADD COLUMN attempt_id TEXT")
                 db.execute("ALTER TABLE registrations ADD COLUMN mcp_probe INTEGER DEFAULT 0")
                 db.execute("ALTER TABLE registrations ADD COLUMN mcp_ready INTEGER DEFAULT 0")
+            message_columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+            if "delivery_attempt_id" not in message_columns:
+                db.execute("ALTER TABLE messages ADD COLUMN delivery_attempt_id TEXT")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -491,11 +497,12 @@ class Store:
         now: float,
         *,
         expected: Status | frozenset[Status],
+        expected_attempt: str | None = None,
     ) -> bool:
-        """Writes change only while the row's status is in expected; False when it no longer is."""
+        """Compare and set the row's status and, for managed outcomes, its delivery attempt."""
         allowed = _check_change(change, expected)
         with self._transaction():
-            return self._apply(source, msg_id, change, now, allowed)
+            return self._apply(source, msg_id, change, now, allowed, expected_attempt)
 
     def update_closing_context(
         self,
@@ -518,7 +525,13 @@ class Store:
         return True
 
     def _apply(
-        self, source: str, msg_id: str, change: StatusChange, now: float, allowed: tuple[str, ...]
+        self,
+        source: str,
+        msg_id: str,
+        change: StatusChange,
+        now: float,
+        allowed: tuple[str, ...],
+        expected_attempt: str | None = None,
     ) -> bool:
         sets = [
             "status = ?",
@@ -537,16 +550,17 @@ class Store:
             change.lease_until,
             now,
         ]
-        for column in ("via", "attempts", "handed_off_at"):
+        for column in ("via", "attempts", "handed_off_at", "delivery_attempt_id"):
             value = getattr(change, column)
             if value is not None:
                 sets.append(f"{column} = ?")
                 params.append(value)
-        cursor = self._conn.execute(
-            f"UPDATE messages SET {', '.join(sets)} "
-            f"WHERE source = ? AND id = ? AND status IN ({_placeholders(len(allowed))})",
-            (*params, source, msg_id, *allowed),
-        )
+        where = f"source = ? AND id = ? AND status IN ({_placeholders(len(allowed))})"
+        params.extend((source, msg_id, *allowed))
+        if expected_attempt is not None:
+            where += " AND delivery_attempt_id = ?"
+            params.append(expected_attempt)
+        cursor = self._conn.execute(f"UPDATE messages SET {', '.join(sets)} WHERE {where}", params)
         return cursor.rowcount == 1
 
     def due(self, now: float, recipients: Collection[str], limit: int = 50) -> list[StoredMessage]:
