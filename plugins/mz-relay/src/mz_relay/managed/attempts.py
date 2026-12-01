@@ -1,0 +1,288 @@
+"""Durable jobs and current-attempt transitions on the managed board."""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import cast
+
+from mz_relay.errors import RelayError
+from mz_relay.ext.board_data import release_attempt_claims, transaction
+from mz_relay.ids import new_id, valid_id
+from mz_relay.managed.config import ControlSelection
+from mz_relay.managed.contracts import (
+    AttemptRef,
+    ControlAction,
+    JobState,
+    PresenceState,
+    ProcessState,
+)
+from mz_relay.managed.driver import ProbeState
+from mz_relay.managed.records import (
+    ManagedProject,
+    ManagedRecords,
+    MutationScope,
+    _Mutation,
+    project_record,
+)
+from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.roster import NAME_RE
+
+log = logging.getLogger(__name__)
+DEAD = frozenset({ProcessState.EXITED, ProcessState.LOST})
+
+
+class LaunchStage(StrEnum):
+    QUEUED = "queued"
+    PREPARING = "preparing"
+    HANDED_OFF = "handed_off"
+
+
+@dataclass(frozen=True)
+class RestartApproval:
+    """Exact receipt from the operator authorization boundary."""
+
+    receipt_id: str
+    project: str
+    old: AttemptRef
+    revision: int
+
+    def __post_init__(self) -> None:
+        if not valid_id(self.receipt_id) or not isinstance(self.old, AttemptRef):
+            raise ValueError("invalid restart approval")
+        _validate(self.project, self.revision)
+
+
+@dataclass(frozen=True)
+class StartResult:
+    jobs: tuple[str, ...]
+    created: bool
+
+
+@dataclass(frozen=True)
+class AttemptStatus:
+    attempt: CurrentAttempt
+    job_id: str | None
+    job: JobState
+    reason: str | None
+    stage: LaunchStage | None
+    owner: str | None
+    deadline: float | None
+    keeper_pid: int | None
+    probe: ProbeState
+    ready_epoch: str | None
+    ready: bool = False
+    presence: PresenceState = PresenceState.OFFLINE
+
+
+def _validate(project: str, revision: int) -> None:
+    if not isinstance(project, str) or not NAME_RE.fullmatch(project):
+        raise RelayError("invalid_args", "invalid managed project")
+    if type(revision) is not int or revision < 0:
+        raise RelayError("invalid_args", "invalid managed team revision")
+
+
+def _project(db: sqlite3.Connection, name: str, revision: int | None = None) -> ManagedProject:
+    project = project_record(db, name)
+    if project is None:
+        raise RelayError("not_found", "managed project does not exist")
+    if revision is not None and project.revision != revision:
+        raise RelayError("conflict", "managed team revision changed")
+    return project
+
+
+class AttemptRecords:
+    def __init__(self, records: ManagedRecords) -> None:
+        self.records = records
+        with records.connect() as db, transaction(db):
+            db.execute("""CREATE TABLE IF NOT EXISTS managed_launch_jobs(
+                attempt_id TEXT PRIMARY KEY REFERENCES managed_attempts(attempt_id),
+                job_id TEXT NOT NULL UNIQUE, owner TEXT NOT NULL, stage TEXT NOT NULL,
+                job TEXT NOT NULL DEFAULT 'pending', reason TEXT, deadline REAL,
+                keeper_pid INTEGER, probe TEXT NOT NULL DEFAULT 'unsupported', ready_epoch TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS managed_start_results(
+                principal TEXT NOT NULL, operation_id TEXT NOT NULL, jobs TEXT NOT NULL,
+                PRIMARY KEY(principal, operation_id),
+                FOREIGN KEY (principal, operation_id)
+                    REFERENCES managed_mutations(principal, operation_id))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS managed_restart_receipts(
+                receipt_id TEXT PRIMARY KEY, old_attempt TEXT NOT NULL UNIQUE
+                    REFERENCES managed_attempts(attempt_id))""")
+
+    @staticmethod
+    def _queue(db: sqlite3.Connection, worker: str, revision: int, owner: str) -> str:
+        ref = AttemptRef.fresh(worker)
+        job_id = new_id()
+        db.execute(
+            "INSERT INTO managed_attempts (attempt_id, worker_id, revision) VALUES (?, ?, ?)",
+            (ref.attempt_id, worker, revision),
+        )
+        db.execute(
+            "INSERT INTO managed_launch_jobs (attempt_id, job_id, owner, stage) "
+            "VALUES (?, ?, ?, ?)",
+            (ref.attempt_id, job_id, owner, LaunchStage.QUEUED),
+        )
+        return job_id
+
+    def start(
+        self, project: str, revision: int, *, operation_id: str, scope: MutationScope, owner: str
+    ) -> StartResult:
+        _validate(project, revision)
+        mutation = _Mutation.from_input(
+            scope, operation_id, (ControlAction.START, project, revision)
+        )
+        with self.records.connect() as db, transaction(db):
+            if mutation.replay(db) is not None:
+                row = db.execute(
+                    "SELECT jobs FROM managed_start_results WHERE principal=? AND operation_id=?",
+                    (scope.principal, operation_id),
+                ).fetchone()
+                return StartResult(tuple(cast(list[str], json.loads(row["jobs"]))), False)
+            current = _project(db, project, revision)
+            team = team_records(db, project)
+            selection = ControlSelection(
+                ControlAction.START,
+                project,
+                current.spec.repo_alias,
+                frozenset(worker.spec.profile_id for worker in team if worker.spec is not None),
+            )
+            scope.require(selection)
+            fresh = tuple(
+                worker for worker in team if current_attempt(db, worker.worker_id) is None
+            )
+            if team and not fresh:
+                raise RelayError("conflict", "team already has attempts; use operator restart")
+            jobs = tuple(self._queue(db, worker.worker_id, revision, owner) for worker in fresh)
+            mutation.record(db, selection, revision)
+            db.execute(
+                "INSERT INTO managed_start_results VALUES (?, ?, ?)",
+                (scope.principal, operation_id, json.dumps(jobs)),
+            )
+        log.info("queued %d managed starts for %s at revision %d", len(jobs), project, revision)
+        return StartResult(jobs, True)
+
+    def restart(self, approval: RestartApproval, *, owner: str, now: float) -> str:
+        with self.records.connect() as db, transaction(db):
+            _project(db, approval.project, approval.revision)
+            if (
+                db.execute(
+                    "SELECT 1 FROM managed_restart_receipts WHERE receipt_id=? OR old_attempt=?",
+                    (approval.receipt_id, approval.old.attempt_id),
+                ).fetchone()
+                is not None
+            ):
+                raise RelayError("conflict", "restart approval already consumed")
+            worker = worker_record(db, approval.old.worker_id)
+            current = current_attempt(db, approval.old.worker_id)
+            if (
+                worker is None
+                or worker.project != approval.project
+                or worker.spec is None
+                or current is None
+                or current.ref != approval.old
+                or current.process_state not in DEAD
+            ):
+                raise RelayError(
+                    "conflict", "restart requires the exact current confirmed dead attempt"
+                )
+            db.execute(
+                "UPDATE managed_attempts SET is_current=0 WHERE attempt_id=?",
+                (current.ref.attempt_id,),
+            )
+            release_attempt_claims(db, approval.old, now)
+            job = self._queue(db, worker.worker_id, approval.revision, owner)
+            db.execute(
+                "INSERT INTO managed_restart_receipts VALUES (?, ?)",
+                (approval.receipt_id, approval.old.attempt_id),
+            )
+        log.info("queued approved restart for %s", approval.old.worker_id)
+        return job
+
+    @staticmethod
+    def _hydrate(db: sqlite3.Connection, attempt: CurrentAttempt) -> AttemptStatus:
+        row = db.execute(
+            "SELECT * FROM managed_launch_jobs WHERE attempt_id=?", (attempt.ref.attempt_id,)
+        ).fetchone()
+        if row is None:
+            return AttemptStatus(
+                attempt,
+                None,
+                JobState.FAILED,
+                "no_launch_record",
+                None,
+                None,
+                None,
+                None,
+                ProbeState.UNSUPPORTED,
+                None,
+            )
+        return AttemptStatus(
+            attempt,
+            row["job_id"],
+            JobState(row["job"]),
+            row["reason"],
+            LaunchStage(row["stage"]),
+            row["owner"],
+            row["deadline"],
+            row["keeper_pid"],
+            ProbeState(row["probe"]),
+            row["ready_epoch"],
+        )
+
+    def status(self, project: str) -> tuple[AttemptStatus, ...]:
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            _project(db, project)
+            return tuple(
+                self._hydrate(db, attempt)
+                for worker in team_records(db, project)
+                if (attempt := current_attempt(db, worker.worker_id)) is not None
+            )
+
+    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+        """Share the board's BEGIN IMMEDIATE fence with identity and delivery settlement."""
+        ref = previous.attempt.ref
+        with self.records.connect() as db, transaction(db):
+            attempt = current_attempt(db, ref.worker_id)
+            if attempt is None or attempt.ref != ref or self._hydrate(db, attempt) != previous:
+                return False
+            if update.attempt.ref != ref or update.job_id != previous.job_id:
+                raise ValueError("transition cannot change attempt or job identity")
+            updated = update.attempt
+            if previous.stage is LaunchStage.PREPARING and update.stage is LaunchStage.HANDED_OFF:
+                worker = worker_record(db, ref.worker_id)
+                assert worker is not None
+                _project(db, worker.project, attempt.revision)
+            if update != previous:
+                db.execute(
+                    "UPDATE managed_attempts SET process_state=?, native_state=?, "
+                    "native_session_id=?, workspace_path=? WHERE attempt_id=?",
+                    (
+                        updated.process_state,
+                        updated.native_state,
+                        updated.native_session_id,
+                        updated.workspace_path,
+                        ref.attempt_id,
+                    ),
+                )
+                db.execute(
+                    "UPDATE managed_launch_jobs SET job=?, reason=?, stage=?, deadline=?, "
+                    "keeper_pid=?, probe=?, ready_epoch=? WHERE attempt_id=?",
+                    (
+                        update.job,
+                        update.reason,
+                        update.stage,
+                        update.deadline,
+                        update.keeper_pid,
+                        update.probe,
+                        update.ready_epoch,
+                        ref.attempt_id,
+                    ),
+                )
+            changed = db.total_changes
+            if update.job is JobState.FAILED:
+                release_attempt_claims(db, ref, now)
+            return update != previous or db.total_changes != changed
