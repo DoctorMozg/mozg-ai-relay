@@ -243,12 +243,15 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     branch = f"mz-relay/{suffix}"
     ref = f"refs/heads/{branch}"
     receipt = f"refs/mz-relay/workspace-bases/{suffix}"
+    completion = f"refs/mz-relay/workspace-ready/{suffix}"
     workspace = PreparedWorkspace(path, common, base, ref)
     recorded = _read_ref(repo, receipt)
     if recorded is not None and recorded != base:
         raise WorkspaceError("reserved worktree base differs; local work retained", path)
+    completed = _read_ref(repo, completion)
     if (
-        recorded is not None
+        recorded == base
+        and completed == base
         and _matches_worktree(repo, workspace, ref)
         and _git(path, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0
     ):
@@ -256,7 +259,7 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
         return workspace
     branch_tip = _read_ref(repo, ref)
     branch_conflicts = branch_tip is not None and (recorded is None or branch_tip != base)
-    if path.exists() or path.is_symlink() or branch_conflicts:
+    if completed is not None or path.exists() or path.is_symlink() or branch_conflicts:
         raise WorkspaceError("reserved path or branch conflicts; local work retained", path)
 
     # Record intent first so an interruption before creation can be retried.
@@ -308,6 +311,11 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
         raise WorkspaceError("could not create reserved Git worktree; local work retained", path)
     if not _matches_worktree(repo, workspace, ref) or _commit(path, "HEAD") != base:
         raise WorkspaceError("could not verify created worktree; local work retained", path)
+    # A registered path and HEAD may appear before Git has checked out the files.
+    ready = _git(repo, "update-ref", "--no-deref", completion, base, "0" * len(base))
+    if ready.returncode:
+        log.warning("could not record managed checkout completion")
+        raise WorkspaceError("could not record checkout completion; local work retained", path)
     log.info("created managed worktree reservation")
     return workspace
 
