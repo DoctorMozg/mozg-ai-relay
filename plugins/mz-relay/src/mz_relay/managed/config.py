@@ -98,6 +98,7 @@ class ManagedConfig:
         repo = self.repositories.get(project.repo_alias)
         if repo is None:
             raise ManagedConfigError("unknown local repository alias")
+        _require_available(repo, executable=False)
         return repo
 
     def resolve_profile(self, worker: WorkerSpec) -> HarnessProfile:
@@ -106,6 +107,7 @@ class ManagedConfig:
             raise ManagedConfigError("unknown local harness profile")
         if profile.harness is not worker.harness:
             raise ManagedConfigError("profile harness does not match worker harness")
+        _require_available(profile.executable, executable=True)
         return profile
 
     def allows_orchestrator(self, principal: str, selection: ControlSelection) -> bool:
@@ -151,6 +153,19 @@ class ManagedConfig:
         if current is not None and _matches(proof, current._operator_digest):
             return current
         return None
+
+
+def _require_available(path: Path, *, executable: bool) -> None:
+    try:
+        if path.resolve(strict=True) == path:
+            if executable and path.is_file() and os.access(path, os.X_OK):
+                return
+            if not executable and path.is_dir():
+                return
+    except (OSError, RuntimeError):
+        pass
+    resource = "executable" if executable else "repository"
+    raise ManagedConfigError(f"configured {resource} is unavailable")
 
 
 def _matches(proof: str, digest: bytes | None) -> bool:
@@ -221,19 +236,15 @@ class _ConfigParser:
         except ValueError:
             raise ManagedConfigError(f"{key} has an unsupported value") from None
 
-    def canonical(self, value: object, key: str, *, directory: bool) -> Path:
+    def canonical(self, value: object, key: str) -> Path:
+        # Resource availability must not decide whether the operator can inspect or recover.
         try:
             path = self.paths.expand(self.string(value, key))
-            if path.is_absolute():
-                path = path.resolve(strict=True)
-                if directory and path.is_dir():
-                    return path
-                if not directory and path.is_file() and os.access(path, os.X_OK):
-                    return path
+            if path.is_absolute() and ".." not in path.parts:
+                return path.resolve(strict=False)
         except (OSError, PathError, RuntimeError):
             pass
-        expected = "directory" if directory else "executable file"
-        raise ManagedConfigError(f"{key} must reference an existing absolute {expected}")
+        raise ManagedConfigError(f"{key} must reference a valid absolute path")
 
     def capability(self, value: object) -> bytes | None:
         key = "managed capability"
@@ -263,7 +274,7 @@ class _ConfigParser:
         table = self.table(
             raw, "profiles", "harness executable account model label environment tools scope"
         )
-        executable = self.canonical(table.get("executable"), "executable", directory=False)
+        executable = self.canonical(table.get("executable"), "executable")
         if not any(executable.is_relative_to(root) for root in roots):
             raise ManagedConfigError("profile executable must be under an executable root")
         environment = frozenset(self.names(table.get("environment", []), "environment"))
@@ -319,10 +330,7 @@ class _ConfigParser:
             "executable_roots guide_roots skill_roots operator_capability",
         )
         roots = {
-            key: tuple(
-                self.canonical(path, key, directory=True)
-                for path in self.names(table.get(key, []), key)
-            )
+            key: tuple(self.canonical(path, key) for path in self.names(table.get(key, []), key))
             for key in ("executable_roots", "guide_roots", "skill_roots")
         }
         repos = self.table(table.get("repositories", {}), "repositories")
@@ -335,10 +343,7 @@ class _ConfigParser:
         operator = table.get("operator_capability")
         return ManagedConfig(
             repositories=MappingProxyType(
-                {
-                    name: self.canonical(value, "repository", directory=True)
-                    for name, value in repos.items()
-                }
+                {name: self.canonical(value, "repository") for name, value in repos.items()}
             ),
             profiles=MappingProxyType(
                 {

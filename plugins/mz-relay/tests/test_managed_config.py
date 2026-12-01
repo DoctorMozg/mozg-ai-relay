@@ -172,6 +172,18 @@ def test_local_aliases_and_harnesses(paths: Paths, config_file: Path) -> None:
         config.resolve_profile(replace(worker, harness=Harness.PI))
 
 
+def test_unavailable_executable_preserves_operator_access(paths: Paths, config_file: Path) -> None:
+    config = load_managed_config(paths)
+    assert config is not None
+    executable = config_file.with_name("runner")
+    executable.unlink()
+
+    authorized = config.authorize_operator(OPERATOR_PROOF)
+    assert authorized is not None
+    with pytest.raises(ManagedConfigError, match="executable"):
+        authorized.resolve_profile(WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer"))
+
+
 def test_spec_rejects_invalid_identifiers_and_defaults_to_no_grants() -> None:
     with pytest.raises(ValueError, match="slug"):
         ProjectSpec("../board", "Title", "main")
