@@ -99,7 +99,7 @@ class _Limits(TypedDict):
 
 
 def ordered_workers(workers: Sequence[WorkerSpec]) -> tuple[WorkerSpec, ...]:
-    if not isinstance(workers, Sequence):
+    if not isinstance(workers, Sequence) or isinstance(workers, (str, bytes, bytearray)):
         raise RelayError("invalid_args", "workers must be a sequence")
     supplied = tuple(workers)
     if not all(isinstance(worker, WorkerSpec) for worker in supplied):
@@ -128,13 +128,18 @@ def _limits(grants: GrantSet) -> _Limits:
     return {"actions": sorted(grants.actions), "send_peers": sorted(grants.send_peers)}
 
 
+def _board_access(grants: GrantSet) -> str:
+    if grants.board_write:
+        return "write"
+    return "read" if grants.board_read else "none"
+
+
 def canonical_worker(worker: WorkerSpec) -> object:
     return (
         worker.slot_key,
         worker.profile_id,
         _launch(worker),
-        worker.grants.board_read,
-        worker.grants.board_write,
+        _board_access(worker.grants),
         _limits(worker.grants),
     )
 
@@ -249,9 +254,4 @@ def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec
                 worker_id,
             ),
         )
-        access = "none"
-        if worker.grants.board_write:
-            access = "write"
-        elif worker.grants.board_read:
-            access = "read"
-        write_grant(db, project, worker_id, access)
+        write_grant(db, project, worker_id, _board_access(worker.grants))
