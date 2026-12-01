@@ -8,6 +8,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,14 +25,24 @@ from mz_relay.errors import (
     ProtocolError,
     ProtocolMismatch,
 )
-from mz_relay.extensions import Extensions
-from mz_relay.identity import IdentityQuery, resolve_identity
+from mz_relay.extensions import Extensions, ManagedAccess
+from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
+from mz_relay.managed.contracts import AttemptRef
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
 from mz_relay.protocol import PROTOCOL_VERSION, Request
-from mz_relay.roster import USER_NAME, AgentSpec, Harness, Roster, RosterCache, ToolMode
+from mz_relay.roster import (
+    MANAGED_PREFIX,
+    NAME_RE,
+    USER_NAME,
+    AgentSpec,
+    Harness,
+    Roster,
+    RosterCache,
+    ToolMode,
+)
 from mz_relay.store import (
     DuplicateMessage,
     Event,
@@ -43,7 +54,7 @@ from mz_relay.store import (
 
 log = logging.getLogger(__name__)
 
-CLIENTS = frozenset({"mcp", "cli", "hook", "pi", "opencode"})
+CLIENTS = frozenset({"mcp", "cli", "hook", "pi", "opencode", "codex"})
 # A cross-version contract: a newer CLI or launcher stops an older relayd that refused its hello.
 NO_HELLO_OPS = frozenset({"hello", "shutdown"})
 LOG_LIMIT_MAX = 200
@@ -106,6 +117,7 @@ class ServiceDeps:
     changed: threading.Condition
     version: str
     extensions: Extensions
+    managed: ManagedIdentity | None = None
 
 
 class _Args:
@@ -211,6 +223,7 @@ class RelayService:
         self._ops: dict[str, Callable[[ConnState, _Args], dict[str, object]]] = {
             "hello": self._hello,
             "register": self._register,
+            "mcp_ready": self._mcp_ready,
             "send": self._send,
             "send_as_user": self._send_as_user,
             "user_inbox": self._user_inbox,
@@ -254,9 +267,18 @@ class RelayService:
             )
         conn.tokens.clear()
 
+    def effective_roster(self) -> Roster:
+        static = self._deps.roster.current()
+        managed = self._deps.managed
+        return static if managed is None else managed.roster(static)
+
     def brief_for(self, spec: AgentSpec) -> str:
         """Who the agent is, whom it may message, the rules, extension lines and read-only line."""
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
+        spec = roster.agents.get(spec.name, spec)
+        return self._brief(roster, spec)
+
+    def _brief(self, roster: Roster, spec: AgentSpec) -> str:
         peers = [roster.agents[name] for name in sorted(spec.may_send_to) if name in roster.agents]
         lines = [
             f'You are "{spec.name}" on mz-relay, role {spec.role}: {spec.description}',
@@ -303,30 +325,43 @@ class RelayService:
         )
         pid = args.integer("pid", 1, 2**31 - 1)
         delivery = args.optional_object("delivery")
-        spec = resolve_identity(self._deps.roster.current(), query)
+        roster = self.effective_roster()
+        access = self._registration_access(conn, args, query, native=delivery is not None)
+        spec = (
+            resolve_identity(roster, query)
+            if access is None
+            else roster.get(access.attempt.worker_id)
+        )
         adapter = self._deps.adapters.get(spec.harness)
         if adapter is None:
             if delivery is not None:
                 raise BindingError(f"no delivery adapter for {spec.harness}")
             binding = None
+        elif access is not None and delivery is None:
+            binding = None
         else:
             binding = adapter.validate_binding(spec, delivery)
         store, now = self._deps.store, self._deps.clock.now()
         token = secrets.token_hex(16)
-        store.upsert_registration(
-            Registration(
-                token=token,
-                name=spec.name,
-                harness=spec.harness,
-                client=conn.client,
-                delivery_mode=None if binding is None else binding.mode,
-                binding=None if binding is None else dict(binding.data),
-                pid=pid,
-                created_at=now,
-                last_seen=now,
-                online=True,
+        fence = nullcontext() if access is None else self._managed_identity().fence(spec.name)
+        with fence as current:
+            if access is not None and current != access.attempt.attempt_id:
+                raise AuthError("managed attempt is no longer active")
+            store.upsert_registration(
+                Registration(
+                    token=token,
+                    name=spec.name,
+                    harness=spec.harness,
+                    client=conn.client,
+                    delivery_mode=None if binding is None else binding.mode,
+                    binding=None if binding is None else dict(binding.data),
+                    pid=pid,
+                    created_at=now,
+                    last_seen=now,
+                    online=True,
+                    attempt_id=current,
+                )
             )
-        )
         conn.tokens.add(token)
         store.wake_recipient(spec.name, now)
         self._notify()
@@ -334,20 +369,60 @@ class RelayService:
             "token": token,
             "agent": spec.card(),
             "delivery_mode": None if binding is None else binding.mode,
-            "brief": self.brief_for(spec),
+            "brief": self._brief(roster, spec),
         }
+        if access is not None:
+            result["managed_attempt"] = access.attempt.attempt_id
         # Harnesses fix their tool list at connect, so the extension tools come with register.
         if self._deps.extensions.names():
-            result["ext_tools"] = self._deps.extensions.tools_for(spec)
+            result["ext_tools"] = self._deps.extensions.tools_for(spec, access)
         return result
 
+    def _registration_access(
+        self, conn: ConnState, args: _Args, query: IdentityQuery, *, native: bool
+    ) -> ManagedAccess | None:
+        attempt = args.optional_text("managed_attempt")
+        proof = args.optional_text("managed_credential")
+        name = query.name or ""
+        if not name.startswith(MANAGED_PREFIX):
+            if attempt is not None or proof is not None:
+                raise AuthError("managed registration requires a reserved worker name")
+            return None
+        if not NAME_RE.fullmatch(name) or not valid_id(attempt) or proof is None:
+            raise AuthError("managed registration requires an attempt and credential")
+        native_client = "hook" if query.harness is Harness.CLAUDE else query.harness.value
+        if conn.client != (native_client if native else "mcp"):
+            raise AuthError("managed registration connection role is not allowed")
+        assert attempt is not None
+        return self._managed_identity().authenticate(query, AttemptRef(name, attempt), proof)
+
+    def _managed_identity(self) -> ManagedIdentity:
+        if self._deps.managed is None:
+            raise AuthError("managed identities are unavailable")
+        return self._deps.managed
+
+    def _mcp_ready(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        reg = self._registration(args)
+        if conn.client != "mcp" or reg.client != "mcp" or reg.token not in conn.tokens:
+            raise AuthError("readiness requires the registered MCP connection")
+        with self._managed_identity().fence(reg.name) as current:
+            if current is None or current != reg.attempt_id or not reg.online:
+                raise AuthError("managed attempt is no longer active")
+            # The MCP subprocess attests after initialize and tools/list; relayd observed peers.
+            store = self._deps.store
+            if not store.mark_mcp_ready(reg.token):
+                raise AuthError("managed MCP readiness requires a successful peers probe")
+            store.record_ext_change("managed", reg.name, self._deps.clock.now())
+        self._notify()
+        return {"ready": True}
+
     def _send(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         return self._send_from(roster, self._caller(roster, args), args)
 
     def _send_as_user(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "send_as_user")
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         return self._send_from(roster, UserSender(may_send_to=frozenset(roster.agents)), args)
 
     def _send_from(self, roster: Roster, source: Sender, args: _Args) -> dict[str, object]:
@@ -431,7 +506,7 @@ class RelayService:
 
     def _send_result(self, row: StoredMessage, *, dedupe: bool) -> dict[str, object]:
         env = row.envelope
-        online = env.to in self._deps.store.online_names()
+        online = env.to in self._deps.store.online_names(self.effective_roster().attempts)
         text = texts.send_text(
             msg_id=env.id,
             to=env.to,
@@ -450,9 +525,9 @@ class RelayService:
         }
 
     def _peers(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         me = None if args.optional_text("token") is None else self._caller(roster, args)
-        online = self._deps.store.online_names()
+        online = self._deps.store.online_names(roster.attempts)
         agents: list[dict[str, object]] = [
             {
                 **spec.card(),
@@ -465,10 +540,12 @@ class RelayService:
         if me is not None:
             pending = self._deps.store.pending_notices(me.name)
             result["text"] = texts.with_notice_suffix(texts.peers_text(me.name, agents), pending)
+            if me.name.startswith(MANAGED_PREFIX) and conn.client == "mcp":
+                self._deps.store.record_mcp_probe(args.text("token"))
         return result
 
     def _inbox(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         me = self._caller(roster, args)
         limit = args.integer("limit", INBOX_LIMIT_MIN, INBOX_LIMIT_MAX, INBOX_LIMIT_DEFAULT)
         store = self._deps.store
@@ -519,7 +596,7 @@ class RelayService:
         return self._ack_as(USER_NAME, args.message_id("id"))
 
     def _ack(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        me = self._caller(self._deps.roster.current(), args)
+        me = self._caller(self.effective_roster(), args)
         return self._ack_as(me.name, args.message_id("id"))
 
     def _ack_as(self, acker: str, msg_id: str) -> dict[str, object]:
@@ -559,7 +636,7 @@ class RelayService:
 
     def _held(self, conn: ConnState, args: _Args) -> dict[str, object]:
         msg_id = args.optional_message_id("id")
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         store = self._deps.store
         rows = store.with_status(frozenset({Status.HELD}))
         if msg_id is not None:
@@ -615,7 +692,7 @@ class RelayService:
         _require_cli(conn, "context_extend")
         context_id = args.text("context_id")
         by = args.integer("by", 1, CONTEXT_EXTEND_MAX)
-        default_cap = self._deps.roster.current().policy.turn_cap
+        default_cap = self.effective_roster().policy.turn_cap
         turn_cap = self._deps.store.extend_context(context_id, by, default_cap)
         return {"context_id": context_id, "turn_cap": turn_cap}
 
@@ -655,10 +732,11 @@ class RelayService:
         }
 
     def _ext_call(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        me = self._caller(self._deps.roster.current(), args)
+        me = self._caller(self.effective_roster(), args)
         tool = args.text("tool")
         extensions, now = self._deps.extensions, self._deps.clock.now()
-        result = extensions.call(me, tool, _object(args, "args"), now)
+        access = self._managed_access(self._registration(args))
+        result = extensions.call(me, tool, _object(args, "args"), now, access)
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
             self._deps.store.record_ext_change(tool.partition("_")[0], me.name, now)
@@ -699,7 +777,7 @@ class RelayService:
         }
 
     def _wait(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         me = self._caller(roster, args)
         session_id = args.text("session_id")
         timeout_s = args.integer("timeout_s", 1, WAIT_TIMEOUT_MAX_S)
@@ -714,6 +792,8 @@ class RelayService:
                         "waiter of %s (session %r) released: relayd stopping", me.name, session_id
                     )
                     return {"timeout": True}
+                if me.name.startswith(MANAGED_PREFIX):
+                    self._caller(self.effective_roster(), args)
                 leased = store.lease_fallback(me.name, clock.now(), LEASE_S)
                 if leased is not None:
                     log.info(
@@ -726,7 +806,7 @@ class RelayService:
                 changed.wait(min(remaining, WAIT_SLICE_S))
 
     def _confirm(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        me = self._caller(self._deps.roster.current(), args)
+        me = self._caller(self.effective_roster(), args)
         msg_id = args.message_id("id")
         store = self._deps.store
         row = store.find_by_id(msg_id, recipient=me.name)
@@ -741,9 +821,10 @@ class RelayService:
         return {"id": msg_id, "status": status.value}
 
     def _status(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        roster = self._deps.roster.current()
+        roster = self.effective_roster()
         store = self._deps.store
-        online = store.online_names()
+        online = store.online_names(roster.attempts)
+        ready = store.ready_names(roster.attempts)
         stored = store.counts()
         with self._conn_lock:
             connections = len(self._connections)
@@ -756,7 +837,16 @@ class RelayService:
             "db": str(self._deps.paths.db),
             "roster": str(self._deps.paths.roster),
             "agents": [
-                {"name": spec.name, "online": spec.name in online, "harness": spec.harness.value}
+                {
+                    "name": spec.name,
+                    "online": spec.name in online,
+                    "harness": spec.harness.value,
+                    **(
+                        {"mcp_ready": spec.name in ready}
+                        if spec.name.startswith(MANAGED_PREFIX)
+                        else {}
+                    ),
+                }
                 for spec in sorted(roster.agents.values(), key=lambda s: s.name)
             ],
             "counts": {status.value: stored.get(status.value, 0) for status in Status},
@@ -768,11 +858,29 @@ class RelayService:
         self._notify()
         return {}
 
-    def _caller(self, roster: Roster, args: _Args) -> AgentSpec:
+    def _registration(self, args: _Args) -> Registration:
         token = args.raw("token")
         reg = self._deps.store.registration(token) if isinstance(token, str) and token else None
         if reg is None:
             raise AuthError("unknown token; register first")
+        return reg
+
+    def _managed_access(self, reg: Registration) -> ManagedAccess | None:
+        if not reg.name.startswith(MANAGED_PREFIX):
+            return None
+        if not reg.online or reg.attempt_id is None:
+            raise AuthError("managed registration is offline")
+        return self._managed_identity().access(AttemptRef(reg.name, reg.attempt_id), reg.harness)
+
+    def _caller(self, roster: Roster, args: _Args) -> AgentSpec:
+        reg = self._registration(args)
+        if reg.name.startswith(MANAGED_PREFIX) and (
+            reg.attempt_id is None
+            or roster.attempts.get(reg.name) != reg.attempt_id
+            or not reg.online
+            or roster.get(reg.name).harness is not reg.harness
+        ):
+            raise AuthError("managed attempt is no longer active")
         return roster.get(reg.name)
 
     def _notify(self) -> None:
