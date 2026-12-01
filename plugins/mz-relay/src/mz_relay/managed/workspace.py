@@ -1,0 +1,240 @@
+"""Prepare and inspect Git checkouts without replacing local work."""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from mz_relay.errors import RelayError
+from mz_relay.managed.contracts import AttemptRef, WorkspaceMode, WorkspaceSpec
+
+log = logging.getLogger(__name__)
+_CHANGE_LIMIT = 200
+_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+class WorkspaceError(RelayError):
+    def __init__(self, message: str, path: Path | None = None) -> None:
+        super().__init__(
+            "managed_workspace_invalid", message, {"path": str(path)} if path else None
+        )
+
+
+@dataclass(frozen=True)
+class WorkspaceRequest:
+    """A resolved repository alias and, for dedicated attempts, an operator worktree root."""
+
+    repository: Path
+    spec: WorkspaceSpec
+    attempt: AttemptRef | None = None
+    worktree_root: Path | None = None
+
+
+@dataclass(frozen=True)
+class PreparedWorkspace:
+    path: Path
+    common_dir: Path
+    base_commit: str
+    working_ref: str | None
+
+
+@dataclass(frozen=True)
+class ChangedFile:
+    path: str
+    status: str
+    previous_path: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkspaceView:
+    workspace: PreparedWorkspace
+    head_commit: str
+    working_ref: str | None
+    changed_files: tuple[ChangedFile, ...]
+    changes_truncated: bool
+
+
+def _git(path: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    # Inherited Git overrides can silently redirect commands to another index or repository.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    try:
+        return subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(path),
+                *args,
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        log.warning("could not run Git for managed workspace")
+        raise WorkspaceError("could not run Git for the workspace") from None
+
+
+def _output(result: subprocess.CompletedProcess[bytes], message: str) -> str:
+    if result.returncode:
+        log.debug("managed Git command failed with status %s", result.returncode)
+        raise WorkspaceError(message)
+    return os.fsdecode(result.stdout.removesuffix(b"\n"))
+
+
+def _canonical_dir(path: Path, message: str) -> Path:
+    try:
+        if path.resolve(strict=True) == path and path.is_dir():
+            return path
+    except (OSError, RuntimeError):
+        log.debug("managed workspace directory could not be resolved")
+    raise WorkspaceError(message)
+
+
+def _common_dir(path: Path) -> Path:
+    message = "repository path must be a canonical Git root"
+    _canonical_dir(path, message)
+    actual = _output(_git(path, "rev-parse", "--show-toplevel"), message)
+    if Path(actual) != path:
+        raise WorkspaceError(message)
+    common = _output(
+        _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+        "could not read Git common directory",
+    )
+    try:
+        return Path(common).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise WorkspaceError("could not resolve Git common directory") from None
+
+
+def _commit(repo: Path, ref: str) -> str:
+    message = "workspace base ref must name an unambiguous commit"
+    if not _OBJECT_ID.fullmatch(ref) and (
+        ref.startswith("-") or _git(repo, "check-ref-format", "--allow-onelevel", ref).returncode
+    ):
+        raise WorkspaceError(message)
+    result = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    commit = _output(result, message)
+    if result.stderr or not _OBJECT_ID.fullmatch(commit):
+        raise WorkspaceError(message)
+    return commit
+
+
+def _working_ref(path: Path) -> str | None:
+    result = _git(path, "symbolic-ref", "--quiet", "HEAD")
+    return None if result.returncode == 1 else _output(result, "could not read workspace HEAD ref")
+
+
+def _read_ref(repo: Path, ref: str) -> str | None:
+    result = _git(repo, "show-ref", "--verify", "--hash", ref)
+    if result.returncode == 128 and result.stderr.endswith(b" - not a valid ref\n"):
+        return None
+    return _output(result, "could not read workspace reservation")
+
+
+def _registered(repo: Path, path: Path, ref: str) -> bool:
+    listing = _output(
+        _git(repo, "worktree", "list", "--porcelain", "-z"), "could not list Git worktrees"
+    )
+    for entry in listing.split("\0\0"):
+        fields = entry.split("\0")
+        if fields[0] == f"worktree {path}" and f"branch {ref}" in fields:
+            return True
+    return False
+
+
+def _matches_worktree(repo: Path, workspace: PreparedWorkspace, ref: str) -> bool:
+    path = workspace.path
+    try:
+        return (
+            _registered(repo, path, ref)
+            and _common_dir(path) == workspace.common_dir
+            and _working_ref(path) == ref
+        )
+    except WorkspaceError:
+        log.debug("registered managed worktree failed checkout verification")
+        return False
+
+
+def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
+    """Snapshot the current checkout or prepare an attempt-specific worktree."""
+    repo = request.repository
+    common = _common_dir(repo)
+    base = _commit(repo, request.spec.base_ref or "HEAD")
+    if request.spec.mode is WorkspaceMode.CURRENT:
+        return PreparedWorkspace(repo, common, base, _working_ref(repo))
+
+    attempt = request.attempt
+    if attempt is None or request.worktree_root is None:
+        raise WorkspaceError("dedicated workspace requires an attempt and a local worktree root")
+    root = _canonical_dir(request.worktree_root, "worktree root must be a canonical directory")
+    path = root / f"{attempt.worker_id}.{attempt.attempt_id}"
+    if path.is_relative_to(repo) or path.is_relative_to(common):
+        raise WorkspaceError("dedicated worktree must be outside the source checkout and Git store")
+    suffix = f"{attempt.worker_id}/{attempt.attempt_id}"
+    branch = f"mz-relay/{suffix}"
+    ref = f"refs/heads/{branch}"
+    receipt = f"refs/mz-relay/workspace-bases/{suffix}"
+    workspace = PreparedWorkspace(path, common, base, ref)
+    recorded = _read_ref(repo, receipt)
+    if recorded is not None and recorded != base:
+        raise WorkspaceError("reserved worktree base differs; local work retained", path)
+    if (
+        recorded is not None
+        and _matches_worktree(repo, workspace, ref)
+        and _git(path, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0
+    ):
+        log.debug("reusing managed worktree reservation")
+        return workspace
+    if (
+        recorded is not None
+        or path.exists()
+        or path.is_symlink()
+        or _read_ref(repo, ref) is not None
+    ):
+        raise WorkspaceError("reserved path or branch conflicts; local work retained", path)
+
+    if _git(repo, "worktree", "add", "-b", branch, "--", str(path), base).returncode:
+        log.warning("Git declined managed worktree creation")
+        raise WorkspaceError("could not create reserved Git worktree; local work retained", path)
+    if not _matches_worktree(repo, workspace, ref) or _commit(path, "HEAD") != base:
+        raise WorkspaceError("could not verify created worktree; local work retained", path)
+    # Create-only: an interrupted or competing reservation must never be overwritten.
+    if _git(repo, "update-ref", "--no-deref", receipt, base, "0" * len(base)).returncode:
+        log.warning("could not record managed worktree base")
+        raise WorkspaceError("could not record worktree base; local work retained", path)
+    log.info("created managed worktree reservation")
+    return workspace
+
+
+def inspect_workspace(workspace: PreparedWorkspace) -> WorkspaceView:
+    """Read live state and return a bounded list of Git status entries."""
+    path = workspace.path
+    if _common_dir(path) != workspace.common_dir:
+        raise WorkspaceError("workspace Git common directory changed", path)
+    head = _commit(path, "HEAD")
+    ref = _working_ref(path)
+    status = _output(
+        _git(path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--renames"),
+        "could not read workspace status",
+    )
+    entries = iter(status.split("\0", 2 * _CHANGE_LIMIT + 1))
+    files: list[ChangedFile] = []
+    for entry in entries:
+        if not entry:
+            break
+        if len(files) == _CHANGE_LIMIT:
+            return WorkspaceView(workspace, head, ref, tuple(files), changes_truncated=True)
+        code = entry[:2]
+        previous = next(entries) if "R" in code or "C" in code else None
+        files.append(ChangedFile(entry[3:], code, previous))
+    return WorkspaceView(workspace, head, ref, tuple(files), changes_truncated=False)
