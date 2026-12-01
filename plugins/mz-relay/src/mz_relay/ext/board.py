@@ -308,15 +308,17 @@ class Board:
             task = data.task_for(call, args.text("id"), "write")
             if task["state"] != "review":
                 raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
-            submitter = None
-            if call.managed is not None:
-                submitter = db.execute(
-                    "SELECT actor FROM task_events WHERE task = ? AND kind = 'to_review' "
-                    "ORDER BY id DESC LIMIT 1",
-                    (task["id"],),
-                ).fetchone()
-            if task["assignee"] == me.name or (submitter is not None and submitter[0] == me.name):
+            if task["assignee"] == me.name:
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
+            # Owner moves can clear assignment without removing a worker's retained report.
+            if data.managed_project(db, task["project"]):
+                contribution = db.execute(
+                    "SELECT 1 FROM task_events WHERE task = ? AND actor = ? "
+                    "AND kind IN ('note', 'to_review') LIMIT 1",
+                    (task["id"], me.name),
+                ).fetchone()
+                if contribution is not None:
+                    raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
             elif data.can_resume_claim(db, task):
