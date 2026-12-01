@@ -289,7 +289,7 @@ class RelayService:
         if req.op in {"send", "peers", "inbox", "ack", "confirm"}:
             with self._token_fence(args):
                 result = handler(conn, args)
-            if req.op == "send":
+            if req.op in {"send", "ack"}:
                 self._notify()
             return result
         return handler(conn, args)
@@ -732,7 +732,9 @@ class RelayService:
 
     def _user_ack(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "user_ack")
-        return self._ack_as(USER_NAME, args.message_id("id"))
+        result = self._ack_as(USER_NAME, args.message_id("id"))
+        self._notify()
+        return result
 
     def _ack(self, conn: ConnState, args: _Args) -> dict[str, object]:
         me = self._caller(self.effective_roster(), args)
@@ -748,7 +750,6 @@ class RelayService:
             change = StatusChange(Status.ACKED)
             if store.update(source, msg_id, change, self._deps.clock.now(), expected=ACKABLE):
                 log.info("%s acked %s from %s", acker, msg_id, source)
-                self._notify()
                 return self._ack_result(msg_id, acker)
             current = store.get(source, msg_id)
             if current is None:

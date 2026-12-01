@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import replace
 
 import pytest
@@ -177,6 +178,42 @@ def test_replacement_in_flight_cannot_finish_delivery(
     conn = rig.hello()
     token = register(rig, conn, fresh)
     assert rig.call(conn, "ack", token=token, id=msg_id)["status"] == "acked"
+
+
+def test_managed_ack_notifies_after_releasing_attempt_fence(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig, identity = managed_rig
+    worker = add_worker(identity, "first")
+    attempt = launch(identity, worker, rig.home)
+    conn = rig.hello()
+    token = register(rig, conn, attempt)
+    msg_id = new_id()
+    rig.call(
+        rig.hello(client="cli"), "send_as_user", id=msg_id, to=worker, kind="request", body="work"
+    )
+    assert rig.store.update(
+        "user", msg_id, StatusChange(Status.DELIVERED), rig.clock.now(), expected=Status.QUEUED
+    )
+
+    original_fence = identity.fence
+    held = False
+
+    @contextmanager
+    def fence(name: str) -> Iterator[str | None]:
+        nonlocal held
+        with original_fence(name) as current:
+            held = True
+            try:
+                yield current
+            finally:
+                held = False
+
+    observed: list[bool] = []
+    monkeypatch.setattr(identity, "fence", fence)
+    monkeypatch.setattr(rig.service, "_notify", lambda: observed.append(held))
+    assert rig.call(conn, "ack", token=token, id=msg_id)["status"] == "acked"
+    assert observed == [False]
 
 
 def test_binding_rechecks_liveness_of_roster_snapshot(
