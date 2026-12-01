@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -11,7 +13,8 @@ from threading import Barrier
 import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
-from mz_relay.ext.board_data import LEASE_S, release_attempt_claims, transaction
+from mz_relay.ext.board_admin import designate_worker
+from mz_relay.ext.board_data import LEASE_S, SCHEMA, release_attempt_claims, transaction
 from mz_relay.ext.notes import Notes
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, WorkerAction, WorkerSpec
@@ -230,3 +233,149 @@ def test_managed_board_does_not_expose_foreign_dependencies_or_notices(
     rig.ext.human("board", "reassign", {"id": foreign, "agent": worker}, 2)
     assert foreign not in str(rig.call("board_get", {"id": own})["text"])
     assert foreign not in str(rig.call("board_list", {})["text"])
+
+
+def test_designation_is_separate_from_claim_and_filters_the_queue(
+    managed_tools: ManagedTools,
+) -> None:
+    rig = managed_tools
+    routed, pullable = rig.post(), rig.post()
+    worker = rig.contexts["build"].attempt.worker_id
+    with rig.records.connect() as db, transaction(db):
+        designate_worker(db, "team", routed, worker)
+        row = db.execute(
+            "SELECT designated_worker, assignee, attempt_id FROM tasks WHERE id = ?", (routed,)
+        ).fetchone()
+        assert tuple(row) == (worker, None, None)
+        with pytest.raises(RelayError, match="eligible"):
+            designate_worker(db, "team", pullable, "unknown")
+        with pytest.raises(RelayError, match="no task"):
+            designate_worker(db, "other", routed, worker)
+
+    with pytest.raises(RelayError, match="designated"):
+        rig.call("board_claim", {"id": routed}, slot="judge")
+    assert rig.call("board_claim", {"project": "team"}, slot="judge")["id"] == pullable
+    assert rig.call("board_claim", {"project": "team"})["id"] == routed
+    with rig.records.connect() as db, transaction(db), pytest.raises(RelayError, match="open"):
+        designate_worker(db, "team", routed, worker)
+
+
+def test_owner_move_reassign_and_grant_demotion_retire_claim(managed_tools: ManagedTools) -> None:
+    rig = managed_tools
+    ticket = rig.post()
+    build, judge = (rig.contexts[slot].attempt.worker_id for slot in ("build", "judge"))
+    rig.call("board_claim", {"id": ticket})
+    rig.call("board_update", {"id": ticket, "note": "owner may move this"})
+    rig.ext.human("board", "move", {"id": ticket, "state": "review"}, 11)
+    with rig.records.connect() as db:
+        row = db.execute("SELECT state, assignee, attempt_id FROM tasks").fetchone()
+        assert tuple(row) == ("review", build, None)
+    rig.call(
+        "board_review",
+        {"id": ticket, "decision": "reject", "note": "Try again"},
+        slot="judge",
+        now=12,
+    )
+    with pytest.raises(RelayError, match="claim"):
+        rig.ext.human("board", "move", {"id": ticket, "state": "in_progress"}, 13)
+    rig.call("board_claim", {"id": ticket}, now=14)
+    with pytest.raises(RelayError, match="eligible"):
+        rig.ext.human("board", "reassign", {"id": ticket, "agent": "unknown"}, 15)
+    rig.ext.human("board", "reassign", {"id": ticket, "agent": judge}, 15)
+    rig.call("board_get", {"id": ticket}, now=16)
+    with pytest.raises(RelayError, match="not in progress with you"):
+        rig.call("board_update", {"id": ticket, "note": "former holder"}, now=16)
+    with rig.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker, assignee, attempt_id, lease_until FROM tasks"
+        ).fetchone()
+        assert tuple(row) == ("open", judge, None, None, None)
+    rig.call("board_claim", {"id": ticket}, slot="judge", now=17)
+
+    before = rig.records.project("team")
+    assert before is not None
+    for level, now in [("read", 18), ("write", 20)]:
+        rig.ext.human(
+            "board", "set_access", {"project": "team", "agent": judge, "access": level}, now
+        )
+    rig.call("board_get", {"id": ticket}, slot="judge", now=21)
+    with pytest.raises(RelayError, match="not in progress with you"):
+        rig.call("board_update", {"id": ticket, "note": "retired"}, slot="judge", now=21)
+    after = rig.records.project("team")
+    assert after is not None
+    assert after.revision == before.revision + 2
+    with rig.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker, assignee, attempt_id, lease_until FROM tasks"
+        ).fetchone()
+        assert tuple(row) == ("open", None, None, None, None)
+        assert (
+            db.execute(
+                "SELECT count(*) FROM task_events WHERE kind = 'note' AND note = ?",
+                ("owner may move this",),
+            ).fetchone()[0]
+            == 1
+        )
+
+
+def test_owner_move_cannot_make_the_submitter_an_independent_reviewer(
+    managed_tools: ManagedTools,
+) -> None:
+    rig = managed_tools
+    ticket = rig.post()
+    rig.call("board_claim", {"id": ticket})
+    rig.call("board_update", {"id": ticket, "state": "review", "note": "Report"})
+    for state in ("open", "review"):
+        rig.ext.human("board", "move", {"id": ticket, "state": state}, 11)
+    with pytest.raises(RelayError, match="cannot review its own work"):
+        rig.call("board_review", {"id": ticket, "decision": "approve"})
+    rig.call("board_review", {"id": ticket, "decision": "approve"}, slot="judge")
+
+
+def test_board_v1_migration_preserves_legacy_claims_and_notices(tmp_path: Path) -> None:
+    with closing(sqlite3.connect(tmp_path / "board.db", isolation_level=None)) as db:
+        for statement in SCHEMA:
+            db.execute(statement)
+        db.execute("PRAGMA user_version = 1")
+        db.execute("INSERT INTO projects VALUES ('legacy', 'Legacy', 'write', 0, 0)")
+        db.execute(
+            "INSERT INTO tasks VALUES ('legacy-1', 'legacy', 1, 'Task', 'Body', 'Check', "
+            "'in_progress', 0, 'user', 'worker', 30, 1, 0, 0)"
+        )
+        db.execute("INSERT INTO notices(agent, text) VALUES ('worker', 'Existing reminder')")
+    ext = Extensions([Board()], tmp_path)
+    try:
+        caller = agent("worker", ToolMode.FULL)
+        got = str(ext.call(caller, "board_get", {"id": "legacy-1"}, 10)["text"])
+        assert "Existing reminder" in got
+        assert "held by worker" in got
+        ext.call(caller, "board_update", {"id": "legacy-1", "state": "review"}, 11)
+        with ManagedRecords(tmp_path / "board.db").connect() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == Board.schema_version
+            claim = db.execute("SELECT state, assignee, attempt_id, designated_worker FROM tasks")
+            assert tuple(claim.fetchone()) == ("review", "worker", None, None)
+    finally:
+        ext.close()
+
+
+def test_rejection_resumes_a_live_claim_until_its_lease_expires(
+    managed_tools: ManagedTools,
+) -> None:
+    rig = managed_tools
+    ticket = rig.post()
+    ref = rig.contexts["build"].attempt
+    rig.call("board_claim", {"id": ticket})
+    rig.call("board_update", {"id": ticket, "state": "review"})
+    rig.call(
+        "board_review",
+        {"id": ticket, "decision": "reject", "note": "Fix the report"},
+        slot="judge",
+        now=20,
+    )
+    with rig.records.connect() as db, transaction(db):
+        current = db.execute("SELECT state, attempt_id, lease_until FROM tasks").fetchone()
+        assert tuple(current) == ("in_progress", ref.attempt_id, 20 + LEASE_S)
+        release_attempt_claims(db, ref, 20 + LEASE_S)
+    with pytest.raises(RelayError, match="not in progress with you"):
+        rig.call("board_update", {"id": ticket, "note": "Expired report"}, now=21 + LEASE_S)
+    assert rig.call("board_claim", {"id": ticket}, now=21 + LEASE_S)["id"] == ticket

@@ -33,7 +33,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 2
+    schema_version = 3
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -45,6 +45,8 @@ class Board:
         if from_version < 2:
             db.execute("ALTER TABLE tasks ADD COLUMN attempt_id TEXT")
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
+        if from_version < 3:
+            db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -219,6 +221,8 @@ class Board:
             self._tick(call, WorkerAction.CLAIM)
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
+                if task["designated_worker"] not in (None, me.name):
+                    raise ExtensionError("conflict", f"{task_id} is designated for another worker")
                 if task["state"] != "open":
                     holder = f" by {task['assignee']}" if task["assignee"] else ""
                     raise ExtensionError("conflict", f"{task_id} is {task['state']}{holder}")
@@ -228,14 +232,15 @@ class Board:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")
                 data.require(db, me, str(project), "write")
-                top = data.top_ready(db, str(project))
+                top = data.top_ready(db, str(project), me.name)
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "
-                "WHERE id = ? AND version = ? AND state = 'open' AND attempt_id IS NULL",
+                "WHERE id = ? AND version = ? AND state = 'open' AND attempt_id IS NULL "
+                "AND (designated_worker IS NULL OR designated_worker = ?)",
                 (
                     me.name,
                     self._attempt_id(call),
@@ -243,6 +248,7 @@ class Board:
                     call.now,
                     task["id"],
                     task["version"],
+                    me.name,
                 ),
             ).rowcount
             if not claimed:
@@ -302,7 +308,14 @@ class Board:
             task = data.task_for(call, args.text("id"), "write")
             if task["state"] != "review":
                 raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
-            if task["assignee"] == me.name:
+            submitter = None
+            if call.managed is not None:
+                submitter = db.execute(
+                    "SELECT actor FROM task_events WHERE task = ? AND kind = 'to_review' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (task["id"],),
+                ).fetchone()
+            if task["assignee"] == me.name or (submitter is not None and submitter[0] == me.name):
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
@@ -403,7 +416,11 @@ class Board:
         lines = []
         for task in rows:
             marks = [task["state"]]
-            if task["state"] == "open" and data.ready(db, task["id"]):
+            if (
+                task["state"] == "open"
+                and task["designated_worker"] in (None, me.name)
+                and data.ready(db, task["id"])
+            ):
                 marks.append("ready")
             holder = f", with {task['assignee']}" if task["assignee"] else ""
             lines.append(

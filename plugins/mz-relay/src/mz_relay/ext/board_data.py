@@ -28,6 +28,7 @@ TASK_FIELDS = (
     "priority",
     "creator",
     "assignee",
+    "designated_worker",
     "lease_until",
     "updated_at",
 )
@@ -181,10 +182,11 @@ def ready(db: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()
 
 
-def top_ready(db: sqlite3.Connection, project: str) -> sqlite3.Row | None:
+def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:
     rows = db.execute(
-        "SELECT * FROM tasks WHERE project = ? AND state = 'open' ORDER BY priority DESC, n",
-        (project,),
+        "SELECT * FROM tasks WHERE project = ? AND state = 'open' "
+        "AND (designated_worker IS NULL OR designated_worker = ?) ORDER BY priority DESC, n",
+        (project, agent),
     )
     return next((row for row in rows if ready(db, row["id"])), None)
 
@@ -198,13 +200,22 @@ def set_state(
     keep_assignee: bool,
     expected: sqlite3.Row | None = None,
 ) -> None:
+    # A worker transition preserves the matching claim. An owner override retires it.
     sql = (
         "UPDATE tasks SET state = ?, assignee = CASE WHEN ? THEN assignee END, "
         "attempt_id = CASE WHEN ? AND ? IN ('in_progress', 'review') THEN attempt_id END, "
         "lease_until = CASE WHEN ? = 'in_progress' THEN lease_until END, "
         "version = version + 1, updated_at = ? WHERE id = ?"
     )
-    params = [state, keep_assignee, keep_assignee, state, state, now, task_id]
+    params = [
+        state,
+        keep_assignee,
+        expected is not None and keep_assignee,
+        state,
+        state,
+        now,
+        task_id,
+    ]
     if expected is not None:
         sql += " AND state = 'in_progress' AND version = ? AND attempt_id = ?"
         params += [expected["version"], expected["attempt_id"]]
@@ -311,6 +322,8 @@ def task_text(
         f"created by {task['creator']}"
         + (f", held by {task['assignee']}" if task["assignee"] else ""),
     ]
+    if task["designated_worker"] is not None:
+        lines.append(f"designated for {task['designated_worker']}")
     if task["lease_until"] is not None:
         lines.append(f"claim expires in {max(0, int((task['lease_until'] - now) // 60))} min")
     if deps:

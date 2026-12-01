@@ -6,7 +6,8 @@ from dataclasses import replace
 
 import pytest
 from mz_relay.errors import RelayError
-from mz_relay.managed.contracts import GrantSet
+from mz_relay.managed.contracts import GrantSet, WorkerAction
+from mz_relay.managed.records import MutationScope
 from test_managed_board import ManagedTools, agent
 from test_managed_board import managed_tools as managed_tools_fixture
 
@@ -52,3 +53,28 @@ def test_notes_are_scoped_and_recheck_owner_revocation(managed_tools: ManagedToo
     with pytest.raises(RelayError) as denied:
         rig.call("notes_search", {}, now=14)
     assert denied.value.code == "not_found"
+
+
+def test_notes_add_rechecks_actions_from_the_current_team(managed_tools: ManagedTools) -> None:
+    rig = managed_tools
+    project = rig.records.project("team")
+    assert project is not None
+    workers = [
+        replace(
+            worker,
+            grants=replace(worker.grants, actions=worker.grants.actions - {WorkerAction.NOTE}),
+        )
+        if worker.slot_key == "build"
+        else worker
+        for worker in rig.records.worker_specs("team")
+    ]
+    rig.records.save_team(
+        "team",
+        workers,
+        expected_revision=project.revision,
+        scope=MutationScope("operator", lambda selection: True),
+        operation_id="revoke-note-action",
+    )
+    with pytest.raises(RelayError, match="action grant was revoked"):
+        rig.call("notes_add", {"project": "team", **NOTE})
+    assert rig.call("notes_search", {})["text"] == "no notes in team"
