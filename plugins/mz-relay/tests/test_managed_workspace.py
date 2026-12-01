@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from mz_relay.managed import workspace as workspace_module
 from mz_relay.managed.contracts import (
     AttemptRef,
     SkillMode,
@@ -93,6 +94,16 @@ def test_dedicated_workspace_reuses_matching_attempt_after_worker_commit(repo: P
     assert (repo / "tracked").read_text(encoding="utf-8") == "operator changes"
 
 
+def test_dedicated_workspace_resumes_recorded_intent(repo: Path) -> None:
+    request = worktree_request(repo)
+    base = git(repo, "rev-parse", "HEAD")
+    receipt = "refs/mz-relay/workspace-bases/worker/attempt-01"
+    git(repo, "update-ref", receipt, base)
+    workspace = prepare_workspace(request)
+    assert workspace.base_commit == base
+    assert prepare_workspace(request) == workspace
+
+
 def test_invalid_refs_and_non_roots_leave_git_unchanged(repo: Path) -> None:
     nested = repo / "nested"
     nested.mkdir()
@@ -150,6 +161,36 @@ def test_occupied_target_and_nested_root_leave_checkout_unchanged(repo: Path) ->
     assert git(repo, "show-ref") == before
 
 
+def test_checkout_does_not_write_into_replaced_worktree_root(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = repo.parent / "worktrees"
+    moved = repo.parent / "moved"
+    root.mkdir()
+    original = workspace_module._git
+
+    def move_root(
+        path: Path,
+        *args: str,
+        stdout_limit: int | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[:2] == ("worktree", "add"):
+            root.rename(moved)
+            root.mkdir()
+            (root / "keep").write_text("operator file")
+        return original(path, *args, stdout_limit=stdout_limit, pass_fds=pass_fds)
+
+    monkeypatch.setattr(workspace_module, "_git", move_root)
+    request = WorkspaceRequest(
+        repo, WorkspaceSpec(WorkspaceMode.WORKTREE), AttemptRef("worker", "attempt-01"), root
+    )
+    with pytest.raises(WorkspaceError, match="local work retained"):
+        prepare_workspace(request)
+    assert list(root.iterdir()) == [root / "keep"]
+    assert (root / "keep").read_text() == "operator file"
+
+
 def test_inspection_bounds_changes_and_parses_staged_renames(repo: Path) -> None:
     workspace = prepare_workspace(WorkspaceRequest(repo, WorkspaceSpec()))
     git(repo, "mv", "tracked", "renamed")
@@ -160,6 +201,19 @@ def test_inspection_bounds_changes_and_parses_staged_renames(repo: Path) -> None
     assert len(view.changed_files) == 200
     renamed = view.changed_files[0]
     assert (renamed.path, renamed.status, renamed.previous_path) == ("renamed", "R ", "tracked")
+
+
+def test_inspection_truncates_partial_status_entry(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = prepare_workspace(WorkspaceRequest(repo, WorkspaceSpec()))
+    (repo / "first").touch()
+    (repo / ("second-" + "a" * 100)).touch()
+    monkeypatch.setattr(workspace_module, "_STATUS_BYTES", 20)
+    view = inspect_workspace(workspace)
+
+    assert view.changes_truncated
+    assert [file.path for file in view.changed_files] == ["first"]
 
 
 def worker(*skills: SkillRef, guides: tuple[str, ...] = ()) -> WorkerSpec:
