@@ -160,7 +160,7 @@ def test_malformed_empty_team_cannot_revoke_workers(
             cast(Sequence[WorkerSpec], bad_team),
             expected_revision=0,
             scope=scope,
-            operation_id="save-1",
+            operation_id="save-001",
         )
     assert records.worker_specs(PROJECT.slug) == (WORKER,)
 
