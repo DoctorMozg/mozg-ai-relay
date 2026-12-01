@@ -194,6 +194,38 @@ def test_unavailable_resource_preserves_operator_access(
             authorized.resolve_repository(ProjectSpec("demo-a", "Demo", "main"))
 
 
+def test_broken_external_alias_preserves_operator_access(paths: Paths, config_file: Path) -> None:
+    root = config_file.parent
+    executable_root = root / "bin"
+    executable_root.mkdir()
+    executable = executable_root / "runner"
+    executable.touch(mode=0o700)
+    alias = root / "runner"
+    alias.unlink()
+    alias.symlink_to(executable)
+    config_file.write_text(
+        config_file.read_text().replace(
+            f'executable_roots = ["{root}"]', f'executable_roots = ["{executable_root}"]'
+        )
+    )
+    config = load_managed_config(paths)
+    assert config is not None
+    worker = WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer")
+    assert config.resolve_profile(worker).executable == executable
+
+    alias.unlink()
+    authorized = config.authorize_operator(OPERATOR_PROOF)
+    assert authorized is not None
+    with pytest.raises(ManagedConfigError, match="executable"):
+        authorized.resolve_profile(worker)
+
+    alias.touch(mode=0o700)
+    authorized = config.authorize_operator(OPERATOR_PROOF)
+    assert authorized is not None
+    with pytest.raises(ManagedConfigError, match="executable root"):
+        authorized.resolve_profile(worker)
+
+
 def test_spec_rejects_invalid_identifiers_and_defaults_to_no_grants() -> None:
     with pytest.raises(ValueError, match="slug"):
         ProjectSpec("../board", "Title", "main")

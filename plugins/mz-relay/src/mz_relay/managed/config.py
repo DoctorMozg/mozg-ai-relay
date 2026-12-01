@@ -108,6 +108,8 @@ class ManagedConfig:
         if profile.harness is not worker.harness:
             raise ManagedConfigError("profile harness does not match worker harness")
         _require_available(profile.executable, executable=True)
+        if not any(profile.executable.is_relative_to(root) for root in self.executable_roots):
+            raise ManagedConfigError("profile executable must be under an executable root")
         return profile
 
     def allows_orchestrator(self, principal: str, selection: ControlSelection) -> bool:
@@ -274,13 +276,11 @@ class _ConfigParser:
         self.capabilities.add(digest)
         return digest
 
-    def profile(self, id_: str, raw: object, roots: tuple[Path, ...]) -> HarnessProfile:
+    def profile(self, id_: str, raw: object) -> HarnessProfile:
         table = self.table(
             raw, "profiles", "harness executable account model label environment tools scope"
         )
         executable = self.canonical(table.get("executable"), "executable")
-        if not any(executable.is_relative_to(root) for root in roots):
-            raise ManagedConfigError("profile executable must be under an executable root")
         environment = frozenset(self.names(table.get("environment", []), "environment"))
         if not all(
             _ENV_NAME.fullmatch(name)
@@ -350,10 +350,7 @@ class _ConfigParser:
                 {name: self.canonical(value, "repository") for name, value in repos.items()}
             ),
             profiles=MappingProxyType(
-                {
-                    name: self.profile(name, value, roots["executable_roots"])
-                    for name, value in profiles.items()
-                }
+                {name: self.profile(name, value) for name, value in profiles.items()}
             ),
             executable_roots=roots["executable_roots"],
             guide_roots=roots["guide_roots"],
