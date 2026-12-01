@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
@@ -99,7 +99,7 @@ class _Limits(TypedDict):
 
 
 def ordered_workers(workers: Sequence[WorkerSpec]) -> tuple[WorkerSpec, ...]:
-    if not isinstance(workers, Sequence) or isinstance(workers, (str, bytes, bytearray)):
+    if not isinstance(workers, Sequence) or isinstance(workers, (str, Buffer)):
         raise RelayError("invalid_args", "workers must be a sequence")
     supplied = tuple(workers)
     if not all(isinstance(worker, WorkerSpec) for worker in supplied):

@@ -148,7 +148,7 @@ def test_concurrent_duplicates_and_current_authority(
         records.create_project(PROJECT, scope=scope, operation_id="create-1")
 
 
-@pytest.mark.parametrize("bad_team", ["", b"", bytearray()])
+@pytest.mark.parametrize("bad_team", ["", b"", bytearray(), memoryview(b"")])
 def test_malformed_empty_team_cannot_revoke_workers(
     records: ManagedRecords, scope: MutationScope, bad_team: object
 ) -> None:
