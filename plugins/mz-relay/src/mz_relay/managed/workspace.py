@@ -244,7 +244,9 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     ):
         log.debug("reusing managed worktree reservation")
         return workspace
-    if path.exists() or path.is_symlink() or _read_ref(repo, ref) is not None:
+    branch_tip = _read_ref(repo, ref)
+    branch_conflicts = branch_tip is not None and (recorded is None or branch_tip != base)
+    if path.exists() or path.is_symlink() or branch_conflicts:
         raise WorkspaceError("reserved path or branch conflicts; local work retained", path)
 
     # Record intent first so an interruption before creation can be retried.
@@ -263,17 +265,21 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
         _canonical_dir(root, "worktree root changed during preparation")
         if not pinned_root.samefile(root):
             raise WorkspaceError("worktree root changed during preparation", path)
-        result = _git(
-            repo,
-            "worktree",
-            "add",
-            "-b",
-            branch,
-            "--",
-            str(pinned_root / path.name),
-            base,
-            pass_fds=(root_fd,),
-        )
+        # A checkout may use an empty directory. Only reserve a name we created ourselves.
+        os.mkdir(path.name, mode=0o700, dir_fd=root_fd)
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        checkout_fd = os.open(path.name, directory_flags, dir_fd=root_fd)
+        try:
+            destination = f"/proc/self/fd/{checkout_fd}"
+            # A failed Git checkout can leave the attempt branch at the reserved base.
+            add: tuple[str, ...]
+            if branch_tip is not None:
+                add = ("--", destination, branch)
+            else:
+                add = ("-b", branch, "--", destination, base)
+            result = _git(repo, "worktree", "add", *add, pass_fds=(checkout_fd,))
+        finally:
+            os.close(checkout_fd)
     except OSError:
         raise WorkspaceError("could not verify reserved worktree root", path) from None
     finally:

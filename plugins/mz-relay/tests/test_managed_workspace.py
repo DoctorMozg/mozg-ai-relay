@@ -94,11 +94,14 @@ def test_dedicated_workspace_reuses_matching_attempt_after_worker_commit(repo: P
     assert (repo / "tracked").read_text(encoding="utf-8") == "operator changes"
 
 
-def test_dedicated_workspace_resumes_recorded_intent(repo: Path) -> None:
+@pytest.mark.parametrize("branch_created", [False, True])
+def test_dedicated_workspace_resumes_recorded_intent(repo: Path, branch_created: bool) -> None:
     request = worktree_request(repo)
     base = git(repo, "rev-parse", "HEAD")
     receipt = "refs/mz-relay/workspace-bases/worker/attempt-01"
     git(repo, "update-ref", receipt, base)
+    if branch_created:
+        git(repo, "update-ref", "refs/heads/mz-relay/worker/attempt-01", base)
     workspace = prepare_workspace(request)
     assert workspace.base_commit == base
     assert prepare_workspace(request) == workspace
@@ -159,6 +162,24 @@ def test_occupied_target_and_nested_root_leave_checkout_unchanged(repo: Path) ->
         prepare_workspace(WorkspaceRequest(repo, request.spec, request.attempt, repo))
     assert (target / "local").read_text(encoding="utf-8") == "keep"
     assert git(repo, "show-ref") == before
+
+
+def test_checkout_rejects_an_empty_target_created_during_reservation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = os.mkdir
+    request = worktree_request(repo)
+    target = repo.parent / "worker.attempt-01"
+
+    def competing_mkdir(path: str, mode: int, *, dir_fd: int) -> None:
+        original(target)
+        original(path, mode=mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", competing_mkdir)
+    with pytest.raises(WorkspaceError):
+        prepare_workspace(request)
+    assert target.is_dir()
+    assert list(target.iterdir()) == []
 
 
 def test_checkout_does_not_write_into_replaced_worktree_root(
