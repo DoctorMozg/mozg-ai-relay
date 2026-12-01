@@ -14,6 +14,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.attempts import (
     DEAD,
+    STATUS_PAGE_LIMIT,
     AttemptRecords,
     AttemptStatus,
     LaunchStage,
@@ -43,6 +44,7 @@ from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prep
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
+_RECONCILE_BATCH = 8
 _STOPPED = frozenset(
     {
         KeeperPhase.SPAWN_FAILED,
@@ -76,6 +78,7 @@ class _Probe:
     done: bool = False
     epoch: str | None = None
     retry_at: float = 0
+    previous_epoch: str | None = None
 
 
 class _SpawnNotRecorded(KeeperError):
@@ -104,6 +107,7 @@ class ManagedSupervisor:
         self.deps = deps
         self._owner = new_id()
         self._pump = Lock()
+        self._reconcile_after: dict[str, str] = {}
         self._probes: dict[AttemptRef, _Probe] = {}
 
     def start_team(
@@ -123,7 +127,9 @@ class ManagedSupervisor:
         self.deps.notify(approval.project)
         return job
 
-    def status(self, project: str) -> tuple[AttemptStatus, ...]:
+    def status(
+        self, project: str, *, after: str | None = None, limit: int = STATUS_PAGE_LIMIT
+    ) -> tuple[AttemptStatus, ...]:
         return tuple(
             replace(
                 row,
@@ -132,7 +138,7 @@ class ManagedSupervisor:
                 if self.deps.online(row.attempt.ref)
                 else PresenceState.OFFLINE,
             )
-            for row in self.attempts.status(project)
+            for row in self.attempts.status(project, after=after, limit=limit)
         )
 
     def _ready(self, row: AttemptStatus) -> bool:
@@ -149,7 +155,14 @@ class ManagedSupervisor:
     def reconcile(self, project: str) -> None:
         """One bounded pass. Only this daemon's newly queued intents may launch."""
         with self._pump:
-            for row in self.attempts.status(project):
+            page = self.attempts.status(
+                project, after=self._reconcile_after.get(project), limit=_RECONCILE_BATCH
+            )
+            if len(page) == _RECONCILE_BATCH:
+                self._reconcile_after[project] = page[-1].attempt.ref.worker_id
+            else:
+                self._reconcile_after.pop(project, None)
+            for row in page:
                 if row.attempt.process_state in DEAD or row.stage is None:
                     continue
                 if row.stage is LaunchStage.QUEUED and row.owner == self._owner:
@@ -283,11 +296,18 @@ class ManagedSupervisor:
         except _SpawnNotRecorded:
             self._fail(project, row, "interrupted_before_spawn", ProcessState.LOST)
             return
-        except (KeeperError, OSError):
+        except (KeeperError, OSError, ValueError, KeyError):
             state = None
         if state is not None:
             if state.phase in _STOPPED:
-                self._fail(project, row, state.phase, ProcessState.EXITED)
+                process = state.native_process
+                if process is not None and not _confirmed_dead(process):
+                    self._probes.pop(ref, None)
+                    self._fail(
+                        project, row, "native_transport_unresolved", row.attempt.process_state
+                    )
+                else:
+                    self._fail(project, row, state.phase, ProcessState.EXITED)
                 return
             owner, native = state.keeper, state.native
             if state.phase is KeeperPhase.RUNNING and owner and owner.is_current() and native:
@@ -339,14 +359,17 @@ class ManagedSupervisor:
             probe.retry_at = now + 1
             try:
                 observed = keeper.probe()
-            except (KeeperError, OSError):
+            except (KeeperError, OSError, ValueError, KeyError):
                 log.debug("keeper probe not scheduled for %s", ref.attempt_id)
-            probe.scheduled = observed is ProbeState.PENDING
+            if observed is ProbeState.PENDING:
+                probe.scheduled = True
+                probe.previous_epoch = epoch
         ready = (
             reason is None
             and probe.scheduled
             and observed is ProbeState.SUCCEEDED
             and epoch is not None
+            and epoch != probe.previous_epoch
         )
         if reason is None and observed in {
             ProbeState.FAILED,

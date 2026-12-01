@@ -33,6 +33,7 @@ from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
 DEAD = frozenset({ProcessState.EXITED, ProcessState.LOST})
+STATUS_PAGE_LIMIT = 64
 
 
 class LaunchStage(StrEnum):
@@ -232,14 +233,28 @@ class AttemptRecords:
             row["ready_epoch"],
         )
 
-    def status(self, project: str) -> tuple[AttemptStatus, ...]:
+    def status(
+        self, project: str, *, after: str | None = None, limit: int = STATUS_PAGE_LIMIT
+    ) -> tuple[AttemptStatus, ...]:
+        """Read one page of desired current attempts in stable worker ID order."""
+        if type(limit) is not int or not 1 <= limit <= STATUS_PAGE_LIMIT:
+            raise RelayError("invalid_args", "invalid attempt status limit")
+        if after is not None and (not isinstance(after, str) or not NAME_RE.fullmatch(after)):
+            raise RelayError("invalid_args", "invalid attempt status cursor")
         with self.records.connect() as db:
             db.execute("BEGIN")
             _project(db, project)
+            workers = db.execute(
+                "SELECT w.worker_id FROM managed_workers w "
+                "JOIN managed_attempts a ON a.worker_id=w.worker_id AND a.is_current=1 "
+                "WHERE w.project=? AND w.profile_id IS NOT NULL AND w.worker_id>? "
+                "ORDER BY w.worker_id LIMIT ?",
+                (project, after or "", limit),
+            )
             return tuple(
                 self._hydrate(db, attempt)
-                for worker in team_records(db, project)
-                if (attempt := current_attempt(db, worker.worker_id)) is not None
+                for row in workers
+                if (attempt := current_attempt(db, row["worker_id"])) is not None
             )
 
     def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
