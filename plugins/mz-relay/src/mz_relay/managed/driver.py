@@ -1,0 +1,268 @@
+"""Stable native harness ABI shared by keepers, drivers, and the launcher."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol, cast
+
+from mz_relay.ids import valid_id
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import AttemptRef, SkillMode
+from mz_relay.managed.resources import (
+    ResolvedGuide,
+    ResolvedResources,
+    ResolvedSkill,
+    ResourceWarning,
+)
+from mz_relay.managed.workspace import PreparedWorkspace
+from mz_relay.presence import MANAGED_AUTH_FILE
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness, Label, ToolMode
+
+OBSERVATION_LIMIT = 32
+DELIVERY_BYTES = 256 * 1024  # Includes a formatted relay envelope and multibyte message text.
+_SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@/-]+")
+
+
+def safe_identifier(value: str, limit: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and _SAFE_IDENTIFIER.fullmatch(value) is not None
+    )
+
+
+@dataclass(frozen=True)
+class DriverCapabilities:
+    native_preload: bool = False
+    delivery: bool = False
+    inspection: bool = False
+    readiness_probe: bool = False
+
+
+@dataclass(frozen=True)
+class LaunchRequest:
+    attempt: AttemptRef
+    profile: HarnessProfile
+    workspace: PreparedWorkspace
+    resources: ResolvedResources
+    initial_prompt: str = field(default="", repr=False)
+    probe_timeout_s: float = 30.0
+    auth_file: Path | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.attempt.worker_id.startswith(MANAGED_PREFIX):
+            raise ValueError("expected a managed worker ID")
+        if not all(
+            path.is_absolute()
+            for path in (self.profile.executable, self.workspace.path, self.workspace.common_dir)
+        ):
+            raise ValueError("keeper launch requires absolute profile and workspace paths")
+        if not isinstance(self.initial_prompt, str) or "\0" in self.initial_prompt:
+            raise ValueError("invalid initial prompt")
+        if isinstance(self.probe_timeout_s, bool) or not (
+            math.isfinite(self.probe_timeout_s) and 0 < self.probe_timeout_s <= 300
+        ):
+            raise ValueError("probe timeout must be in (0, 300] seconds")
+        if self.auth_file is not None and not self.auth_file.is_absolute():
+            raise ValueError("attempt capability path must be absolute")
+
+    def auth_environment(self) -> dict[str, str]:
+        """Pass only to the managed native process and its MCP transport."""
+        if self.auth_file is None:
+            raise ValueError("launch has no attempt capability")
+        return {MANAGED_AUTH_FILE: str(self.auth_file)}
+
+
+@dataclass(frozen=True)
+class NativeSession:
+    """Stable provider identifier and optional PID of its local keeper-owned transport."""
+
+    reference: str
+    pid: int | None = None
+
+    def __post_init__(self) -> None:
+        if not safe_identifier(self.reference, 256):
+            raise ValueError("invalid native session reference")
+        if self.pid is not None and (type(self.pid) is not int or self.pid < 1):
+            raise ValueError("invalid native process ID")
+
+
+@dataclass(frozen=True)
+class DriverEvent:
+    """Bounded status identifiers, with no transcript, arguments, or tool output."""
+
+    kind: str
+    tool: str | None = None
+
+
+@dataclass(frozen=True)
+class DriverInspection:
+    running: bool
+    events: tuple[DriverEvent, ...] = ()
+
+
+class DeliveryAcceptance(StrEnum):
+    """Native transport evidence, independent of any relay ACK.
+
+    Return REJECTED only when the provider definitely did not accept the submission.
+    A lost response or ambiguous outcome is UNKNOWN.
+    """
+
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    UNSUPPORTED = "unsupported"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class DeliveryRequest:
+    session: NativeSession
+    source: str
+    message_id: str
+    body: str = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.source, str)
+            or not NAME_RE.fullmatch(self.source)
+            or not valid_id(self.message_id)
+        ):
+            raise ValueError("invalid delivery sender or ID")
+        if not isinstance(self.body, str) or len(self.body.encode("utf-8")) > DELIVERY_BYTES:
+            raise ValueError("invalid delivery body")
+
+
+class ProbeState(StrEnum):
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class ProbeRequest:
+    session: NativeSession
+    deadline: float  # Absolute time.monotonic() deadline.
+    refresh: bool
+
+
+class HarnessDriver(Protocol):
+    """One instance owns one native attempt. Keep the transport in the keeper's process group."""
+
+    def validate(self, profile: HarnessProfile) -> DriverCapabilities:
+        """Validate local profile requirements before creating a native session."""
+        ...
+
+    def start(self, request: LaunchRequest) -> NativeSession:
+        """Start once, using the bound profile, workspace and attempt capability."""
+        ...
+
+    def attach(self, reference: NativeSession) -> bool:
+        """Confirm the existing control channel still belongs to this reference."""
+        ...
+
+    def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance: ...
+
+    def inspect(self, reference: NativeSession) -> DriverInspection: ...
+
+    def probe(self, request: ProbeRequest) -> bool:
+        """Have the native provider initialize, list tools and call peers on its MCP connection.
+
+        Use native invocation or a controlled bootstrap turn. On refresh, renew the connection
+        and handshake in the existing session. Respect the deadline and synchronize with other
+        driver methods, which can run while the probe is in flight. Relay attestation is separate.
+        """
+        ...
+
+    def stop(self, reference: NativeSession) -> None:
+        """Stop the verified session, without signaling an unverified PID or process group."""
+        ...
+
+
+type DriverRegistry = Mapping[Harness, Callable[[], HarnessDriver]]
+
+
+def wire_object(raw: object) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise ValueError("expected a keeper object")
+    return cast(dict[str, object], raw)
+
+
+def wire_text(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("expected keeper text")
+    return raw
+
+
+def wire_items(raw: object) -> list[object]:
+    if not isinstance(raw, list):
+        raise ValueError("expected a keeper array")
+    return cast(list[object], raw)
+
+
+def _guide(data: dict[str, object]) -> ResolvedGuide:
+    return ResolvedGuide(
+        wire_text(data["reference"]),
+        Path(wire_text(data["path"])),
+        wire_text(data["content"]),
+    )
+
+
+def _skill(data: dict[str, object]) -> ResolvedSkill:
+    guide = _guide(data)
+    required = data["required"]
+    if not isinstance(required, bool):
+        raise ValueError("invalid resolved skill requirement")
+    return ResolvedSkill(
+        guide.reference, guide.path, guide.content, SkillMode(wire_text(data["mode"])), required
+    )
+
+
+def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
+    """Decode a keeper snapshot without accepting an auth path from the record."""
+    req = wire_object(data)
+    attempt = wire_object(req["attempt"])
+    profile = wire_object(req["profile"])
+    ws = wire_object(req["workspace"])
+    resources = wire_object(req["resources"])
+    timeout = req["probe_timeout_s"]
+    if not isinstance(timeout, int | float) or isinstance(timeout, bool):
+        raise ValueError("invalid keeper probe timeout")
+    warnings = tuple(
+        ResourceWarning(wire_text(item["reference"]), wire_text(item["reason"]))
+        for item in map(wire_object, wire_items(resources["warnings"]))
+    )
+    return LaunchRequest(
+        attempt=AttemptRef(wire_text(attempt["worker_id"]), wire_text(attempt["attempt_id"])),
+        profile=HarnessProfile(
+            id=wire_text(profile["id"]),
+            harness=Harness(wire_text(profile["harness"])),
+            executable=Path(wire_text(profile["executable"])),
+            account=wire_text(profile["account"]),
+            model=wire_text(profile["model"]),
+            label=Label(wire_text(profile["label"])),
+            environment=frozenset(map(wire_text, wire_items(profile["environment"]))),
+            tools=ToolMode(wire_text(profile["tools"])),
+            scope=ProfileScope(wire_text(profile["scope"])),
+        ),
+        workspace=PreparedWorkspace(
+            path=Path(wire_text(ws["path"])),
+            common_dir=Path(wire_text(ws["common_dir"])),
+            base_commit=wire_text(ws["base_commit"]),
+            working_ref=wire_text(ws["working_ref"]) if ws["working_ref"] is not None else None,
+        ),
+        resources=ResolvedResources(
+            guides=tuple(map(_guide, map(wire_object, wire_items(resources["guides"])))),
+            skills=tuple(map(_skill, map(wire_object, wire_items(resources["skills"])))),
+            warnings=warnings,
+        ),
+        initial_prompt=wire_text(req["initial_prompt"]),
+        probe_timeout_s=float(timeout),
+        auth_file=auth_file,
+    )
