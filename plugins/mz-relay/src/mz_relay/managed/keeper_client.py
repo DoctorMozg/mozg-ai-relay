@@ -66,6 +66,7 @@ class KeeperPhase(StrEnum):
     STARTING = "starting"
     SPAWN_FAILED = "spawn_failed"
     START_FAILED = "start_failed"
+    START_UNKNOWN = "start_unknown"
     RUNNING = "running"
     EXITED = "exited"
     STOPPED = "stopped"
@@ -417,6 +418,7 @@ class KeeperClient:
         return self._status_operation("stop")
 
     def probe(self) -> ProbeState:
+        """Request a fresh probe. BUSY means the previous call is still in flight."""
         return ProbeState(wire_text(self._call("probe")["probe"]))
 
     def deliver(self, message_id: str, body: str, *, source: str) -> DeliveryAcceptance:

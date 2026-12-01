@@ -191,6 +191,8 @@ def test_probe_timeout_is_explicit_and_preserves_session(
     session = keeper.attach().native
     assert session is not None
     assert wait_until(lambda: keeper.inspect().probe is ProbeState.TIMED_OUT, WAIT)
+    assert keeper.probe().value == "busy"
+    assert keeper.inspect().probe is ProbeState.TIMED_OUT
     assert keeper.inspect().native == session
     assert not keeper.start()
     assert keeper.stop().phase is KeeperPhase.STOPPED
@@ -251,12 +253,42 @@ def test_failed_spawn_is_durable_and_never_retried(keeper: KeeperClient, relay_h
     assert not (relay_home / "starts").exists()
 
 
-def test_failed_native_spawn_is_durable(keeper: KeeperClient, relay_home: Path) -> None:
-    keeper.prepare(request_for(keeper, relay_home, account="spawn-error"))
+@pytest.mark.parametrize(
+    ("account", "phase"),
+    [("invalid-profile", "start_failed"), ("spawn-error", "start_unknown")],
+)
+def test_failed_native_start_is_durable(
+    keeper: KeeperClient, relay_home: Path, account: str, phase: str
+) -> None:
+    keeper.prepare(request_for(keeper, relay_home, account=account))
     assert keeper.start()
-    assert wait_until(lambda: keeper.snapshot().phase is KeeperPhase.START_FAILED, WAIT)
+    assert wait_until(lambda: keeper.snapshot().phase.value == phase, 2.0)
     assert not keeper.start()
     assert not (relay_home / "starts").exists()
+
+
+def test_delivery_receipt_survives_native_exit(keeper: KeeperClient, relay_home: Path) -> None:
+    keeper.prepare(request_for(keeper, relay_home, account="exit-after-delivery"))
+    assert keeper.start()
+    assert wait_until(lambda: keeper.snapshot().phase is KeeperPhase.RUNNING, WAIT)
+    assert keeper.deliver("message-1", "work", source="alice") is DeliveryAcceptance.ACCEPTED
+    assert wait_until(lambda: keeper.inspect().phase is KeeperPhase.EXITED, WAIT)
+    assert keeper.deliver("message-1", "work", source="alice") is DeliveryAcceptance.ACCEPTED
+    assert (relay_home / "deliveries").read_text() == "work\n"
+    assert keeper.stop().phase is KeeperPhase.STOPPED
+
+
+def test_stop_cannot_abandon_live_transport(keeper: KeeperClient, relay_home: Path) -> None:
+    keeper.prepare(request_for(keeper, relay_home, account="session-only-exit"))
+    assert keeper.start()
+    assert wait_until(lambda: keeper.snapshot().phase is KeeperPhase.RUNNING, WAIT)
+    status = keeper.inspect()
+    assert status.phase is KeeperPhase.EXITED
+    assert status.native_process is not None
+    assert status.native_process.is_current()
+    with pytest.raises(KeeperError, match="rejected"):
+        keeper.stop()
+    assert keeper.inspect().phase is KeeperPhase.EXITED
 
 
 def test_source_cli_rejects_unclaimed_attempt_directory(
