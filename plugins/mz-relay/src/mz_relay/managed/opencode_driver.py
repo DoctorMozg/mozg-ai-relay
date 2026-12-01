@@ -21,14 +21,17 @@ from mz_relay.launcher import ENV_NAMES, daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import SkillMode
 from mz_relay.managed.driver import (
+    OBSERVATION_LIMIT,
     DeliveryAcceptance,
     DeliveryRequest,
     DriverCapabilities,
+    DriverEvent,
     DriverInspection,
     LaunchRequest,
     NativeSession,
     ProbeRequest,
     safe_identifier,
+    wire_items,
     wire_object,
     wire_text,
 )
@@ -37,6 +40,8 @@ from mz_relay.roster import Harness, ToolMode
 
 log = logging.getLogger(__name__)
 _MCP = "mz_relay"
+_PEERS = f"{_MCP}_peers"
+_BOOTSTRAP = f"Call {_PEERS} once with no arguments, then end this turn. Do not use other tools."
 _IO_S = 2.0
 _START_S = 15.0
 _MAX_RESPONSE = 4 * 1024 * 1024
@@ -162,7 +167,9 @@ class OpenCodeDriver:
             raise ValueError("could not verify the OpenCode executable version") from None
         if version.stdout.strip() not in {b"opencode v2.4.2", b"2.4.2", b"v2.4.2"}:
             raise ValueError("managed OpenCode requires verified V2 version 2.4.2")
-        return DriverCapabilities(delivery=True, inspection=True)
+        return DriverCapabilities(
+            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+        )
 
     def start(self, request: LaunchRequest) -> NativeSession:
         if self._process is not None:
@@ -353,11 +360,92 @@ class OpenCodeDriver:
             self._transition.release()
         return DeliveryAcceptance.ACCEPTED
 
+    def _tools(
+        self, session: NativeSession, *, deadline: float | None = None
+    ) -> list[tuple[str, DriverEvent]]:
+        messages = self._api(
+            "GET",
+            self._path(session) + "/message?type=assistant&limit=16&order=desc",
+            deadline=deadline,
+        )
+        results: list[tuple[str, DriverEvent]] = []
+        for message in reversed(wire_items(messages)):
+            item = wire_object(message)
+            for part in map(wire_object, wire_items(item["content"])):
+                if part.get("type") != "tool":
+                    continue
+                status = wire_object(part["state"]).get("status")
+                if status in ("running", "completed", "error"):
+                    name = part.get("name")
+                    # Unknown provider-generated identifiers may contain sensitive strings.
+                    tool = (
+                        name if isinstance(name, str) and name in (_PEERS, *_READ_ACTIONS) else None
+                    )
+                    results.append((wire_text(item["id"]), DriverEvent(f"tool.{status}", tool)))
+        return results
+
     def inspect(self, reference: NativeSession) -> DriverInspection:
-        return DriverInspection(self._owns(reference))
+        if not self._owns(reference):
+            return DriverInspection(False)
+        try:
+            events = tuple(event for _, event in self._tools(reference)[-OBSERVATION_LIMIT:])
+        except (_NativeError, TimeoutError, KeyError, ValueError):
+            events = ()
+        return DriverInspection(self._owns(reference), events)
 
     def probe(self, request: ProbeRequest) -> bool:
-        return False
+        if not self._transition.acquire(timeout=_remaining(request.deadline)):
+            raise TimeoutError("OpenCode probe could not acquire the session")
+        try:
+            return self._probe(request)
+        except (_NativeError, KeyError, ValueError):
+            log.warning("OpenCode V2 MCP readiness probe failed")
+            return False
+        finally:
+            self._transition.release()
+
+    def _probe(self, request: ProbeRequest) -> bool:
+        session, deadline = request.session, request.deadline
+        if not self._owns(session):
+            return False
+        wait = "/api/experimental/session/" + quote(session.reference, safe="") + "/wait"
+        self._api("POST", wait, deadline=deadline)
+        if request.refresh:
+            mcp = f"/api/experimental/mcp/{_MCP}"
+            self._api("POST", mcp + "/disconnect", deadline=deadline)
+            self._api("POST", mcp + "/connect", deadline=deadline)
+        while True:
+            catalog = wire_items(self._api("GET", "/api/mcp", deadline=deadline))
+            status = next(
+                (
+                    wire_object(server["status"])["status"]
+                    for server in map(wire_object, catalog)
+                    if server.get("name") == _MCP
+                ),
+                None,
+            )
+            if status == "connected":
+                break
+            # OpenCode may return an empty catalog while its location plugins settle.
+            if status not in (None, "pending"):
+                return False
+            time.sleep(min(0.05, _remaining(deadline)))
+        if self._preload:
+            skills = wire_items(self._api("GET", "/api/skill", deadline=deadline))
+            ids = {wire_text(wire_object(skill)["id"]) for skill in skills}
+            if not set(self._preload) <= ids:
+                return False
+        before = {message for message, _ in self._tools(session, deadline=deadline)}
+        self._prompt(session, _BOOTSTRAP, deadline=deadline, skills=self._preload)
+        self._api("POST", wait, deadline=deadline)
+        ready = any(
+            message not in before and event == DriverEvent("tool.completed", _PEERS)
+            for message, event in self._tools(session, deadline=deadline)
+        )
+        if ready and self._initial:
+            initial, self._initial = self._initial, ""
+            self._prompt(session, initial, deadline=deadline)
+        return ready
 
     def stop(self, reference: NativeSession) -> None:
         if reference != self._session or self._process is None:
