@@ -22,6 +22,7 @@ from mz_relay.adapters.claude_transcript import Transcript, TranscriptWatcher
 from mz_relay.client import RelayClient
 from mz_relay.clock import Clock, SystemClock
 from mz_relay.errors import (
+    AuthError,
     BindingError,
     EnvelopeError,
     IdentityError,
@@ -44,7 +45,7 @@ WAIT_SLICE_S = 1
 # A registry rewrite caught mid-replace reads as missing once; two misses in a row mean gone.
 MAX_SESSION_MISSES = 2
 # relayd refuses these for good, so retrying the registration cannot help.
-REFUSED_CODES = IdentityError.CODES | {BindingError.CODE}
+REFUSED_CODES = IdentityError.CODES | {AuthError.CODE, BindingError.CODE}
 EXIT_QUIET = 0
 # Set in hooks of sessions whose Claude Code has the inbox socket.
 NATIVE_MESSAGING_ENV = "CLAUDE_CODE_MESSAGING_SOCKET"
@@ -246,8 +247,9 @@ class Waiter:
             config_dir=config_dir,
             delivery=binding,
         )
-        run = _Run(hook, register, config_dir, ClaudeRegistry(config_dir), stderr)
         try:
+            register = register.with_managed_auth(self._env)
+            run = _Run(hook, register, config_dir, ClaudeRegistry(config_dir), stderr)
             run.link = self._register(register)
         except RelayError as exc:
             level = logging.INFO if exc.code in REFUSED_CODES else logging.WARNING
@@ -262,7 +264,7 @@ class Waiter:
     def _register(self, args: RegisterArgs) -> _Link:
         client = self._launcher.connect(client="hook")
         try:
-            registered = Registered.from_result(client.call("register", args.to_wire()))
+            registered = Registered.register(client, args)
         except BaseException:
             client.close()
             raise

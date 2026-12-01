@@ -22,24 +22,34 @@ PLUGIN_DIR = Path(__file__).resolve().parents[2]
 POLL_S = 0.05
 RETIRE_WAIT_S = 2.0
 ENV_NAMES = frozenset(
-    {"PATH", "LANG", "TZ", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME"}
+    {
+        "PATH",
+        "LANG",
+        "TZ",
+        "XDG_RUNTIME_DIR",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "MZ_RELAY_HOME",
+        "MZ_RELAY_PYTHON",
+    }
 )
-ENV_PREFIXES = ("LC_", "MZ_RELAY_")
+
+
+def relay_command(*args: str) -> list[str]:
+    """Runs the plugin's runner directly, bypassing the shell shim's interpreter search."""
+    runner = PLUGIN_DIR / "bin" / "_mz_relay_run.py"
+    return [sys.executable, "-I", "-B", str(runner), *args]
 
 
 def daemon_command() -> list[str]:
-    """Runs the plugin's runner directly, bypassing the shell shim's interpreter search."""
-    runner = PLUGIN_DIR / "bin" / "_mz_relay_run.py"
-    return [sys.executable, "-I", "-B", str(runner), "daemon"]
+    return relay_command("daemon")
 
 
 def daemon_env(env: Mapping[str, str], pw_home: Path) -> dict[str, str]:
     """The allowlisted part of env, so no agent-session variable leaks into the shared daemon."""
     if not pw_home.is_absolute():
         raise PathError(f"passwd home must be absolute, got {pw_home}")
-    kept = {
-        key: value for key, value in env.items() if key in ENV_NAMES or key.startswith(ENV_PREFIXES)
-    }
+    kept = {key: value for key, value in env.items() if key in ENV_NAMES or key.startswith("LC_")}
     kept["HOME"] = str(pw_home)
     return kept
 

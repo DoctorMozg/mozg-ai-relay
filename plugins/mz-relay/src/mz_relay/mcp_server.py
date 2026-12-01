@@ -167,15 +167,24 @@ class _Arguments:
 
 
 class McpServer:
-    def __init__(self, backend: ToolBackend, *, version: str) -> None:
+    def __init__(
+        self,
+        backend: ToolBackend | None,
+        *,
+        version: str,
+        discover: Callable[[], ToolBackend] | None = None,
+        on_tools_list: Callable[[], None] | None = None,
+    ) -> None:
         if not isinstance(version, str) or not version:
             raise ValueError(f"version must be a non-empty string, got {version!r}")
         self._backend = backend
         self._version = version
+        self._discover = discover
+        self._on_tools_list = on_tools_list
         self._methods: dict[str, Callable[[Mapping[str, object]], dict[str, object]]] = {
             "initialize": self._initialize,
             "ping": lambda _params: {},
-            "tools/list": lambda _params: {"tools": [*TOOLS, *self._ext_tools]},
+            "tools/list": self._list_tools,
             "tools/call": self._call_tool,
         }
         self._tools: dict[str, Callable[[Mapping[str, object]], str]] = {
@@ -240,20 +249,38 @@ class McpServer:
         offered = params.get("protocolVersion")
         version = offered if offered in SUPPORTED_PROTOCOLS else DEFAULT_PROTOCOL
         log.info("initialize: client offered %r, using %s", offered, version)
+        if self._discover is not None:
+            self._backend, self._ext_tools = None, []
+            try:
+                self._backend = self._discover()
+            except RelayError:
+                raise _RpcError(INTERNAL_ERROR, "managed relay discovery failed") from None
+        backend = self._active_backend
         # Harnesses fix the tool list at connect (list_changed is unreliable), so it is read once.
-        self._ext_tools = self._backend.extension_tools()
+        self._ext_tools = backend.extension_tools()
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER_NAME, "version": self._version},
-            "instructions": self._backend.instructions(),
+            "instructions": backend.instructions(),
         }
+
+    @property
+    def _active_backend(self) -> ToolBackend:
+        if self._backend is None:
+            raise _RpcError(INVALID_REQUEST, "initialize must complete relay discovery")
+        return self._backend
+
+    def _list_tools(self, _params: Mapping[str, object]) -> dict[str, object]:
+        if self._backend is not None and self._on_tools_list is not None:
+            self._on_tools_list()
+        return {"tools": [*TOOLS, *self._ext_tools]}
 
     def _call_tool(self, params: Mapping[str, object]) -> dict[str, object]:
         name = params.get("name")
         tool = self._tools.get(name) if isinstance(name, str) else None
         if tool is None and any(entry["name"] == name for entry in self._ext_tools):
-            tool = partial(self._backend.ext_call, str(name))
+            tool = partial(self._active_backend.ext_call, str(name))
         if tool is None:
             raise _RpcError(INVALID_PARAMS, f"unknown tool: {name!r}")
         arguments = params.get("arguments", {})
@@ -283,7 +310,7 @@ class McpServer:
         elif kind not in {k.value for k in Kind}:
             allowed = ", ".join(k.value for k in Kind)
             raise _RpcError(INVALID_PARAMS, f"send: kind must be one of {allowed}, got {kind!r}")
-        return self._backend.send(
+        return self._active_backend.send(
             SendArgs(
                 to=args.required_string("to"),
                 body=body,
@@ -303,14 +330,14 @@ class McpServer:
                 INVALID_PARAMS,
                 f"inbox: limit must be {INBOX_LIMIT_MIN}..{INBOX_LIMIT_MAX}, got {limit}",
             )
-        return self._backend.inbox(limit)
+        return self._active_backend.inbox(limit)
 
     def _ack(self, arguments: Mapping[str, object]) -> str:
-        return self._backend.ack(_Arguments("ack", arguments, {"id"}).required_string("id"))
+        return self._active_backend.ack(_Arguments("ack", arguments, {"id"}).required_string("id"))
 
     def _peers(self, arguments: Mapping[str, object]) -> str:
         _Arguments("peers", arguments, set())
-        return self._backend.peers()
+        return self._active_backend.peers()
 
     def _error(self, rid: object, code: int, message: str) -> str:
         return self._encode(
