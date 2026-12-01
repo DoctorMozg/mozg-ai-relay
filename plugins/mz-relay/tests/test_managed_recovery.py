@@ -28,7 +28,7 @@ from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest
 from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness
 from relay_rig import ServiceRig
-from test_managed_identity import SCOPE, add_worker
+from test_managed_identity import SCOPE, WORKER, add_worker
 from test_managed_identity import managed_rig as managed_rig
 from test_managed_routing import configure_dispatch
 
@@ -150,6 +150,29 @@ def test_restart_does_not_replay_queued_launch(runtime: Runtime) -> None:
     assert fresh != job
     second.reconcile("first")
     assert sum(keeper.starts for keeper in keepers.values()) == 1
+
+
+def test_reconcile_rotates_bounded_batches(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mz_relay.managed import supervisor as module
+
+    monkeypatch.setattr(module, "_RECONCILE_BATCH", 1, raising=False)
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    team = (WORKER, replace(WORKER, slot_key="other"))
+    supervisor.records.save_team(
+        "first",
+        team,
+        expected_revision=0,
+        scope=SCOPE,
+        operation_id="save-team",
+    )
+    supervisor.start_team("first", 1, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    assert sum(keeper.starts for keeper in keepers.values()) == 1
+    supervisor.reconcile("first")
+    assert sum(keeper.starts for keeper in keepers.values()) == 2
 
 
 def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> None:

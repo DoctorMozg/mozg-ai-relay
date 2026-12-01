@@ -14,6 +14,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.attempts import (
     DEAD,
+    STATUS_PAGE_LIMIT,
     AttemptRecords,
     AttemptStatus,
     LaunchStage,
@@ -43,6 +44,7 @@ from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prep
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
+_RECONCILE_BATCH = 8
 _STOPPED = frozenset(
     {
         KeeperPhase.SPAWN_FAILED,
@@ -105,6 +107,7 @@ class ManagedSupervisor:
         self.deps = deps
         self._owner = new_id()
         self._pump = Lock()
+        self._reconcile_after: dict[str, str] = {}
         self._probes: dict[AttemptRef, _Probe] = {}
 
     def start_team(
@@ -124,7 +127,9 @@ class ManagedSupervisor:
         self.deps.notify(approval.project)
         return job
 
-    def status(self, project: str) -> tuple[AttemptStatus, ...]:
+    def status(
+        self, project: str, *, after: str | None = None, limit: int = STATUS_PAGE_LIMIT
+    ) -> tuple[AttemptStatus, ...]:
         return tuple(
             replace(
                 row,
@@ -133,7 +138,7 @@ class ManagedSupervisor:
                 if self.deps.online(row.attempt.ref)
                 else PresenceState.OFFLINE,
             )
-            for row in self.attempts.status(project)
+            for row in self.attempts.status(project, after=after, limit=limit)
         )
 
     def _ready(self, row: AttemptStatus) -> bool:
@@ -150,7 +155,14 @@ class ManagedSupervisor:
     def reconcile(self, project: str) -> None:
         """One bounded pass. Only this daemon's newly queued intents may launch."""
         with self._pump:
-            for row in self.attempts.status(project):
+            page = self.attempts.status(
+                project, after=self._reconcile_after.get(project), limit=_RECONCILE_BATCH
+            )
+            if len(page) == _RECONCILE_BATCH:
+                self._reconcile_after[project] = page[-1].attempt.ref.worker_id
+            else:
+                self._reconcile_after.pop(project, None)
+            for row in page:
                 if row.attempt.process_state in DEAD or row.stage is None:
                     continue
                 if row.stage is LaunchStage.QUEUED and row.owner == self._owner:
