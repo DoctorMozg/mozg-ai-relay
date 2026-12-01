@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from threading import Barrier
+from typing import cast
 
 import pytest
 from mz_relay.errors import RelayError
@@ -145,6 +146,34 @@ def test_concurrent_duplicates_and_current_authority(
     authority.allowed = False
     with pytest.raises(RelayError, match="not authorized"):
         records.create_project(PROJECT, scope=scope, operation_id="create-1")
+
+
+@pytest.mark.parametrize("bad_team", ["", b"", bytearray()])
+def test_malformed_empty_team_cannot_revoke_workers(
+    records: ManagedRecords, scope: MutationScope, bad_team: object
+) -> None:
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+
+    with pytest.raises(RelayError, match="workers must be a sequence"):
+        records.save_team(
+            PROJECT.slug,
+            cast(Sequence[WorkerSpec], bad_team),
+            expected_revision=0,
+            scope=scope,
+            operation_id="save-1",
+        )
+    assert records.worker_specs(PROJECT.slug) == (WORKER,)
+
+
+def test_board_write_normalizes_read_access(records: ManagedRecords, scope: MutationScope) -> None:
+    writer = replace(WORKER, grants=replace(WORKER.grants, board_read=False))
+    records.create_project(PROJECT, workers=(writer,), scope=scope, operation_id="create-1")
+
+    assert records.worker_specs(PROJECT.slug) == (WORKER,)
+    assert (
+        records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+        == 0
+    )
 
 
 def test_team_uses_board_grants_and_preserves_revoked_identity(
