@@ -369,7 +369,7 @@ def load_managed_config(paths: Paths) -> ManagedConfig | None:
             return None
         try:
             doc: dict[str, object] = tomllib.loads(raw.decode("utf-8"))
-        except (UnicodeError, tomllib.TOMLDecodeError):
+        except (ValueError, RecursionError):
             raise ManagedConfigError("managed.toml contains invalid UTF-8 or TOML") from None
         return _ConfigParser(paths).parse(doc)
     except ManagedConfigError as exc:

@@ -119,6 +119,8 @@ def test_unsafe_owner_files(
     ("original", "replacement", "error"),
     [
         ('model = "model-a"', 'model = "redacted-value', "TOML"),
+        ('model = "model-a"', "model = " + "9" * 5000, "TOML"),
+        ('model = "model-a"', "model = " + "[" * 1500 + "0" + "]" * 1500, "TOML"),
         ('model = "model-a"', "model = 3", "model"),
         ('tools = "read_only"', 'tools = "unrestricted"', "tools"),
         ('environment = ["PATH"]', 'environment = ["SECRET=value"]', "environment"),
