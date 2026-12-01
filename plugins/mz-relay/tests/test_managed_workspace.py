@@ -107,6 +107,29 @@ def test_dedicated_workspace_resumes_recorded_intent(repo: Path, branch_created:
     assert prepare_workspace(request) == workspace
 
 
+def test_attempt_is_not_reused_until_checkout_finishes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = worktree_request(repo)
+    original = workspace_module._git
+
+    def try_duplicate(
+        path: Path,
+        *args: str,
+        stdout_limit: int | None = None,
+        pass_fds: tuple[int, ...] = (),
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = original(path, *args, stdout_limit=stdout_limit, pass_fds=pass_fds)
+        if args[:2] == ("worktree", "add") and result.returncode == 0:
+            with pytest.raises(WorkspaceError, match="reserved path or branch conflicts"):
+                prepare_workspace(request)
+        return result
+
+    monkeypatch.setattr(workspace_module, "_git", try_duplicate)
+    completed = prepare_workspace(request)
+    assert prepare_workspace(request) == completed
+
+
 def test_failed_git_checkout_can_retry_same_attempt(repo: Path) -> None:
     git(repo, "config", "filter.example.required", "true")
     git(repo, "config", "filter.example.clean", "cat")
