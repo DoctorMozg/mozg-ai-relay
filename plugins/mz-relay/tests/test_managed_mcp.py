@@ -144,6 +144,44 @@ def test_managed_readiness_is_bound_to_stdio_and_relay_epochs(
             mcp.close()
 
 
+def test_managed_extension_write_does_not_replay_after_disconnect(
+    relay_home: Path, relay_env: dict[str, str], fake_relayd: Callable[[Reply], FakeRelayd]
+) -> None:
+    worker, attempt = f"mzr-{token(1)[:26]}", "01JC0000000000000000000001"
+    path = auth_file(relay_home / "worker.auth", worker, attempt, PROOF)
+
+    def answer(req: Message) -> Message | None:
+        if req["op"] == "register":
+            return ok(
+                req,
+                {
+                    "token": token(1),
+                    "agent": {"name": worker},
+                    "managed_attempt": attempt,
+                    "brief": "managed worker",
+                    "ext_tools": [{"name": "notes_add", "inputSchema": {"type": "object"}}],
+                },
+            )
+        if req["op"] == "ext_call":
+            return None
+        return fail(req, "invalid_request", "unexpected operation")
+
+    relayd = fake_relayd(hello_then(answer))
+    mcp = McpProc(
+        worker,
+        {**relay_env, ATTEMPT_ENV: str(path)},
+        cwd=relay_home,
+        log=relay_home / "managed-mcp.log",
+    )
+    try:
+        mcp.initialize()
+        result = mcp.tool_result("notes_add", body="decision")
+        assert result["isError"]
+        assert relayd.ops() == ["hello", "register", "ext_call"]
+    finally:
+        mcp.close()
+
+
 @pytest.mark.parametrize("mode", [0o600, 0o644])
 def test_managed_discovery_fails_with_redacted_diagnostics(
     managed_rig: tuple[ServiceRig, ManagedIdentity], relay_env: dict[str, str], mode: int
@@ -231,6 +269,8 @@ def test_orchestrator_sends_proof_over_registered_socket(
             if proof != PROOF:
                 return fail(req, "bad_token", f"invalid proof {proof}")
             operation_id = req["args"]["args"]["operation_id"]
+            if operation_id == "conflict":
+                return fail(req, "conflict", "operation ID already used with different input")
             return ok(req, {"project_id": "alpha", "operation_id": operation_id})
         return fail(req, "invalid_request", "unexpected operation")
 
@@ -251,6 +291,9 @@ def test_orchestrator_sends_proof_over_registered_socket(
         assert json.loads(result) == {"project_id": "alpha", "operation_id": "op-1"}
         assert relayd.ops() == ["hello", "register", "managed_control"]
         assert relayd.args_of("managed_control")[0]["action"] == "create"
+        conflict = mcp.tool_result("project_create", operation_id="conflict")
+        assert conflict["isError"]
+        assert "error conflict:" in conflict["content"][0]["text"]
         path.chmod(0o600)
         path.write_text("rotated-proof")
         failed = mcp.tool_result("project_create", operation_id="op-2")
