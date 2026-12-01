@@ -352,13 +352,17 @@ def test_owner_move_reassign_and_grant_demotion_retire_claim(managed_tools: Mana
         )
 
 
+@pytest.mark.parametrize("submitted", [False, True])
 def test_owner_move_cannot_make_the_submitter_an_independent_reviewer(
-    managed_tools: ManagedTools,
+    managed_tools: ManagedTools, submitted: bool
 ) -> None:
     rig = managed_tools
     ticket = rig.post()
     rig.call("board_claim", {"id": ticket})
-    rig.call("board_update", {"id": ticket, "state": "review", "note": "Report"})
+    report = {"id": ticket, "note": "Report"}
+    if submitted:
+        report["state"] = "review"
+    rig.call("board_update", report)
     for state in ("open", "review"):
         rig.ext.human("board", "move", {"id": ticket, "state": state}, 11)
     with pytest.raises(RelayError, match="cannot review its own work"):
