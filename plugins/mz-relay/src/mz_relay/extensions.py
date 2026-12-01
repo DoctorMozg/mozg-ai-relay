@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Protocol
 
 from mz_relay.errors import PolicyViolation, RelayError
+from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
 from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, ToolMode
 from mz_relay.store import Event, Store
 
@@ -32,6 +33,38 @@ class ExtensionError(RelayError):
     """An extension refused a call; its code is the extension's own, e.g. not_found or conflict."""
 
 
+_MANAGED_TOOLS = {
+    "board_list": None,
+    "board_get": None,
+    "board_claim": WorkerAction.CLAIM,
+    "board_update": WorkerAction.UPDATE,
+    "board_review": WorkerAction.REVIEW,
+    "notes_search": None,
+    "notes_add": WorkerAction.NOTE,
+}
+
+
+@dataclass(frozen=True)
+class ManagedAccess:
+    """The authenticated attempt and the project grants allowed by the service."""
+
+    project: str
+    attempt: AttemptRef
+    grants: GrantSet
+
+    def permits(self, action: WorkerAction | None) -> bool:
+        if action is None:
+            return self.grants.board_read or self.grants.board_write
+        return self.grants.board_write and action in self.grants.actions
+
+    def permits_tool(self, caller: AgentSpec, name: str) -> bool:
+        return (
+            caller.name == self.attempt.worker_id
+            and name in _MANAGED_TOOLS
+            and self.permits(_MANAGED_TOOLS[name])
+        )
+
+
 @dataclass(frozen=True)
 class ToolCall:
     """One agent tool call: the caller's roster entry, its arguments, the time and the DB."""
@@ -40,6 +73,7 @@ class ToolCall:
     args: Mapping[str, object]
     now: float
     db: sqlite3.Connection
+    managed: ManagedAccess | None = None
 
 
 @dataclass(frozen=True)
@@ -239,16 +273,22 @@ class Extensions:
         lines = (self._loaded[name].ext.brief(caller) for name in self.names())
         return [f"- {line}" for line in lines if line]
 
-    def tools_for(self, caller: AgentSpec) -> list[dict[str, object]]:
+    def tools_for(
+        self, caller: AgentSpec, managed: ManagedAccess | None = None
+    ) -> list[dict[str, object]]:
         """The MCP tool entries this agent may call, named <extension>_<tool>."""
         listed: list[dict[str, object]] = []
         for name in self.names():
             for tool in self._loaded[name].tools.values():
-                if tool.mutates and caller.tools is ToolMode.READ_ONLY:
+                full_name = f"{name}_{tool.name}"
+                if managed is not None:
+                    if not managed.permits_tool(caller, full_name):
+                        continue
+                elif tool.mutates and caller.tools is ToolMode.READ_ONLY:
                     continue
                 listed.append(
                     {
-                        "name": f"{name}_{tool.name}",
+                        "name": full_name,
                         "description": tool.description,
                         "inputSchema": dict(tool.input_schema),
                     }
@@ -264,16 +304,24 @@ class Extensions:
         return action is not None and action.mutates
 
     def call(
-        self, caller: AgentSpec, full_name: str, args: Mapping[str, object], now: float
+        self,
+        caller: AgentSpec,
+        full_name: str,
+        args: Mapping[str, object],
+        now: float,
+        managed: ManagedAccess | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
-        if tool.mutates and caller.tools is ToolMode.READ_ONLY:
+        if managed is not None:
+            if not managed.permits_tool(caller, full_name):
+                raise PolicyViolation("not_allowed", f"{full_name} is not allowed for this worker")
+        elif tool.mutates and caller.tools is ToolMode.READ_ONLY:
             raise PolicyViolation(
                 "not_allowed", f"{full_name} changes state; {caller.name} has read_only tools"
             )
         with loaded.lock:
             return self._run(
-                full_name, lambda: tool.handler(ToolCall(caller, args, now, loaded.db))
+                full_name, lambda: tool.handler(ToolCall(caller, args, now, loaded.db, managed))
             )
 
     def human(

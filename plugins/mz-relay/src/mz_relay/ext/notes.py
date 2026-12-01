@@ -17,6 +17,7 @@ from mz_relay.extensions import (
     ToolCall,
     object_schema,
 )
+from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, ToolMode
 from mz_relay.store import Event
 
@@ -76,9 +77,7 @@ class Notes:
             ExtTool(
                 "search",
                 "Search a project's log by words in the title or body; newest first.",
-                object_schema(
-                    {"project": {"type": "string"}, "query": {"type": "string"}}, ["project"]
-                ),
+                object_schema({"project": {"type": "string"}, "query": {"type": "string"}}),
                 mutates=False,
                 handler=self.search,
             ),
@@ -86,6 +85,7 @@ class Notes:
 
     def human_actions(self) -> Sequence[HumanAction]:
         return [
+            HumanAction("add", self.add),
             HumanAction("list", self.list_notes, mutates=False),
             HumanAction("delete", self.delete),
         ]
@@ -99,31 +99,44 @@ class Notes:
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
         return None
 
-    def add(self, call: ToolCall) -> dict[str, object]:
+    def add(self, call: ToolCall | HumanCall) -> dict[str, object]:
         args = ExtArgs(call.args, {"project", "title", "body", "kind"}, LIMITS)
         project = args.text("project")
-        self._require(call, project, "write")
-        # One statement, no BEGIN IMMEDIATE: that would also write-lock the attached board.db.
-        note_id = call.db.execute(
-            "INSERT INTO notes(project, author, kind, title, body, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?)",
-            (
-                project,
-                call.caller.name,
-                args.choice("kind", KINDS, "decision"),
-                args.text("title"),
-                args.text("body"),
-                call.now,
-            ),
-        ).lastrowid
-        log.info("%s added note %s to %s", call.caller.name, note_id, project)
+        author = call.caller.name if isinstance(call, ToolCall) else "user"
+        self._require_board(call.db)
+        # Lock the attached board while checking permissions and writing the note.
+        with board_data.transaction(call.db):
+            if isinstance(call, ToolCall):
+                self._require(call, project, WorkerAction.NOTE)
+            elif not call.db.execute(
+                "SELECT 1 FROM board.projects WHERE name = ?", (project,)
+            ).fetchone():
+                raise board_data.not_found(f"project {project}")
+            note_id = call.db.execute(
+                "INSERT INTO notes(project, author, kind, title, body, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (
+                    project,
+                    author,
+                    args.choice("kind", KINDS, "decision"),
+                    args.text("title"),
+                    args.text("body"),
+                    call.now,
+                ),
+            ).lastrowid
+        log.info("%s added note %s to %s", author, note_id, project)
         return {"text": f"recorded note {note_id} in {project}", "id": note_id}
 
     def search(self, call: ToolCall) -> dict[str, object]:
         args = ExtArgs(call.args, {"project", "query"}, LIMITS)
-        project, query = args.text("project"), args.optional_text("query")
-        self._require(call, project, "read")
-        rows = self._rows(call.db, project, query)
+        project = args.optional_text("project") or (
+            call.managed.project if call.managed is not None else args.text("project")
+        )
+        query = args.optional_text("query")
+        self._require_board(call.db)
+        with board_data.transaction(call.db):
+            self._require(call, project, None)
+            rows = self._rows(call.db, project, query)
         if not rows:
             return {"text": f"no notes in {project}" + (f" for {query!r}" if query else "")}
         lines = [
@@ -151,12 +164,18 @@ class Notes:
         log.info("user deleted note %s", note_id)
         return {"text": f"deleted note {note_id}"}
 
-    def _require(self, call: ToolCall, project: str, need: str) -> None:
-        if not _attach_board(call.db):
+    @staticmethod
+    def _require_board(db: sqlite3.Connection) -> None:
+        if not _attach_board(db):
             raise ExtensionError("not_found", NO_BOARD)
+
+    @staticmethod
+    def _require(call: ToolCall, project: str, action: WorkerAction | None) -> None:
+        board_data.require_managed(call, project, action)
         # One access rule for both extensions. The board's queries name projects and grants
         # unqualified; notes.db has neither, so they resolve to the attached board.db.
-        board_data.require(call.db, call.caller, project, need)
+        if call.managed is None:
+            board_data.require(call.db, call.caller, project, "read" if action is None else "write")
 
     @staticmethod
     def _rows(db: sqlite3.Connection, project: str | None, query: str | None) -> list[sqlite3.Row]:

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from mz_relay.ext import board_data as data
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
+from mz_relay.managed.contracts import ProcessState
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 
@@ -53,6 +54,35 @@ def write_grant(db: sqlite3.Connection, project: str, agent: str | None, access:
         )
 
 
+def designate_worker(db: sqlite3.Connection, project: str, ticket: str, worker_id: str) -> None:
+    """Designate an open ticket in the caller's board transaction."""
+    from mz_relay.managed.team_data import current_attempt
+
+    if not db.in_transaction:
+        raise ValueError("designating a worker requires a board transaction")
+    task = data.any_task(db, ticket)
+    if task["project"] != project:
+        raise data.not_found(f"task {ticket}")
+    if task["state"] != "open":
+        raise ExtensionError("conflict", f"{ticket} must be open to designate a worker")
+    if not data.managed_project(db, project) or not data.may_claim(db, project, worker_id):
+        raise ExtensionError("not_allowed", f"{worker_id} is not eligible to claim in {project}")
+    current = current_attempt(db, worker_id)
+    if current is None or current.process_state not in (
+        ProcessState.STARTING,
+        ProcessState.RUNNING,
+    ):
+        raise ExtensionError("not_allowed", f"{worker_id} has no active attempt")
+    if task["designated_worker"] == worker_id:
+        return
+    if not db.execute(
+        "UPDATE tasks SET designated_worker = ?, version = version + 1 "
+        "WHERE id = ? AND state = 'open' AND version = ?",
+        (worker_id, ticket, task["version"]),
+    ).rowcount:
+        raise ExtensionError("conflict", f"{ticket} changed while designating a worker")
+
+
 class BoardAdmin:
     def actions(self) -> Sequence[HumanAction]:
         return [
@@ -85,6 +115,7 @@ class BoardAdmin:
                 "UPDATE projects SET archived = 1 WHERE name = ?", (name,)
             ).rowcount:
                 raise data.not_found(f"project {name}")
+            self._retire_revoked_claims(call, name)
         return {"text": f"archived project {name}; agents can still read it"}
 
     def set_access(self, call: HumanCall) -> dict[str, object]:
@@ -102,6 +133,7 @@ class BoardAdmin:
                 db.execute(
                     "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (project,)
                 )
+                self._retire_revoked_claims(call, project)
         if agent is None:
             return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}
@@ -111,6 +143,8 @@ class BoardAdmin:
         state = args.choice("state", data.STATES)
         with data.transaction(call.db):
             task = data.any_task(call.db, args.text("id"))
+            if state == "in_progress" and data.managed_project(call.db, task["project"]):
+                raise ExtensionError("conflict", "a managed worker must claim the ticket")
             data.set_state(call.db, task["id"], state, call.now, keep_assignee=state != "open")
             data.add_event(call.db, task["id"], call.now, "user", f"moved_{state}")
         return {"text": f"moved {task['id']} to {state}"}
@@ -133,7 +167,21 @@ class BoardAdmin:
         db = call.db
         with data.transaction(db):
             task = data.any_task(db, args.text("id"))
-            if agent is None:
+            managed = data.managed_project(db, task["project"])
+            if managed:
+                if task["state"] not in data.ACTIVE:
+                    raise ExtensionError("conflict", f"{task['id']} must be active to reassign it")
+                data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
+                if agent is None:
+                    db.execute(
+                        "UPDATE tasks SET designated_worker = NULL WHERE id = ?", (task["id"],)
+                    )
+                else:
+                    designate_worker(db, task["project"], task["id"], agent)
+                    data.add_notice(
+                        db, task["project"], agent, f"your user designated you for {task['id']}"
+                    )
+            elif agent is None:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
             else:
                 db.execute(
@@ -142,9 +190,41 @@ class BoardAdmin:
                     "updated_at = ? WHERE id = ?",
                     (agent, call.now + data.LEASE_S, call.now, task["id"]),
                 )
-                data.add_notice(db, agent, f"your user gave you {task['id']}: {task['title']}")
+                data.add_notice(
+                    db, task["project"], agent, f"your user gave you {task['id']}: {task['title']}"
+                )
             data.add_event(db, task["id"], call.now, "user", "reassigned", agent)
+        if managed and agent is not None:
+            return {"text": f"{task['id']} is now designated for {agent}"}
         return {"text": f"{task['id']} is now with {agent or 'nobody'}"}
+
+    @staticmethod
+    def _retire_revoked_claims(call: HumanCall, project: str) -> None:
+        db = call.db
+        if not data.managed_project(db, project):
+            return
+        tasks = db.execute(
+            "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
+            "AND (attempt_id IS NOT NULL OR designated_worker IS NOT NULL)",
+            (project,),
+        ).fetchall()
+        for task in tasks:
+            if task["attempt_id"] and data.access(db, project, task["assignee"]) != "write":
+                in_review = task["state"] == "review"
+                data.set_state(
+                    db,
+                    task["id"],
+                    "review" if in_review else "open",
+                    call.now,
+                    keep_assignee=in_review,
+                )
+                data.add_event(db, task["id"], call.now, "user", "claim_revoked")
+            designated = task["designated_worker"]
+            if designated and data.access(db, project, designated) != "write":
+                db.execute(
+                    "UPDATE tasks SET designated_worker = NULL, version = version + 1 WHERE id = ?",
+                    (task["id"],),
+                )
 
     def approve(self, call: HumanCall) -> dict[str, object]:
         task_id = board_args(call.args, {"id"}).text("id")
