@@ -2,7 +2,7 @@
 // Mirrors the subset of Pi 1.5.2 ExtensionAPI used here (pi-coding-agent dist/core/extensions/types.d.ts).
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -38,6 +38,7 @@ interface AgentStartEvent {
   systemPrompt: string;
   messageType: "user" | "custom";
   message?: CustomMessage;
+  prompt?: string;
 }
 
 interface PiApi {
@@ -68,6 +69,12 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
 const SEEN_MAX = 1000;
 const INBOX_LIMIT_DEFAULT = 20;
+const MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE";
+const MANAGED_PEERS_TOOL = "mcp__relay__peers";
+const DAEMON_ENV = new Set([
+  "PATH", "LANG", "TZ", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+  "MZ_RELAY_HOME", "MZ_RELAY_PYTHON",
+]);
 const NOT_CONNECTED = "mz-relay error daemon_unavailable: not connected to relayd yet";
 const READ_ONLY_ALLOWED = new Set([
   "read",
@@ -78,6 +85,12 @@ const READ_ONLY_ALLOWED = new Set([
   "mz_relay_inbox",
   "mz_relay_ack",
   "mz_relay_peers",
+]);
+const MANAGED_READ_ONLY_ALLOWED = new Set([
+  "mcp__relay__send",
+  "mcp__relay__inbox",
+  "mcp__relay__ack",
+  MANAGED_PEERS_TOOL,
 ]);
 // Messages that never start a run, so the walk back to the latest prompt passes over them.
 const NON_PROMPT_ROLES = new Set(["assistant", "toolResult", "compactionSummary", "branchSummary"]);
@@ -96,6 +109,44 @@ function errorText(err: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface ManagedRegistration {
+  name: string;
+  managed_attempt: string;
+  managed_credential: string;
+}
+
+function managedRegistration(path: string, name: string | null): ManagedRegistration {
+  try {
+    if (!isAbsolute(path)) throw new Error("relative capability");
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      const mode = info.mode & 0o777;
+      if (!info.isFile() || info.uid !== userInfo().uid || (mode !== 0o600 && mode !== 0o400)) {
+        throw new Error("untrusted capability file");
+      }
+      const limit = 4096 * 6 + 512;
+      const bytes = Buffer.alloc(limit + 1);
+      const size = readSync(fd, bytes);
+      if (size > limit) throw new Error("oversized capability");
+      const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)));
+      if (!isRecord(data) || Object.keys(data).length !== 3) throw new Error("invalid capability fields");
+      const { worker_id, attempt_id, credential } = data;
+      if (
+        typeof worker_id !== "string" || !/^mzr-[a-z0-9-]{1,28}$/.test(worker_id) ||
+        (name !== null && name !== worker_id) ||
+        typeof attempt_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(attempt_id) ||
+        typeof credential !== "string" || !credential || credential.length > 4096 || /[\s\0]/.test(credential)
+      ) throw new Error("invalid capability values");
+      return { name: worker_id, managed_attempt: attempt_id, managed_credential: credential };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    throw new Error("invalid managed relay capability");
+  }
 }
 
 function isRelayMessage(message: unknown): message is ContextMessage {
@@ -480,7 +531,11 @@ class Presence {
     const bin = installedBin(this.paths.installRecord, this.log);
     if (!bin) return;
     try {
-      const child = spawn(bin, ["daemon", "--ensure"], { detached: true, stdio: "ignore" });
+      const env = Object.fromEntries(Object.entries(process.env).filter(
+        ([key]) => DAEMON_ENV.has(key) || key.startsWith("LC_"),
+      ));
+      env.HOME = userInfo().homedir;
+      const child = spawn(bin, ["daemon", "--ensure"], { detached: true, stdio: "ignore", env });
       child.on("error", (err) => this.log.warn(`cannot start ${bin}: ${errorText(err)}`));
       child.unref();
       this.log.info(`started ${bin} daemon --ensure`);
@@ -833,6 +888,9 @@ class MzRelayExtension {
   server: AdapterServer | null = null;
   private tools: RelayTools | null = null;
   private disabled = false;
+  private readonly authFile = process.env[MANAGED_AUTH_FILE];
+  private readonly probePrompt = process.env.MZ_RELAY_PI_PROBE_PROMPT;
+  private probing = false;
 
   constructor(pi: PiApi) {
     this.pi = pi;
@@ -845,16 +903,22 @@ class MzRelayExtension {
     }
     this.paths = paths;
     this.log = paths ? new AdapterLog(paths.adapterLog) : null;
-    this.gate = new ReadOnlyGate(this.log, (toolName) => this.tools?.hasExtension(toolName) ?? false);
+    this.gate = new ReadOnlyGate(this.log, (toolName) =>
+      this.authFile === undefined
+        ? (this.tools?.hasExtension(toolName) ?? false)
+        : MANAGED_READ_ONLY_ALLOWED.has(toolName)
+    );
   }
 
   attach(): void {
-    const tools = new RelayTools(
-      () => this.toolSession(),
-      () => this.log,
-    );
-    tools.register(this.pi);
-    this.tools = tools;
+    if (this.authFile === undefined) {
+      const tools = new RelayTools(
+        () => this.toolSession(),
+        () => this.log,
+      );
+      tools.register(this.pi);
+      this.tools = tools;
+    }
     this.pi.on("session_start", () => this.start());
     this.pi.on("session_shutdown", () => this.shutdown());
     this.pi.on("context", (e) => {
@@ -864,13 +928,23 @@ class MzRelayExtension {
       return undefined;
     });
     this.pi.on("before_agent_start", (e) => {
+      this.probing = this.authFile !== undefined && Boolean(this.probePrompt) && e?.prompt === this.probePrompt;
       this.gate.onAgentStart(isRecord(e) ? e : {});
       const registration = this.presence?.registration;
       if (!registration) return undefined;
       return { systemPrompt: `${e.systemPrompt ?? ""}\n\n${registration.brief}` };
     });
-    this.pi.on("agent_settled", () => this.gate.settle());
-    this.pi.on("tool_call", async (e) => this.gate.check(String(e?.toolName)));
+    this.pi.on("agent_settled", () => {
+      this.probing = false;
+      this.gate.settle();
+    });
+    this.pi.on("tool_call", async (e) => {
+      const tool = String(e?.toolName);
+      if (this.probing && tool !== MANAGED_PEERS_TOOL) {
+        return { block: true, reason: "The relay readiness probe may only call peers." };
+      }
+      return this.gate.check(tool);
+    });
   }
 
   private toolSession(): ToolSession | null {
@@ -894,6 +968,8 @@ class MzRelayExtension {
     }
     if (loosened !== null) log.info(`tightened ${paths.run} from ${loosened.toString(8)} to 700`);
     try {
+      const name = process.env.MZ_RELAY_NAME || null;
+      const identity = this.authFile === undefined ? { name } : managedRegistration(this.authFile, name);
       const server = new AdapterServer(paths.adapterSocket, log, (frame) => this.answer(frame));
       this.server = server;
       const listening = await server.listen();
@@ -905,8 +981,9 @@ class MzRelayExtension {
       }
       // Without a listening socket relayd could only fail deliveries, so the session registers pull-only.
       const delivery = listening ? { socket: paths.adapterSocket, pid: process.pid } : undefined;
+      if (!delivery && this.authFile !== undefined) return;
       this.presence = new Presence(paths, log, {
-        name: process.env.MZ_RELAY_NAME || null,
+        ...identity,
         harness: "pi",
         cwd: process.cwd(),
         pid: process.pid,
