@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from mz_relay.client import CLIENT_KINDS, RelayClient
 from mz_relay.clock import Clock
-from mz_relay.errors import DaemonUnavailable, ProtocolError, RelayError
+from mz_relay.errors import AuthError, DaemonUnavailable, ProtocolError, RelayError
+from mz_relay.ids import valid_id
 from mz_relay.launcher import DaemonLauncher
-from mz_relay.roster import Harness
+from mz_relay.managed.config import ManagedConfigError, _read_private
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.roster import MANAGED_PREFIX, Harness
 
 log = logging.getLogger(__name__)
 
@@ -21,6 +25,67 @@ DEFAULT_BACKOFF_S = (0.5, 1.0, 2.0, 4.0, 10.0)
 SLEEP_SLICE_S = 0.05
 # The plugin option first: .mcp.json maps it under its own name, so MCP server and hooks agree.
 NAME_VARIABLES = ("CLAUDE_PLUGIN_OPTION_RELAY_NAME", "MZ_RELAY_NAME")
+MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE"
+ORCHESTRATOR_AUTH_FILE = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
+MAX_PROOF = 4096
+
+
+@dataclass(frozen=True)
+class AttemptAuth:
+    attempt: AttemptRef
+    credential: str = field(repr=False)
+
+
+def _credential(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not 0 < len(value) <= MAX_PROOF
+        or any(c.isspace() or c == "\0" for c in value)
+    ):
+        raise AuthError("invalid relay credential")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise AuthError("invalid relay credential") from None
+    return value
+
+
+def validate_attempt_auth(raw: bytes) -> AttemptAuth:
+    """Validate the keeper's JSON handoff (worker_id, attempt_id, credential)."""
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or set(data) != {"worker_id", "attempt_id", "credential"}:
+            raise ValueError("invalid attempt fields")
+        attempt = AttemptRef(data["worker_id"], data["attempt_id"])
+        if not attempt.worker_id.startswith(MANAGED_PREFIX):
+            raise ValueError("invalid managed worker ID")
+    except (ValueError, RecursionError):
+        raise AuthError("invalid relay attempt capability") from None
+    return AttemptAuth(attempt, _credential(data["credential"]))
+
+
+def _capability_file(path: Path, limit: int) -> bytes:
+    if not path.is_absolute():
+        raise AuthError("relay capability file path must be absolute")
+    try:
+        raw = _read_private(path, "relay capability file", limit)
+    except (ManagedConfigError, ValueError):
+        raise AuthError("cannot read relay capability file securely") from None
+    if raw is None:
+        raise AuthError("relay capability file is missing")
+    return raw
+
+
+def read_attempt_auth(path: Path) -> AttemptAuth:
+    return validate_attempt_auth(_capability_file(path, MAX_PROOF * 6 + 512))
+
+
+def read_orchestrator_proof(path: Path) -> str:
+    raw = _capability_file(path, MAX_PROOF)
+    try:
+        return _credential(raw.decode("utf-8").removesuffix("\n"))
+    except UnicodeError:
+        raise AuthError("invalid relay orchestrator capability") from None
 
 
 def configured_name(env: Mapping[str, str]) -> str | None:
@@ -41,6 +106,8 @@ class RegisterArgs:
     client: str
     config_dir: Path | None = None
     delivery: Mapping[str, object] | None = None
+    managed_attempt: str | None = None
+    managed_credential: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.name is not None and not self.name:
@@ -55,6 +122,25 @@ class RegisterArgs:
             )
         if self.config_dir is not None and not self.config_dir.is_absolute():
             raise ValueError(f"config_dir must be absolute, got {self.config_dir}")
+        if self.managed_attempt is not None or self.managed_credential is not None:
+            if not (self.name or "").startswith(MANAGED_PREFIX) or not valid_id(
+                self.managed_attempt
+            ):
+                raise AuthError("invalid managed registration identity")
+            _credential(self.managed_credential)
+
+    def with_managed_auth(self, env: Mapping[str, str]) -> RegisterArgs:
+        if MANAGED_AUTH_FILE not in env:
+            return self
+        auth = read_attempt_auth(Path(env[MANAGED_AUTH_FILE]))
+        if self.name is not None and self.name != auth.attempt.worker_id:
+            raise AuthError("relay name does not match attempt capability")
+        return replace(
+            self,
+            name=auth.attempt.worker_id,
+            managed_attempt=auth.attempt.attempt_id,
+            managed_credential=auth.credential,
+        )
 
     def to_wire(self) -> dict[str, object]:
         wire: dict[str, object] = {
@@ -67,17 +153,35 @@ class RegisterArgs:
             wire["config_dir"] = str(self.config_dir)
         if self.delivery is not None:
             wire["delivery"] = dict(self.delivery)
+        if self.managed_attempt is not None:
+            wire["managed_attempt"] = self.managed_attempt
+            wire["managed_credential"] = self.managed_credential
         return wire
 
 
 @dataclass(frozen=True)
 class Registered:
-    token: str
+    token: str = field(repr=False)
     agent: dict[str, object]
     delivery_mode: str | None
     brief: str
     # The agent's extension tools; relayd sends the field only when extensions are enabled.
     ext_tools: tuple[dict[str, object], ...] = ()
+
+    @classmethod
+    def register(cls, relay: RelayClient, args: RegisterArgs) -> Registered:
+        try:
+            result = relay.call("register", args.to_wire())
+            attempt = args.managed_attempt
+            if attempt is not None and result.get("managed_attempt") != attempt:
+                raise AuthError("relay did not authenticate the managed attempt")
+            return cls.from_result(result)
+        except DaemonUnavailable:
+            raise
+        except RelayError:
+            if args.managed_attempt is not None:
+                raise AuthError("managed registration was refused") from None
+            raise
 
     @classmethod
     def from_result(cls, result: Mapping[str, object]) -> Registered:
@@ -109,6 +213,7 @@ class PresenceSession:
         *,
         clock: Clock,
         backoff_s: Sequence[float] = DEFAULT_BACKOFF_S,
+        owned_calls: bool = False,
     ) -> None:
         if not backoff_s:
             raise ValueError("backoff_s must hold at least one delay")
@@ -118,6 +223,7 @@ class PresenceSession:
         self._args = args
         self._clock = clock
         self._backoff_s = tuple(backoff_s)
+        self._owned_calls = owned_calls
         self._wait_s = 0.0
         self._lock = threading.Lock()
         self._closed = threading.Event()
@@ -131,17 +237,35 @@ class PresenceSession:
             raise ValueError(f"wait_s must be positive, got {wait_s}")
         if self._closed.is_set():
             raise ValueError("presence session is closed")
-        if self._monitor is not None:
+        if self._wait_s:
             raise ValueError("presence session already started")
         self._wait_s = wait_s
         relay, registered = self._register()
         with self._lock:
             self._relay, self._registered = relay, registered
+        if self._owned_calls:
+            # The blocking call reader owns all replies on an active tool socket.
+            return registered
         self._monitor = threading.Thread(
             target=self._watch, name=f"mz-relay-presence-{self._args.pid}", daemon=True
         )
         self._monitor.start()
         return registered
+
+    def call_registered(self, op: str, args: Mapping[str, object]) -> dict[str, object]:
+        """Call on the registered socket from its sole reader, reconnecting on demand."""
+        if not self._owned_calls or not self._wait_s or self._closed.is_set():
+            raise ValueError("presence session has no owned call socket")
+        relay = self._relay
+        if relay is None:
+            relay, self._registered = self._register()
+            self._relay = relay
+        try:
+            return relay.call(op, {**args, "token": self.current().token})
+        except (DaemonUnavailable, ProtocolError):
+            relay.close()
+            self._relay, self._registered = None, None
+            raise
 
     def current(self) -> Registered:
         """The latest registration; it changes after each re-registration."""
@@ -165,7 +289,7 @@ class PresenceSession:
     def _register(self) -> tuple[RelayClient, Registered]:
         relay = self._launcher.connect(client=self._args.client, wait_s=self._wait_s)
         try:
-            registered = Registered.from_result(relay.call("register", self._args.to_wire()))
+            registered = Registered.register(relay, self._args)
         except BaseException:
             relay.close()
             raise

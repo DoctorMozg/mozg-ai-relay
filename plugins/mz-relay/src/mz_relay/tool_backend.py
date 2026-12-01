@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import signal
@@ -20,6 +21,7 @@ from mz_relay.adapters.claude_registry import (
 )
 from mz_relay.clock import SystemClock
 from mz_relay.errors import (
+    AuthError,
     DaemonUnavailable,
     EnvelopeError,
     ProtocolError,
@@ -27,19 +29,37 @@ from mz_relay.errors import (
     RelayUnavailable,
 )
 from mz_relay.launcher import DaemonLauncher
+from mz_relay.managed.contracts import ControlAction
 from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs
 from mz_relay.paths import Paths, user_home
-from mz_relay.presence import PresenceSession, RegisterArgs, configured_name
-from mz_relay.roster import Harness
+from mz_relay.presence import (
+    MANAGED_AUTH_FILE,
+    ORCHESTRATOR_AUTH_FILE,
+    PresenceSession,
+    RegisterArgs,
+    configured_name,
+    read_orchestrator_proof,
+)
+from mz_relay.roster import MANAGED_PREFIX, Harness
 
 log = logging.getLogger(__name__)
 
-MCP_HARNESSES = (Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE)
+MCP_HARNESSES = (Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE, Harness.PI)
 LOG_FORMAT = "%(asctime)s mz-relay-mcp[%(process)d] %(levelname)s %(name)s: %(message)s"
+CONTROL_TOOLS = {
+    f"project_{action.value}": action
+    for action in (
+        ControlAction.CREATE,
+        ControlAction.TEAM_SAVE,
+        ControlAction.START,
+        ControlAction.STATUS,
+        ControlAction.DISPATCH,
+    )
+}
 
 
 class RelayToolBackend:
-    """Each tool call opens its own relayd connection and speaks with the presence token."""
+    """Serve tools with the presence token, keeping managed traffic on its registered socket."""
 
     def __init__(
         self,
@@ -47,10 +67,15 @@ class RelayToolBackend:
         launcher: DaemonLauncher,
         *,
         new_id: Callable[[], str] = ids.new_id,
+        managed: bool = False,
+        orchestrator_auth: Path | None = None,
     ) -> None:
         self._presence = presence
         self._launcher = launcher
         self._new_id = new_id
+        self._discovery = presence.current() if managed else None
+        self._orchestrator_auth = orchestrator_auth
+        self._listed = False
 
     def instructions(self) -> str:
         return self._presence.current().brief
@@ -87,13 +112,36 @@ class RelayToolBackend:
         return self._call("ack", {"id": msg_id})
 
     def peers(self) -> str:
-        return self._call("peers", {})
+        text = self._call("peers", {})
+        if self._listed and self._discovery is self._presence.current():
+            # A retried peers call may have succeeded on a new socket with no client discovery.
+            result = self._presence.call_registered("mcp_ready", {})
+            if result.get("ready") is not True:
+                raise ProtocolError("invalid_request", "relayd did not confirm MCP readiness")
+            self._listed = False
+        return text
+
+    def tools_listed(self) -> None:
+        self._listed = self._discovery is not None
 
     def extension_tools(self) -> list[dict[str, object]]:
         return list(self._presence.current().ext_tools)
 
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
+        if (action := CONTROL_TOOLS.get(name)) is not None:
+            return self.managed_control(action, arguments)
         return self._call("ext_call", {"tool": name, "args": dict(arguments)})
+
+    def managed_control(self, action: ControlAction, arguments: Mapping[str, object]) -> str:
+        if self._orchestrator_auth is None or self._discovery is not None:
+            raise AuthError("managed control requires a static orchestrator capability")
+        proof = read_orchestrator_proof(self._orchestrator_auth)
+        wire = {"action": action.value, "args": dict(arguments), "orchestrator_credential": proof}
+        try:
+            result = self._result("managed_control", wire)
+        except RelayError:
+            raise AuthError("managed control request failed") from None
+        return json.dumps(result, ensure_ascii=False)
 
     def _call(self, op: str, args: Mapping[str, object]) -> str:
         text = self._result(op, args).get("text")
@@ -113,6 +161,8 @@ class RelayToolBackend:
             raise
 
     def _attempt(self, op: str, args: Mapping[str, object]) -> dict[str, object]:
+        if self._discovery is not None or self._orchestrator_auth is not None:
+            return self._presence.call_registered(op, args)
         relay = self._launcher.connect(client="mcp")
         try:
             return relay.call(op, {**args, "token": self._presence.current().token})
@@ -191,21 +241,56 @@ def run_mcp(harness: Harness, env: Mapping[str, str]) -> int:
         raise ValueError(f"mcp serves {allowed}, not {harness}")
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, stream=sys.stderr)
     previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    managed = MANAGED_AUTH_FILE in env or (configured_name(env) or "").startswith(MANAGED_PREFIX)
+    orchestrator_auth = Path(env[ORCHESTRATOR_AUTH_FILE]) if ORCHESTRATOR_AUTH_FILE in env else None
+    backend: RelayToolBackend | LateRegistrationBackend | None = None
+    managed_args: RegisterArgs | None = None
 
     def register() -> RelayToolBackend:
+        nonlocal managed_args
         launcher = _launcher(env)
-        presence = PresenceSession(launcher, _register_args(harness, env), clock=SystemClock())
+        args = managed_args or _register_args(harness, env)
+        if managed:
+            if args.managed_attempt is None:
+                raise AuthError("managed registration requires an attempt capability")
+            # Pin this child to the attempt it first read, even across daemon restarts.
+            managed_args = args
+        presence = PresenceSession(
+            launcher,
+            args,
+            clock=SystemClock(),
+            owned_calls=managed or orchestrator_auth is not None,
+        )
         presence.start()
-        return RelayToolBackend(presence, launcher)
+        return RelayToolBackend(
+            presence, launcher, managed=managed, orchestrator_auth=orchestrator_auth
+        )
 
-    backend: RelayToolBackend | LateRegistrationBackend | None = None
+    def discover() -> RelayToolBackend:
+        nonlocal backend
+        if backend is not None:
+            backend.close()
+        backend = None
+        registered = register()
+        backend = registered
+        return registered
+
+    def tools_listed() -> None:
+        if isinstance(backend, RelayToolBackend):
+            backend.tools_listed()
+
     try:
-        try:
-            backend = register()
-        except RelayError as exc:
-            log.warning("serving without relayd: %s: %s", exc.code, exc.message)
-            backend = LateRegistrationBackend(exc, register)
-        server = McpServer(backend, version=__version__)
+        if managed:
+            server = McpServer(
+                None, version=__version__, discover=discover, on_tools_list=tools_listed
+            )
+        else:
+            try:
+                backend = register()
+            except RelayError as exc:
+                log.warning("serving without relayd: %s: %s", exc.code, exc.message)
+                backend = LateRegistrationBackend(exc, register)
+            server = McpServer(backend, version=__version__)
         return server.serve(_utf8(sys.stdin), _utf8(sys.stdout))
     except _Terminated:
         log.info("SIGTERM; MCP server stops")
@@ -226,7 +311,7 @@ def _register_args(harness: Harness, env: Mapping[str, str]) -> RegisterArgs:
     log.info("registering %s session as %s", harness, name or "<resolved from cwd>")
     config_dir: Path | None = None
     delivery: dict[str, object] | None = None
-    if harness is Harness.CLAUDE:
+    if harness is Harness.CLAUDE and MANAGED_AUTH_FILE not in env:
         config_dir, delivery = _claude_binding(env)
     return RegisterArgs(
         name=name,
@@ -236,7 +321,7 @@ def _register_args(harness: Harness, env: Mapping[str, str]) -> RegisterArgs:
         client="mcp",
         config_dir=config_dir,
         delivery=delivery,
-    )
+    ).with_managed_auth(env)
 
 
 def _claude_binding(env: Mapping[str, str]) -> tuple[Path, dict[str, object] | None]:
