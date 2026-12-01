@@ -6,8 +6,9 @@ import logging
 import re
 import threading
 import tomllib
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -21,6 +22,7 @@ ROSTER_VERSION = 1
 NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 # The human behind the CLI and UI; relayd routes it without a roster entry.
 USER_NAME = "user"
+MANAGED_PREFIX = "mzr-"
 ROLE_MAX = 40
 DESCRIPTION_MAX = 300
 DEFAULT_CODEX_BIN = "codex"
@@ -107,6 +109,8 @@ class Roster:
     agents: Mapping[str, AgentSpec]
     policy: PolicySettings
     extensions: tuple[str, ...]
+    attempts: Mapping[str, str] = field(default_factory=dict)
+    attempt_scope: Callable[[str], AbstractContextManager[str | None]] | None = None
 
     def get(self, name: str) -> AgentSpec:
         spec = self.agents.get(name)
@@ -218,6 +222,8 @@ class _RosterParser:
             )
         if name == USER_NAME:
             raise self.error(prefix, f"agent name {name!r} is reserved for the human user")
+        if name.startswith(MANAGED_PREFIX):
+            raise self.error(prefix, f"agent name {name!r} uses the reserved managed prefix")
         if not isinstance(raw, dict):
             raise self.error(prefix, f"{prefix} must be a table, got {type(raw).__name__}")
         unknown = sorted(set(raw) - AGENT_KEYS)

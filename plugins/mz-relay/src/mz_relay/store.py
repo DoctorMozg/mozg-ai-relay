@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 from mz_relay.clock import iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, StoreError
-from mz_relay.roster import Harness, Label
+from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +72,8 @@ EVENT_STATEMENTS = (
     f"DELETE FROM events WHERE seq <= NEW.seq - {EVENTS_KEPT}; END",
 )
 REGISTRATION_COLUMNS = (
-    "token, name, harness, client, delivery_mode, binding, pid, created_at, last_seen, online"
+    "token, name, harness, client, delivery_mode, binding, pid, created_at, last_seen, online, "
+    "attempt_id"
 )
 OPEN_STATUSES = (
     Status.QUEUED,
@@ -135,6 +136,7 @@ class Registration:
     created_at: float
     last_seen: float
     online: bool
+    attempt_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -269,6 +271,7 @@ def _registration(row: sqlite3.Row) -> Registration:
         created_at=float(row["created_at"]),
         last_seen=float(row["last_seen"]),
         online=bool(row["online"]),
+        attempt_id=row["attempt_id"],
     )
 
 
@@ -293,6 +296,7 @@ class Store:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._migrate()
+            self._migrate_managed()
         except StoreError:
             self._conn.close()
             raise
@@ -339,6 +343,15 @@ class Store:
                     (str(SCHEMA_VERSION),),
                 )
                 log.info("migrated store schema %d to %d in %s", version, SCHEMA_VERSION, self.path)
+
+    def _migrate_managed(self) -> None:
+        # The managed columns are an additive extension of the legacy message schema.
+        with self._transaction() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(registrations)")}
+            if "attempt_id" not in columns:
+                db.execute("ALTER TABLE registrations ADD COLUMN attempt_id TEXT")
+                db.execute("ALTER TABLE registrations ADD COLUMN mcp_probe INTEGER DEFAULT 0")
+                db.execute("ALTER TABLE registrations ADD COLUMN mcp_ready INTEGER DEFAULT 0")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -768,12 +781,13 @@ class Store:
         binding = None if reg.binding is None else json.dumps(reg.binding, sort_keys=True)
         with self._transaction() as conn:
             conn.execute(
-                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(10)}) "
+                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(11)}) "
                 "ON CONFLICT(token) DO UPDATE SET name = excluded.name, "
                 "harness = excluded.harness, "
                 "client = excluded.client, delivery_mode = excluded.delivery_mode, "
                 "binding = excluded.binding, pid = excluded.pid, created_at = excluded.created_at, "
-                "last_seen = excluded.last_seen, online = excluded.online",
+                "last_seen = excluded.last_seen, online = excluded.online, "
+                "attempt_id = excluded.attempt_id, mcp_probe = 0, mcp_ready = 0",
                 (
                     reg.token,
                     reg.name,
@@ -785,6 +799,7 @@ class Store:
                     reg.created_at,
                     reg.last_seen,
                     int(reg.online),
+                    reg.attempt_id,
                 ),
             )
         log.info(
@@ -800,12 +815,14 @@ class Store:
         found = self._registrations("token = ?", (token,))
         return found[0] if found else None
 
-    def latest_delivery_registration(self, name: str) -> Registration | None:
+    def latest_delivery_registration(
+        self, name: str, attempt_id: str | None = None
+    ) -> Registration | None:
         """The online binding to deliver through; a waiter's fallback never beats a live one."""
         _check_name(name, "name")
         found = self._registrations(
-            "name = ? AND online = 1 AND delivery_mode IS NOT NULL",
-            (name, FALLBACK_MODE),
+            "name = ? AND attempt_id IS ? AND online = 1 AND delivery_mode IS NOT NULL",
+            (name, attempt_id, FALLBACK_MODE),
             "ORDER BY delivery_mode = ?, created_at DESC LIMIT 1",
         )
         return found[0] if found else None
@@ -841,12 +858,43 @@ class Store:
             changed = conn.execute("UPDATE registrations SET online = 0 WHERE online = 1").rowcount
         log.info("marked %d registrations offline", changed)
 
-    def online_names(self) -> set[str]:
+    def record_mcp_probe(self, token: str) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE registrations SET mcp_probe=1 WHERE token=? "
+                "AND online=1 AND client='mcp' AND attempt_id IS NOT NULL",
+                (token,),
+            )
+
+    def mark_mcp_ready(self, token: str) -> bool:
+        with self._transaction() as db:
+            return (
+                db.execute(
+                    "UPDATE registrations SET mcp_ready=1 WHERE token=? "
+                    "AND online=1 AND client='mcp' AND mcp_probe=1",
+                    (token,),
+                ).rowcount
+                == 1
+            )
+
+    def online_names(self, attempts: Mapping[str, str] | None = None) -> set[str]:
+        return self._present_names(attempts or {}, ready=False)
+
+    def ready_names(self, attempts: Mapping[str, str]) -> set[str]:
+        return self._present_names(attempts, ready=True)
+
+    def _present_names(self, attempts: Mapping[str, str], *, ready: bool) -> set[str]:
+        where = "online=1 AND mcp_ready=1" if ready else "online=1"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT name FROM registrations WHERE online = 1"
+                f"SELECT DISTINCT name, attempt_id FROM registrations WHERE {where}"
             ).fetchall()
-        return {str(row[0]) for row in rows}
+        return {
+            name
+            for name, attempt in rows
+            if (attempt is not None and attempts.get(name) == attempt)
+            or (attempt is None and not name.startswith(MANAGED_PREFIX) and not ready)
+        }
 
     def context_state(self, context_id: str) -> ContextState:
         """Turns, turn-cap override and closer; a context never written has no turns."""

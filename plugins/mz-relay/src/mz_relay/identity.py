@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import secrets
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
+from types import MappingProxyType
 
-from mz_relay.errors import IdentityError
-from mz_relay.roster import AgentSpec, Harness, Roster
+from mz_relay.errors import AuthError, IdentityError
+from mz_relay.ext.board_data import transaction
+from mz_relay.extensions import ManagedAccess
+from mz_relay.managed.config import ManagedConfig
+from mz_relay.managed.contracts import AttemptRef, ProcessState
+from mz_relay.managed.records import ManagedRecords
+from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, Label, Roster, ToolMode
 
 log = logging.getLogger(__name__)
 
@@ -25,8 +37,14 @@ def resolve_identity(roster: Roster, query: IdentityQuery) -> AgentSpec:
     if not query.cwd.is_absolute():
         raise IdentityError("identity_unresolved", f"cwd must be absolute, got {query.cwd}")
     if query.name is not None:
+        if query.name.startswith(MANAGED_PREFIX):
+            raise AuthError("managed registration requires an authenticated attempt")
         return _by_name(roster, query.name, query.harness)
-    candidates = [spec for spec in roster.agents.values() if spec.harness is query.harness]
+    candidates = [
+        spec
+        for spec in roster.agents.values()
+        if spec.harness is query.harness and not spec.name.startswith(MANAGED_PREFIX)
+    ]
     if query.harness is Harness.CLAUDE:
         candidates = _by_config_dir(candidates, query.config_dir)
     return _by_cwd(candidates, query)
@@ -87,3 +105,134 @@ def _real(path: Path) -> Path:
         return path.resolve()
     except (RuntimeError, OSError) as exc:
         raise IdentityError("identity_unresolved", f"cannot resolve {path}: {exc}") from exc
+
+
+def _live(db: sqlite3.Connection, name: str) -> CurrentAttempt | None:
+    attempt = current_attempt(db, name)
+    if attempt is not None and attempt.process_state in {
+        ProcessState.STARTING,
+        ProcessState.RUNNING,
+    }:
+        return attempt
+    return None
+
+
+class ManagedIdentity:
+    """Projects supply stable identities; the board serializes all current-attempt fences."""
+
+    def __init__(self, records: ManagedRecords, config: Callable[[], ManagedConfig | None]) -> None:
+        self.records = records
+        self.config = config
+        with records.connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS managed_registration_proofs("
+                "attempt_id TEXT PRIMARY KEY REFERENCES managed_attempts(attempt_id) "
+                "ON DELETE CASCADE,"
+                "digest BLOB NOT NULL)"
+            )
+
+    def set_credential(self, ref: AttemptRef, proof: str) -> None:
+        """Install the launcher's high-entropy proof once, before handing it to the harness."""
+        if not isinstance(proof, str) or not (1 <= len(proof) <= 4096 and proof.isascii()):
+            raise ValueError("invalid managed registration credential")
+        digest = sha256(proof.encode()).digest()
+        with self.records.connect() as db, transaction(db):
+            attempt = _live(db, ref.worker_id)
+            if attempt is None or attempt.ref != ref:
+                raise AuthError("managed attempt is no longer active")
+            db.execute(
+                "INSERT INTO managed_registration_proofs VALUES (?, ?) "
+                "ON CONFLICT(attempt_id) DO NOTHING",
+                (ref.attempt_id, digest),
+            )
+            self._require_proof(db, ref, proof)
+
+    @contextmanager
+    def fence(self, worker: str) -> Iterator[str | None]:
+        """Serialize with board attempt transitions until the relay Store write commits."""
+        with self.records.connect() as db, transaction(db):
+            attempt = _live(db, worker)
+            yield None if attempt is None else attempt.ref.attempt_id
+
+    @staticmethod
+    def _require_proof(db: sqlite3.Connection, ref: AttemptRef, proof: str) -> None:
+        row = db.execute(
+            "SELECT digest FROM managed_registration_proofs WHERE attempt_id = ?",
+            (ref.attempt_id,),
+        ).fetchone()
+        if row is None or not secrets.compare_digest(row[0], sha256(proof.encode()).digest()):
+            raise AuthError("invalid managed registration credential")
+
+    def authenticate(self, query: IdentityQuery, ref: AttemptRef, proof: str) -> ManagedAccess:
+        if not (1 <= len(proof) <= 4096 and proof.isascii()):
+            raise AuthError("invalid managed registration credential")
+        if query.name != ref.worker_id:
+            raise AuthError("managed registration requires the exact worker name")
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            attempt = _live(db, ref.worker_id)
+            if attempt is None or attempt.ref != ref:
+                raise AuthError("managed attempt is no longer active")
+            self._require_proof(db, ref, proof)
+            worker = worker_record(db, ref.worker_id)
+            if worker is None or worker.spec is None or worker.spec.harness is not query.harness:
+                raise AuthError("managed registration harness does not match")
+            if (
+                attempt.workspace_path is None
+                or not query.cwd.is_absolute()
+                or _real(query.cwd) != _real(Path(attempt.workspace_path))
+            ):
+                raise AuthError("managed registration workspace does not match")
+            return ManagedAccess(worker.project, ref, worker.spec.grants)
+
+    def access(self, ref: AttemptRef, harness: Harness) -> ManagedAccess:
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            worker = worker_record(db, ref.worker_id)
+            attempt = _live(db, ref.worker_id)
+            if (
+                attempt is None
+                or attempt.ref != ref
+                or worker is None
+                or worker.spec is None
+                or worker.spec.harness is not harness
+            ):
+                raise AuthError("managed attempt is no longer active")
+            return ManagedAccess(worker.project, ref, worker.spec.grants)
+
+    def roster(self, static: Roster) -> Roster:
+        config = self.config()
+        agents = dict(static.agents)
+        attempts: dict[str, str] = {}
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            for row in db.execute("SELECT project FROM managed_projects ORDER BY project"):
+                for worker in team_records(db, row[0]):
+                    spec = worker.spec
+                    assert spec is not None
+                    attempt = _live(db, worker.worker_id)
+                    if attempt is not None:
+                        attempts[worker.worker_id] = attempt.ref.attempt_id
+                    profile = None if config is None else config.profiles.get(spec.profile_id)
+                    agents[worker.worker_id] = AgentSpec(
+                        name=worker.worker_id,
+                        harness=spec.harness,
+                        label=Label.LOCAL if profile is None else profile.label,
+                        role=spec.role,
+                        description=f"{worker.project}/{worker.slot_key}",
+                        may_send_to=frozenset(),
+                        tools=ToolMode.READ_ONLY if profile is None else profile.tools,
+                        cwd=None
+                        if attempt is None or attempt.workspace_path is None
+                        else Path(attempt.workspace_path),
+                        claude_config_dir=None,
+                        codex_home=None,
+                        codex_thread=None,
+                        codex_bin="codex",
+                    )
+        return replace(
+            static,
+            agents=MappingProxyType(agents),
+            attempts=MappingProxyType(attempts),
+            attempt_scope=self.fence,
+        )
