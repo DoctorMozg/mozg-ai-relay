@@ -1,0 +1,347 @@
+"""Exercise the Pi RPC boundary and relay MCP readiness on the same daemon socket."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import pytest
+from mz_relay import __version__
+from mz_relay.adapters.socket_adapter import SocketAdapter
+from mz_relay.identity import ManagedIdentity
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillMode, WorkerSpec
+from mz_relay.managed.driver import DeliveryAcceptance, DeliveryRequest, LaunchRequest, ProbeRequest
+from mz_relay.managed.pi_driver import PiDriver
+from mz_relay.managed.resources import ResolvedResources, ResolvedSkill
+from mz_relay.managed.workspace import PreparedWorkspace
+from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
+from mz_relay.roster import Harness, Label, ToolMode
+from mz_relay.service import RelayService, ServiceDeps
+from relay_rig import ServiceRig, wait_until
+from test_managed_identity import PROOF, SCOPE, compose_service, launch
+from test_managed_identity import managed_rig as managed_rig
+from test_managed_mcp import auth_file, service_wire
+
+BOOTSTRAP_TOOL = "mcp__relay__peers"
+SESSION = "00000000-0000-4000-8000-000000000001"
+
+
+def fake_pi() -> None:
+    args = sys.argv[1:]
+    if "--help" in args:
+        print("--agent-dir --mode --no-approve --no-extensions --extension --skill")
+        return
+
+    def send(record: dict[str, object]) -> None:
+        print(json.dumps(record), flush=True)
+
+    config = Path(args[args.index("--agent-dir") + 1])
+    server = json.loads((config / "mcp.json").read_text())["mcpServers"]["relay"]
+    mcp: subprocess.Popen[str] | None = None
+
+    def rpc(method: str, params: dict[str, object], rid: int | None) -> object:
+        assert mcp is not None
+        assert mcp.stdin is not None
+        assert mcp.stdout is not None
+        frame = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+            **({"id": rid} if rid else {}),
+        }
+        mcp.stdin.write(json.dumps(frame) + "\n")
+        mcp.stdin.flush()
+        with Path("wire").open("a") as log:
+            log.write(method + "\n")
+        if rid is None:
+            return None
+        reply = json.loads(mcp.stdout.readline())
+        assert reply["id"] == rid
+        return reply["result"]
+
+    def connect() -> None:
+        nonlocal mcp
+        if mcp is not None:
+            mcp.terminate()
+            mcp.wait(timeout=3)
+        mcp = subprocess.Popen(
+            [server["command"], *server["args"]],
+            env={**os.environ, **server["env"]},
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        init = rpc("initialize", {"protocolVersion": "2025-06-18"}, 1)
+        assert isinstance(init, dict)
+        assert init["protocolVersion"] == "2025-06-18"
+        rpc("notifications/initialized", {}, None)
+        listed = rpc("tools/list", {}, 2)
+        assert isinstance(listed, dict)
+        assert "peers" in {tool["name"] for tool in listed["tools"]}
+
+    Path("argv.json").write_text(json.dumps(args))
+    Path("env.json").write_text(json.dumps(sorted(os.environ)))
+    try:
+        connect()
+        for line in sys.stdin:
+            request = json.loads(line)
+            kind = request["type"]
+            data: dict[str, object] = {}
+            message = request.get("message", "")
+            if kind == "get_state":
+                data = {
+                    "sessionId": SESSION,
+                    "model": {"provider": "fixture", "id": "model"},
+                    "isStreaming": False,
+                    "isCompacting": False,
+                }
+            elif kind == "prompt":
+                data["disposition"] = "handled" if message.startswith("/mcp ") else "started"
+                if message == "/mcp reconnect relay":
+                    connect()
+                with Path("prompts").open("a") as prompts:
+                    prompts.write(message.replace("\n", " ") + "\n")
+            send(
+                {
+                    "type": "response",
+                    "id": request["id"],
+                    "command": kind,
+                    "success": True,
+                    "data": data,
+                }
+            )
+            if kind == "prompt" and BOOTSTRAP_TOOL in message:
+                if Path("stall").exists():
+                    continue
+                outcome = rpc("tools/call", {"name": "peers", "arguments": {}}, 3)
+                assert isinstance(outcome, dict)
+                send({"type": "agent_start"})
+                send(
+                    {
+                        "type": "tool_execution_end",
+                        "toolName": BOOTSTRAP_TOOL,
+                        "isError": outcome["isError"],
+                    }
+                )
+                send({"type": "agent_settled", "aborted": False})
+    finally:
+        if mcp is not None:
+            mcp.terminate()
+            mcp.wait(timeout=3)
+
+
+@pytest.fixture
+def launch_request(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+    relay_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> LaunchRequest:
+    rig, identity = managed_rig
+    identity.records.create_project(
+        ProjectSpec("pi", "pi", "repo"),
+        scope=SCOPE,
+        operation_id="create-pi",
+        workers=(WorkerSpec("build", Harness.PI, "test", "builder", GrantSet(board_read=True)),),
+    )
+    worker = identity.records.team("pi")[0].worker_id
+    attempt = launch(identity, worker, rig.home)
+    capability = auth_file(rig.home / "attempt.auth", worker, attempt.attempt_id, PROOF)
+    exe = rig.home / "pi"
+    exe.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(__file__)} "$@"\n')
+    exe.chmod(0o700)
+    for key, value in relay_env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv(ORCHESTRATOR_AUTH_FILE, "/should-not-leak")
+    skill = rig.home / "SKILL.md"
+    skill.write_text("---\nname: fixture\ndescription: Test skill\n---\nFixture content.\n")
+    return LaunchRequest(
+        attempt,
+        HarnessProfile(
+            "test",
+            Harness.PI,
+            exe,
+            "fixture",
+            "model",
+            Label.LOCAL,
+            frozenset(),
+            ToolMode.FULL,
+            ProfileScope.WORKSPACE,
+        ),
+        PreparedWorkspace(rig.home, rig.home / ".git", "a" * 40, None),
+        ResolvedResources(
+            skills=(ResolvedSkill("fixture", skill, skill.read_text(), SkillMode.PRELOAD, True),)
+        ),
+        auth_file=capability,
+    )
+
+
+@pytest.mark.parametrize("initial", ["", "Summarize the workspace."])
+def test_scoped_rpc_probe_and_refresh(
+    launch_request: LaunchRequest,
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+    initial: str,
+) -> None:
+    rig, identity = managed_rig
+    request = replace(launch_request, initial_prompt=initial)
+    driver = PiDriver()
+    assert driver.validate(request.profile).readiness_probe
+    with service_wire(rig):
+        session = driver.start(request)
+        try:
+            assert driver.attach(session)
+            assert session.reference == SESSION
+            assert not driver.attach(replace(session, reference="wrong-session"))
+            args = json.loads((rig.home / "argv.json").read_text())
+            assert {"--no-approve", "--no-extensions", "builtin:mcp"} <= set(args)
+            config = Path(args[args.index("--agent-dir") + 1])
+            assert config.stat().st_mode & 0o777 == 0o700
+            server = json.loads((config / "mcp.json").read_text())["mcpServers"]["relay"]
+            assert server["args"][-3:] == ["mcp", "--harness", "pi"]
+            assert server["env"][MANAGED_AUTH_FILE] == str(request.auth_file)
+            assert ORCHESTRATOR_AUTH_FILE not in json.loads((rig.home / "env.json").read_text())
+            assert "--append-system-prompt" in args
+
+            assert driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=False))
+            worker = request.attempt.worker_id
+            assert worker in rig.store.ready_names({worker: request.attempt.attempt_id})
+            assert driver.deliver(DeliveryRequest(session, "alice", "message-1", "/mcp")) is (
+                DeliveryAcceptance.ACCEPTED
+            )
+            prompts = (rig.home / "prompts").read_text().splitlines()
+            assert BOOTSTRAP_TOOL in prompts[0]
+            assert len(prompts) == (3 if initial else 2)
+            if initial:
+                assert prompts[1] == initial
+            assert prompts[-1] != "/mcp"
+            assert prompts[-1].endswith("/mcp")
+        except BaseException:
+            driver.stop(session)
+            raise
+    try:
+        rig.service = compose_service(rig, identity)
+        with service_wire(rig):
+            assert worker not in rig.store.ready_names({worker: request.attempt.attempt_id})
+            assert driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=True))
+            assert worker in rig.store.ready_names({worker: request.attempt.attempt_id})
+            assert driver.attach(session)
+            assert (rig.home / "wire").read_text().splitlines() == [
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+            ] * 2
+            assert any(event.tool == BOOTSTRAP_TOOL for event in driver.inspect(session).events)
+    finally:
+        driver.stop(session)
+    assert not driver.attach(session)
+
+
+def test_probe_deadline_and_concurrent_delivery(
+    launch_request: LaunchRequest, managed_rig: tuple[ServiceRig, ManagedIdentity]
+) -> None:
+    rig, _ = managed_rig
+    (rig.home / "stall").touch()
+    driver = PiDriver()
+    with service_wire(rig):
+        session = driver.start(launch_request)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    driver.probe, ProbeRequest(session, time.monotonic() + 2, False)
+                )
+                assert wait_until(lambda: (rig.home / "prompts").exists(), 1)
+                assert driver.inspect(session).running
+                assert driver.deliver(DeliveryRequest(session, "alice", "message-2", "later")) is (
+                    DeliveryAcceptance.REJECTED
+                )
+                with pytest.raises(TimeoutError):
+                    future.result(timeout=3)
+            worker = launch_request.attempt.worker_id
+            assert worker not in rig.store.ready_names({worker: launch_request.attempt.attempt_id})
+        finally:
+            driver.stop(session)
+
+
+@pytest.mark.parametrize(
+    ("scope", "tools"),
+    [(ProfileScope.READ_ONLY, ToolMode.FULL), (ProfileScope.WORKSPACE, ToolMode.READ_ONLY)],
+)
+def test_refuses_read_only_profiles(
+    launch_request: LaunchRequest, scope: ProfileScope, tools: ToolMode
+) -> None:
+    driver = PiDriver()
+    profile = replace(launch_request.profile, scope=scope, tools=tools)
+    with pytest.raises(ValueError, match="read-only"):
+        driver.validate(profile)
+    with pytest.raises(ValueError, match="read-only"):
+        driver.start(replace(launch_request, profile=profile))
+
+
+@pytest.mark.live_pi
+def test_live_scoped_pi(
+    launch_request: LaunchRequest, managed_rig: tuple[ServiceRig, ManagedIdentity]
+) -> None:
+    """Opt in with MZ_RELAY_TEST_PI_{EXECUTABLE,PROVIDER,MODEL,ENV} and -m live_pi."""
+    executable = os.environ.get("MZ_RELAY_TEST_PI_EXECUTABLE")
+    provider = os.environ.get("MZ_RELAY_TEST_PI_PROVIDER")
+    model = os.environ.get("MZ_RELAY_TEST_PI_MODEL")
+    if not executable or not provider or not model:
+        pytest.skip("select an authorized scoped Pi executable, provider and model")
+    env_names = frozenset(os.environ.get("MZ_RELAY_TEST_PI_ENV", "").split())
+    request = replace(
+        launch_request,
+        profile=replace(
+            launch_request.profile,
+            executable=Path(executable).resolve(strict=True),
+            account=provider,
+            model=model,
+            environment=env_names,
+        ),
+    )
+    rig, identity = managed_rig
+    rig.service = RelayService(
+        ServiceDeps(
+            rig.store,
+            rig.roster,
+            rig.clock,
+            {Harness.PI: SocketAdapter(Harness.PI, rig.paths)},
+            rig.paths,
+            rig.changed,
+            __version__,
+            rig.extensions,
+            managed=identity,
+        )
+    )
+    worker, attempt = request.attempt.worker_id, request.attempt.attempt_id
+    driver = PiDriver()
+    with service_wire(rig):
+        session = driver.start(request)
+        try:
+            for refresh in (False, True):
+                before = rig.store._registrations("client='mcp' AND name=?", (worker,))
+                assert driver.probe(ProbeRequest(session, time.monotonic() + 45, refresh))
+                assert worker in rig.store.ready_names({worker: attempt})
+                after = rig.store._registrations("client='mcp' AND name=?", (worker,))
+                assert {row.token for row in after if row.online} - {
+                    row.token for row in before if row.online
+                } or not refresh
+                assert driver.attach(session)
+                print(f"Pi relay MCP ready, refresh={refresh}, session={session.reference}")
+            assert rig.store.latest_delivery_registration(worker, attempt) is not None
+        finally:
+            driver.stop(session)
+
+
+if __name__ == "__main__":
+    fake_pi()
