@@ -60,14 +60,15 @@ EVENT_STATEMENTS = (
     "WHEN NEW.status IS NOT OLD.status BEGIN "
     "INSERT INTO events(at, kind, source, id, recipient, status) "
     "VALUES(NEW.updated_at, 'message', NEW.source, NEW.id, NEW.recipient, NEW.status); END",
-    # online is the agent's state over all its registrations, not this one row's.
+    # A managed disconnect writes its event explicitly under the board attempt fence.
     "CREATE TRIGGER IF NOT EXISTS events_presence_insert AFTER INSERT ON registrations "
     "WHEN NEW.online = 1 BEGIN INSERT INTO events(at, kind, agent, online) "
     "VALUES(NEW.last_seen, 'presence', NEW.name, 1); END",
     "CREATE TRIGGER IF NOT EXISTS events_presence_update AFTER UPDATE OF online ON registrations "
-    "WHEN NEW.online IS NOT OLD.online BEGIN INSERT INTO events(at, kind, agent, online) "
+    "WHEN NEW.online IS NOT OLD.online AND NEW.attempt_id IS NULL "
+    "BEGIN INSERT INTO events(at, kind, agent, online) "
     "VALUES(NEW.last_seen, 'presence', NEW.name, EXISTS(SELECT 1 FROM registrations "
-    "WHERE name = NEW.name AND online = 1)); END",
+    "WHERE name = NEW.name AND online = 1 AND attempt_id IS NULL)); END",
     f"CREATE TRIGGER IF NOT EXISTS events_prune AFTER INSERT ON events BEGIN "
     f"DELETE FROM events WHERE seq <= NEW.seq - {EVENTS_KEPT}; END",
 )
@@ -107,7 +108,7 @@ class StoredMessage:
 
 @dataclass(frozen=True)
 class StatusChange:
-    """A status write; None keeps via, attempts and handed_off_at, and clears the rest."""
+    """A status write; None preserves delivery metadata and clears transient scheduling."""
 
     status: Status
     reason: str | None = None
@@ -299,7 +300,6 @@ class Store:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._migrate()
-            self._migrate_managed()
         except StoreError:
             self._conn.close()
             raise
@@ -317,6 +317,7 @@ class Store:
                 for statement in SCHEMA.split(";"):
                     if statement.strip():
                         conn.execute(statement)
+                self._migrate_managed_columns(conn)
                 for statement in EVENT_STATEMENTS:
                     conn.execute(statement)
                 conn.execute(
@@ -337,9 +338,9 @@ class Store:
                 )
             if version < 2:
                 conn.execute(CONTEXT_INDEX)
-            if version < 3:
-                for statement in EVENT_STATEMENTS:
-                    conn.execute(statement)
+            self._migrate_managed_columns(conn)
+            for statement in EVENT_STATEMENTS:
+                conn.execute(statement)
             if version < SCHEMA_VERSION:
                 conn.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",
@@ -347,17 +348,18 @@ class Store:
                 )
                 log.info("migrated store schema %d to %d in %s", version, SCHEMA_VERSION, self.path)
 
-    def _migrate_managed(self) -> None:
+    @staticmethod
+    def _migrate_managed_columns(db: sqlite3.Connection) -> None:
         # The managed columns are an additive extension of the legacy message schema.
-        with self._transaction() as db:
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(registrations)")}
-            if "attempt_id" not in columns:
-                db.execute("ALTER TABLE registrations ADD COLUMN attempt_id TEXT")
-                db.execute("ALTER TABLE registrations ADD COLUMN mcp_probe INTEGER DEFAULT 0")
-                db.execute("ALTER TABLE registrations ADD COLUMN mcp_ready INTEGER DEFAULT 0")
-            message_columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
-            if "delivery_attempt_id" not in message_columns:
-                db.execute("ALTER TABLE messages ADD COLUMN delivery_attempt_id TEXT")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(registrations)")}
+        if "attempt_id" not in columns:
+            db.execute("ALTER TABLE registrations ADD COLUMN attempt_id TEXT")
+            db.execute("ALTER TABLE registrations ADD COLUMN mcp_probe INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE registrations ADD COLUMN mcp_ready INTEGER NOT NULL DEFAULT 0")
+            db.execute("DROP TRIGGER IF EXISTS events_presence_update")
+        message_columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+        if "delivery_attempt_id" not in message_columns:
+            db.execute("ALTER TABLE messages ADD COLUMN delivery_attempt_id TEXT")
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -680,7 +682,9 @@ class Store:
             log.info("inbox pulled %d messages for %s", len(pulled), recipient)
         return pulled
 
-    def lease_fallback(self, recipient: str, now: float, lease_s: float) -> StoredMessage | None:
+    def lease_fallback(
+        self, recipient: str, now: float, lease_s: float, *, attempt_id: str | None = None
+    ) -> StoredMessage | None:
         """Leases the oldest FALLBACK row to the rewake waiter, in one transaction."""
         _check_name(recipient, "recipient")
         if not lease_s > 0:
@@ -695,7 +699,9 @@ class Store:
             if key is None:
                 return None
             source, msg_id = key
-            change = StatusChange(Status.LEASED, lease_until=now + lease_s)
+            change = StatusChange(
+                Status.LEASED, lease_until=now + lease_s, delivery_attempt_id=attempt_id
+            )
             if not self._apply(source, msg_id, change, now, fallback):
                 return None
             [leased] = self._select("source = ? AND id = ?", (source, msg_id))
@@ -837,7 +843,7 @@ class Store:
         found = self._registrations(
             "name = ? AND attempt_id IS ? AND online = 1 AND delivery_mode IS NOT NULL",
             (name, attempt_id, FALLBACK_MODE),
-            "ORDER BY delivery_mode = ?, created_at DESC LIMIT 1",
+            "ORDER BY delivery_mode = ?, created_at DESC, rowid DESC LIMIT 1",
         )
         return found[0] if found else None
 
@@ -850,13 +856,29 @@ class Store:
             ).fetchall()
         return [_registration(row) for row in rows]
 
-    def set_online(self, token: str, online: bool, now: float) -> None:
+    def set_online(
+        self, token: str, online: bool, now: float, *, current_attempt: str | None = None
+    ) -> None:
         _check_name(token, "token")
-        with self._transaction() as conn:
-            conn.execute(
-                "UPDATE registrations SET online = ?, last_seen = ? WHERE token = ?",
-                (int(online), now, token),
-            )
+        with self._transaction() as db:
+            row = db.execute(
+                "UPDATE registrations SET online=?, last_seen=?, "
+                "mcp_probe=CASE WHEN ? THEN mcp_probe ELSE 0 END, "
+                "mcp_ready=CASE WHEN ? THEN mcp_ready ELSE 0 END WHERE token=? "
+                "RETURNING name, attempt_id",
+                (int(online), now, int(online), int(online), token),
+            ).fetchone()
+            if (
+                row is not None
+                and current_attempt is not None
+                and row["attempt_id"] == current_attempt
+            ):
+                db.execute(
+                    "INSERT INTO events(at, kind, agent, online) "
+                    "VALUES(?, 'presence', ?, EXISTS(SELECT 1 FROM registrations "
+                    "WHERE name=? AND attempt_id=? AND online=1))",
+                    (now, row["name"], row["name"], current_attempt),
+                )
 
     def record_ext_change(self, ext: str, actor: str, now: float) -> None:
         """An `ext` event: an extension changed its own state, so watchers reload it."""
@@ -869,7 +891,9 @@ class Store:
 
     def mark_all_offline(self) -> None:
         with self._transaction() as conn:
-            changed = conn.execute("UPDATE registrations SET online = 0 WHERE online = 1").rowcount
+            changed = conn.execute(
+                "UPDATE registrations SET online=0, mcp_probe=0, mcp_ready=0 WHERE online=1"
+            ).rowcount
         log.info("marked %d registrations offline", changed)
 
     def record_mcp_probe(self, token: str) -> None:
@@ -880,16 +904,22 @@ class Store:
                 (token,),
             )
 
-    def mark_mcp_ready(self, token: str) -> bool:
+    def mark_mcp_ready(self, token: str, now: float) -> bool:
         with self._transaction() as db:
-            return (
+            row = db.execute(
+                "SELECT name, mcp_ready FROM registrations WHERE token=? "
+                "AND online=1 AND client='mcp' AND mcp_probe=1 AND attempt_id IS NOT NULL",
+                (token,),
+            ).fetchone()
+            if row is None:
+                return False
+            if not row["mcp_ready"]:
+                db.execute("UPDATE registrations SET mcp_ready=1 WHERE token=?", (token,))
                 db.execute(
-                    "UPDATE registrations SET mcp_ready=1 WHERE token=? "
-                    "AND online=1 AND client='mcp' AND mcp_probe=1",
-                    (token,),
-                ).rowcount
-                == 1
-            )
+                    "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', 'managed', ?)",
+                    (now, row["name"]),
+                )
+            return True
 
     def online_names(self, attempts: Mapping[str, str] | None = None) -> set[str]:
         return self._present_names(attempts or {}, ready=False)

@@ -402,7 +402,9 @@ class DeliveryEngine:
         if not self._write(attempt.row, change, expected, f"outcome {Outcome.UNREACHABLE}"):
             return
         if attempt.registration is not None:
-            store.set_online(attempt.registration.token, False, now)
+            store.set_online(
+                attempt.registration.token, False, now, current_attempt=attempt.attempt_id
+            )
             log.info(
                 "%s registration of %s is unreachable; marked offline",
                 attempt.registration.delivery_mode,
@@ -458,6 +460,7 @@ class DeliveryEngine:
         if row.delivery_attempt_id is not None and expected in {
             Status.DELIVERING,
             Status.HANDED_OFF,
+            Status.LEASED,
         }:
             changed = store.update(
                 env.source,

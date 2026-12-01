@@ -13,12 +13,32 @@ from mz_relay.identity import ManagedIdentity
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, WorkerSpec
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.roster import Harness, parse_roster
-from mz_relay.service import ConnState, RelayService, ServiceDeps
+from mz_relay.service import ConnState, ManagedControl, RelayService, ServiceDeps
+from mz_relay.store import Store
 from relay_rig import ServiceRig, pull_roster
 
 PROOF = "fixture-managed-credential"
 WORKER = WorkerSpec("build", Harness.OPENCODE, "test", "builder", GrantSet(board_read=True))
 SCOPE = MutationScope("alice", lambda _: True)
+
+
+def compose_service(
+    rig: ServiceRig, identity: ManagedIdentity, control: ManagedControl | None = None
+) -> RelayService:
+    return RelayService(
+        ServiceDeps(
+            rig.store,
+            rig.roster,
+            rig.clock,
+            {Harness.OPENCODE: rig.adapter},
+            rig.paths,
+            rig.changed,
+            __version__,
+            rig.extensions,
+            managed=identity,
+            managed_control=control,
+        )
+    )
 
 
 @pytest.fixture
@@ -28,19 +48,7 @@ def managed_rig(relay_home: Path) -> Iterator[tuple[ServiceRig, ManagedIdentity]
         with records.connect() as db:
             migrate_managed(db)
         identity = ManagedIdentity(records, lambda: None)
-        rig.service = RelayService(
-            ServiceDeps(
-                rig.store,
-                rig.roster,
-                rig.clock,
-                {Harness.OPENCODE: rig.adapter},
-                rig.paths,
-                rig.changed,
-                __version__,
-                rig.extensions,
-                managed=identity,
-            )
-        )
+        rig.service = compose_service(rig, identity)
         yield rig, identity
 
 
@@ -54,7 +62,7 @@ def add_worker(identity: ManagedIdentity, project: str) -> str:
     return identity.records.team(project)[0].worker_id
 
 
-def launch(identity: ManagedIdentity, worker: str, path: Path) -> AttemptRef:
+def launch(identity: ManagedIdentity, worker: str, path: Path, *, proof: str = PROOF) -> AttemptRef:
     attempt = AttemptRef.fresh(worker)
     with identity.records.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -69,7 +77,7 @@ def launch(identity: ManagedIdentity, worker: str, path: Path) -> AttemptRef:
             (attempt.attempt_id, worker, str(path)),
         )
         db.commit()
-    identity.set_credential(attempt, PROOF)
+    identity.set_credential(attempt, proof)
     return attempt
 
 
@@ -99,7 +107,7 @@ def test_explicit_identity_and_registration_proof(
     assert first != second
     assert {first, second} <= rig.service.effective_roster().agents.keys()
     attempt = launch(identity, first, rig.home)
-    second_attempt = launch(identity, second, rig.home)
+    second_attempt = launch(identity, second, rig.home, proof="other-managed-credential")
     conn = rig.hello()
 
     for kwargs in (
@@ -112,6 +120,8 @@ def test_explicit_identity_and_registration_proof(
     ):
         with pytest.raises(RelayError, match="managed"):
             register(rig, conn, attempt, **kwargs)
+    with pytest.raises(RelayError, match="credential"):
+        register(rig, conn, second_attempt)
     with pytest.raises(RelayError, match="managed"):
         register(rig, rig.hello(client="cli"), attempt)
     assert rig.register(conn, None, cwd=str(rig.home / "alice"))["agent"]["name"] == "alice"
@@ -149,7 +159,15 @@ def test_current_presence_and_ready_are_connection_and_attempt_scoped(
         rig.call(native, "inbox", token=native_token)
     with pytest.raises(RelayError, match="attempt"):
         register(rig, rig.hello(), attempt)
-    assert register(rig, rig.hello(), fresh)
+    reconnect = rig.hello()
+    assert register(rig, reconnect, fresh)
+    since = rig.call(reconnect, "watch")["last_seq"]
+    rig.service.connection_closed(reconnect)
+    changes = rig.call(rig.hello(), "watch", since=since)["events"]
+    assert [(event["agent"], event["online"]) for event in changes] == [(worker, False)]
+    since = changes[-1]["seq"]
+    rig.service.connection_closed(native)
+    assert rig.call(rig.hello(), "watch", since=since)["events"] == []
 
 
 def test_restart_requires_a_fresh_mcp_probe_and_fences_old_tool_tokens(
@@ -167,7 +185,10 @@ def test_restart_requires_a_fresh_mcp_probe_and_fences_old_tool_tokens(
     rig.call(mcp, "peers", token=token)
     rig.call(mcp, "mcp_ready", token=token)
 
+    rig.store.close()
+    rig.store = Store(rig.paths.db)
     rig.store.mark_all_offline()
+    rig.service = compose_service(rig, ManagedIdentity(identity.records, identity.config))
     assert worker not in rig.store.ready_names({worker: attempt.attempt_id})
     with pytest.raises(RelayError, match="attempt"):
         rig.call(rig.hello(), "ext_call", token=token, tool="board_list", args={})

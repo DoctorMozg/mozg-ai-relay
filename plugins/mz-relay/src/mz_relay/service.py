@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 from mz_relay import texts
 from mz_relay.clock import Clock, iso_utc
@@ -28,7 +29,9 @@ from mz_relay.errors import (
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.config import ControlSelection
+from mz_relay.managed.contracts import AttemptRef, ControlAction
+from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
@@ -108,6 +111,23 @@ class ConnState:
 
 
 @dataclass(frozen=True)
+class ManagedControlCall:
+    selection: ControlSelection
+    arguments: Mapping[str, object]
+    scope: MutationScope
+
+
+class ManagedControl(Protocol):
+    """Resolve canonical scope before executing an authenticated control action."""
+
+    def select(
+        self, action: ControlAction, arguments: Mapping[str, object]
+    ) -> ControlSelection: ...
+
+    def dispatch(self, call: ManagedControlCall) -> dict[str, object]: ...
+
+
+@dataclass(frozen=True)
 class ServiceDeps:
     store: Store
     roster: RosterCache
@@ -118,6 +138,7 @@ class ServiceDeps:
     version: str
     extensions: Extensions
     managed: ManagedIdentity | None = None
+    managed_control: ManagedControl | None = None
 
 
 @dataclass(frozen=True)
@@ -235,6 +256,7 @@ class RelayService:
             "hello": self._hello,
             "register": self._register,
             "mcp_ready": self._mcp_ready,
+            "managed_control": self._managed_control,
             "send": self._send,
             "send_as_user": self._send_as_user,
             "user_inbox": self._user_inbox,
@@ -275,8 +297,14 @@ class RelayService:
     def connection_closed(self, conn: ConnState) -> None:
         """Takes every registration made on the connection offline."""
         now = self._deps.clock.now()
+        store, managed = self._deps.store, self._deps.managed
         for token in conn.tokens:
-            self._deps.store.set_online(token, False, now)
+            reg = store.registration(token) if managed is not None else None
+            if managed is not None and reg is not None and reg.attempt_id is not None:
+                with managed.fence(reg.name) as current:
+                    store.set_online(token, False, now, current_attempt=current)
+            else:
+                store.set_online(token, False, now)
         with self._conn_lock:
             self._connections.discard(conn.conn_id)
         if conn.tokens:
@@ -343,8 +371,13 @@ class RelayService:
         )
         pid = args.integer("pid", 1, 2**31 - 1)
         delivery = args.optional_object("delivery")
-        roster = self.effective_roster()
         access = self._registration_access(conn, args, query, native=delivery is not None)
+        roster = self.effective_roster()
+        if (
+            access is not None
+            and roster.attempts.get(access.attempt.worker_id) != access.attempt.attempt_id
+        ):
+            raise AuthError("managed attempt is no longer active")
         spec = (
             resolve_identity(roster, query)
             if access is None
@@ -428,11 +461,50 @@ class RelayService:
                 raise AuthError("managed attempt is no longer active")
             # The MCP subprocess attests after initialize and tools/list; relayd observed peers.
             store = self._deps.store
-            if not store.mark_mcp_ready(reg.token):
+            if not store.mark_mcp_ready(reg.token, self._deps.clock.now()):
                 raise AuthError("managed MCP readiness requires a successful peers probe")
-            store.record_ext_change("managed", reg.name, self._deps.clock.now())
         self._notify()
         return {"ready": True}
+
+    def notify_managed_change(self, actor: str) -> None:
+        """Publish a domain-change event after the caller's managed commit."""
+        self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
+        self._notify()
+
+    def _managed_control(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        control = self._deps.managed_control
+        if control is None:
+            raise AuthError("managed control is unavailable")
+        identity = self._managed_identity()
+        reg = self._registration(args)
+        if conn.client != "mcp" or reg.client != "mcp" or reg.name.startswith(MANAGED_PREFIX):
+            raise AuthError("managed control requires a static MCP orchestrator")
+        action = ControlAction(
+            args.choice("action", frozenset(item.value for item in ControlAction))
+        )
+        proof = args.text("orchestrator_credential")
+        arguments = _object(args, "args")
+
+        def permits(selection: ControlSelection) -> bool:
+            current = self._deps.store.registration(reg.token)
+            config = identity.config()
+            return (
+                selection.action is action
+                and current is not None
+                and config is not None
+                and config.authorize_orchestrator(
+                    current, self._deps.roster.current(), selection, proof
+                )
+                is not None
+            )
+
+        scope = MutationScope(reg.name, permits)
+        selection = control.select(action, arguments)
+        scope.require(selection)
+        result = control.dispatch(ManagedControlCall(selection, arguments, scope))
+        if action is not ControlAction.STATUS:
+            self.notify_managed_change(reg.name)
+        return result
 
     def _send(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
@@ -859,8 +931,8 @@ class RelayService:
                         "waiter of %s (session %r) released: relayd stopping", me.name, session_id
                     )
                     return {"timeout": True}
-                with self._token_fence(args):
-                    leased = store.lease_fallback(me.name, clock.now(), LEASE_S)
+                with self._token_fence(args) as attempt:
+                    leased = store.lease_fallback(me.name, clock.now(), LEASE_S, attempt_id=attempt)
                 if leased is not None:
                     log.info(
                         "waiter of %s (session %r) took %s", me.name, session_id, leased.envelope.id
@@ -880,7 +952,17 @@ class RelayService:
             raise NotFound("not_found", f"no message {msg_id} was sent to {me.name}")
         source = row.envelope.source
         change = StatusChange(Status.DELIVERED, via="rewake")
-        if store.update(source, msg_id, change, self._deps.clock.now(), expected=Status.LEASED):
+        attempt = (
+            self._registration(args).attempt_id if me.name.startswith(MANAGED_PREFIX) else None
+        )
+        if store.update(
+            source,
+            msg_id,
+            change,
+            self._deps.clock.now(),
+            expected=Status.LEASED,
+            expected_attempt=attempt,
+        ):
             log.info("rewake delivery of %s to %s confirmed", msg_id, me.name)
         current = store.get(source, msg_id)
         status = row.status if current is None else current.status
@@ -925,20 +1007,21 @@ class RelayService:
         return {}
 
     @contextmanager
-    def _token_fence(self, args: _Args) -> Iterator[None]:
+    def _token_fence(self, args: _Args) -> Iterator[str | None]:
         reg = self._maybe_registration(args)
         if reg is not None and reg.name.startswith(MANAGED_PREFIX):
             with self._managed_identity().fence(reg.name) as current:
-                if current is None or reg.attempt_id != current or not reg.online:
+                registered = self._registration(args)
+                if current is None or registered.attempt_id != current or not registered.online:
                     raise AuthError("managed attempt is no longer active")
-                yield
+                yield current
+            return
+        to = args.raw("to")
+        if isinstance(to, str) and to.startswith(MANAGED_PREFIX) and self._deps.managed:
+            with self._deps.managed.fence(to):
+                yield None
         else:
-            to = args.raw("to")
-            if isinstance(to, str) and to.startswith(MANAGED_PREFIX) and self._deps.managed:
-                with self._deps.managed.fence(to):
-                    yield
-            else:
-                yield
+            yield None
 
     def _maybe_registration(self, args: _Args) -> Registration | None:
         token = args.raw("token")

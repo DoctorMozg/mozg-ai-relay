@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 
 import pytest
@@ -14,14 +15,16 @@ from mz_relay.delivery import (
     Outcome,
 )
 from mz_relay.envelope import Status
-from mz_relay.errors import PolicyViolation
+from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
-from mz_relay.managed.config import load_managed_config
+from mz_relay.managed.config import ControlSelection, load_managed_config
+from mz_relay.managed.contracts import ControlAction
 from mz_relay.roster import Harness
-from mz_relay.service import ProjectDispatch
+from mz_relay.service import ManagedControlCall, ProjectDispatch
+from mz_relay.store import StatusChange
 from relay_rig import ServiceRig
-from test_managed_identity import SCOPE, WORKER, add_worker, launch, register
+from test_managed_identity import SCOPE, WORKER, add_worker, compose_service, launch, register
 from test_managed_identity import managed_rig as managed_rig
 
 
@@ -199,3 +202,88 @@ def test_binding_rechecks_liveness_of_roster_snapshot(
     )
     engine.run_once(Harness.OPENCODE)
     assert not rig.adapter.delivered
+
+
+def test_control_hook_reauthorizes_canonical_scope(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    configure_dispatch(rig)
+    identity.config = lambda: load_managed_config(rig.paths)
+    principal_calls: list[str] = []
+
+    class Control:
+        def select(
+            self, action: ControlAction, arguments: Mapping[str, object]
+        ) -> ControlSelection:
+            return ControlSelection(action, str(arguments["project"]), "repo", frozenset({"test"}))
+
+        def dispatch(self, call: ManagedControlCall) -> dict[str, object]:
+            call.scope.require(call.selection)
+            principal_calls.append(call.scope.principal)
+            return {"queued": True}
+
+    rig.service = compose_service(rig, identity, Control())
+    caller, token = rig.connect("alice")
+    since = rig.call(caller, "watch")["last_seq"]
+    args = {"action": "dispatch", "args": {"project": "first"}, "token": token}
+    with pytest.raises(RelayError, match="not authorized"):
+        rig.call(caller, "managed_control", **args, orchestrator_credential="invalid-proof")
+    proof = "alice-fixture-proof"
+    assert rig.call(caller, "managed_control", **args, orchestrator_credential=proof) == {
+        "queued": True
+    }
+    assert principal_calls == ["alice"]
+    events = rig.call(caller, "watch", since=since)["events"]
+    assert [(event["kind"], event["ext"], event["agent"]) for event in events] == [
+        ("ext", "managed", "alice")
+    ]
+    (rig.paths.config_dir / "alice.key").unlink()
+    with pytest.raises(RelayError, match="not authorized"):
+        rig.call(caller, "managed_control", **args, orchestrator_credential=proof)
+    assert principal_calls == ["alice"]
+
+
+def test_stale_outcome_cannot_requeue_a_claim_owned_by_the_replacement(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig, identity = managed_rig
+    worker = add_worker(identity, "first")
+    first = launch(identity, worker, rig.home)
+    register(rig, rig.hello(client="opencode"), first, delivery={"socket": "old"})
+    msg_id = new_id()
+    rig.call(
+        rig.hello(client="cli"),
+        "send_as_user",
+        id=msg_id,
+        to=worker,
+        kind="request",
+        body="work",
+    )
+    engine = DeliveryEngine(
+        EngineDeps(
+            rig.store, rig.service.effective_roster, {Harness.OPENCODE: rig.adapter}, rig.clock
+        )
+    )
+
+    def replaced(job: DeliveryJob) -> DeliveryResult:
+        assert job.attempt_id == first.attempt_id
+        next_attempt = launch(identity, worker, rig.home)
+        # Model recovery and a new claimant winning before this old adapter returns.
+        now = rig.clock.now()
+        assert rig.store.requeue_inflight(now) == 1
+        assert rig.store.update(
+            "user",
+            msg_id,
+            StatusChange(Status.DELIVERING, delivery_attempt_id=next_attempt.attempt_id),
+            now,
+            expected=Status.QUEUED,
+        )
+        return DeliveryResult(Outcome.CONFIRMED)
+
+    monkeypatch.setattr(rig.adapter, "deliver", replaced)
+    engine.run_once(Harness.OPENCODE)
+    row = rig.store.get("user", msg_id)
+    assert row is not None
+    assert row.status is Status.DELIVERING
+    assert row.delivery_attempt_id != first.attempt_id
