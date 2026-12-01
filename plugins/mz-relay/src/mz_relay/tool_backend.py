@@ -58,6 +58,20 @@ CONTROL_TOOLS = {
 }
 
 
+CONTROL_ERROR_CODES = frozenset(
+    {
+        "bad_token",
+        "conflict",
+        "daemon_unavailable",
+        "invalid_args",
+        "invalid_request",
+        "managed_config_invalid",
+        "not_allowed",
+        "not_found",
+    }
+)
+
+
 class RelayToolBackend:
     """Serve tools with the presence token, keeping managed traffic on its registered socket."""
 
@@ -139,8 +153,9 @@ class RelayToolBackend:
         wire = {"action": action.value, "args": dict(arguments), "orchestrator_credential": proof}
         try:
             result = self._result("managed_control", wire)
-        except RelayError:
-            raise AuthError("managed control request failed") from None
+        except RelayError as exc:
+            code = exc.code if exc.code in CONTROL_ERROR_CODES else "internal_error"
+            raise RelayError(code, "managed control request failed") from None
         return json.dumps(result, ensure_ascii=False)
 
     def _call(self, op: str, args: Mapping[str, object]) -> str:
@@ -153,6 +168,11 @@ class RelayToolBackend:
         try:
             return self._attempt(op, args)
         except DaemonUnavailable as exc:
+            if op == "ext_call" and self._discovery is not None:
+                log.warning("managed extension reply unavailable; operation was not replayed")
+                raise DaemonUnavailable(
+                    "managed extension outcome is unknown; check current state"
+                ) from None
             log.info("relayd unavailable during %s (%s); retrying once", op, exc.message)
         try:
             return self._attempt(op, args)
