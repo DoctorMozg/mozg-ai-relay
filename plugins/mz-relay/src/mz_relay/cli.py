@@ -12,6 +12,7 @@ import webbrowser
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 from mz_relay import __version__
 from mz_relay.client import RelayClient
@@ -30,6 +31,10 @@ from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
 from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
 from mz_relay.launcher import PLUGIN_DIR, DaemonLauncher
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import DriverRegistry
+from mz_relay.managed.keeper import run_keeper
+from mz_relay.managed.keeper_client import KEEPER_COMMAND, KeeperError
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths, user_home
 from mz_relay.procs import run_in_group
@@ -293,10 +298,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None, *, terminal: Terminal | None = None) -> int:
-    """Runs one command; argparse exits with 2 and the usage on a missing or unknown command."""
-    parser = build_parser()
+def _managed_keeper(argv: Sequence[str], drivers: DriverRegistry | None) -> int:
+    parser = argparse.ArgumentParser(prog=f"{PROG} {KEEPER_COMMAND}")
+    parser.add_argument("root", type=Path)
+    parser.add_argument("worker_id")
+    parser.add_argument("attempt_id")
     args = parser.parse_args(argv)
+    try:
+        return run_keeper(args.root, AttemptRef(args.worker_id, args.attempt_id), drivers)
+    except (OSError, ValueError, KeeperError):
+        log.error("keeper could not claim the launch intent")
+        return EXIT_ERROR
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    terminal: Terminal | None = None,
+    keeper_drivers: DriverRegistry | None = None,
+) -> int:
+    """Runs one command; argparse exits with 2 and the usage on a missing or unknown command."""
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == KEEPER_COMMAND:
+        return _managed_keeper(arguments[1:], keeper_drivers)
+    parser = build_parser()
+    args = parser.parse_args(arguments)
     if args.command == "version":
         sys.stdout.write(f"{PROG} {__version__}\n")
         return EXIT_OK
