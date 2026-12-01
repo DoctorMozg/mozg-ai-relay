@@ -622,12 +622,20 @@ class RelayService:
         ):
             if env.to != USER_NAME and env.to not in source.may_send_to:
                 raise PolicyViolation("not_allowed", f"{source.name} may not send to {env.to}")
-            if requested != env.to or any(
-                args.raw(field) != value
-                for field, value in (
-                    ("kind", env.kind.value),
-                    ("body", env.body),
-                    ("in_reply_to", env.in_reply_to),
+            context_id = args.optional_text("context_id")
+            valid_context = context_id is None
+            if env.in_reply_to is not None:
+                valid_context = valid_context or context_id == env.context_id
+            if (
+                not valid_context
+                or requested != env.to
+                or any(
+                    args.raw(field) != value
+                    for field, value in (
+                        ("kind", env.kind.value),
+                        ("body", env.body),
+                        ("in_reply_to", env.in_reply_to),
+                    )
                 )
             ):
                 raise EnvelopeError("managed send id belongs to a different message")
@@ -679,8 +687,9 @@ class RelayService:
         if me is not None:
             pending = self._deps.store.pending_notices(me.name)
             result["text"] = texts.with_notice_suffix(texts.peers_text(me.name, agents), pending)
-            if me.name.startswith(MANAGED_PREFIX) and conn.client == "mcp":
-                self._deps.store.record_mcp_probe(args.text("token"))
+            token = args.text("token")
+            if me.name.startswith(MANAGED_PREFIX) and conn.client == "mcp" and token in conn.tokens:
+                self._deps.store.record_mcp_probe(token)
         return result
 
     def _inbox(self, conn: ConnState, args: _Args) -> dict[str, object]:
