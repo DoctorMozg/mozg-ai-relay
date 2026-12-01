@@ -260,6 +260,40 @@ def test_designation_is_separate_from_claim_and_filters_the_queue(
         designate_worker(db, "team", routed, worker)
 
 
+@pytest.mark.parametrize(
+    "revoked",
+    [
+        replace(GRANTS, board_write=False),
+        replace(GRANTS, actions=GRANTS.actions - {WorkerAction.CLAIM}),
+    ],
+)
+def test_team_save_retires_revoked_claim_and_designation(
+    managed_tools: ManagedTools, revoked: GrantSet
+) -> None:
+    rig = managed_tools
+    first, second = rig.post(), rig.post()
+    build = rig.contexts["build"].attempt.worker_id
+    rig.call("board_claim", {"id": first})
+    with rig.records.connect() as db, transaction(db):
+        designate_worker(db, "team", second, build)
+    project = rig.records.project("team")
+    assert project is not None
+    original = rig.records.worker_specs("team")
+    revised = tuple(
+        replace(spec, grants=revoked) if spec.slot_key == "build" else spec for spec in original
+    )
+    scope = MutationScope("operator", lambda selection: True)
+    revision = rig.records.save_team(
+        "team", revised, expected_revision=project.revision, scope=scope, operation_id="demote-1"
+    )
+    rig.records.save_team(
+        "team", original, expected_revision=revision, scope=scope, operation_id="restore-1"
+    )
+    with pytest.raises(RelayError, match="not in progress with you"):
+        rig.call("board_update", {"id": first, "note": "former claim"}, now=12)
+    rig.call("board_claim", {"id": second}, slot="judge", now=13)
+
+
 def test_owner_move_reassign_and_grant_demotion_retire_claim(managed_tools: ManagedTools) -> None:
     rig = managed_tools
     ticket = rig.post()

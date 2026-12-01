@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
@@ -31,7 +32,14 @@ def insert_project(
     )
 
 
-def write_grant(db: sqlite3.Connection, project: str, agent: str | None, access: str) -> None:
+def write_grant(
+    db: sqlite3.Connection,
+    project: str,
+    agent: str | None,
+    access: str,
+    *,
+    now: float | None = None,
+) -> None:
     """Write a board grant in the caller's transaction."""
     args = board_args({"project": project, "agent": agent}, {"project", "agent"})
     args.text("project")
@@ -52,6 +60,41 @@ def write_grant(db: sqlite3.Connection, project: str, agent: str | None, access:
             "ON CONFLICT(project, agent) DO UPDATE SET access = excluded.access",
             (project, agent, access),
         )
+
+    _retire_revoked_claims(db, project, time.time() if now is None else now, agent)
+
+
+def _retire_revoked_claims(
+    db: sqlite3.Connection, project: str, now: float, agent: str | None = None
+) -> None:
+    if not data.managed_project(db, project):
+        return
+    query = (
+        "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
+        "AND (attempt_id IS NOT NULL OR designated_worker IS NOT NULL)"
+    )
+    params: tuple[str, ...] = (project,)
+    if agent is not None:
+        query += " AND (assignee = ? OR designated_worker = ?)"
+        params += (agent, agent)
+    tasks = db.execute(query, params).fetchall()
+    for task in tasks:
+        if task["attempt_id"] and not data.may_claim(db, project, task["assignee"]):
+            in_review = task["state"] == "review"
+            data.set_state(
+                db,
+                task["id"],
+                "review" if in_review else "open",
+                now,
+                keep_assignee=in_review,
+            )
+            data.add_event(db, task["id"], now, "user", "claim_revoked")
+        designated = task["designated_worker"]
+        if designated and not data.may_claim(db, project, designated):
+            db.execute(
+                "UPDATE tasks SET designated_worker = NULL, version = version + 1 WHERE id = ?",
+                (task["id"],),
+            )
 
 
 def designate_worker(db: sqlite3.Connection, project: str, ticket: str, worker_id: str) -> None:
@@ -115,7 +158,7 @@ class BoardAdmin:
                 "UPDATE projects SET archived = 1 WHERE name = ?", (name,)
             ).rowcount:
                 raise data.not_found(f"project {name}")
-            self._retire_revoked_claims(call, name)
+            _retire_revoked_claims(call.db, name, call.now)
         return {"text": f"archived project {name}; agents can still read it"}
 
     def set_access(self, call: HumanCall) -> dict[str, object]:
@@ -124,7 +167,7 @@ class BoardAdmin:
         access = args.choice("access", [*data.ACCESS, "inherit"])
         db = call.db
         with data.transaction(db):
-            write_grant(db, project, agent, access)
+            write_grant(db, project, agent, access, now=call.now)
             # A stale team save must not overwrite the owner's newer grant decision.
             managed_schema = db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_projects'"
@@ -133,7 +176,6 @@ class BoardAdmin:
                 db.execute(
                     "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (project,)
                 )
-                self._retire_revoked_claims(call, project)
         if agent is None:
             return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}
@@ -197,34 +239,6 @@ class BoardAdmin:
         if managed and agent is not None:
             return {"text": f"{task['id']} is now designated for {agent}"}
         return {"text": f"{task['id']} is now with {agent or 'nobody'}"}
-
-    @staticmethod
-    def _retire_revoked_claims(call: HumanCall, project: str) -> None:
-        db = call.db
-        if not data.managed_project(db, project):
-            return
-        tasks = db.execute(
-            "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
-            "AND (attempt_id IS NOT NULL OR designated_worker IS NOT NULL)",
-            (project,),
-        ).fetchall()
-        for task in tasks:
-            if task["attempt_id"] and data.access(db, project, task["assignee"]) != "write":
-                in_review = task["state"] == "review"
-                data.set_state(
-                    db,
-                    task["id"],
-                    "review" if in_review else "open",
-                    call.now,
-                    keep_assignee=in_review,
-                )
-                data.add_event(db, task["id"], call.now, "user", "claim_revoked")
-            designated = task["designated_worker"]
-            if designated and data.access(db, project, designated) != "write":
-                db.execute(
-                    "UPDATE tasks SET designated_worker = NULL, version = version + 1 WHERE id = ?",
-                    (task["id"],),
-                )
 
     def approve(self, call: HumanCall) -> dict[str, object]:
         task_id = board_args(call.args, {"id"}).text("id")
