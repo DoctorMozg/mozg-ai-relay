@@ -177,6 +177,9 @@ def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> N
     assert keeper.refreshes == 2
     keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
     second.reconcile("first")
+    assert not second.status("first")[0].ready
+    epochs[ref] = "epoch-3"
+    second.reconcile("first")
     final = second.status("first")[0]
     assert final.ready
     assert final.attempt.native_session_id == "same-session"
@@ -206,6 +209,51 @@ def test_failed_launch_retains_unknown_native_work(
     assert observation.attempt.process_state is expected
     assert observation.attempt.workspace_path == str(rig.paths.config_dir)
     assert observation.job is JobState.FAILED
+
+
+def test_provider_session_exit_does_not_confirm_live_transport_dead(runtime: Runtime) -> None:
+    from mz_relay.managed.attempts import RestartApproval
+
+    make, _, keepers, _, _ = runtime
+    first = make()
+    first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    first.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    first.reconcile("first")
+    keeper.state = replace(
+        keeper.state,
+        phase=KeeperPhase.EXITED,
+        native_process=ProcessIdentity.capture(os.getpid()),
+    )
+    assert keeper.state.native_process is not None
+    first.reconcile("first")
+    status = first.status("first")[0]
+    assert status.attempt.process_state is ProcessState.RUNNING
+    assert not status.ready
+    assert status.reason == "native_transport_unresolved"
+    with pytest.raises(RelayError, match="confirmed dead"):
+        first.restart_attempt(RestartApproval("approved-1", "first", ref, 0))
+    assert keeper.starts == 1
+
+
+def test_invalid_keeper_snapshot_is_unverified(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make, rig, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    keeper = next(iter(keepers.values()))
+    keeper.status_file.write_text("[]")
+    keeper.status_file.chmod(0o600)
+    monkeypatch.setattr(FakeKeeper, "snapshot", KeeperClient.snapshot)
+
+    rig.clock.advance(60)
+    supervisor.reconcile("first")
+    status = supervisor.status("first")[0]
+    assert status.reason == "keeper_unverified"
+    assert status.attempt.process_state is ProcessState.STARTING
+    assert not status.ready
 
 
 def test_pid_reuse_does_not_bind_native_session(runtime: Runtime) -> None:

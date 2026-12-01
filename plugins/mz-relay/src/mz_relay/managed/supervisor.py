@@ -76,6 +76,7 @@ class _Probe:
     done: bool = False
     epoch: str | None = None
     retry_at: float = 0
+    previous_epoch: str | None = None
 
 
 class _SpawnNotRecorded(KeeperError):
@@ -283,11 +284,18 @@ class ManagedSupervisor:
         except _SpawnNotRecorded:
             self._fail(project, row, "interrupted_before_spawn", ProcessState.LOST)
             return
-        except (KeeperError, OSError):
+        except (KeeperError, OSError, ValueError, KeyError):
             state = None
         if state is not None:
             if state.phase in _STOPPED:
-                self._fail(project, row, state.phase, ProcessState.EXITED)
+                process = state.native_process
+                if process is not None and not _confirmed_dead(process):
+                    self._probes.pop(ref, None)
+                    self._fail(
+                        project, row, "native_transport_unresolved", row.attempt.process_state
+                    )
+                else:
+                    self._fail(project, row, state.phase, ProcessState.EXITED)
                 return
             owner, native = state.keeper, state.native
             if state.phase is KeeperPhase.RUNNING and owner and owner.is_current() and native:
@@ -339,14 +347,17 @@ class ManagedSupervisor:
             probe.retry_at = now + 1
             try:
                 observed = keeper.probe()
-            except (KeeperError, OSError):
+            except (KeeperError, OSError, ValueError, KeyError):
                 log.debug("keeper probe not scheduled for %s", ref.attempt_id)
-            probe.scheduled = observed is ProbeState.PENDING
+            if observed is ProbeState.PENDING:
+                probe.scheduled = True
+                probe.previous_epoch = epoch
         ready = (
             reason is None
             and probe.scheduled
             and observed is ProbeState.SUCCEEDED
             and epoch is not None
+            and epoch != probe.previous_epoch
         )
         if reason is None and observed in {
             ProbeState.FAILED,
