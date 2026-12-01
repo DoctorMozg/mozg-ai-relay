@@ -66,6 +66,7 @@ class _Keeper:
         self.request = request
         self.auth = auth
         self.probe: _Probe | None = None
+        self.native_launch_attempted = False
 
     def update(self, status: KeeperStatus) -> None:
         if status != self.status:
@@ -79,6 +80,7 @@ class _Keeper:
             for skill in self.request.resources.skills
         ):
             raise KeeperError("driver cannot preload the required skills")
+        self.native_launch_attempted = True
         native = driver.start(self.request)
         if self.auth.credential in native.reference:
             raise KeeperError("unsafe native reference")
@@ -109,7 +111,7 @@ class _Keeper:
         if capabilities is None or not capabilities.readiness_probe:
             return ProbeState.UNSUPPORTED
         if self.probe is not None and not self.probe.result.done():
-            return self.status.probe
+            return ProbeState.BUSY
         deadline = time.monotonic() + self.request.probe_timeout_s
         result: Future[tuple[ProbeState, float]] = Future()
         request = ProbeRequest(native, deadline, refresh)
@@ -177,16 +179,12 @@ class _Keeper:
         capabilities = self.status.capabilities
         if capabilities is None or not capabilities.delivery:
             return DeliveryAcceptance.UNSUPPORTED
-        request = DeliveryRequest(
-            session=self.native(),
-            source=wire_text(message.get("source")),
-            message_id=wire_text(message.get("message_id")),
-            body=wire_text(message.get("body")),
-        )
+        source = wire_text(message.get("source"))
+        message_id = wire_text(message.get("message_id"))
+        body = wire_text(message.get("body"))
         directory = self.directory / "deliveries"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        receipt = directory / sha256(encode([request.source, request.message_id])).hexdigest()
-        digest = sha256(request.body.encode()).hexdigest()
+        receipt = directory / sha256(encode([source, message_id])).hexdigest()
+        digest = sha256(body.encode()).hexdigest()
         # Leave UNKNOWN across disconnect or a driver error. Replaying could submit the same turn.
         previous = read_record(receipt, 128)
         if previous is not None:
@@ -196,6 +194,8 @@ class _Keeper:
             acceptance = DeliveryAcceptance(recorded[1])
             if acceptance is not DeliveryAcceptance.REJECTED:
                 return acceptance
+        request = DeliveryRequest(self.native(), source, message_id, body)
+        directory.mkdir(mode=0o700, exist_ok=True)
         write_record(receipt, f"{digest} {DeliveryAcceptance.UNKNOWN.value}\n".encode())
         try:
             acceptance = driver.deliver(request)
@@ -230,9 +230,9 @@ class _Keeper:
                     if not driver.attach(native):
                         raise KeeperError("driver cannot confirm the session to stop")
                     driver.stop(native)
-                    process = self.status.native_process
-                    if process is not None and process.is_current():
-                        raise KeeperError("native transport still running after stop")
+                process = self.status.native_process
+                if process is not None and process.is_current():
+                    raise KeeperError("native transport still running")
                 self.update(replace(self.status, phase=KeeperPhase.STOPPED))
             case _:
                 raise KeeperError("unknown keeper operation")
@@ -295,6 +295,7 @@ def run_keeper(root: Path, attempt: AttemptRef, drivers: DriverRegistry | None =
 
         address = socket_address(directory, existing=False)
         with socket.socket(socket.AF_UNIX) as listener:
+            keeper = None
             try:
                 request = client.read_launch(directory)
                 keeper = _Keeper(directory, status, request, client.read_auth(directory))
@@ -310,10 +311,14 @@ def run_keeper(root: Path, attempt: AttemptRef, drivers: DriverRegistry | None =
                 keeper.start(driver)
             except Exception:
                 current = client.read_status(status_file)
-                write_record(
-                    status_file, encode(asdict(replace(current, phase=KeeperPhase.START_FAILED)))
+                # Once the driver has been called it may have spawned a native session.
+                phase = (
+                    KeeperPhase.START_UNKNOWN
+                    if keeper is not None and keeper.native_launch_attempted
+                    else KeeperPhase.START_FAILED
                 )
-                log.warning("native launch failed for %s", attempt.attempt_id)
+                write_record(status_file, encode(asdict(replace(current, phase=phase))))
+                log.warning("keeper launch ended in %s for %s", phase, attempt.attempt_id)
                 return 1
             log.info("keeper controls native attempt %s", attempt.attempt_id)
             _serve(keeper, listener, driver)

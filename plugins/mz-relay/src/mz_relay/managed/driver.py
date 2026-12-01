@@ -138,6 +138,7 @@ class DeliveryRequest:
 
 
 class ProbeState(StrEnum):
+    BUSY = "busy"
     PENDING = "pending"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
@@ -153,7 +154,11 @@ class ProbeRequest:
 
 
 class HarnessDriver(Protocol):
-    """One instance owns one native attempt. Keep the transport in the keeper's process group."""
+    """Own one native attempt and keep its transport in the keeper's process group.
+
+    Use bounded waits for native operations. Return delivery acceptance once the transport
+    accepts the submission. Model completion and relay acknowledgement are separate.
+    """
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         """Validate local profile requirements before creating a native session."""

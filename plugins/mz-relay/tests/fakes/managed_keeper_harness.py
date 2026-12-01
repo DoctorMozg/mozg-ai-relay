@@ -42,8 +42,13 @@ class FakeDriver:
         self.auth_file: Path | None = None
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
+        self.account = profile.account
+        if profile.account == "invalid-profile":
+            raise ValueError("invalid fake profile")
         return DriverCapabilities(
-            delivery=True, inspection=True, readiness_probe=profile.account != "no-probe"
+            delivery=True,
+            inspection=True,
+            readiness_probe=profile.account in {"ok", "stall"},
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -86,7 +91,7 @@ class FakeDriver:
         assert self.auth_file is not None
         proof = read_attempt_auth(self.auth_file).credential
         return DriverInspection(
-            self.attach(reference),
+            self.account != "session-only-exit" and self.attach(reference),
             (
                 *(DriverEvent("tool", "activity") for _ in range(40)),
                 DriverEvent("tool", proof),
@@ -171,6 +176,8 @@ def native(account: str) -> None:
                 with Path("deliveries").open("a") as deliveries:
                     deliveries.write(body + "\n")
                 print("accepted", flush=True)
+                if account == "exit-after-delivery":
+                    return
         # Simulate a native process which can still be doing work after keeper death.
         time.sleep(60)
     finally:
