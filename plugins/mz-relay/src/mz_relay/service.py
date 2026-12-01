@@ -7,8 +7,8 @@ import os
 import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -118,6 +118,17 @@ class ServiceDeps:
     version: str
     extensions: Extensions
     managed: ManagedIdentity | None = None
+
+
+@dataclass(frozen=True)
+class ProjectDispatch:
+    """A previously authorized project outbox message with a stable relay ID."""
+
+    source: str
+    project: str
+    worker: str
+    message_id: str
+    body: str
 
 
 class _Args:
@@ -252,7 +263,14 @@ class RelayService:
             raise ProtocolError("unknown_op", f"unknown op {req.op!r}")
         if req.op not in NO_HELLO_OPS and not conn.hello_done:
             raise ProtocolError("invalid_request", f"{req.op}: hello first")
-        return handler(conn, _Args(req.op, req.args))
+        args = _Args(req.op, req.args)
+        if req.op in {"send", "peers", "inbox", "ack", "confirm"}:
+            with self._token_fence(args):
+                result = handler(conn, args)
+            if req.op == "send":
+                self._notify()
+            return result
+        return handler(conn, args)
 
     def connection_closed(self, conn: ConnState) -> None:
         """Takes every registration made on the connection offline."""
@@ -423,15 +441,40 @@ class RelayService:
     def _send_as_user(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "send_as_user")
         roster = self.effective_roster()
-        return self._send_from(roster, UserSender(may_send_to=frozenset(roster.agents)), args)
+        result = self._send_from(roster, UserSender(may_send_to=frozenset(roster.agents)), args)
+        self._notify()
+        return result
+
+    def dispatch_to_worker(self, dispatch: ProjectDispatch) -> dict[str, object]:
+        """Enqueue an internal dispatch through the same current route and message policy."""
+        with self._managed_identity().fence(dispatch.worker):
+            roster = self.effective_roster()
+            if roster.projects.get(dispatch.worker) != dispatch.project:
+                raise PolicyViolation(
+                    "not_allowed", "worker does not belong to the dispatch project"
+                )
+            source = self._deps.roster.current().agents.get(dispatch.source)
+            if source is None:
+                raise AuthError("project dispatch requires a static orchestrator")
+            args = _Args(
+                "project_dispatch",
+                {
+                    "id": dispatch.message_id,
+                    "to": dispatch.worker,
+                    "kind": Kind.REQUEST.value,
+                    "body": dispatch.body,
+                },
+            )
+            result = self._send_from(roster, roster.get(source.name), args)
+        self._notify()
+        return result
 
     def _send_from(self, roster: Roster, source: Sender, args: _Args) -> dict[str, object]:
         msg_id = args.text("id")
         store = self._deps.store
         stored = store.get(source.name, msg_id)
         if stored is not None:
-            log.info("send %s from %s repeats a stored message", msg_id, source.name)
-            return self._send_result(stored, dedupe=True)
+            return self._send_replay(roster, source, args, stored)
         in_reply_to = args.optional_message_id("in_reply_to")
         req = SendRequest(
             msg_id=msg_id,
@@ -490,12 +533,34 @@ class RelayService:
             raced = store.get(source.name, msg_id)
             if raced is None:
                 raise
-            return self._send_result(raced, dedupe=True)
-        self._notify()
+            return self._send_replay(roster, source, args, raced)
         inserted = store.get(source.name, msg_id)
         if inserted is None:
             raise RuntimeError(f"message {msg_id} from {source.name} vanished after insert")
-        return self._send_result(inserted, dedupe=False)
+        return self._send_result(roster, inserted, dedupe=False)
+
+    def _send_replay(
+        self, roster: Roster, source: Sender, args: _Args, row: StoredMessage
+    ) -> dict[str, object]:
+        env = row.envelope
+        requested = args.raw("to")
+        if any(
+            isinstance(name, str) and name.startswith(MANAGED_PREFIX)
+            for name in (env.source, env.to, requested)
+        ):
+            if env.to != USER_NAME and env.to not in source.may_send_to:
+                raise PolicyViolation("not_allowed", f"{source.name} may not send to {env.to}")
+            if requested != env.to or any(
+                args.raw(field) != value
+                for field, value in (
+                    ("kind", env.kind.value),
+                    ("body", env.body),
+                    ("in_reply_to", env.in_reply_to),
+                )
+            ):
+                raise EnvelopeError("managed send id belongs to a different message")
+        log.info("send %s from %s repeats a stored message", env.id, env.source)
+        return self._send_result(roster, row, dedupe=True)
 
     def _parent(self, in_reply_to: str, replier: str) -> ParentFacts | None:
         parent = self._deps.store.find_by_id(in_reply_to, recipient=replier)
@@ -504,9 +569,11 @@ class RelayService:
         env = parent.envelope
         return ParentFacts(context_id=env.context_id, hop=env.hop, source=env.source, to=env.to)
 
-    def _send_result(self, row: StoredMessage, *, dedupe: bool) -> dict[str, object]:
+    def _send_result(
+        self, roster: Roster, row: StoredMessage, *, dedupe: bool
+    ) -> dict[str, object]:
         env = row.envelope
-        online = env.to in self._deps.store.online_names(self.effective_roster().attempts)
+        online = env.to in self._deps.store.online_names(roster.attempts)
         text = texts.send_text(
             msg_id=env.id,
             to=env.to,
@@ -792,9 +859,8 @@ class RelayService:
                         "waiter of %s (session %r) released: relayd stopping", me.name, session_id
                     )
                     return {"timeout": True}
-                if me.name.startswith(MANAGED_PREFIX):
-                    self._caller(self.effective_roster(), args)
-                leased = store.lease_fallback(me.name, clock.now(), LEASE_S)
+                with self._token_fence(args):
+                    leased = store.lease_fallback(me.name, clock.now(), LEASE_S)
                 if leased is not None:
                     log.info(
                         "waiter of %s (session %r) took %s", me.name, session_id, leased.envelope.id
@@ -858,9 +924,28 @@ class RelayService:
         self._notify()
         return {}
 
-    def _registration(self, args: _Args) -> Registration:
+    @contextmanager
+    def _token_fence(self, args: _Args) -> Iterator[None]:
+        reg = self._maybe_registration(args)
+        if reg is not None and reg.name.startswith(MANAGED_PREFIX):
+            with self._managed_identity().fence(reg.name) as current:
+                if current is None or reg.attempt_id != current or not reg.online:
+                    raise AuthError("managed attempt is no longer active")
+                yield
+        else:
+            to = args.raw("to")
+            if isinstance(to, str) and to.startswith(MANAGED_PREFIX) and self._deps.managed:
+                with self._deps.managed.fence(to):
+                    yield
+            else:
+                yield
+
+    def _maybe_registration(self, args: _Args) -> Registration | None:
         token = args.raw("token")
-        reg = self._deps.store.registration(token) if isinstance(token, str) and token else None
+        return self._deps.store.registration(token) if isinstance(token, str) and token else None
+
+    def _registration(self, args: _Args) -> Registration:
+        reg = self._maybe_registration(args)
         if reg is None:
             raise AuthError("unknown token; register first")
         return reg

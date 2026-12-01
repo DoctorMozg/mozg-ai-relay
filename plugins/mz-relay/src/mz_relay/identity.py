@@ -15,8 +15,8 @@ from types import MappingProxyType
 from mz_relay.errors import AuthError, IdentityError
 from mz_relay.ext.board_data import transaction
 from mz_relay.extensions import ManagedAccess
-from mz_relay.managed.config import ManagedConfig
-from mz_relay.managed.contracts import AttemptRef, ProcessState
+from mz_relay.managed.config import ControlSelection, ManagedConfig
+from mz_relay.managed.contracts import AttemptRef, ControlAction, ProcessState
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, Label, Roster, ToolMode
@@ -204,23 +204,44 @@ class ManagedIdentity:
         config = self.config()
         agents = dict(static.agents)
         attempts: dict[str, str] = {}
+        projects: dict[str, str] = {}
         with self.records.connect() as db:
             db.execute("BEGIN")
-            for row in db.execute("SELECT project FROM managed_projects ORDER BY project"):
-                for worker in team_records(db, row[0]):
+            for row in db.execute("SELECT project, repo_alias FROM managed_projects"):
+                project, repo_alias = row
+                team = team_records(db, project)
+                peer_ids = frozenset(w.worker_id for w in team) | static.agents.keys()
+                for worker in team:
                     spec = worker.spec
                     assert spec is not None
                     attempt = _live(db, worker.worker_id)
                     if attempt is not None:
                         attempts[worker.worker_id] = attempt.ref.attempt_id
+                    projects[worker.worker_id] = project
                     profile = None if config is None else config.profiles.get(spec.profile_id)
+                    if (
+                        config is not None
+                        and profile is not None
+                        and profile.harness is spec.harness
+                    ):
+                        selection = ControlSelection(
+                            ControlAction.DISPATCH, project, repo_alias, frozenset({profile.id})
+                        )
+                        for name in static.agents:
+                            if config.allows_orchestrator(name, selection):
+                                agent = agents[name]
+                                agents[name] = replace(
+                                    agent, may_send_to=agent.may_send_to | {worker.worker_id}
+                                )
                     agents[worker.worker_id] = AgentSpec(
                         name=worker.worker_id,
                         harness=spec.harness,
                         label=Label.LOCAL if profile is None else profile.label,
                         role=spec.role,
                         description=f"{worker.project}/{worker.slot_key}",
-                        may_send_to=frozenset(),
+                        may_send_to=frozenset(
+                            spec.grants.send_peers & peer_ids - {worker.worker_id}
+                        ),
                         tools=ToolMode.READ_ONLY if profile is None else profile.tools,
                         cwd=None
                         if attempt is None or attempt.workspace_path is None
@@ -234,5 +255,6 @@ class ManagedIdentity:
             static,
             agents=MappingProxyType(agents),
             attempts=MappingProxyType(attempts),
+            projects=MappingProxyType(projects),
             attempt_scope=self.fence,
         )

@@ -7,7 +7,7 @@ import re
 import threading
 import tomllib
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -110,7 +110,13 @@ class Roster:
     policy: PolicySettings
     extensions: tuple[str, ...]
     attempts: Mapping[str, str] = field(default_factory=dict)
+    projects: Mapping[str, str] = field(default_factory=dict)
     attempt_scope: Callable[[str], AbstractContextManager[str | None]] | None = None
+
+    def fence_for(self, name: str) -> AbstractContextManager[str | None]:
+        if self.attempt_scope is None or not name.startswith(MANAGED_PREFIX):
+            return nullcontext()
+        return self.attempt_scope(name)
 
     def get(self, name: str) -> AgentSpec:
         spec = self.agents.get(name)
