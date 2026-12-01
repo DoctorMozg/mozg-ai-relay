@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import secrets
+import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -26,6 +28,7 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import (
     DELIVERY_BYTES,
     OBSERVATION_LIMIT,
+    DeliveryAcceptance,
     DriverCapabilities,
     DriverEvent,
     LaunchRequest,
@@ -49,6 +52,8 @@ log = logging.getLogger(__name__)
 KEEPER_COMMAND = "_managed-keeper"
 MAX_FRAME = DELIVERY_BYTES * 6 + 4096
 MAX_LAUNCH_BYTES = 16 * 1024 * 1024
+IO_TIMEOUT_S = 5.0
+_SOCKET_NAME = "control.sock"
 
 
 class KeeperError(RelayError):
@@ -213,6 +218,35 @@ def attempt_lock(directory: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def socket_address(directory: Path, *, existing: bool = True) -> str:
+    path = directory / _SOCKET_NAME
+    if existing:
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise KeeperError("invalid keeper endpoint ownership")
+    return str(path)
+
+
+def peer_identity(sock: socket.socket) -> tuple[int, int]:
+    fmt = struct.Struct("3i")
+    pid, uid, _ = cast(
+        tuple[int, int, int],
+        fmt.unpack(sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, fmt.size)),
+    )
+    return pid, uid
+
+
+def read_frame(sock: socket.socket) -> dict[str, object]:
+    with sock.makefile("rb") as stream:
+        frame = stream.readline(MAX_FRAME + 1)
+    if len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
+        raise KeeperError("incomplete or oversized keeper frame")
+    try:
+        return wire_object(_load(frame))
+    except ValueError:
+        raise KeeperError("invalid keeper frame") from None
+
+
 def _request_bytes(request: LaunchRequest) -> bytes:
     data = asdict(request)
     data.pop("auth_file")
@@ -369,3 +403,58 @@ class KeeperClient:
             threading.Thread(target=proc.wait, daemon=True, name="keeper-reap").start()
             log.info("spawned keeper for %s", self.attempt.attempt_id)
             return True
+
+    def attach(self) -> KeeperStatus:
+        return self._status_operation("attach")
+
+    def inspect(self) -> KeeperStatus:
+        return self._status_operation("inspect")
+
+    def stop(self) -> KeeperStatus:
+        status = self.snapshot()
+        if status.phase is KeeperPhase.STOPPED:
+            return status
+        return self._status_operation("stop")
+
+    def probe(self) -> ProbeState:
+        return ProbeState(wire_text(self._call("probe")["probe"]))
+
+    def deliver(self, message_id: str, body: str, *, source: str) -> DeliveryAcceptance:
+        if len(body.encode()) > DELIVERY_BYTES or len(source) > 64 or len(message_id) > 64:
+            raise KeeperError("keeper delivery is too large")
+        reply = self._call("deliver", source=source, message_id=message_id, body=body)
+        return DeliveryAcceptance(wire_text(reply["delivery"]))
+
+    def _status_operation(self, operation: str) -> KeeperStatus:
+        status = _decode_status(self._call(operation)["status"])
+        if status.attempt != self.attempt:
+            raise KeeperError("unexpected keeper attempt in response")
+        return status
+
+    def _call(self, operation: str, **args: object) -> dict[str, object]:
+        expected = self.snapshot().keeper
+        if expected is None or not expected.is_current():
+            raise KeeperError("keeper process identity is missing or no longer current")
+        try:
+            with self.open_directory() as directory, socket.socket(socket.AF_UNIX) as conn:
+                auth = self.read_auth(directory)
+                conn.settimeout(IO_TIMEOUT_S)
+                conn.connect(socket_address(directory))
+                if peer_identity(conn) != (expected.pid, os.getuid()) or not expected.is_current():
+                    raise KeeperError("keeper endpoint identity mismatch")
+                conn.sendall(
+                    encode(
+                        {
+                            "attempt": asdict(self.attempt),
+                            "proof": auth.credential,
+                            "operation": operation,
+                            **args,
+                        }
+                    )
+                )
+                result = read_frame(conn)
+        except OSError:
+            raise KeeperError("keeper control channel unavailable") from None
+        if result.get("ok") is not True:
+            raise KeeperError("keeper rejected the control request")
+        return result
