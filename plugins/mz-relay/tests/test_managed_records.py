@@ -7,17 +7,30 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
+from mz_relay.ext.board_data import access
 from mz_relay.managed.config import ControlSelection
-from mz_relay.managed.contracts import ProjectSpec
+from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillRef, WorkerAction, WorkerSpec
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
+from mz_relay.roster import NAME_RE, Harness
 
 PROJECT = ProjectSpec("managed", "Managed project", "main")
+WORKER = WorkerSpec(
+    "build",
+    Harness.CODEX,
+    "primary",
+    "implement",
+    GrantSet(True, True, frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE})),
+    initial_prompt="Build the feature",
+    guides=("development",),
+    skills=(SkillRef("build"),),
+)
 
 
 @contextmanager
@@ -47,9 +60,14 @@ def records(board_db: Path) -> ManagedRecords:
 
 class Authority:
     allowed = True
+    profiles = frozenset({"primary"})
 
     def permits(self, selection: ControlSelection) -> bool:
-        return self.allowed and selection.repo_alias == PROJECT.repo_alias
+        return (
+            self.allowed
+            and selection.repo_alias == PROJECT.repo_alias
+            and selection.profile_ids <= self.profiles
+        )
 
 
 @pytest.fixture
@@ -117,3 +135,96 @@ def test_concurrent_duplicates_and_current_authority(
     authority.allowed = False
     with pytest.raises(RelayError, match="not authorized"):
         records.create_project(PROJECT, scope=scope, operation_id="create-1")
+
+
+def test_team_uses_board_grants_and_preserves_revoked_identity(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    assert (worker.project, worker.slot_key, worker.spec) == (slug, WORKER.slot_key, WORKER)
+    assert worker.worker_id.startswith("mzr-")
+    assert NAME_RE.fullmatch(worker.worker_id)
+    assert records.worker_specs(slug) == (WORKER,)
+
+    other = replace(PROJECT, slug="other")
+    records.create_project(other, workers=(WORKER,), scope=scope, operation_id="create-2")
+    (other_worker,) = records.team(other.slug)
+    assert other_worker.worker_id != worker.worker_id
+
+    with connect(board_db) as db:
+        assert access(db, slug, worker.worker_id) == "write"
+        db.execute("UPDATE projects SET default_access = 'write' WHERE name = ?", (slug,))
+        assert (
+            records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
+            == 1
+        )
+        assert access(db, slug, worker.worker_id) == "none"
+        assert access(db, other.slug, other_worker.worker_id) == "write"
+    assert records.team(slug) == ()
+    assert records.worker(worker.worker_id) == replace(worker, spec=None)
+    records.save_team(slug, (WORKER,), expected_revision=1, scope=scope, operation_id="save-002")
+    assert records.team(slug) == (worker,)
+
+
+def test_team_save_rolls_back_grant_spec_and_revision(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
+    (worker,) = records.team(slug)
+    with connect(board_db) as db:
+        db.execute(
+            "CREATE TRIGGER reject_revision BEFORE UPDATE OF revision ON managed_projects "
+            "BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+            records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
+        assert records.team(slug) == (worker,)
+        assert access(db, slug, worker.worker_id) == "write"
+        db.execute("DROP TRIGGER reject_revision")
+    assert (
+        records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001") == 1
+    )
+
+
+def test_distinct_team_saves_race_on_expected_revision(
+    records: ManagedRecords, scope: MutationScope
+) -> None:
+    records.create_project(PROJECT, scope=scope, operation_id="create-1")
+    barrier = Barrier(2)
+
+    def save(slot: str) -> int | str:
+        barrier.wait(timeout=5)
+        try:
+            return records.save_team(
+                PROJECT.slug,
+                (replace(WORKER, slot_key=slot),),
+                expected_revision=0,
+                scope=scope,
+                operation_id=f"save-{slot}",
+            )
+        except RelayError as error:
+            return error.code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = (pool.submit(save, slot) for slot in ("build", "review"))
+        assert {first.result(timeout=10), second.result(timeout=10)} == {1, "conflict"}
+    assert len(records.team(PROJECT.slug)) == 1
+
+
+def test_team_retry_is_canonical_and_rechecks_recorded_profile_scope(
+    records: ManagedRecords, scope: MutationScope, authority: Authority
+) -> None:
+    slug = PROJECT.slug
+    records.create_project(PROJECT, scope=scope, operation_id="create-1")
+    workers = (WORKER, replace(WORKER, slot_key="review"))
+    save = partial(records.save_team, slug, scope=scope)
+    assert save(workers, expected_revision=0, operation_id="save-001") == 1
+    assert save((), expected_revision=1, operation_id="save-002") == 2
+    assert save(workers[::-1], expected_revision=0, operation_id="save-001") == 1
+    assert records.team(slug) == ()
+    authority.profiles = frozenset()
+    with pytest.raises(RelayError, match="not authorized"):
+        save((), expected_revision=1, operation_id="save-002")
