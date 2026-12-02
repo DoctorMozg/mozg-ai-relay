@@ -275,6 +275,25 @@ def test_initial_prompt_retries_after_explicit_rejection(
             driver.stop(session)
 
 
+def test_busy_probe_timeout_leaves_transport_available(
+    launch_request: LaunchRequest, managed_rig: tuple[ServiceRig, ManagedIdentity]
+) -> None:
+    rig, _ = managed_rig
+    driver = PiDriver()
+    with service_wire(rig):
+        session = driver.start(launch_request)
+        try:
+            busy = rig.home / "busy-count"
+            busy.write_text("100")
+            with pytest.raises(TimeoutError):
+                driver.probe(ProbeRequest(session, time.monotonic() + 0.2, refresh=True))
+            busy.write_text("0")
+            assert driver.attach(session)
+            assert driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=True))
+        finally:
+            driver.stop(session)
+
+
 def test_probe_deadline_and_concurrent_delivery(
     launch_request: LaunchRequest, managed_rig: tuple[ServiceRig, ManagedIdentity]
 ) -> None:
