@@ -133,6 +133,27 @@ test("appends matching worker pages and starts over on a revision conflict", asy
   assert.equal(view.getState().snapshot.next_cursor, null);
 });
 
+test("restarts at page one if a loaded worker range conflicts during refresh", async () => {
+  const first = worker("mz-worker-a");
+  const second = worker("mz-worker-b");
+  const replacement = worker("mz-worker-c");
+  const cursor = "7:mz-worker-a";
+  const pageOne = snapshot("atlas", { workers: [first], next_cursor: cursor });
+  const { view, request } = await started(pageOne);
+  const append = view.loadMoreWorkers();
+  (await request({ project: "atlas", after: cursor })).resolve(snapshot("atlas", { workers: [second] }));
+  await append;
+  const refresh = view.refresh();
+  (await request({ project: "atlas" })).resolve(pageOne);
+  const replay = await request({ project: "atlas", after: cursor });
+  assert.deepEqual(view.getState().snapshot.workers, [first, second], "refresh keeps the visible range intact");
+  replay.reject(Object.assign(new Error("project revision changed; restart pagination"), { status: 409 }));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, workers: [replacement] }));
+  await refresh;
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.deepEqual(view.getState().snapshot.workers, [replacement]);
+});
+
 const streamEvent = (type, seq, data = { last_seq: seq }) => ({
   type, lastEventId: String(seq), data: JSON.stringify(data),
 });
@@ -141,14 +162,78 @@ const managedChange = (seq) => ({
   seq, time: eventTime, kind: "ext", ext: "managed", agent: "orchestrator",
 });
 
+test("reconciles the catalog on mutations, gaps and reconnect while retaining a later selection", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await start;
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).resolve(projects(["tundra"]));
+  await more;
+  const select = view.selectProject("tundra");
+  (await request({ project: "tundra" })).resolve(snapshot("tundra"));
+  await select;
+
+  const mutate = view.handleStreamEvent(streamEvent("ext", 21, managedChange(21)));
+  (await request()).resolve(projects(["atlas", "harbor"], "harbor", 21));
+  assert.equal(view.getState().projectId, "tundra");
+  const archived = projects(["tundra"], null, 21);
+  archived.projects[0].archived = true;
+  (await request({ after: "harbor" })).resolve(archived);
+  (await request({ project: "tundra" })).resolve(snapshot("tundra", { watch_seq: 21 }));
+  await mutate;
+  assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "harbor", "tundra"]);
+  assert.equal(view.getState().projects.find(({ project_id }) => project_id === "tundra").archived, true);
+  assert.equal(view.getState().projectId, "tundra");
+
+  const gap = view.handleStreamEvent(streamEvent("reset", 3));
+  (await request()).resolve(projects(["atlas", "tundra"], null, 3));
+  (await request({ project: "tundra" })).resolve(snapshot("tundra", { watch_seq: 3 }));
+  await gap;
+  assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "tundra"]);
+  assert.equal(view.getState().projects[1].archived, false);
+  await view.handleStreamEvent({ type: "error" });
+  const reconnect = view.handleStreamEvent(streamEvent("hello", 3));
+  (await request()).resolve(projects(["atlas"], null, 4));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { watch_seq: 4 }));
+  await reconnect;
+  assert.equal(view.getState().projectId, "atlas");
+  assert.equal(view.getState().snapshot.project_id, "atlas");
+});
+
+test("reconciles a first hello newer than a loaded or in-flight dashboard baseline", async () => {
+  for (const pending of [false, true]) {
+    const { view, request } = await controller();
+    const start = view.start();
+    (await request()).resolve(projects(["atlas"]));
+    const old = await request({ project: "atlas" });
+    if (!pending) {
+      old.resolve(snapshot("atlas"));
+      await start;
+    }
+    const hello = view.handleStreamEvent(streamEvent("hello", 21));
+    (await request()).resolve(projects(["atlas", "harbor"], null, 21));
+    (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, watch_seq: 21 }));
+    await hello;
+    if (pending) old.resolve(snapshot("atlas", { watch_seq: 20 }));
+    await start;
+    assert.equal(view.getState().snapshot.watch_seq, 21);
+    assert.equal(view.getState().snapshot.revision, 8);
+    assert.equal(view.getState().projects.length, 2);
+  }
+});
+
 test("reloads on reconnect and reset and discards a response from before the gap", async () => {
   const { view, request } = await started();
   await view.handleStreamEvent({ type: "error" });
   assert.equal(view.getState().stream, "reconnecting");
   const reconnect = view.handleStreamEvent(streamEvent("hello", 20));
+  (await request()).resolve(projects(["atlas", "harbor"]));
   const old = await request({ project: "atlas" });
   // A daemon restart can move the event head backwards.
   const reset = view.handleStreamEvent(streamEvent("reset", 3));
+  (await request()).resolve(projects(["atlas", "harbor"], null, 3));
   (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, watch_seq: 3 }));
   await reset;
   old.resolve(snapshot("atlas", { revision: 7, watch_seq: 25 }));
@@ -157,6 +242,7 @@ test("reloads on reconnect and reset and discards a response from before the gap
   assert.equal(view.getState().snapshot.watch_seq, 3);
   assert.equal(view.getState().stream, "live");
   const change = view.handleStreamEvent(streamEvent("ext", 4, managedChange(4)));
+  (await request()).resolve(projects(["atlas", "harbor"], null, 4));
   (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 9, watch_seq: 4 }));
   await change;
   assert.equal(view.getState().snapshot.revision, 9);
@@ -175,6 +261,7 @@ test("discards outstanding worker pages after a project switch or stream reset",
     const replace = project === "harbor"
       ? view.selectProject(project)
       : view.handleStreamEvent(streamEvent("reset", 3));
+    if (project === "atlas") (await request()).resolve(projects(["atlas", "harbor"], null, 3));
     const fresh = project === "atlas" ? { ...first, role: "reviewer" } : worker("mz-worker-harbor");
     // Atlas can keep its cursor and revision across a stream reset.
     const currentCursor = `7:${fresh.worker_id}`;
@@ -201,6 +288,7 @@ test("retains a managed change that arrives during a same-project refresh", asyn
   const refresh = view.refresh();
   const old = await request({ project: "atlas" });
   const change = view.handleStreamEvent(streamEvent("ext", 21, managedChange(21)));
+  (await request()).resolve(projects(["atlas", "harbor"], null, 21));
   await setImmediate();
   const current = snapshot("atlas", { revision: 8, watch_seq: 21, workers: [worker("mz-worker-new")] });
   const stale = snapshot("atlas", { watch_seq: 20, workers: [worker("mz-worker-stale")] });
@@ -227,9 +315,32 @@ const attempt = {
   workspace_path: "/fixture/atlas", job_id: "job-a", job: "succeeded", stage: "handed_off",
   reason: null, probe: "unsupported", ready: false, presence: "offline", activity: [{ kind: "item/completed", tool: "fixture-read" }],
 };
+
+test("does not start another activity poll after a foreground refresh overtakes one", async () => {
+  const initial = snapshot("atlas", { workers: [worker(attempt.worker_id)], attempts: [attempt] });
+  const { view, request, requests } = await started(initial);
+  const poll = view.refreshActivity();
+  const held = await request({ project: "atlas" });
+  const foreground = view.refresh();
+  const current = { ...initial, watch_seq: 21 };
+  (await request({ project: "atlas" })).resolve(current);
+  await foreground;
+  const duplicate = view.refreshActivity();
+  await setImmediate();
+  assert.equal(requests.length, 0, "a superseded poll still counts as in flight");
+  held.resolve(initial);
+  await Promise.all([poll, duplicate]);
+  assert.equal(view.getState().snapshot.watch_seq, 21);
+
+  const next = view.refreshActivity();
+  (await request({ project: "atlas" })).resolve(current);
+  await next;
+});
+
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
   message_id: messageId, state: "processed", retry_at: null, reason: null, delivery_status, delivered, acknowledged,
+  source: "orchestrator", pull_received: null,
 });
 const logRow = (extra = {}) => ({
   id: messageId, source: "orchestrator", to: attempt.worker_id, kind: "request", status: "delivered",
@@ -251,7 +362,7 @@ test("projects process, presence, job and ticket states independently and retain
   assert.equal(member.probe, "unsupported");
 });
 
-test("uses dispatch transitions for delivery and ACK without inventing a sender or pull receipt", async () => {
+test("uses authoritative dispatch sender and pull receipt without deriving delivery or ACK", async () => {
   const { projectActivity } = await managed();
   const read = (row, messages) => {
     const { messages: items } = projectActivity(snapshot("atlas", { tickets: [ticket], dispatches: [row] }), messages);
@@ -271,14 +382,16 @@ test("uses dispatch transitions for delivery and ACK without inventing a sender 
     assert.equal(result.source, "orchestrator");
     assert.equal(result.pullReceived, null, "the wire status does not identify the delivery method");
   }
-  assert.equal(read(dispatch("delivered", true), []).source, null);
-  assert.equal(read(dispatch("delivered", true), [logRow(), logRow({ source: "other" })]).source, null);
-  const wrongRoute = logRow({ source: "other", to: "mz-worker-other" });
-  const wrongKind = logRow({ source: "other", kind: "inform" });
-  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind]).source, null);
-  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind, logRow()]).source, "orchestrator");
+  assert.equal(read(dispatch("delivered", true), []).source, "orchestrator");
+  const { source, pull_received, ...legacy } = dispatch("delivered", true);
+  assert.equal(read(legacy, [logRow()]).source, null);
+  assert.equal(read(legacy, [logRow(), logRow({ source: "other" })]).pullReceived, null);
   const pending = read({ ...dispatch(null), state: "pending" }, []);
-  assert.deepEqual([pending.status, pending.delivered, pending.acknowledged, pending.source], [null, false, false, null]);
+  assert.deepEqual([pending.status, pending.delivered, pending.acknowledged, pending.source], [null, false, false, "orchestrator"]);
+  const pulled = read({ ...dispatch("acked", true, true), pull_received: true }, []);
+  assert.deepEqual([pulled.pullReceived, pulled.delivered, pulled.acknowledged], [true, true, true]);
+  const otherChannel = read({ ...dispatch("delivered", true), pull_received: false }, []);
+  assert.deepEqual([otherChannel.pullReceived, otherChannel.delivered, otherChannel.acknowledged], [false, true, false]);
 });
 
 const chromeNames = process.env.MZ_RELAY_LIVE_CHROME?.trim()
@@ -367,7 +480,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -385,8 +498,11 @@ async function serveUi(t, { paginated = false } = {}) {
     ["harbor", snapshot("harbor", { tickets: [harborTicket] })],
   ]);
   const workerPages = new Map([["7:mz-worker-a", {
-    ...atlas, workers: [worker("mz-worker-b")], attempts: [], next_cursor: "7:mz-worker-b",
+    ...atlas, workers: [worker("mz-worker-b")],
+    attempts: [{ ...attempt, worker_id: "mz-worker-b", activity: [{ kind: "item/completed", tool: "second-page-read" }] }],
+    next_cursor: "7:mz-worker-b",
   }]]);
+  let heldSnapshot;
   const mime = { html: "text/html", js: "text/javascript", css: "text/css" };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
@@ -397,11 +513,15 @@ async function serveUi(t, { paginated = false } = {}) {
       const request = { project, after, status: 200 };
       requests.push(request);
       if (!project && !after) {
+        if (catalogError) return json({ error: catalogError.error }, catalogError.status);
         return json(paginated ? projects(["atlas"], "atlas", head) : projects(["atlas", "harbor"], null, head));
       }
       if (!project && after === "atlas" && paginated) return json(projects(["harbor"], null, head));
       const current = snapshots.get(project);
-      if (current && !after) return json(current);
+      if (current && !after) {
+        if (heldSnapshot) await heldSnapshot.promise;
+        return json(current);
+      }
       if (current && after.split(":")[0] !== String(current.revision)) {
         request.status = 409;
         return json({ error: { code: "conflict", message: "project revision changed; restart pagination" } }, 409);
@@ -453,6 +573,15 @@ async function serveUi(t, { paginated = false } = {}) {
     url: `http://127.0.0.1:${server.address().port}/`,
     requests,
     setSnapshot: (value) => snapshots.set(value.project_id, value),
+    setWorkerPage: (cursor, page) => workerPages.set(cursor, page),
+    holdSnapshot() {
+      const gate = Promise.withResolvers();
+      heldSnapshot = gate;
+      return () => {
+        heldSnapshot = null;
+        gate.resolve();
+      };
+    },
     emit(type, seq, data = { last_seq: seq }) {
       assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
       head = seq;
@@ -485,11 +614,12 @@ function hasText(scope, pattern) {
   return `${pattern}.test((${scope})?.innerText ?? '')`;
 }
 
-async function openDashboard(t, url) {
+async function openDashboard(t, url, script) {
   const browser = await openChrome(t, chrome);
   await browser.resize(1280, 800);
   await browser.navigate(url);
   await browser.until(`!!${nav("dashboard")}`);
+  if (script) await browser.evaluate(script);
   await browser.evaluate(`${nav("dashboard")}.click()`);
   await browser.until(`${picker}?.value === 'atlas'`);
   return browser;
@@ -646,4 +776,135 @@ test("pages project and worker controls through App fetch and applies a normal m
   emit("ext", 21, managedChange(21));
   await browser.until(`${hasText(team, /\bmz-worker-d\b/)} && !${hasText(team, /\bmz-worker-c\b/)}`);
   assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+});
+
+test("keeps an expanded later-page disclosure focused through a same-revision SSE refresh", browserOnly, async (t) => {
+  const { url, requests, setWorkerPage, emit } = await serveUi(t, { paginated: true });
+  const browser = await openDashboard(t, url);
+  const more = `[...document.querySelectorAll('button')].find(x => /load more workers/i.test(x.textContent))`;
+  await browser.until(`!!(${more})`);
+  await browser.evaluate(`(${more}).click()`);
+  const summary = `[...document.querySelectorAll('summary')].find(x => x.textContent.includes('mz-worker-b'))`;
+  await browser.until(`!!(${summary})`);
+  await browser.evaluate(`(window.laterDisclosure = ${summary}).focus()`);
+  await browser.enter();
+  await browser.until(hasText(activity, /second-page-read/));
+  const before = requests.length;
+  setWorkerPage("7:mz-worker-a", snapshot("atlas", {
+    watch_seq: 21, workers: [worker("mz-worker-b")], next_cursor: "7:mz-worker-b",
+    attempts: [{ ...attempt, worker_id: "mz-worker-b", activity: [{ kind: "item/completed", tool: "second-page-edit" }] }],
+    tickets: [ticket], reports: [report], dispatches: [dispatch("delivered", true)],
+  }));
+  emit("ext", 21, managedChange(21));
+  await browser.until(`${hasText(activity, /second-page-edit/)} && !${hasText(activity, /second-page-read/)}`);
+  assert.equal(await browser.evaluate("document.activeElement === window.laterDisclosure && window.laterDisclosure.parentElement.open"), true);
+  assert.ok(requests.slice(before).some(({ project, after }) => project === "atlas" && after === "7:mz-worker-a"));
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+});
+
+const controlledActivityClock = `(() => {
+  const realSet = window.setTimeout.bind(window);
+  const realClear = window.clearTimeout.bind(window);
+  const scheduled = new Map();
+  let next = -1;
+  let hidden = false;
+  window.setTimeout = (fn, delay, ...args) => {
+    if (delay < 1000 || !Number.isFinite(delay)) return realSet(fn, delay, ...args);
+    const id = next--;
+    scheduled.set(id, () => fn(...args));
+    return id;
+  };
+  window.clearTimeout = id => scheduled.delete(id) || realClear(id);
+  Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+  window.activityVisibility = value => {
+    hidden = value;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  window.activityTimers = () => scheduled.size;
+  window.activityTick = () => {
+    const batch = [...scheduled.values()];
+    scheduled.clear();
+    for (const tick of batch) tick();
+    return batch.length;
+  };
+})()`;
+
+test("polls silent activity only while visible and waits for the outstanding poll", browserOnly, async (t) => {
+  const { url, requests, setSnapshot, holdSnapshot } = await serveUi(t);
+  const browser = await openDashboard(t, url, controlledActivityClock);
+  await browser.until(hasText(team, /succeeded/));
+  await browser.evaluate("document.querySelector('.managed-activity summary').click()");
+  await browser.until(hasText(activity, /fixture-read/));
+  await browser.evaluate("activityVisibility(true)");
+  assert.equal(await browser.evaluate("activityTick()"), 0, "a hidden document cancels its timer");
+
+  const before = requests.length;
+  setSnapshot(snapshot("atlas", {
+    workers: [worker(attempt.worker_id)], tickets: [ticket], reports: [report],
+    attempts: [{ ...attempt, activity: [{ kind: "item/completed", tool: "silent-edit" }] }],
+  }));
+  const release = holdSnapshot();
+  try {
+    await browser.evaluate("activityVisibility(false)");
+    assert.equal(await browser.evaluate("activityTick()"), 1, "visible Dashboard schedules one bounded poll");
+    await until(() => requests.length > before, "the held activity request");
+    await browser.evaluate("activityVisibility(true); activityVisibility(false)");
+    assert.equal(await browser.evaluate("activityTick()"), 0, "no second poll starts while the first is in flight");
+    assert.equal(requests.length, before + 1);
+  } finally {
+    release();
+  }
+  await browser.until(hasText(activity, /silent-edit/));
+  assert.equal(await browser.evaluate(hasText(team, /process\s*:?\s*running\s+presence\s*:?\s*offline\s+job\s*:?\s*succeeded/i)), true);
+  await browser.until("activityTimers() === 1");
+  await browser.evaluate(`${nav("relay")}.click()`);
+  await browser.until("!document.querySelector('.managed') && activityTimers() === 0");
+  await browser.evaluate("activityVisibility(true); activityVisibility(false)");
+  assert.equal(await browser.evaluate("activityTick()"), 0, "leaving Dashboard removes its visibility listener");
+});
+
+test("renders explicit inbox and other-channel receipts and leaves unknown senders unavailable", browserOnly, async (t) => {
+  const { url, setSnapshot } = await serveUi(t);
+  const { source, ...unsigned } = dispatch("delivered", true);
+  setSnapshot(snapshot("atlas", {
+    tickets: [ticket],
+    dispatches: [
+      { ...dispatch("acked", true, true), source: "operator-a", pull_received: true },
+      { ...dispatch("delivered", true), message_id: "other-channel", source: "operator-b", pull_received: false },
+      { ...unsigned, message_id: "unknown-sender" },
+    ],
+  }));
+  const browser = await openDashboard(t, url);
+  for (const [sender, receipt, ack] of [
+    ["operator-a", "Received in inbox", "Acknowledged"],
+    ["operator-b", "Another delivery channel", "Awaiting acknowledgement"],
+    ["Sender unavailable", "Unavailable", "Awaiting acknowledgement"],
+  ]) {
+    const row = `[...document.querySelectorAll('.managed-activity li')]
+      .find(item => item.textContent.includes(${JSON.stringify(sender)}))`;
+    await browser.until(`!!(${row})`);
+    const text = await browser.evaluate(`(${row}).innerText`);
+    assert.ok(text.includes(`Pull receipt: ${receipt}`));
+    assert.ok(text.includes(ack));
+  }
+});
+
+test("shows absent managed configuration as unavailable and preserves capability errors", browserOnly, async (t) => {
+  for (const [status, code, message] of [
+    [404, "not_found", "managed configuration is unavailable"],
+    [403, "unauthorized", "operator capability required"],
+  ]) {
+    const { url } = await serveUi(t, { catalogError: { status, error: { code, message } } });
+    const browser = await openChrome(t, chrome);
+    await browser.navigate(url);
+    await browser.until(`!!${nav("dashboard")}`);
+    await browser.evaluate(`${nav("dashboard")}.click()`);
+    if (status === 404) {
+      await browser.until(hasText(dashboard, /managed projects are unavailable/i));
+      assert.equal(await browser.evaluate("!!document.querySelector('.managed [role=alert]')"), false);
+    } else {
+      await browser.until("document.querySelector('.managed [role=alert]')?.innerText.includes('operator capability required')");
+      assert.equal(await browser.evaluate(hasText(dashboard, /managed projects are unavailable/i)), false);
+    }
+  }
 });

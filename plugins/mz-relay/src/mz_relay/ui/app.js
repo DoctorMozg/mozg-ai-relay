@@ -346,7 +346,7 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} log=${model.log} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
+        <${ManagedView} controller=${dashboard} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
       </main>`}
     ${tab === "board" && html`
       <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}
