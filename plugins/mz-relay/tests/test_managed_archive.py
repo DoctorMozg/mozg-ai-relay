@@ -239,6 +239,7 @@ class Snapshot:
     note: object
     head: str
     missing_commit: str
+    revision: int = 1
 
 
 @pytest.fixture
@@ -269,6 +270,8 @@ def source_state(managed_files: ManagedFiles, destination: OfflineRuntime) -> Sn
         (member,) = rows(status, "workers")
         worker = wire_text(member["worker_id"])
         ticket = post(source)
+        revision = human(client, "status", project=PROJECT)["revision"]
+        assert type(revision) is int
         note = human(client, "notes_add", project=PROJECT, title="Decision", body="Preserve this")
         # Seed existing lifecycle rows without starting a real process or creating credentials.
         db_path = source.paths.state_dir / "ext" / "board.db"
@@ -294,7 +297,7 @@ def source_state(managed_files: ManagedFiles, destination: OfflineRuntime) -> Sn
                 "INSERT INTO task_events(task,at,actor,kind,note) VALUES(?,1,?,'note',?)",
                 (ticket, worker, REPORT),
             )
-    return Snapshot(worker, ticket, note["id"], head, missing)
+    return Snapshot(worker, ticket, note["id"], head, missing, revision=revision)
 
 
 def export_source(files: ManagedFiles) -> tuple[str, str]:
@@ -379,7 +382,7 @@ def restore(client: RelayClient, content: str, operation: str = RESTORE_OP) -> d
 def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
     status = human(client, "status", project=PROJECT)
     assert status["project_id"] == PROJECT
-    assert status["revision"] == 1
+    assert status["revision"] == snapshot.revision
     (worker,) = rows(status, "workers")
     assert worker["worker_id"] == snapshot.worker
     assert worker["profile_id"] == "opencode"
@@ -914,6 +917,8 @@ def crash_daemon(home: str, stage: str, when: str) -> int:
         if (name, boundary) == (stage, when):
             (paths.runtime_dir / "archive-paused").touch()
             os.kill(os.getpid(), signal.SIGSTOP)
+            # Signal delivery can lag the marker. This stage must never advance before the kill.
+            Event().wait()
 
     def no_keeper(_root: Path, _ref: AttemptRef) -> Never:
         (paths.runtime_dir / "archive-keeper-called").touch()
