@@ -203,6 +203,36 @@ test("reconciles the catalog on mutations, gaps and reconnect while retaining a 
   assert.equal(view.getState().missingProjectId, "tundra");
 });
 
+test("clears the missing-project notice when the project returns to the catalog", async () => {
+  for (const laterPage of [false, true]) {
+    const { view, request } = await controller();
+    const start = view.start();
+    (await request()).resolve(projects(["tundra"]));
+    (await request({ project: "tundra" })).resolve(snapshot("tundra"));
+    await start;
+
+    const gone = view.refreshProjects();
+    (await request()).resolve(projects([]));
+    await gone;
+    assert.equal(view.getState().missingProjectId, "tundra");
+
+    const refresh = view.refreshProjects();
+    (await request()).resolve(laterPage ? projects(["harbor"], "harbor") : projects(["tundra"]));
+    const selected = laterPage ? "harbor" : "tundra";
+    (await request({ project: selected })).resolve(snapshot(selected));
+    await refresh;
+
+    if (laterPage) {
+      assert.equal(view.getState().missingProjectId, "tundra");
+      const append = view.loadMoreProjects();
+      (await request({ after: "harbor" })).resolve(projects(["tundra"]));
+      await append;
+    }
+    assert.equal(view.getState().missingProjectId, null);
+    assert.equal(view.getState().projectId, selected);
+  }
+});
+
 test("continues a requested project page from the fresh cursor after reconciliation", async () => {
   const { view, request } = await controller();
   const start = view.start();
@@ -420,6 +450,36 @@ test("retries a transient activity poll failure on the next tick", async () => {
   assert.equal(view.getState().status, "ready");
   assert.equal(view.getState().snapshot, current);
 });
+
+for (const pollFails of [true, false]) {
+  test(`preserves the catalog retry after a late ${pollFails ? "failed" : "successful"} activity poll`, async () => {
+    const { view, request } = await controller();
+    const initial = snapshot("atlas", { workers: [worker(attempt.worker_id)], attempts: [attempt] });
+    const start = view.start();
+    (await request()).resolve(projects(["atlas"], "atlas"));
+    (await request({ project: "atlas" })).resolve(initial);
+    await start;
+
+    const poll = view.refreshActivity();
+    const pending = await request({ project: "atlas" });
+    const more = view.loadMoreProjects();
+    (await request({ after: "atlas" })).reject(Object.assign(new Error("catalog unavailable"), { status: 503 }));
+    await more;
+    assert.equal(view.getState().status, "error");
+    if (pollFails) pending.reject(Object.assign(new Error("activity unavailable"), { status: 503 }));
+    else pending.resolve({ ...initial, watch_seq: 21 });
+    await poll;
+    assert.equal(view.getState().status, "error");
+    assert.equal(view.getState().error, "catalog unavailable");
+
+    const retry = view.retry();
+    (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+    await retry;
+    assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "harbor"]);
+    assert.equal(view.getState().status, "ready");
+    assert.equal(view.getState().error, null);
+  });
+}
 
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
