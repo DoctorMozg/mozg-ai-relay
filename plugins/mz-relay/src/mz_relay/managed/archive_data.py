@@ -567,14 +567,6 @@ def _offline_git(
 
 def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
     _common_dir(repo)
-    head = _output(
-        _offline_git(repo, "rev-parse", "--verify", "HEAD^{commit}"),
-        "could not read portable Git HEAD",
-    )
-    symbolic = _offline_git(repo, "symbolic-ref", "-q", "HEAD")
-    head_ref = (
-        None if symbolic.returncode == 1 else _output(symbolic, "could not read Git HEAD ref")
-    )
     listed = _offline_git(
         repo,
         "for-each-ref",
@@ -594,7 +586,16 @@ def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
     imported = board.execute(
         "SELECT document FROM managed_archive_git WHERE project=?", (project,)
     ).fetchone()
-    if imported is not None:
+    if imported is None:
+        head = _output(
+            _offline_git(repo, "rev-parse", "--verify", "HEAD^{commit}"),
+            "could not read portable Git HEAD",
+        )
+        symbolic = _offline_git(repo, "symbolic-ref", "-q", "HEAD")
+        head_ref = (
+            None if symbolic.returncode == 1 else _output(symbolic, "could not read Git HEAD ref")
+        )
+    else:
         origin = wire_object(json.loads(imported["document"]))
         head, head_ref = wire_text(origin["head"]), cast(str | None, origin["head_ref"])
         # Original names and commit pointers win over coincident destination branches.
@@ -639,6 +640,7 @@ class RepositoryBinding:
     common: Path
     device: int
     inode: int
+    ref_storage: str = "files"
 
     def document(self) -> Row:
         return {
@@ -652,7 +654,13 @@ class RepositoryBinding:
 def bind_repository(repo: Path) -> RepositoryBinding:
     common = _common_dir(repo)
     info = common.stat()
-    return RepositoryBinding(repo, common, info.st_dev, info.st_ino)
+    storage = _offline_git(repo, "config", "--local", "--get", "extensions.refStorage")
+    ref_storage = (
+        "files" if storage.returncode == 1 else _output(storage, "cannot read Git ref storage")
+    )
+    if ref_storage not in {"files", "reftable"}:
+        raise WorkspaceError("unknown Git reference storage")
+    return RepositoryBinding(repo, common, info.st_dev, info.st_ino, ref_storage)
 
 
 class RefOutcome(StrEnum):
@@ -739,7 +747,33 @@ def _sync_path(path: Path, *, directory: bool = False) -> None:
         os.close(fd)
 
 
-def _sync_ref(common: Path, name: str) -> None:
+def _sync_reftable(common: Path) -> None:
+    directory = common / "reftable"
+    if directory.resolve() != directory:
+        raise OSError("indirect Git reftable directory")
+    pointer = directory / "tables.list"
+    fd = os.open(pointer, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as listing:
+        raw = listing.read(ARCHIVE_LIMIT + 1)
+        names = raw.splitlines()
+        if len(raw) > ARCHIVE_LIMIT or not names:
+            raise OSError("invalid Git reftable list")
+        for name in names:
+            if re.fullmatch(rb"[a-zA-Z0-9_-]+\.(ref|log)", name) is None:
+                raise OSError("invalid Git reftable name")
+            _sync_path(directory / name.decode("ascii"))
+        os.fsync(listing.fileno())
+        if not os.path.samestat(os.fstat(listing.fileno()), pointer.lstat()):
+            raise OSError("Git reftable list changed during sync")
+    _sync_path(directory, directory=True)
+    _sync_path(common, directory=True)
+
+
+def _sync_ref(binding: RepositoryBinding, name: str) -> None:
+    common = binding.common
+    if binding.ref_storage == "reftable":
+        _sync_reftable(common)
+        return
     target = common / name
     try:
         _sync_path(target)
@@ -755,6 +789,16 @@ def _sync_ref(common: Path, name: str) -> None:
     _sync_path(common, directory=True)
 
 
+def _late_ref_conflict(repo: Path, name: str) -> bool:
+    parent = str(Path(name).parent)
+    while parent != "refs":
+        if _ref_value(repo, parent) is not None:
+            return True
+        parent = str(Path(parent).parent)
+    descendants = _offline_git(repo, "for-each-ref", "--count=1", "--format=%(refname)", name)
+    return bool(_output(descendants, "could not inspect local Git reference descendants"))
+
+
 def _apply_ref(binding: RepositoryBinding, project: str, ref: GitRef) -> RefOutcome:
     name = _restore_ref_name(project, ref)
     repo = binding.path
@@ -766,10 +810,10 @@ def _apply_ref(binding: RepositoryBinding, project: str, ref: GitRef) -> RefOutc
             _offline_git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
             current = _ref_value(repo, name)
         if current != ref.commit:
-            if current is not None or _namespace_conflict(name, ref.commit, _namespace(repo)):
+            if current is not None or _late_ref_conflict(repo, name):
                 return RefOutcome.CONFLICT
             return RefOutcome.UNAVAILABLE
-        _sync_ref(binding.common, name)
+        _sync_ref(binding, name)
         if _ref_value(repo, name) != ref.commit:
             return RefOutcome.CONFLICT
     except RelayError as exc:
@@ -811,7 +855,7 @@ def parse_ref_plan(archive: ParsedArchive, value: object) -> list[RefOutcome]:
 
 @dataclass(frozen=True)
 class GitReplay:
-    binding: RepositoryBinding
+    binding: RepositoryBinding | None
     archive: ParsedArchive
     identity: RestoreIdentity
     plan: list[RefOutcome]
@@ -832,6 +876,8 @@ class GitReplay:
         return outcomes
 
     def apply(self, db: sqlite3.Connection) -> None:
+        if self.binding is None:
+            raise RelayError("restore_pending", "Git restore requires its repository binding")
         db.execute("PRAGMA synchronous=FULL")
         for offset, (ref, outcome) in enumerate(
             zip(_desired_refs(self.archive), self._outcomes(db), strict=True)

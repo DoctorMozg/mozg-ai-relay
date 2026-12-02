@@ -315,12 +315,17 @@ class ProjectArchive:
         archive = decode_archive(raw)
         try:
             plan = parse_ref_plan(archive, document["ref_plan"])
-            binding = bind_repository(self.deps.config().resolve_repository(archive.project))
+            # Publication uses the durable per-ref results and has no Git effects left.
+            binding = (
+                None
+                if stage == "publish"
+                else bind_repository(self.deps.config().resolve_repository(archive.project))
+            )
         except (KeyError, ValueError, RelayError, OSError) as exc:
             raise RelayError(
                 "restore_pending", "cannot verify the pending restore binding"
             ) from exc
-        if binding.document() != repository:
+        if binding is not None and binding.document() != repository:
             raise RelayError(
                 "restore_pending", "restore repository mapping changed during recovery"
             )

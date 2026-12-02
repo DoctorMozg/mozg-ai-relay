@@ -24,6 +24,7 @@ import pytest
 from mz_relay.client import RelayClient
 from mz_relay.clock import SystemClock
 from mz_relay.errors import DaemonUnavailable, RelayError
+from mz_relay.managed import archive_data
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
 from mz_relay.managed.driver import wire_object, wire_text
@@ -1648,12 +1649,18 @@ def test_restore_ref_plan_stays_local_and_stable_after_missing_object_arrives(
 def test_restore_recovery_handles_new_namespace_conflict(
     destination: OfflineRuntime,
     portable: tuple[Snapshot, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     snapshot, content = portable
     files = destination.files
     interrupt_restore(files, content, "refs", "before")
     existing = f"refs/mz-relay/restored/{PROJECT}"
     git(files.repo, "update-ref", existing, snapshot.head)
+
+    def reject_full_scan(_repository: Path) -> Never:
+        raise RelayError("invalid_args", "fixture namespace exceeds planning budget")
+
+    monkeypatch.setattr(archive_data, "_namespace", reject_full_scan)
     with destination.daemon(), files.client() as client:
         assert_restored(client, snapshot)
         receipt = restore(client, content)
@@ -1689,23 +1696,57 @@ def test_restore_blocks_recovery_when_git_repository_at_same_path_is_replaced(
     assert git_refs(files.repo, "refs/mz-relay/") == {}
 
 
+@pytest.mark.parametrize("when", ["before", "effect"])
 def test_restore_cleans_completed_intent_despite_repository_remap(
     destination: OfflineRuntime,
     portable: tuple[Snapshot, str],
+    when: str,
 ) -> None:
     snapshot, content = portable
     files = destination.files
-    interrupt_restore(files, content, "publish", "effect")
-    expected = wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+    interrupt_restore(files, content, "publish", when)
+    durable = archive_files(files)
+    expected = (
+        wire_object(json.loads(durable[RESTORE_RECEIPT]))["result"] if when == "effect" else None
+    )
     other = files.repo.with_name("alternate-repository")
     other.mkdir()
     git(other, "init", "-q")
     files.edit_config(str(files.repo), str(other))
     with destination.daemon(), files.client() as client:
         assert_restored(client, snapshot)
-        assert restore(client, content) == expected
+        stored = wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+        if expected is not None:
+            assert stored == expected
+        result = restore(client, content)
+        assert result == stored
+        (ref,) = rows(result, "restored_refs")
+        assert git(files.repo, "rev-parse", wire_text(ref["restored_ref"])) == snapshot.head
         assert PENDING not in archive_files(files)
     assert git_refs(other, "refs/mz-relay/") == {}
+
+
+def test_reftable_restore_syncs_the_current_stack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    common = tmp_path.resolve()
+    directory = common / "reftable"
+    directory.mkdir()
+    table = directory / "0x000000000001-0x000000000001-1234abcd.ref"
+    table.write_bytes(b"fixture")
+    pointer = directory / "tables.list"
+    pointer.write_text(f"{table.name}\n")
+    synced: list[Path] = []
+    real_sync = os.fsync
+
+    def observe(fd: int) -> None:
+        real_sync(fd)
+        synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")))
+
+    monkeypatch.setattr(os, "fsync", observe)
+    binding = archive_data.RepositoryBinding(common, common, 0, 0, ref_storage="reftable")
+    archive_data._sync_ref(binding, "refs/mz-relay/restored/test")
+    assert synced == [table, pointer, directory, common]
 
 
 def test_restore_ref_plan_bound_keeps_large_replies_readable(
@@ -1740,3 +1781,26 @@ def test_restore_ref_plan_bound_keeps_large_replies_readable(
     with OfflineRuntime(files).daemon(), files.client() as client:
         assert restore(client, content) == receipt
         assert PENDING not in archive_files(files)
+
+
+def test_restored_manifest_reexports_with_an_unborn_destination_head(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    empty = files.repo.with_name("empty-repository")
+    empty.mkdir()
+    git(empty, "init", "-q")
+    local_head = git(empty, "symbolic-ref", "HEAD")
+    files.edit_config(str(files.repo), str(empty))
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert rows(receipt, "unresolved_refs") == [
+            {"name": "refs/heads/fixture", "commit": snapshot.head, "reason": "object_missing"},
+        ]
+        card = human(client, "export", **ARGS)
+        reexport = read_archive(download(client, export_id(card)))
+        assert wire_object(reexport["git"]) == wire_object(read_archive(content)["git"])
+    assert git(empty, "symbolic-ref", "HEAD") == local_head
+    assert git_refs(empty, "refs/") == {}
