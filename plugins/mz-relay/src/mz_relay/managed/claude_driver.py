@@ -98,18 +98,42 @@ class _Stream:
                     raise _ProtocolError("Claude stream ended")
                 raise TimeoutError("Claude stream operation timed out")
 
+    def close_input(self) -> None:
+        with self.state:
+            self.closed = True
+            assert self.process.stdin is not None
+            self.process.stdin.close()
+            self.state.notify_all()
+
     def send(self, frame: dict[str, object], deadline: float) -> None:
-        assert self.process.stdin is not None
+        stdin = self.process.stdin
+        assert stdin is not None
         data = memoryview(json.dumps(frame, ensure_ascii=False).encode() + b"\n")
-        fd = self.process.stdin.fileno()
-        while data:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
-                raise TimeoutError("Claude stream write timed out")
-            try:
-                data = data[os.write(fd, data) :]
-            except BlockingIOError:
-                continue
+        with self.state:
+            if self.closed:
+                raise _ProtocolError("Claude stream ended")
+            # Stop can close stdin while a probe is writing.
+            fd = os.dup(stdin.fileno())
+        written = 0
+        try:
+            while data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                    if written:
+                        # A partial JSONL frame makes this transport unusable.
+                        self.close_input()
+                    raise TimeoutError("Claude stream write timed out")
+                try:
+                    count = os.write(fd, data)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    self.close_input()
+                    raise
+                written += count
+                data = data[count:]
+        finally:
+            os.close(fd)
 
     def control(self, subtype: str, deadline: float, **args: object) -> dict[str, object]:
         token = str(uuid4())
@@ -136,16 +160,22 @@ class _Stream:
         turn = _Turn(str(uuid4()))
         with self.state:
             self.turn = turn
-        self.send(
-            {
-                "type": "user",
-                "session_id": self.reference.reference,
-                "uuid": turn.token,
-                "parent_tool_use_id": None,
-                "message": {"role": "user", "content": body},
-            },
-            deadline,
-        )
+        try:
+            self.send(
+                {
+                    "type": "user",
+                    "session_id": self.reference.reference,
+                    "uuid": turn.token,
+                    "parent_tool_use_id": None,
+                    "message": {"role": "user", "content": body},
+                },
+                deadline,
+            )
+        except TimeoutError:
+            with self.state:
+                if not self.closed:
+                    self.turn = None
+            raise
         return turn
 
     def _read(self) -> None:
@@ -278,14 +308,9 @@ def _stage_resources(
     plugin = directory / "plugin"
     skills: dict[str, ResolvedSkill] = {}
     context = [guide.content for guide in request.resources.guides]
-    read_only = (
-        request.profile.tools is ToolMode.READ_ONLY
-        or request.profile.scope is ProfileScope.READ_ONLY
-    )
     for skill in request.resources.skills:
-        if skill.mode is SkillMode.REQUEST or read_only:
+        if skill.mode is SkillMode.REQUEST:
             context.append(skill.content)
-        if skill.mode is not SkillMode.PRELOAD:
             continue
         name = (
             skill.path.parent.name
@@ -298,6 +323,8 @@ def _stage_resources(
             log.warning("Claude skipped an optional skill with an invalid or duplicate name")
             continue
         skills[name] = skill
+        # Plugin discovery exposes the command; the startup context carries its body.
+        context.append(skill.content)
     flags: list[str] = []
     if skills:
         manifest = plugin / ".claude-plugin" / "plugin.json"
@@ -328,6 +355,8 @@ class ClaudeDriver:
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         if profile.harness is not Harness.CLAUDE or not safe_identifier(profile.model, 80):
             raise ValueError("invalid Claude profile or model identifier")
+        if profile.account != "env":
+            raise ValueError("Claude managed account must be env")
         if self._validated != profile:
             try:
                 version = subprocess.run(
@@ -352,7 +381,7 @@ class ClaudeDriver:
             raise ValueError("Claude attempt has already started")
         self.validate(request.profile)
         key = os.environ.get(_API_KEY) if _API_KEY in request.profile.environment else None
-        if not key or not request.profile.account:
+        if not key:
             raise ValueError("Claude profile requires an explicitly supplied Anthropic API key")
         if request.auth_file is None:
             raise ValueError("Claude launch requires an attempt capability")
@@ -385,7 +414,10 @@ class ClaudeDriver:
     def attach(self, reference: NativeSession) -> bool:
         stream = self._stream
         return (
-            stream is not None and stream.reference == reference and stream.process.poll() is None
+            stream is not None
+            and stream.reference == reference
+            and not stream.closed
+            and stream.process.poll() is None
         )
 
     def inspect(self, reference: NativeSession) -> DriverInspection:
@@ -411,8 +443,13 @@ class ClaudeDriver:
                 return DeliveryAcceptance.REJECTED
             try:
                 turn = stream.submit(request.body, deadline)
+            except TimeoutError:
+                return DeliveryAcceptance.UNKNOWN if stream.closed else DeliveryAcceptance.REJECTED
+            except (_ProtocolError, OSError, ValueError):
+                return DeliveryAcceptance.UNKNOWN
+            try:
                 stream.wait(lambda: turn.replayed, deadline)
-            except (TimeoutError, _ProtocolError, OSError, ValueError):
+            except (TimeoutError, _ProtocolError):
                 return DeliveryAcceptance.UNKNOWN
             return DeliveryAcceptance.ACCEPTED
         finally:
@@ -512,5 +549,4 @@ class ClaudeDriver:
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait(timeout=1)
-        if child.stdin is not None:
-            child.stdin.close()
+        stream.close_input()
