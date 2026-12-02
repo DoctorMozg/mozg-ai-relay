@@ -662,6 +662,10 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     ui.text(r"saving|save in progress", within=".managed")
     ui.button_disabled(START)
     assert not ui.requests("/api/managed/start")
+    ui.fill("Project", "other", within=".managed")
+    ui.fill("Project", project, within=".managed")
+    ui.click(EDIT, within=".managed")
+    ui.until(ui.editor_field_ready(ui.button("^Add worker$", EDITOR)))
     ui.release(fail=True)
     ui.text(r"network|fetch|could not|unknown", within='[role="alert"]')
     ui.click("^Retry(?: save)?$", within=".managed")
@@ -673,6 +677,12 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     expected = {**editor_workers()["builder"], "role": "Initial builder"}
     assert saved == {"builder": expected}
     assert wire_object(attempts[3]["body"])["workers"] == [expected]
+    ui.text("Team saved at revision 1", within=".managed")
+    ui.text(r"saved team changed", within=EDITOR)
+    ui.button_disabled(START)
+    assert not ui.requests("/api/managed/start")
+    ui.click(RELOAD, within=EDITOR)
+    ui.field_value("Role", "Initial builder", slot="builder")
 
 
 def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
@@ -680,7 +690,6 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     create_project(ui, project, "Editor project")
     ui.fill("Project", project, within=".managed")
     editor_create(ui, files, project)
-    ui.text("Team saved at revision 1", within=".managed")
 
     seeded = editor_workers()
     seeded["reviewer"]["guides"] = ["review-guide.md", "review-guide.md"]

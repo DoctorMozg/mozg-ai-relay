@@ -5,6 +5,7 @@ const actionUrl = (action) => `/api/managed/${action}`;
 const canReplace = (attempt) => ["lost", "exited"].includes(attempt?.process_state);
 const conflict = (error) => error?.status === 409 || error?.code === "conflict";
 const uncertain = (error) => error instanceof TypeError || error?.status >= 500;
+const unreadableReceipt = () => new TypeError("The relay receipt could not be read. The outcome is unknown.");
 const changedRevision = () => Object.assign(
   new Error("The saved team revision changed. Reload the saved team."), { code: "conflict" },
 );
@@ -33,7 +34,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     if (changed) {
       generation += 1;
       savedRevision = null;
-      const write = writes.get(next.projectId);
+      const write = [...(writes.get(next.projectId)?.values() ?? [])].findLast((entry) => entry.error);
       const restoredHere = state.action === "restore" && state.result?.project_id === next.projectId;
       update({
         pending: false, error: write?.error ?? null, approval: null,
@@ -95,24 +96,38 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     const epoch = generation;
     const scope = project();
     const write = { operation, error: null };
-    if (name !== "restart") writes.set(scope, write);
+    if (name !== "restart") {
+      if (!writes.has(scope)) writes.set(scope, new Map());
+      writes.get(scope).set(name, write);
+    }
+    const currentWrite = () => writes.get(scope)?.get(name) === write;
+    const forgetWrite = () => {
+      const actions = writes.get(scope);
+      actions.delete(name);
+      if (actions.size === 0) writes.delete(scope);
+    };
     update({ pending: true, action: name, error: null, result: null });
     let result;
     try {
       result = await api(actionUrl(name), body);
+      const target = body.project ?? body.slug;
+      if (!result?.project_id || !Number.isInteger(result.revision)
+        || (target && result.project_id !== target)) throw unreadableReceipt();
       if (name === "export") {
+        if (!result.export_id) throw unreadableReceipt();
         const download = await api(actionUrl("download"), { export_id: result.export_id });
+        if (!download?.archive) throw unreadableReceipt();
         const { git } = JSON.parse(new TextDecoder().decode(archiveBytes(download.archive)));
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {
       const problem = name === "team_save" && conflict(error) ? changedRevision() : error;
-      if (writes.get(scope) === write) {
+      if (currentWrite()) {
         if (uncertain(error)) write.error = problem;
-        else writes.delete(scope);
+        else forgetWrite();
       }
       if (epoch !== generation) {
-        if (scope === project() && state.action === null && writes.get(scope) === write
+        if (scope === project() && state.action === null && currentWrite()
           && write.error) update({ action: name, error: problem });
         return null;
       }
@@ -120,14 +135,14 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       if (conflict(error) && context.projectId) await context.refresh?.();
       return null;
     }
-    if (writes.get(scope) === write) {
+    if (currentWrite()) {
       if (name === "export" && epoch !== generation) {
         write.error = new Error("Archive ready. Retry export to download it.");
-      } else writes.delete(scope);
+      } else forgetWrite();
     }
     if (epoch !== generation) return null;
     if (name === "team_save") savedRevision = Math.max(savedRevision ?? 0, result.revision);
-    update({ pending: false, result, approval: null });
+    update({ pending: false, result, approval: null, submittedEditor: operation.editor });
     if (name === "create" || name === "restore") {
       await context.refreshProjects?.();
       if (epoch === generation) await context.selectProject?.(result.project_id);
@@ -137,14 +152,14 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     return epoch === generation || name === "create" || name === "restore" ? result : null;
   }
 
-  const send = (name, body) => {
+  const send = (name, body, editor) => {
     if (state.pending) return null;
-    const replay = writes.get(project())?.operation;
-    if (replay?.name === name) {
+    const replay = writes.get(project())?.get(name)?.operation;
+    if (replay) {
       const candidate = { ...body, operation_id: replay.body.operation_id };
       if (JSON.stringify(candidate) === JSON.stringify(replay.body)) return execute(replay);
     }
-    return execute({ name, body: { ...body, operation_id: newId() } });
+    return execute({ name, body: { ...body, operation_id: newId() }, editor });
   };
   const project = () => context.projectId;
 
@@ -157,7 +172,8 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
   return {
     setContext, loadCatalog, loadTeam,
     getState: () => ({
-      ...state, canRetry: Boolean(state.error && state.error === writes.get(project())?.error),
+      ...state, savedRevision,
+      canRetry: Boolean(state.error && state.error === writes.get(project())?.get(state.action)?.error),
     }),
     subscribe(listener) {
       listeners.add(listener);
@@ -169,7 +185,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       }
     },
     retry() {
-      const write = writes.get(project());
+      const write = writes.get(project())?.get(state.action);
       return write?.error ? execute(write.operation) : null;
     },
     create({ slug, title, repo_alias }) {
@@ -179,7 +195,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       }
       return send("create", { slug, title, repo_alias });
     },
-    saveTeam(workers, revision = savedRevision) {
+    saveTeam(workers, revision = savedRevision, editor) {
       if (!project() || revision == null || state.pending) return null;
       const slots = new Set();
       for (const worker of workers) {
@@ -191,7 +207,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
           || slots.has(worker.slot_key)) return validate("Use a unique slot and role for every worker.");
         slots.add(worker.slot_key);
       }
-      return send("team_save", { project: project(), expected_revision: revision, workers });
+      return send("team_save", { project: project(), expected_revision: revision, workers }, editor);
     },
     start(revision = savedRevision) {
       if (!project() || revision == null || revision < savedRevision) return null;
@@ -427,12 +443,12 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
     setLoadError(null);
   }, [projectId]);
   useLayoutEffect(() => {
-    const { action, result } = state;
+    const { action, result, submittedEditor } = state;
     if (action === "team_save" && result?.project_id === projectId) {
-      setEditor((previous) => previous && previous.revision < result.revision
+      setEditor((previous) => previous?.id === submittedEditor && previous?.revision < result.revision
         ? { ...previous, revision: result.revision, dirty: false } : previous);
     }
-  }, [projectId, state.action, state.result]);
+  }, [projectId, state.action, state.result, state.submittedEditor]);
 
   async function open(kind) {
     const ticket = ++read.current;
@@ -446,7 +462,9 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
       if (kind === "team") {
         const saved = await controls.loadTeam(projectId);
         if (saved && ticket === read.current) {
-          setEditor({ revision: saved.revision, workers: saved.workers.map(editWorker), dirty: false });
+          setEditor({
+            id: Symbol(), revision: saved.revision, workers: saved.workers.map(editWorker), dirty: false,
+          });
         }
       }
     } catch (error) {
@@ -470,7 +488,7 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
 
   function submitTeam(event) {
     event.preventDefault();
-    execute(() => controls.saveTeam(editor.workers.map(workerPayload), editor.revision));
+    execute(() => controls.saveTeam(editor.workers.map(workerPayload), editor.revision, editor.id));
   }
 
   async function restore() {
@@ -490,7 +508,7 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
   }
 
   const teamConflict = state.action === "team_save" && conflict(state.error);
-  const editorOutdated = editor && snapshot?.revision > editor.revision;
+  const editorOutdated = editor && Math.max(snapshot?.revision ?? 0, state.savedRevision ?? 0) > editor.revision;
   const teamBlocked = teamConflict || editorOutdated;
   const restartError = state.approval && state.action === "restart" ? state.error : null;
   const error = loadError ?? (restartError ? null : state.error);

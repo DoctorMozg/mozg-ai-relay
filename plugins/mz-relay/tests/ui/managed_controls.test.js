@@ -159,6 +159,27 @@ test("retains an uncertain operation when switching panels and projects", async 
   }
 });
 
+test("keeps an unreadable Start receipt recoverable after a checkpoint", async () => {
+  const { controls, request } = await rig();
+  const bodies = { project: "atlas", expected_revision: 7, operation_id: "operation-1" };
+  const start = controls.start();
+  // The signed-in client returns an empty object when a successful response body cannot be read.
+  (await request("start", bodies)).resolve({});
+  await start;
+  assert.equal(controls.getState().result, null);
+  assert.equal(controls.getState().canRetry, true);
+
+  const checkpoint = controls.saveCheckpoint();
+  (await request("save", { project: "atlas", operation_id: "operation-2" }))
+    .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-a" });
+  await checkpoint;
+
+  const replay = controls.start();
+  (await request("start", bodies)).resolve({ project_id: "atlas", revision: 7, jobs: ["job-atlas"] });
+  await replay;
+  assert.equal(controls.getState().canRetry, false);
+});
+
 test("refuses to start a newer team on behalf of a stale editor", async () => {
   const { controls, noRequest, request, show } = await rig();
   show("atlas", 8);
@@ -273,15 +294,23 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   await exported;
   const retryExport = controls.retry();
   (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
+  (await request("download", { export_id: "export-a" })).reject(new TypeError("Failed to fetch"));
+  await retryExport;
+  const nextCheckpoint = controls.saveCheckpoint();
+  (await request("save", { project: "atlas", operation_id: "operation-3" }))
+    .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-b" });
+  await nextCheckpoint;
+  const downloadExport = controls.exportArchive();
+  (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
   const manifest = { git: { dirty: true, untracked: true, truncated: false, refs: [] } };
   const archive = Buffer.from(JSON.stringify(manifest)).toString("base64");
   (await request("download", { export_id: "export-a" })).resolve({ export_id: "export-a", archive });
-  await retryExport;
+  await downloadExport;
   assert.equal(controls.getState().result.git.dirty, true);
   assert.equal(controls.getState().result.git.untracked, true);
 
   const restoring = controls.restoreArchive(archive);
-  const restoreBody = { archive, operation_id: "operation-3" };
+  const restoreBody = { archive, operation_id: "operation-4" };
   (await request("restore", restoreBody)).reject(refused("restore_outcome_unknown", "Restore outcome unknown", 504));
   await restoring;
   assert.deepEqual(selected, []);

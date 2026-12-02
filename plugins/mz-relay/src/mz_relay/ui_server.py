@@ -24,14 +24,15 @@ from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
+from mz_relay.protocol import MAX_LINE_BYTES
 
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 65_536
 # Base64 plus room for the JSON envelope and operation ID.
 RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
-# The editor can resubmit the worker definitions from a complete portable archive.
-_MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": ARCHIVE_LIMIT + 1024}
+# Allow expanded team definitions and leave room for the relay envelope and encoded credential.
+_MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": MAX_LINE_BYTES - 32 * 1024}
 MANAGED_PATH = "/api/managed"
 MANAGED_ACTIONS = frozenset(
     {
