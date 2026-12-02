@@ -37,7 +37,7 @@ from test_managed_daemon import OfflineRuntime
 from test_relayd_lifecycle import Home, lock_is_free, run_cli
 
 MANAGED = "/api/managed"
-CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "create"}
+CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "op-create"}
 NOTE = {"project": "team", "title": "Decision", "body": "Keep the relay local"}
 URL_PATTERN = re.compile(r"http://127\.0\.0\.1:[0-9]+/\?token=[\w-]+")
 
@@ -462,7 +462,7 @@ def test_revisioned_snapshot_pagination_and_stream_rehydration(
         {
             "project": "team",
             "expected_revision": 0,
-            "operation_id": "team",
+            "operation_id": "team-for-ui",
             "workers": worker_specs((Harness.CODEX, Harness.OPENCODE)),
         },
     )
@@ -509,7 +509,7 @@ def test_revisioned_snapshot_pagination_and_stream_rehydration(
     assert fresh["next_cursor"] is None
     assert int(str(fresh["watch_seq"])) >= int(reset["id"])
     started = browser.ok(
-        f"{MANAGED}/start", {"project": "team", "expected_revision": 2, "operation_id": "start"}
+        f"{MANAGED}/start", {"project": "team", "expected_revision": 2, "operation_id": "ui-start"}
     )
     jobs = started["jobs"]
     assert isinstance(jobs, list)
@@ -530,7 +530,7 @@ def test_restart_requires_exact_fresh_confirmation(
             "team_save",
             project="team",
             expected_revision=0,
-            operation_id="team",
+            operation_id="team-for-restart",
             workers=worker_specs((Harness.OPENCODE,)),
         )
     (worker,) = records.team("team")
@@ -620,9 +620,9 @@ def test_archive_download_and_restore_across_two_daemons(
     ]
     for title, body in notes:
         source.ok(f"{MANAGED}/notes_add", {**NOTE, "title": title, "body": body})
-    checkpoint = source.ok(f"{MANAGED}/save", {"project": "team", "operation_id": "save"})
+    checkpoint = source.ok(f"{MANAGED}/save", {"project": "team", "operation_id": "save-arc"})
     assert checkpoint["checkpoint_id"]
-    export = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export"})
+    export = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "archive-export"})
     identifier = {"export_id": export["export_id"]}
     source.expect(401, f"{MANAGED}/download", identifier, headers={"Cookie": ""})
     archive = source.ok(f"{MANAGED}/download", identifier)["archive"]
@@ -634,7 +634,7 @@ def test_archive_download_and_restore_across_two_daemons(
     with launch_ui(home_for(destination.files, relay_env)) as restore:
         restore.sign_in()
         target = restore.browser
-        payload = {"archive": archive, "operation_id": "restore"}
+        payload = {"archive": archive, "operation_id": "archive-restore"}
         target.expect(401, f"{MANAGED}/restore", payload, headers={"Cookie": ""})
         oversized = "A" * (4 * ((ARCHIVE_LIMIT + 2) // 3) + MAX_BODY_BYTES)
         target.expect(413, f"{MANAGED}/restore", {**payload, "archive": oversized})
