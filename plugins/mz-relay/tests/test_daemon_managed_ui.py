@@ -14,12 +14,16 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import pytest
+from mz_relay import relayd
+from mz_relay.client import RelayClient
+from mz_relay.clock import SystemClock
+from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.managed.contracts import AttemptRef
@@ -260,8 +264,18 @@ def wait_for_handoff(record: Path, process: subprocess.Popen[bytes], stderr: Pat
     assert completed, f"timed out waiting for the browser handoff; see {stderr}"
 
 
+@pytest.fixture
+def operator_tty() -> Iterator[int]:
+    master, terminal = os.openpty()
+    try:
+        yield terminal
+    finally:
+        os.close(terminal)
+        os.close(master)
+
+
 @contextmanager
-def launch_ui(home: Home, *, port_kind: str = "default") -> Iterator[DaemonUi]:
+def launch_ui(home: Home, terminal: int, *, port_kind: str = "default") -> Iterator[DaemonUi]:
     record = home.path / "browser-handoff.json"
     process: subprocess.Popen[bytes] | None = None
     try:
@@ -279,7 +293,7 @@ def launch_ui(home: Home, *, port_kind: str = "default") -> Iterator[DaemonUi]:
                 child = subprocess.Popen(
                     [str(BIN), "daemon", "--ui", *args],
                     env=home.env,
-                    stdin=subprocess.DEVNULL,
+                    stdin=terminal,
                     stdout=out,
                     stderr=err,
                 )
@@ -325,8 +339,8 @@ def managed_home(managed_files: ManagedFiles, relay_env: dict[str, str]) -> Iter
 
 
 @pytest.fixture
-def signed_in_ui(managed_home: Home) -> Iterator[DaemonUi]:
-    with launch_ui(managed_home) as ui:
+def signed_in_ui(managed_home: Home, operator_tty: int) -> Iterator[DaemonUi]:
+    with launch_ui(managed_home, operator_tty) as ui:
         ui.sign_in()
         yield ui
     ui.assert_clean_logs()
@@ -351,11 +365,65 @@ def test_daemon_ui_flag_validation(
     assert not managed_home.paths.socket.exists()
 
 
+@pytest.mark.parametrize("agent", [False, True], ids=["no-terminal", "agent-terminal"])
+def test_daemon_ui_requires_operator_admission(
+    managed_home: Home, operator_tty: int, agent: bool
+) -> None:
+    env = {**managed_home.env, "CLAUDECODE": "1"} if agent else managed_home.env
+    result = subprocess.run(
+        [str(BIN), "daemon", "--ui", "--idle-exit-s", "0.2"],
+        env=env,
+        stdin=operator_tty if agent else subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "must be run in a terminal, not by an agent" in result.stderr
+    assert not managed_home.paths.socket.exists()
+    assert not (managed_home.path / "browser-handoff.json").exists()
+
+
+@pytest.mark.parametrize("lockless", [False, True], ids=["held-lock", "live-socket"])
+def test_explicit_ui_reports_existing_daemon(
+    managed_home: Home, operator_tty: int, lockless: bool
+) -> None:
+    with ExitStack() as stack:
+        running = None
+        if lockless:
+            listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+            listener.bind(str(managed_home.paths.socket))
+            listener.listen()
+        else:
+            running = managed_home.start()
+            managed_home.connect(running).close()
+        path = managed_home.paths.socket
+        inode = path.stat().st_ino
+        result = subprocess.run(
+            [str(BIN), "daemon", "--ui", "--ui-port", "0"],
+            env=managed_home.env,
+            stdin=operator_tty,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode != 0
+        assert "already running" in result.stderr
+        assert "mz-relay stop" in result.stderr
+        assert run_cli(managed_home, "daemon").returncode == 0
+        assert path.stat().st_ino == inode
+        assert not (managed_home.path / "browser-handoff.json").exists()
+        if running is not None:
+            assert running.poll() is None
+
+
 @pytest.mark.parametrize("port_kind", ["default", "ephemeral", "fixed"])
 def test_daemon_ui_and_relay_share_the_foreground_lifecycle(
-    managed_home: Home, port_kind: str
+    managed_home: Home, operator_tty: int, port_kind: str
 ) -> None:
-    with launch_ui(managed_home, port_kind=port_kind) as ui:
+    with launch_ui(managed_home, operator_tty, port_kind=port_kind) as ui:
         loopback = f"{int.from_bytes(socket.inet_aton('127.0.0.1'), sys.byteorder):08X}"
         assert listener_addresses(ui.process.pid, ui.browser.port) == {loopback}
         ui.sign_in()
@@ -376,7 +444,7 @@ def test_daemon_ui_and_relay_share_the_foreground_lifecycle(
         ui.assert_clean_logs()
 
 
-def collision_run(home: Home, port: int) -> tuple[dict[str, object], str]:
+def collision_run(home: Home, port: int, terminal: int) -> tuple[dict[str, object], str]:
     stderr = home.path / "collision-stderr.txt"
     # The isolated harness adopts detached descendants even before they create a socket.
     harness = """
@@ -400,7 +468,6 @@ try:
     with open(stderr, "wb") as diagnostics:
         result = subprocess.run(
             [binary, "daemon", "--ui", "--ui-port", port],
-            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=diagnostics,
             timeout=10,
@@ -418,6 +485,7 @@ print(json.dumps({"returncode": result.returncode, "adopted": adopted}))
     result = subprocess.run(
         [sys.executable, "-c", harness, str(BIN), str(port), str(stderr)],
         env=home.env,
+        stdin=terminal,
         capture_output=True,
         text=True,
         timeout=20,
@@ -426,11 +494,11 @@ print(json.dumps({"returncode": result.returncode, "adopted": adopted}))
     return wire_object(json.loads(result.stdout)), stderr.read_text()
 
 
-def test_ui_port_collision_leaves_no_relay_listener(managed_home: Home) -> None:
+def test_ui_port_collision_leaves_no_relay_listener(managed_home: Home, operator_tty: int) -> None:
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
-        result, stderr = collision_run(managed_home, int(occupied.getsockname()[1]))
+        result, stderr = collision_run(managed_home, int(occupied.getsockname()[1]), operator_tty)
         assert result["returncode"] != 0
         assert "127.0.0.1" in stderr
         assert result["adopted"] == []
@@ -517,7 +585,7 @@ def test_revisioned_snapshot_pagination_and_stream_rehydration(
 
 
 def test_restart_requires_exact_fresh_confirmation(
-    managed_home: Home, managed_files: ManagedFiles
+    managed_home: Home, managed_files: ManagedFiles, operator_tty: int
 ) -> None:
     records = ManagedRecords(managed_files.paths.state_dir / "ext" / "board.db")
     with (
@@ -547,7 +615,7 @@ def test_restart_requires_exact_fresh_confirmation(
         "attempt_id": old.attempt_id,
         "expected_revision": 1,
     }
-    with launch_ui(managed_home) as ui:
+    with launch_ui(managed_home, operator_tty) as ui:
         ui.sign_in()
         browser = ui.browser
         path = f"{MANAGED}/restart"
@@ -611,7 +679,10 @@ def test_managed_notes_use_operator_routes_and_legacy_inbox_still_works(
 
 
 def test_archive_download_and_restore_across_two_daemons(
-    signed_in_ui: DaemonUi, destination: OfflineRuntime, relay_env: dict[str, str]
+    signed_in_ui: DaemonUi,
+    destination: OfflineRuntime,
+    relay_env: dict[str, str],
+    operator_tty: int,
 ) -> None:
     source = signed_in_ui.browser
     source.ok(f"{MANAGED}/create", CREATE)
@@ -631,7 +702,7 @@ def test_archive_download_and_restore_across_two_daemons(
     decoded = base64.b64decode(archive, validate=True)
     assert ARCHIVE_LIMIT - 8192 <= len(decoded) <= ARCHIVE_LIMIT
     assert OPERATOR.encode() not in decoded
-    with launch_ui(home_for(destination.files, relay_env)) as restore:
+    with launch_ui(home_for(destination.files, relay_env), operator_tty) as restore:
         restore.sign_in()
         target = restore.browser
         payload = {"archive": archive, "operation_id": "archive-restore"}
@@ -640,9 +711,49 @@ def test_archive_download_and_restore_across_two_daemons(
         target.expect(413, f"{MANAGED}/restore", {**payload, "archive": oversized})
         target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": "n" * MAX_BODY_BYTES})
         assert target.ok(MANAGED)["projects"] == []
-        assert target.ok(f"{MANAGED}/restore", payload)["project_id"] == "team"
+        restored_project = target.ok(f"{MANAGED}/restore", payload)
+        assert restored_project["project_id"] == "team"
+        assert target.ok(f"{MANAGED}/restore", payload) == restored_project
         restored = sql_rows(
             destination.files, "notes", "SELECT title, body FROM notes ORDER BY title"
         )
         assert restored == notes
         assert target.ok(f"{MANAGED}?project=team")["attempts"] == []
+
+
+def test_restore_bridge_uses_a_separate_response_budget_and_keeps_retry_identity(
+    managed_files: ManagedFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon = relayd.RelayDaemon(relayd.DaemonConfig(managed_files.paths, SystemClock()), {})
+    client = RelayClient(managed_files.paths.socket)
+    calls: list[tuple[str, Mapping[str, object], float | None]] = []
+
+    def call(
+        op: str, args: Mapping[str, object], *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        calls.append((op, args, timeout_s))
+        if len(calls) == 2:
+            raise DaemonUnavailable("fixture response deadline expired")
+        return {"project_id": "team"}
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(daemon, "_connect_ui", lambda: client)
+    assert daemon._managed_ui("list", {}) == {"project_id": "team"}
+    payload = {"archive": "e30=", "operation_id": "test-restore"}
+    with pytest.raises(RelayError, match="same archive and operation ID") as lost:
+        daemon._managed_ui("restore", payload)
+    assert lost.value.code == "restore_outcome_unknown"
+    assert daemon._managed_ui("restore", payload) == {"project_id": "team"}
+    assert calls[0][2] is None
+    _, _, timeout = calls[1]
+    assert timeout is not None
+    assert 120 <= timeout < 300
+    assert (
+        calls[1]
+        == calls[2]
+        == (
+            "managed_human",
+            {"action": "restore", "args": payload, "operator_credential": OPERATOR},
+            timeout,
+        )
+    )

@@ -28,7 +28,15 @@ from mz_relay.adapters import AdapterContext, build_adapters
 from mz_relay.client import RelayClient
 from mz_relay.clock import Clock, SystemClock
 from mz_relay.delivery import DeliveryEngine, EngineDeps, HarnessAdapter
-from mz_relay.errors import AuthError, PathError, ProtocolError, RelayError, RosterError, StoreError
+from mz_relay.errors import (
+    AuthError,
+    DaemonUnavailable,
+    PathError,
+    ProtocolError,
+    RelayError,
+    RosterError,
+    StoreError,
+)
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
 from mz_relay.managed.config import _MAX_CONFIG, _read_private
@@ -54,6 +62,8 @@ MAX_WAIT_S = 1.0
 # Bounded so a stuck `wait` op or adapter call cannot keep a stopping daemon alive.
 DRAIN_S = 2.0
 JOIN_S = 5.0
+# Restore may run several Git commands with individual 20-second budgets.
+RESTORE_RESPONSE_TIMEOUT_S = 120.0
 _PEERCRED = struct.Struct("iII")
 LOG_FORMAT = "%(asctime)s relayd[%(process)d] %(levelname)s %(name)s: %(message)s"
 
@@ -140,7 +150,7 @@ class RelayDaemon:
         self.worker_passes: dict[Harness, int] = dict.fromkeys(self._adapters, 0)
 
     def serve_forever(self) -> int:
-        """Serves until stopped; 0 on a clean stop or when another relayd already serves."""
+        """Serve until stopped. Duplicate headless startup also returns success."""
         try:
             self._paths.ensure_dirs()
         except PathError as exc:
@@ -152,7 +162,7 @@ class RelayDaemon:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 log.info("another relayd holds %s; exiting", self._paths.lock)
-                return EXIT_OK
+                return self._existing_daemon_result()
             return self._serve_locked()
         finally:
             # Closing the descriptor releases the flock, after the socket is gone.
@@ -162,10 +172,18 @@ class RelayDaemon:
         self._stop.set()
         self._notify()
 
+    def _existing_daemon_result(self) -> int:
+        if self._cfg.ui_port is None:
+            return EXIT_OK
+        log.error(
+            "a relay daemon is already running; run 'mz-relay stop' before 'mz-relay daemon --ui'"
+        )
+        return EXIT_CONFIG
+
     def _serve_locked(self) -> int:
         try:
             if not self._socket_path_free():
-                return EXIT_OK
+                return self._existing_daemon_result()
             roster = RosterCache(self._paths.roster, self._paths.pw_home)
             store = Store(self._paths.db)
         except (PathError, RosterError, StoreError) as exc:
@@ -302,11 +320,19 @@ class RelayDaemon:
 
     def _managed_ui(self, action: str, args: Mapping[str, object]) -> dict[str, object]:
         proof = _operator_proof(self._paths)
+        request = {"action": action, "args": dict(args), "operator_credential": proof}
         with contextlib.closing(self._connect_ui()) as client:
-            return client.call(
-                "managed_human",
-                {"action": action, "args": dict(args), "operator_credential": proof},
-            )
+            if action != "restore":
+                return client.call("managed_human", request)
+            try:
+                return client.call("managed_human", request, timeout_s=RESTORE_RESPONSE_TIMEOUT_S)
+            except DaemonUnavailable:
+                # A lost reply does not cancel the journaled restore.
+                log.warning("restore response lost; outcome is unknown")
+                raise RelayError(
+                    "restore_outcome_unknown",
+                    "Restore may still finish. Retry with the same archive and operation ID.",
+                ) from None
 
     def _background_threads(self, server: _Server) -> list[threading.Thread]:
         accept = threading.Thread(

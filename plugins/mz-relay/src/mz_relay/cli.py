@@ -335,6 +335,8 @@ def main(
             parser.error("--ui cannot be combined with --ensure")
         if args.ui_port is not None and not args.ui:
             parser.error("--ui-port requires --ui")
+        if args.ui and _refused(terminal or user_terminal(), "daemon --ui", UI_REFUSAL):
+            return EXIT_USAGE
     if args.command == "mcp":
         # Path errors become an unavailable server there, so the harness still gets a reply.
         return run_mcp(Harness(args.harness), os.environ)
