@@ -200,6 +200,29 @@ test("reconciles the catalog on mutations, gaps and reconnect while retaining a 
   await reconnect;
   assert.equal(view.getState().projectId, "atlas");
   assert.equal(view.getState().snapshot.project_id, "atlas");
+  assert.equal(view.getState().missingProjectId, "tundra");
+});
+
+test("discards a selected project response after the catalog becomes unavailable", async () => {
+  const { view, request, requests } = await started();
+  const refresh = view.refreshProjects();
+  const catalog = await request();
+  const select = view.selectProject("harbor");
+  const project = await request({ project: "harbor" });
+
+  catalog.reject(Object.assign(new Error("managed UI is unavailable"), { status: 404 }));
+  await refresh;
+  assert.equal(view.getState().status, "unavailable");
+  project.resolve(snapshot("harbor", { workers: [worker("mz-worker-harbor")] }));
+  await select;
+
+  const state = view.getState();
+  assert.equal(state.status, "unavailable");
+  assert.equal(state.projectId, null);
+  assert.equal(state.snapshot, null);
+  assert.deepEqual(state.projects, []);
+  assert.equal(state.loadingWorkers, false);
+  assert.equal(requests.length, 0);
 });
 
 test("reconciles a first hello newer than a loaded or in-flight dashboard baseline", async () => {
