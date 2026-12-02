@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import TypedDict, cast, get_type_hints
 
 import pytest
-from managed_live_rig import require_ack_order
+from managed_live_rig import LiveRelay, expect_policy_error, require_ack_order
+from mz_relay.errors import RelayError
+from mz_relay.managed.keeper_client import ProcessIdentity
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESSES = ("claude", "codex", "pi", "opencode")
@@ -695,3 +697,48 @@ def test_ack_must_follow_delivery_of_its_instruction(ack_seq: int) -> None:
     else:
         with pytest.raises(ValueError, match="ACK must follow"):
             require_ack_order(receipt)
+
+
+@pytest.mark.parametrize("actual", ["not_found", "invalid_args", "internal_error"])
+def test_policy_evidence_requires_the_specific_result(actual: str) -> None:
+    def read() -> None:
+        raise RelayError(actual, "no project private")
+
+    if actual == "not_found":
+        assert expect_policy_error(read, "not_found", "no project private") == actual
+    else:
+        with pytest.raises(AssertionError, match="specific not_found"):
+            expect_policy_error(read, "not_found", "no project private")
+
+
+def test_cleanup_continues_after_daemon_and_record_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = LiveRelay.__new__(LiveRelay)
+    rig.child = None
+    rig.keepers = tmp_path
+    rig.tracked = {}
+    existing = tmp_path / "broken"
+    existing.mkdir()
+    corrupt = existing / "status.json"
+    corrupt.write_text("fixture sensitive value")
+    corrupt.chmod(0o600)
+
+    def failed_stop() -> None:
+        raise TimeoutError("fixture sensitive value")
+
+    monkeypatch.setattr(rig, "stop", failed_stop)
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as process:
+        try:
+            owner = ProcessIdentity.capture(process.pid)
+            assert owner is not None
+            rig.owned_processes = {owner}
+            with pytest.raises(
+                AssertionError, match=r"daemon: TimeoutError.*keeper status"
+            ) as error:
+                rig.close()
+            assert "fixture sensitive value" not in str(error.value)
+            assert process.wait(timeout=2) != 0
+        finally:
+            if process.poll() is None:
+                process.kill()

@@ -7,14 +7,16 @@ import logging
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -22,7 +24,9 @@ from mz_relay.adapters import AdapterContext, build_adapters
 from mz_relay.cli import main
 from mz_relay.client import RelayClient
 from mz_relay.clock import SystemClock
-from mz_relay.launcher import daemon_env
+from mz_relay.errors import RelayError
+from mz_relay.launcher import daemon_env, relay_command
+from mz_relay.managed.codex_driver import _descends_from
 from mz_relay.managed.compose import keeper_drivers
 from mz_relay.managed.config import load_managed_config
 from mz_relay.managed.contracts import AttemptRef
@@ -35,7 +39,7 @@ from mz_relay.managed.driver import (
     wire_object,
     wire_text,
 )
-from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperStatus, ProcessIdentity
 from mz_relay.managed.opencode_driver import OpenCodeDriver
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
@@ -273,6 +277,13 @@ class _StrictOutcomes:
         combined = Evidence(evidence, "release")
         for row in combined.items("providers"):
             require_ack_order(row)
+            policy = Evidence(row, "provider").child("policy_observation")
+            for field, expected in (
+                ("board_write", "not_allowed"),
+                ("cross_project_notes", "not_found"),
+                ("project_control", "bad_token"),
+            ):
+                policy.require(field, policy.text(field) == expected)
         require_ack_order(combined.child("shared").data.get("dispatch_delivery"))
         self.release_recorded = True
 
@@ -404,6 +415,63 @@ def await_observation[T](description: str, read: Callable[[], T | None]) -> T:
     return observed
 
 
+def expect_policy_error(operation: Callable[[], object], code: str, message: str) -> str:
+    try:
+        operation()
+    except RelayError as error:
+        if (error.code, error.message) == (code, message):
+            return error.code
+    raise AssertionError(f"expected the specific {code} release policy result")
+
+
+def observed_pi_route(keeper: KeeperClient, state: KeeperStatus, mcp_pid: int) -> str:
+    native = state.native_process
+    probe = ProcessIdentity.capture(mcp_pid)
+    assert native is not None
+    assert probe is not None
+    proc = Path("/proc")
+    command = (proc / str(native.pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    scopes = [inner for flag, inner in pairwise(command) if flag == b"--extension"]
+    assert b"builtin:mcp" in scopes
+    cwd = Path(os.fsdecode(command[command.index(b"--agent-dir") + 1]))
+    assert cwd.resolve().is_relative_to(keeper.directory)
+    catalog = wire_object(json.loads((cwd / "mcp.json").read_bytes()))
+    relay = wire_object(wire_object(catalog["mcpServers"])["relay"])
+    expected = relay_command("mcp", "--harness", "pi")
+    assert [relay.get("command"), *wire_items(relay.get("args"))] == expected
+    assert relay.get("exposure") == "direct"
+    executed = (proc / str(mcp_pid) / "cmdline").read_bytes()
+    assert executed == b"\0".join(map(os.fsencode, expected)) + b"\0"
+    assert _descends_from(mcp_pid, native.pid)
+    assert native.is_current()
+    assert probe.is_current()
+    return "pi_native"
+
+
+def stop_owned_process(owner: ProcessIdentity) -> None:
+    if not owner.is_current():
+        return
+    try:
+        fd = os.pidfd_open(owner.pid)
+    except ProcessLookupError:
+        return
+    try:
+        if not owner.is_current():
+            return
+        if Path(f"/proc/{owner.pid}").stat().st_uid != os.getuid():
+            raise PermissionError("cleanup target has a different owner")
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                signal.pidfd_send_signal(fd, sig)
+            except ProcessLookupError:
+                return
+            if wait_until(lambda: not owner.is_current(), 2):
+                return
+        raise TimeoutError("owned process did not exit")
+    finally:
+        os.close(fd)
+
+
 class LiveRelay:
     def __init__(self, home: Path, repo: Path, profiles: Mapping[Harness, LiveProfile]) -> None:
         self.paths = paths_in(home)
@@ -422,6 +490,8 @@ class LiveRelay:
         self.board = self.paths.state_dir / "ext" / "board.db"
         self.notes = self.paths.state_dir / "ext" / "notes.db"
         self.keepers = self.paths.state_dir / "keepers"
+        self.tracked: dict[AttemptRef, KeeperStatus] = {}
+        self.owned_processes: set[ProcessIdentity] = set()
         self._configure(profiles)
 
     def _configure(self, profiles: Mapping[Harness, LiveProfile]) -> None:
@@ -499,13 +569,49 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
             child.wait(timeout=5)
             raise
 
+    def track(self, ref: AttemptRef) -> KeeperStatus:
+        state = KeeperClient(self.keepers, ref).snapshot()
+        self._remember(state)
+        return state
+
+    def _remember(self, state: KeeperStatus) -> None:
+        self.tracked[state.attempt] = state
+        self.owned_processes.update(
+            owner for owner in (state.keeper, state.native_process) if owner is not None
+        )
+
     def close(self) -> None:
-        self.stop()
+        failures: list[str] = []
+        daemon = self.child
+        if daemon is not None and daemon.poll() is None:
+            owner = ProcessIdentity.capture(daemon.pid)
+            if owner is not None:
+                self.owned_processes.add(owner)
+        try:
+            self.stop()
+        except (OSError, subprocess.SubprocessError) as error:
+            failures.append(f"daemon: {type(error).__name__}")
         for path in self.keepers.glob("*/status.json"):
-            state = KeeperClient.read_status(path)
+            try:
+                state = KeeperClient.read_status(path)
+                if KeeperClient(self.keepers, state.attempt).status_file != path:
+                    raise ValueError("keeper status path does not match its attempt")
+                self._remember(state)
+            except (KeeperError, OSError, ValueError, TypeError, KeyError) as error:
+                failures.append(f"keeper status: {type(error).__name__}")
+        for ref, state in self.tracked.items():
             if state.keeper is not None and state.keeper.is_current():
-                with suppress(KeeperError):
-                    KeeperClient(self.keepers, state.attempt).stop()
+                try:
+                    KeeperClient(self.keepers, ref).stop()
+                except (KeeperError, OSError, ValueError) as error:
+                    failures.append(f"keeper stop: {type(error).__name__}")
+        for owner in self.owned_processes:
+            try:
+                stop_owned_process(owner)
+            except (OSError, ValueError) as error:
+                failures.append(f"owned process cleanup: {type(error).__name__}")
+        if failures:
+            raise AssertionError("managed release cleanup: " + ", ".join(failures))
 
     @contextmanager
     def mcp(

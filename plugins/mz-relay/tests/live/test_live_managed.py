@@ -28,7 +28,9 @@ from managed_live_rig import (
     LiveProfile,
     LiveRelay,
     await_observation,
+    expect_policy_error,
     live_profiles,
+    observed_pi_route,
     query,
     require_ack_order,
 )
@@ -39,6 +41,7 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
 from mz_relay.managed.keeper_client import KeeperClient
 from mz_relay.managed.records import ManagedRecords
+from mz_relay.presence import MANAGED_AUTH_FILE, RegisterArgs
 from mz_relay.roster import Harness
 from relay_rig import McpProc
 
@@ -49,6 +52,7 @@ class McpObservation(TypedDict):
     worker: str
     attempt: str
     registered_at: float
+    pid: int
 
 
 def git(repo: Path, *args: str) -> None:
@@ -149,6 +153,8 @@ def native_attempts(rig: LiveRelay) -> dict[Harness, dict[str, object]]:
                 if row["worker_id"] in attempts
             }
             for harness, attempt in result.items():
+                if attempt["native_session_id"] is not None:
+                    rig.track(attempt_ref(attempt))
                 assert attempt.get("job") != "failed", f"{harness}: native launch or probe failed"
             if len(result) == len(Harness) and all(
                 attempt["ready"] is True for attempt in result.values()
@@ -166,7 +172,7 @@ def attempt_ref(row: Mapping[str, object]) -> AttemptRef:
 def mcp_observation(rig: LiveRelay, ref: AttemptRef, harness: Harness) -> McpObservation:
     observed = query(
         rig.paths.db,
-        "SELECT name, attempt_id, created_at FROM registrations "
+        "SELECT name, attempt_id, created_at, pid FROM registrations "
         "WHERE name=? AND attempt_id=? AND harness=? AND client='mcp' AND online=1 "
         "AND mcp_probe=1 AND mcp_ready=1 ORDER BY created_at DESC LIMIT 1",
         ref.worker_id,
@@ -175,16 +181,72 @@ def mcp_observation(rig: LiveRelay, ref: AttemptRef, harness: Harness) -> McpObs
     )
     assert observed, f"{harness}: no authenticated MCP initialize/list/peers attestation"
     row = observed[0]
+    pid = row["pid"]
+    assert type(pid) is int
     return {
         "worker": wire_text(row["name"]),
         "attempt": wire_text(row["attempt_id"]),
         "registered_at": float(row["created_at"]),
+        "pid": pid,
     }
 
 
-def tool_denied(mcp: McpProc, tool: str, **arguments: object) -> bool:
-    result = mcp.request("tools/call", {"name": tool, "arguments": arguments})
-    return "error" in result or wire_object(result.get("result")).get("isError") is True
+def observe_policy(rig: LiveRelay, ref: AttemptRef, harness: Harness) -> dict[str, str]:
+    with rig.mcp(ref=ref, harness=harness.value) as peer:
+        result = peer.request("tools/list", {})
+        names = {item["name"] for item in rows(wire_object(result["result"]), "tools")}
+        assert "board_post" not in names
+        assert "project_start" not in names
+        assert "notes_search" in names
+    with rig.mcp() as operator:
+        authorized = control(operator, "status", project=PROJECT)
+        assert control(operator, "status", project="team-failure")["project_id"] == "team-failure"
+    path = KeeperClient(rig.keepers, ref).auth_file
+    registration = RegisterArgs(ref.worker_id, harness, rig.repo, os.getpid(), "mcp")
+    registration = registration.with_managed_auth({MANAGED_AUTH_FILE: str(path)})
+    with closing(RelayClient(rig.paths.socket)) as client:
+        client.connect(client="mcp")
+        token = client.call("register", registration.to_wire())["token"]
+        allowed = {"token": token, "tool": "notes_search", "args": {"project": PROJECT}}
+        assert isinstance(client.call("ext_call", allowed).get("text"), str)
+        post = {
+            "project": PROJECT,
+            "title": "Policy probe",
+            "body": "Fixture",
+            "acceptance": "done",
+        }
+        start = {
+            "project": PROJECT,
+            "operation_id": new_id(),
+            "expected_revision": authorized["revision"],
+        }
+        return {
+            "board_write": expect_policy_error(
+                lambda: client.call(
+                    "ext_call", {"token": token, "tool": "board_post", "args": post}
+                ),
+                "not_allowed",
+                "board_post is not allowed for this worker",
+            ),
+            "cross_project_notes": expect_policy_error(
+                lambda: client.call("ext_call", {**allowed, "args": {"project": "team-failure"}}),
+                "not_found",
+                "no project team-failure",
+            ),
+            "project_control": expect_policy_error(
+                lambda: client.call(
+                    "managed_control",
+                    {
+                        "token": token,
+                        "action": "start",
+                        "args": start,
+                        "orchestrator_credential": "release-policy-probe",
+                    },
+                ),
+                "bad_token",
+                "managed control requires the registered static MCP connection",
+            ),
+        }
 
 
 def send(rig: LiveRelay, ref: AttemptRef, body: str, identifier: str | None = None) -> str:
@@ -469,13 +531,13 @@ def provider_row(
 ) -> dict[str, object]:
     ref = attempt_ref(attempt)
     observation = mcp_observation(rig, ref, harness)
-    with rig.mcp(ref=ref, harness=harness.value) as peer:
-        result = peer.request("tools/list", {})
-        catalog = rows(wire_object(result["result"]), "tools")
-        assert "board_post" not in {item["name"] for item in catalog}
-        assert tool_denied(peer, "board_post", project=PROJECT, title="not allowed")
-        assert tool_denied(peer, "project_start", project=PROJECT)
-        assert tool_denied(peer, "notes_search", project="team-failure")
+    state = rig.track(ref)
+    route = (
+        observed_pi_route(KeeperClient(rig.keepers, ref), state, observation["pid"])
+        if harness is Harness.PI
+        else ("opencode_v2" if harness is Harness.OPENCODE else "relay_mcp")
+    )
+    policy = observe_policy(rig, ref, harness)
     trace = provider_turn(rig, ref, challenge)
     native_session = wire_text(attempt["native_session_id"])
     provider, model = observed_model(rig, harness, ref, profile, native_session)
@@ -490,9 +552,8 @@ def provider_row(
         "worker_id": ref.worker_id,
         "attempt_id": ref.attempt_id,
         "native_session_id": native_session,
-        "transport": {Harness.PI: "pi_native", Harness.OPENCODE: "opencode_v2"}.get(
-            harness, "relay_mcp"
-        ),
+        "transport": route,
+        "policy_observation": policy,
         "mcp_worker_id": observation["worker"],
         "mcp_initialized": True,
         "mcp_listed": True,
