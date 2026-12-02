@@ -200,6 +200,51 @@ test("reconciles the catalog on mutations, gaps and reconnect while retaining a 
   await reconnect;
   assert.equal(view.getState().projectId, "atlas");
   assert.equal(view.getState().snapshot.project_id, "atlas");
+  assert.equal(view.getState().missingProjectId, "tundra");
+});
+
+test("continues a requested project page from the fresh cursor after reconciliation", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await start;
+
+  const more = view.loadMoreProjects();
+  const stalePage = await request({ after: "atlas" });
+  const refresh = view.handleStreamEvent(streamEvent("ext", 21, managedChange(21)));
+  (await request()).resolve(projects(["atlas", "harbor"], "harbor", 21));
+  (await request({ after: "harbor" })).resolve(projects(["tundra"], null, 21));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await refresh;
+  stalePage.resolve(projects(["atlas"], null));
+  await more;
+
+  assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "harbor", "tundra"]);
+  assert.equal(view.getState().projectCursor, null);
+  assert.equal(view.getState().loadingProjects, false);
+});
+
+test("discards a selected project response after the catalog becomes unavailable", async () => {
+  const { view, request, requests } = await started();
+  const refresh = view.refreshProjects();
+  const catalog = await request();
+  const select = view.selectProject("harbor");
+  const project = await request({ project: "harbor" });
+
+  catalog.reject(Object.assign(new Error("managed UI is unavailable"), { status: 404 }));
+  await refresh;
+  assert.equal(view.getState().status, "unavailable");
+  project.resolve(snapshot("harbor", { workers: [worker("mz-worker-harbor")] }));
+  await select;
+
+  const state = view.getState();
+  assert.equal(state.status, "unavailable");
+  assert.equal(state.projectId, null);
+  assert.equal(state.snapshot, null);
+  assert.deepEqual(state.projects, []);
+  assert.equal(state.loadingWorkers, false);
+  assert.equal(requests.length, 0);
 });
 
 test("reconciles a first hello newer than a loaded or in-flight dashboard baseline", async () => {
@@ -358,6 +403,22 @@ test("does not start another activity poll after a foreground refresh overtakes 
   const next = view.refreshActivity();
   (await request({ project: "atlas" })).resolve(current);
   await next;
+});
+
+test("retries a transient activity poll failure on the next tick", async () => {
+  const initial = snapshot("atlas", { workers: [worker(attempt.worker_id)], attempts: [attempt] });
+  const { view, request } = await started(initial);
+  const failed = view.refreshActivity();
+  (await request({ project: "atlas" })).reject(Object.assign(new Error("unavailable"), { status: 503 }));
+  await failed;
+  assert.equal(view.getState().snapshot, initial);
+
+  const current = { ...initial, watch_seq: 21 };
+  const next = view.refreshActivity();
+  (await request({ project: "atlas" })).resolve(current);
+  await next;
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().snapshot, current);
 });
 
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({

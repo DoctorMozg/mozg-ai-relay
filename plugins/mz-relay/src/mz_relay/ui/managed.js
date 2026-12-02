@@ -24,14 +24,17 @@ function mergeWorkerPage(snapshot, page) {
 }
 
 const isConflict = (error) => error.status === 409 || error.code === "conflict";
+const isTransientRead = (error) => error instanceof TypeError || error.status === 429 || error.status >= 500;
 
 export function createManagedDashboard({ api }) {
   let state = {
     projects: [], projectCursor: null, projectId: null, snapshot: null,
     status: "idle", stream: "connecting", error: null, loadingProjects: false, loadingWorkers: false,
+    missingProjectId: null,
   };
   const listeners = new Set();
   let catalogRequest = 0;
+  let pendingCatalogPage = false;
   let snapshotGeneration = 0;
   let lastEvent = null;
   let activityPolling = false;
@@ -48,7 +51,7 @@ export function createManagedDashboard({ api }) {
     return snapshot;
   }
 
-  async function fetchSnapshot(projectId, { firstPageOnly = false } = {}) {
+  async function fetchSnapshot(projectId, { firstPageOnly = false, background = false } = {}) {
     const generation = ++snapshotGeneration;
     const previous = projectId === state.projectId ? state.snapshot : null;
     update({ projectId, snapshot: previous, loadingWorkers: false, error: null, status: previous ? "refreshing" : "loading" });
@@ -76,17 +79,22 @@ export function createManagedDashboard({ api }) {
       }
       if (current()) update({ snapshot, status: "ready" });
     } catch (error) {
-      if (current()) showError(error, error.status === 404 || error.code === "not_found" ? reconcile : refresh);
+      if (!current()) return;
+      if (background && isTransientRead(error)) update({ status: "ready" });
+      else showError(error, error.status === 404 || error.code === "not_found" ? reconcile : refresh);
     }
   }
 
   function selectProject(projectId) {
-    if (state.projects.some((project) => project.project_id === projectId)) return fetchSnapshot(projectId);
+    if (!state.projects.some((project) => project.project_id === projectId)) return;
+    if (state.missingProjectId) update({ missingProjectId: null });
+    return fetchSnapshot(projectId);
   }
 
   async function loadCatalog(after = null) {
     const request = ++catalogRequest;
     const loadedCount = state.projects.length;
+    if (after) pendingCatalogPage = true;
     update({ loadingProjects: true, error: null, ...(!after && !state.snapshot ? { status: "loading" } : {}) });
     try {
       const response = await api(managedUrl(null, after));
@@ -94,17 +102,23 @@ export function createManagedDashboard({ api }) {
       let projects = after ? mergeById(state.projects, response.projects, "project_id") : response.projects;
       let cursor = response.next_cursor;
       const hasSelected = () => projects.some((project) => project.project_id === state.projectId);
-      // Refresh the visible range and follow the selected slug if a mutation moved it further back.
-      while (!after && cursor && (projects.length < loadedCount || (state.projectId && !hasSelected()))) {
+      let append = pendingCatalogPage;
+      // Rebuild the visible range before honoring an append superseded by a stream event.
+      while (!after && cursor) {
+        const restoring = projects.length < loadedCount || (state.projectId && !hasSelected());
+        if (!restoring && !append) break;
+        if (!restoring) append = false;
         const page = await api(managedUrl(null, cursor));
         if (request !== catalogRequest) return;
         projects = mergeById(projects, page.projects, "project_id");
         cursor = page.next_cursor;
       }
-      update({ projects, projectCursor: cursor });
+      pendingCatalogPage = false;
+      const missingProjectId = !after && state.projectId && !hasSelected() ? state.projectId : state.missingProjectId;
+      update({ projects, projectCursor: cursor, missingProjectId });
       if (!after && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
-        await selectProject(selected.project_id);
+        await fetchSnapshot(selected.project_id);
       } else if (!after) {
         ++snapshotGeneration;
         update({ projectId: null, snapshot: null, status: "empty", loadingWorkers: false });
@@ -112,7 +126,12 @@ export function createManagedDashboard({ api }) {
     } catch (error) {
       if (request === catalogRequest) {
         if (!after && error.status === 404) {
-          update({ status: "unavailable", projects: [], projectId: null, projectCursor: null, snapshot: null });
+          pendingCatalogPage = false;
+          ++snapshotGeneration;
+          update({
+            status: "unavailable", projects: [], projectId: null, projectCursor: null,
+            snapshot: null, loadingWorkers: false, missingProjectId: null,
+          });
         }
         else showError(error, () => loadCatalog(after));
       }
@@ -137,7 +156,7 @@ export function createManagedDashboard({ api }) {
     // An SSE refresh can supersede a poll before its HTTP request settles.
     activityPolling = true;
     try {
-      await refresh();
+      await fetchSnapshot(state.projectId, { background: true });
     } finally {
       activityPolling = false;
     }
@@ -431,6 +450,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
         ${renderActions({ projectId, snapshot, refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects, selectProject: dashboard.selectProject })}
       </div>
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
+      ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
       ${status === "error" && html`<p role="alert" class="error">${state.error} <button onClick=${dashboard.retry}>Retry</button></p>`}
       ${status === "unavailable" && html`<p class="panel">Managed projects are unavailable in this relay session.</p>`}
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
