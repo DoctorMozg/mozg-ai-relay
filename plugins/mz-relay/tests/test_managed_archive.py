@@ -983,12 +983,12 @@ def test_restore_recovers_each_durable_boundary(
             receipt = wire_object(
                 wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
             )
+        assert_diagnostic_survived(client, snapshot)
         refs_before_retry = git_refs(files.repo, "refs/mz-relay/")
         assert restore(client, content) == receipt
         assert git_refs(files.repo, "refs/mz-relay/") == refs_before_retry
         assert list(refs_before_retry.values()) == [snapshot.head]
         assert_restored(client, snapshot)
-        assert_diagnostic_survived(client, snapshot)
     assert not fresh.keepers
 
 
