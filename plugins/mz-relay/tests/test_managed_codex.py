@@ -658,3 +658,289 @@ def test_empty_startup_reattach_delivery_ack_and_refresh(
         assert wire.count("mcp/initialized+discovered") == 2
         assert wire.count("mcp/peers") == 2
         assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize(
+    ("scenario", "last_call"),
+    [
+        ("initialize", "initialize"),
+        ("signed-out", "account/read"),
+        ("missing-model", "model/list"),
+        ("thread/start", "thread/start"),
+        ("wrong-effective-model", "thread/start"),
+        ("wrong-read-only-roots", "thread/start"),
+        ("wrong-read-only-approval", "thread/start"),
+        ("wrong-read-only-profile", "thread/start"),
+        ("wrong-read-only-sandbox", "thread/start"),
+        ("wrong-read-only-network", "thread/start"),
+    ],
+)
+def test_rejects_unavailable_app_server_profile(
+    codex_driver: HarnessDriver,
+    request_for: LaunchRequest,
+    scenario: str,
+    last_call: str,
+) -> None:
+    (Path(request_for.profile.account) / "scenario").write_text(scenario)
+    launch = request_for
+    if scenario.startswith("wrong-read-only-"):
+        launch = replace(
+            launch,
+            profile=replace(launch.profile, scope=ProfileScope.READ_ONLY, tools=ToolMode.READ_ONLY),
+        )
+    with pytest.raises((RelayError, ValueError)) as failure:
+        codex_driver.start(launch)
+    assert CANARY not in str(failure.value)
+    lines = _observed(request_for).splitlines()
+    if scenario.startswith("wrong-read-only-"):
+        assert lines[-2:] == [last_call, "mutated-settings-response-sent"]
+    else:
+        assert lines[-1] == last_call
+    assert "turn/start" not in lines
+
+
+def test_rejects_unresolved_profile_before_spawn(
+    codex_driver: HarnessDriver,
+    request_for: LaunchRequest,
+) -> None:
+    with pytest.raises((RelayError, ValueError)):
+        codex_driver.validate(replace(request_for.profile, account="unresolved-account"))
+    assert not (Path(request_for.profile.account) / "observed").exists()
+
+
+def test_missing_required_preload_fails_before_spawn(
+    codex_driver: HarnessDriver,
+    request_for: LaunchRequest,
+) -> None:
+    resources = ResolvedResources(
+        skills=(
+            ResolvedSkill(
+                "missing",
+                request_for.workspace.path / "missing/SKILL.md",
+                "",
+                SkillMode.PRELOAD,
+                True,
+            ),
+        )
+    )
+    with pytest.raises((RelayError, ValueError)):
+        codex_driver.start(replace(request_for, resources=resources))
+    assert not (Path(request_for.profile.account) / "observed").exists()
+
+
+def test_undiscovered_required_preload_fails_before_thread(
+    codex_driver: HarnessDriver,
+    request_for: LaunchRequest,
+) -> None:
+    skill = request_for.workspace.path / "outside-codex-skill-roots/SKILL.md"
+    skill.parent.mkdir()
+    content = "---\nname: fixture-skill\ndescription: Fixture skill\n---\nUse the fixture skill."
+    skill.write_text(content)
+    resources = ResolvedResources(
+        skills=(ResolvedSkill("fixture-skill", skill, content, SkillMode.PRELOAD, True),)
+    )
+    with pytest.raises((RelayError, ValueError)):
+        codex_driver.start(replace(request_for, resources=resources))
+    observed = Path(request_for.profile.account) / "observed"
+    if observed.exists():
+        assert "thread/start" not in observed.read_text()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_probe"),
+    [("stall-discovery", ProbeState.TIMED_OUT), ("mcpServer/tool/call", ProbeState.FAILED)],
+)
+def test_failed_probe_is_explicit_and_preserves_thread(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+    scenario: str,
+    expected_probe: ProbeState,
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    (Path(request.profile.account) / "scenario").write_text(scenario)
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is expected_probe, WAIT)
+        assert client.attach().native is not None
+        assert rig.store.ready_names({client.attempt.worker_id: client.attempt.attempt_id}) == set()
+        observed = _observed(request).splitlines()
+        assert "mcp/peers" not in observed
+        if "bootstrap" not in observed:
+            assert "mcpServerStatus/list" in observed
+            if expected_probe is ProbeState.FAILED:
+                assert "mcpServer/tool/call" in observed
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize("activated_keeper", ["read-only"], indirect=True)
+def test_scoped_read_only_filters_tools_and_delivers_typed_skill(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        assert wait_until(lambda: "initial-prompt+resolved-skill" in _observed(request), WAIT)
+        lines = _observed(request).splitlines()
+        catalog = next(line for line in lines if line.startswith("mcp/catalog:"))
+        names = set(catalog.removeprefix("mcp/catalog:").split(","))
+        raw = next(line for line in lines if line.startswith("mcp/raw-catalog:"))
+        advertised = set(raw.removeprefix("mcp/raw-catalog:").split(","))
+        assert {"send", "ack"} <= advertised
+        assert {"peers", "inbox"} <= names
+        assert {"send", "ack"}.isdisjoint(names)
+        assert lines.index("skills/list") < lines.index("thread/start")
+        assert lines.index("mcp/peers") < lines.index("initial-prompt+resolved-skill")
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+def test_lost_turn_response_is_unknown_and_is_not_replayed(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    (Path(request.profile.account) / "scenario").write_text("lose-turn-response")
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        for _ in range(2):
+            assert client.deliver("lost-codex-turn", "test body", source="alice") is (
+                DeliveryAcceptance.UNKNOWN
+            )
+        assert client.attach().native is not None
+        lines = _observed(request).splitlines()
+        assert lines.count("turn-accepted-without-reply") == 1
+        assert lines.count("turn/start") - lines.count("bootstrap") == 1
+
+
+@pytest.mark.parametrize("terminal", ["failed", "interrupted"])
+def test_accepted_turn_with_unsuccessful_terminal_status(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+    terminal: str,
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    (Path(request.profile.account) / "scenario").write_text(f"{terminal}-turn")
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        expected = f"turn/{terminal}"
+        before = [event.kind for event in client.inspect().events]
+        assert client.deliver(
+            "terminal-fixture", "accept even if inference fails", source="alice"
+        ) is (DeliveryAcceptance.ACCEPTED)
+        assert wait_until(
+            lambda: expected in [event.kind for event in client.inspect().events], WAIT
+        )
+        after = [event.kind for event in client.inspect().events]
+        assert after.count("turn/completed") == before.count("turn/completed")
+        assert after.count(expected) == before.count(expected) + 1
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+def test_refresh_rejects_stale_mcp_child_identity(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        identity_file = client.auth_file.with_name("codex-mcp-process.json")
+        identity = ProcessIdentity(**json.loads(identity_file.read_text()))
+        stale = replace(identity, birth_ticks=identity.birth_ticks + 1)
+        identity_file.write_text(json.dumps(asdict(stale)))
+        assert client.probe() is ProbeState.PENDING
+        assert wait_until(lambda: client.inspect().probe is ProbeState.FAILED, WAIT)
+        assert identity.is_current()
+        assert _observed(request).splitlines().count("mcp/initialized+discovered") == 1
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.live_codex
+def test_live_managed_codex_profile(
+    codex_driver: HarnessDriver,
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run only with an explicitly authorized, isolated Codex account and model."""
+    rig, identity = managed_rig
+    monkeypatch.setenv("MZ_RELAY_HOME", str(rig.home))
+    client, fixture_request = activated_keeper
+    executable, account, model = (
+        os.environ.get("MZ_RELAY_U9_CODEX_BIN"),
+        os.environ.get("MZ_RELAY_U9_CODEX_HOME"),
+        os.environ.get("MZ_RELAY_U9_CODEX_MODEL"),
+    )
+    if not (executable and account and model):
+        pytest.fail("Set all three MZ_RELAY_U9_CODEX_* selectors for an authorized live profile")
+    profile = replace(
+        fixture_request.profile,
+        executable=Path(executable),
+        account=account,
+        model=model,
+        environment=frozenset(),
+        scope=ProfileScope.READ_ONLY,
+        tools=ToolMode.READ_ONLY,
+    )
+    request = replace(
+        fixture_request, profile=profile, auth_file=client.auth_file, probe_timeout_s=25.0
+    )
+    ref: NativeSession | None = None
+    worker = client.attempt.worker_id
+    scope = {worker: client.attempt.attempt_id}
+    try:
+        with service_wire(rig):
+            ref = codex_driver.start(request)
+            assert codex_driver.probe(ProbeRequest(ref, time.monotonic() + 25, False))
+            assert rig.store.ready_names(scope) == {worker}
+            startup_events = codex_driver.inspect(ref).events
+            startup_kinds = {event.kind for event in startup_events}
+            assert {"account/validated", "thread/configured"} <= startup_kinds
+            completed_before = sum(event.kind == "turn/completed" for event in startup_events)
+            assert (
+                codex_driver.deliver(
+                    DeliveryRequest(ref, "alice", "live-codex-1", "Reply with only OK.")
+                )
+                is DeliveryAcceptance.ACCEPTED
+            )
+            active_ref = ref
+            assert wait_until(
+                lambda: (
+                    sum(
+                        event.kind == "turn/completed"
+                        for event in codex_driver.inspect(active_ref).events
+                    )
+                    == completed_before + 1
+                ),
+                90,
+            )
+        assert rig.store.ready_names(scope) == set()
+        rig.service = compose_service(rig, identity)
+        with service_wire(rig):
+            resumes_before = sum(
+                event.kind == "thread/resume" for event in codex_driver.inspect(ref).events
+            )
+            assert codex_driver.attach(ref)
+            assert rig.store.ready_names(scope) == set()
+            assert codex_driver.probe(ProbeRequest(ref, time.monotonic() + 25, True))
+            assert rig.store.ready_names(scope) == {worker}
+            resumes_after = sum(
+                event.kind == "thread/resume" for event in codex_driver.inspect(ref).events
+            )
+            assert resumes_after == resumes_before + 1
+    finally:
+        if ref is not None:
+            codex_driver.stop(ref)
