@@ -55,7 +55,8 @@ export function createManagedDashboard({ api }) {
     const generation = ++snapshotGeneration;
     const previous = projectId === state.projectId ? state.snapshot : null;
     update({ projectId, snapshot: previous, loadingWorkers: false, error: null, status: previous ? "refreshing" : "loading" });
-    const current = () => generation === snapshotGeneration;
+    const current = () =>
+      generation === snapshotGeneration && (!background || state.status === "refreshing");
     try {
       let snapshot = await readSnapshot(projectId);
       if (!current()) return;
@@ -117,7 +118,8 @@ export function createManagedDashboard({ api }) {
       let { missingProjectId } = state;
       if (hasProject(missingProjectId)) missingProjectId = null;
       if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
-      update({ projects, projectCursor: cursor, missingProjectId });
+      const recovered = after && state.snapshot && state.status === "error" && state.error === null;
+      update({ projects, projectCursor: cursor, missingProjectId, ...(recovered ? { status: "ready" } : {}) });
       if (!after && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
         await fetchSnapshot(selected.project_id);
