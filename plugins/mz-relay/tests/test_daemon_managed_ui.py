@@ -30,6 +30,7 @@ from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_object
 from mz_relay.managed.records import ManagedRecords
+from mz_relay.protocol import MAX_LINE_BYTES
 from mz_relay.roster import USER_NAME, Harness, Label
 from mz_relay.store import StatusChange, Store
 from mz_relay.ui_server import MAX_BODY_BYTES
@@ -865,29 +866,31 @@ def test_archive_download_and_restore_across_two_daemons(
 
 def test_operator_can_resave_a_large_restored_team(
     signed_in_ui: DaemonUi,
-    managed_files: ManagedFiles,
-    managed_home: Home,
     destination: OfflineRuntime,
     relay_env: dict[str, str],
     operator_tty: int,
 ) -> None:
     source = signed_in_ui.browser
     source.ok(f"{MANAGED}/create", CREATE)
-    (worker,) = worker_specs((Harness.CODEX,))
-    prompt = "é" * (MAX_BODY_BYTES // 2)
-    worker["initial_prompt"] = prompt
-    with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
-        assert "project_team_save" in catalog(mcp)
-        call(
-            mcp,
-            "project_team_save",
-            project="team",
-            expected_revision=0,
-            workers=[worker],
-            operation_id="seed-large-team",
-        )
     exported = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export-large"})
     archive = source.ok(f"{MANAGED}/download", {"export_id": exported["export_id"]})["archive"]
+    assert isinstance(archive, str)
+    portable = wire_object(json.loads(base64.b64decode(archive)))
+    prompt = "é" + "x" * 7990
+    portable["workers"] = [
+        {
+            "worker_id": f"mzr-slot-{index:02d}",
+            "slot_key": f"slot-{index:02d}",
+            "harness": "codex",
+            "profile_id": "codex",
+            "role": "Review",
+            "initial_prompt": prompt,
+        }
+        for index in range(64)
+    ]
+    raw = json.dumps(portable, ensure_ascii=False, separators=(",", ":")).encode()
+    assert len(raw) <= ARCHIVE_LIMIT
+    archive = base64.b64encode(raw).decode("ascii")
 
     with launch_ui(home_for(destination.files, relay_env), operator_tty) as restore:
         restore.sign_in()
@@ -895,29 +898,85 @@ def test_operator_can_resave_a_large_restored_team(
         target.ok(f"{MANAGED}/restore", {"archive": archive, "operation_id": "restore-large"})
         definitions = f"{MANAGED}?project=team&definitions=1"
         team = target.ok(definitions)
-        (card,) = rows(team, "workers")
-        definition = wire_object(card["definition"])
-        assert definition["initial_prompt"] == prompt
-        edited = {**definition, "role": "Review the restored team"}
+        definitions_read = [wire_object(card["definition"]) for card in rows(team, "workers")]
+        cursor = team["next_cursor"]
+        while cursor is not None:
+            page = target.ok(f"{definitions}&after={cursor}")
+            assert page["revision"] == team["revision"]
+            definitions_read.extend(
+                wire_object(card["definition"]) for card in rows(page, "workers")
+            )
+            cursor = page["next_cursor"]
+        assert len(definitions_read) == 64
+        assert all(worker["initial_prompt"] == prompt for worker in definitions_read)
+        edited = {**definitions_read[0], "role": "Review the restored team"}
         save = {
             "project": "team",
             "expected_revision": team["revision"],
-            "workers": [edited],
+            "workers": [edited, *definitions_read[1:]],
             "operation_id": "resave-large",
         }
         path = f"{MANAGED}/team_save"
-        assert len(json.dumps(save, ensure_ascii=False).encode()) > MAX_BODY_BYTES
+        assert len(json.dumps(save, ensure_ascii=False, separators=(",", ":")).encode()) > (
+            ARCHIVE_LIMIT + 1024
+        )
         target.expect(401, path, save, headers={"Cookie": ""})
         target.expect(403, path, save, headers={"Origin": "http://other.example"})
-        oversized = {**edited, "initial_prompt": "x" * (ARCHIVE_LIMIT + 1024)}
+        oversized = {**edited, "initial_prompt": "x" * MAX_LINE_BYTES}
         target.expect(413, path, {**save, "workers": [oversized]})
-        target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": prompt})
+        target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": "x" * MAX_BODY_BYTES})
         receipt = target.ok(path, save)
         assert target.ok(path, save) == receipt
         current = target.ok(definitions)
         assert current["revision"] == receipt["revision"]
-        (saved,) = rows(current, "workers")
+        saved = rows(current, "workers")[0]
         assert saved["definition"] == edited
+
+
+def test_operator_can_resave_a_large_team_from_multiple_definition_pages(
+    signed_in_ui: DaemonUi, managed_files: ManagedFiles, managed_home: Home
+) -> None:
+    browser = signed_in_ui.browser
+    browser.ok(f"{MANAGED}/create", CREATE)
+    workers = worker_specs((Harness.CODEX, Harness.OPENCODE))
+    for worker in workers:
+        worker["initial_prompt"] = "x" * (272 * 1024)
+    with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
+        assert "project_team_save" in catalog(mcp)
+        call(
+            mcp,
+            "project_team_save",
+            project="team",
+            expected_revision=0,
+            workers=workers,
+            operation_id="seed-large-team",
+        )
+    path = f"{MANAGED}?project=team&definitions=1"
+    first = browser.ok(path)
+    assert first["next_cursor"]
+    second = browser.ok(f"{path}&after={first['next_cursor']}")
+    assert second["next_cursor"] is None
+    assert second["revision"] == first["revision"]
+    definitions = [
+        wire_object(card["definition"]) for card in rows(first, "workers") + rows(second, "workers")
+    ]
+    definitions[0]["role"] = "Changed role"
+    receipt = browser.ok(
+        f"{MANAGED}/team_save",
+        {
+            "project": "team",
+            "expected_revision": first["revision"],
+            "workers": definitions,
+            "operation_id": "resave-large-mcp-team",
+        },
+    )
+    saved = browser.ok(path)
+    assert saved["revision"] == receipt["revision"]
+    assert rows(saved, "workers")[0]["definition"] == definitions[0]
+    assert saved["next_cursor"]
+    tail = browser.ok(f"{path}&after={saved['next_cursor']}")
+    assert tail["revision"] == saved["revision"]
+    assert rows(tail, "workers")[0]["definition"] == definitions[1]
 
 
 @pytest.mark.parametrize("action", ["restore", "save", "export"])
