@@ -109,21 +109,25 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     update({ pending: true, action: name, error: null, result: null });
     let result;
     try {
-      result = await api(actionUrl(name), body);
+      result = operation.exportReceipt ?? await api(actionUrl(name), body);
       const target = body.project ?? body.slug;
       if (!result?.project_id || !Number.isInteger(result.revision)
         || (target && result.project_id !== target)) throw unreadableReceipt();
       if (name === "export") {
         if (!result.export_id) throw unreadableReceipt();
+        operation.exportReceipt = result;
         const download = await api(actionUrl("download"), { export_id: result.export_id });
         if (!download?.archive) throw unreadableReceipt();
-        const { git } = JSON.parse(new TextDecoder().decode(archiveBytes(download.archive)));
+        const { git } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(archiveBytes(download.archive)));
+        if (!git || typeof git !== "object" || Array.isArray(git)) throw unreadableReceipt();
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {
-      const problem = name === "team_save" && conflict(error) ? changedRevision() : error;
+      const problem = operation.exportReceipt
+        ? new Error("The archive could not be read. Retry to download the same export.", { cause: error })
+        : name === "team_save" && conflict(error) ? changedRevision() : error;
       if (currentWrite()) {
-        if (uncertain(error)) write.error = problem;
+        if (operation.exportReceipt || uncertain(error)) write.error = problem;
         else forgetWrite();
       }
       if (epoch !== generation) {

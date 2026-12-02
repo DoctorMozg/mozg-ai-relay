@@ -294,14 +294,15 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   await exported;
   const retryExport = controls.retry();
   (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
-  (await request("download", { export_id: "export-a" })).reject(new TypeError("Failed to fetch"));
+  (await request("download", { export_id: "export-a" }))
+    .resolve({ export_id: "export-a", archive: Buffer.from("{").toString("base64") });
   await retryExport;
+  assert.equal(controls.getState().canRetry, true);
   const nextCheckpoint = controls.saveCheckpoint();
   (await request("save", { project: "atlas", operation_id: "operation-3" }))
     .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-b" });
   await nextCheckpoint;
   const downloadExport = controls.exportArchive();
-  (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
   const manifest = { git: { dirty: true, untracked: true, truncated: false, refs: [] } };
   const archive = Buffer.from(JSON.stringify(manifest)).toString("base64");
   (await request("download", { export_id: "export-a" })).resolve({ export_id: "export-a", archive });
