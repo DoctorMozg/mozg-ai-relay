@@ -15,7 +15,7 @@ import json
 import os
 import secrets
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +30,6 @@ from managed_live_rig import (
     await_observation,
     live_profiles,
     query,
-    require_release_evidence,
 )
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
@@ -642,7 +641,9 @@ def reconnect(rig: LiveRelay, providers: Mapping[Harness, dict[str, object]], ma
     assert marker.read_text(encoding="utf-8") == "untracked workspace data\n"
 
 
-def test_real_managed_mixed_team_release(relay_home: Path, tmp_path: Path) -> None:
+def test_real_managed_mixed_team_release(
+    relay_home: Path, tmp_path: Path, record_managed_release: Callable[[object], None]
+) -> None:
     try:
         profiles = live_profiles()
     except ValueError as exc:
@@ -707,7 +708,7 @@ def test_real_managed_mixed_team_release(relay_home: Path, tmp_path: Path) -> No
                 **readback,
             },
         }
-        require_release_evidence(evidence)
+        record_managed_release(evidence)
         (tmp_path / "managed-release-evidence.json").write_text(
             json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )

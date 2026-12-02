@@ -214,10 +214,30 @@ def require_release_evidence(raw: object) -> None:
     log.info("Managed release evidence verified for all four harnesses")
 
 
+CANONICAL_RELEASE = (
+    "plugins/mz-relay/tests/live/test_live_managed.py::test_real_managed_mixed_team_release"
+)
+
+
 class _StrictOutcomes:
-    def __init__(self) -> None:
+    def __init__(self, require_release: bool) -> None:
         self.invalid = False
         self.passes = 0
+        self.require_release = require_release
+        self.selected: pytest.Item | None = None
+        self.release_passed = False
+        self.release_recorded = False
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        matches = [item for item in session.items if item.nodeid == CANONICAL_RELEASE]
+        if len(matches) == 1 and matches[0].get_closest_marker("live_managed") is not None:
+            self.selected = matches[0]
+
+    def record(self, request: pytest.FixtureRequest, evidence: object) -> None:
+        if not self.require_release or request.node is not self.selected:
+            raise ValueError("only the canonical managed scenario can record release evidence")
+        require_release_evidence(evidence)
+        self.release_recorded = True
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         self.invalid |= report.skipped
@@ -226,14 +246,35 @@ class _StrictOutcomes:
         self.invalid |= report.skipped or hasattr(report, "wasxfail")
         if report.when == "call" and report.passed:
             self.passes += 1
+            if report.nodeid == CANONICAL_RELEASE:
+                self.release_passed = True
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
-        if session.exitstatus == pytest.ExitCode.OK and (self.invalid or self.passes == 0):
+        missing = self.require_release and not (self.release_passed and self.release_recorded)
+        if missing:
+            reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+            if reporter is not None:
+                reporter.write_line("canonical managed release scenario and evidence are required")
+        invalid = self.invalid or self.passes == 0 or missing
+        if session.exitstatus == pytest.ExitCode.OK and invalid:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--managed-release", action="store_true", default=False)
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    config.pluginmanager.register(_StrictOutcomes())
+    require_release: bool = config.getoption("--managed-release")
+    config.pluginmanager.register(_StrictOutcomes(require_release), "managed-release-outcomes")
+
+
+@pytest.fixture
+def record_managed_release(request: pytest.FixtureRequest) -> Callable[[object], None]:
+    plugin = request.config.pluginmanager.get_plugin("managed-release-outcomes")
+    if not isinstance(plugin, _StrictOutcomes):
+        raise ValueError("managed release outcome plugin is unavailable")
+    return partial(plugin.record, request)
 
 
 PROJECT = "team"

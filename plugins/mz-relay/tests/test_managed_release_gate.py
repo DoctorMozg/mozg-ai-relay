@@ -532,14 +532,32 @@ def test_reviewer_must_have_a_different_grant_even_when_both_can_review(
         validate_release_evidence(evidence)
 
 
-def pytest_project(root: Path, source: str) -> Path:
+def pytest_project(root: Path, source: str, *, canonical_gate: bool = False) -> Path:
     for name in ("Makefile", "pyproject.toml"):
         shutil.copyfile(ROOT / name, root / name)
+    if not canonical_gate:
+        # These synthetic suites exercise marker selection and outcome handling only.
+        makefile = root / "Makefile"
+        makefile.write_text(makefile.read_text().replace(" --managed-release", ""))
     suite = root / "plugins/mz-relay/tests/live"
     suite.mkdir(parents=True)
     test = suite / "test_live_managed.py"
     test.write_text(source)
     return test.relative_to(root)
+
+
+@pytest.mark.parametrize("case", ["test_other_provider", "test_real_managed_mixed_team_release"])
+def test_real_make_gate_requires_canonical_node_with_evidence(tmp_path: Path, case: str) -> None:
+    pytest_project(
+        tmp_path,
+        f"import pytest\npytestmark = pytest.mark.live_managed\ndef {case}(): pass\n",
+        canonical_gate=True,
+    )
+    result = run_offline(tmp_path, "make", "live-managed")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "1 passed" in output, output
+    assert "canonical managed release scenario and evidence are required" in output, output
 
 
 def run_offline(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
