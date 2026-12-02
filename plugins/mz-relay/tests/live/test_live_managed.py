@@ -35,6 +35,7 @@ from managed_live_rig import (
     probe_unsupported_profile,
     query,
     release_skill,
+    release_skill_root,
     require_ack_order,
 )
 from mz_relay.client import RelayClient
@@ -72,7 +73,7 @@ def setup_workspace(home: Path, challenges: Mapping[Harness, str]) -> Path:
     repo.mkdir(mode=0o700)
     for harness, challenge in challenges.items():
         name = release_skill(harness)
-        skill = home / "release-skills" / name / "SKILL.md"
+        skill = release_skill_root(repo, harness) / name / "SKILL.md"
         skill.parent.mkdir(parents=True, mode=0o700)
         skill.write_text(
             f"---\nname: {name}\ndescription: Answer the managed release skill challenge.\n---\n"

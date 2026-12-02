@@ -413,6 +413,13 @@ def release_skill(harness: Harness) -> str:
     return f"{SKILL}-{harness.value}"
 
 
+def release_skill_root(repo: Path, harness: Harness) -> Path:
+    if harness is Harness.CODEX:
+        # Codex indexes skills under the disposable repo's native catalog.
+        return repo / ".agents" / "skills"
+    return repo.parent / "release-skills"
+
+
 @dataclass(frozen=True)
 class LiveProfile:
     provider: str
@@ -543,7 +550,8 @@ def observe_managed_preload(
     assert skill.reference == name
     assert skill.required
     assert skill.mode is SkillMode.PRELOAD
-    assert not skill.path.is_relative_to(launch.workspace.path)
+    root = release_skill_root(launch.workspace.path, harness)
+    assert skill.path == root / name / "SKILL.md"
     assert challenge in skill.content
     events = {(event.kind, event.tool) for event in state.events}
     if harness is Harness.CLAUDE:
@@ -625,10 +633,11 @@ class LiveRelay:
                 for p in profiles.values()
             }
         )
+        skill_roots = sorted({str(release_skill_root(self.repo, harness)) for harness in Harness})
         text = f"""
 operator_capability = "operator.key"
 executable_roots = {json.dumps(roots)}
-skill_roots = [{json.dumps(str(self.repo.parent / "release-skills"))}]
+skill_roots = {json.dumps(skill_roots)}
 [repositories]
 local = {json.dumps(str(self.repo))}
 [orchestrators.alice]
