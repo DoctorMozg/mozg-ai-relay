@@ -197,6 +197,36 @@ def boot_team(runtime: OfflineRuntime, env: dict[str, str], profiles: tuple[Harn
     )
 
 
+def test_large_stored_role_keeps_registration_and_peers_usable(
+    runtime: OfflineRuntime, relay_env: dict[str, str]
+) -> None:
+    from test_managed_control import worker_specs
+
+    files = runtime.files
+    with runtime.daemon(), files.mcp(files.orchestrator(relay_env)) as planner:
+        catalog(planner)
+        create(planner)
+        workers = worker_specs((Harness.OPENCODE,))
+        workers[0]["role"] = "reviewer " + "r" * 1_030_000
+        call(
+            planner,
+            "project_team_save",
+            project="team",
+            workers=workers,
+            expected_revision=0,
+            operation_id=new_id(),
+        )
+        start(planner)
+        assert wait_until(lambda: len(runtime.keepers) == 1, PROC_WAIT_S)
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        assert ref.worker_id in planner.tool("peers")
+        with files.mcp(
+            relay_env, name=ref.worker_id, **{ATTEMPT_ENV: str(keeper.auth_file)}
+        ) as worker:
+            catalog(worker)
+            assert "alice" in worker.tool("peers")
+
+
 def test_status_pages_without_loading_entire_team(
     runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -698,6 +728,45 @@ def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
                 assert dispatch(mcp, ref.worker_id, ticket)["message_id"] == message_id
             assert ticket_designation(files, ticket) == designated
             assert len(logical_dispatches(files)) == 1
+
+
+def test_dispatch_retry_does_not_match_an_existing_reply(
+    runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mz_relay.envelope import Status
+    from mz_relay.store import Store
+    from relay_rig import envelope
+
+    files = runtime.files
+    retry = Event()
+    original = RelayService.dispatch_to_worker
+
+    def defer(service: RelayService, request: ProjectDispatch) -> dict[str, object]:
+        if not retry.is_set():
+            raise OSError("fixture defers dispatch")
+        return original(service, request)
+
+    monkeypatch.setattr(RelayService, "dispatch_to_worker", defer)
+    with runtime.daemon(), files.client() as cli:
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref,) = runtime.keepers
+        ticket = post(files)
+        with files.mcp(files.orchestrator(relay_env)) as planner:
+            message_id = str(dispatch(planner, ref.worker_id, ticket)["message_id"])
+        pending = persisted_retry(runtime, cli, message_id)
+        now = runtime.clock.now()
+        message = envelope(message_id, to=ref.worker_id, body=f"Ticket: {ticket}", at=now)
+        reply = replace(message, context_id=new_id(), in_reply_to=new_id(), hop=1)
+        with closing(Store(files.paths.db)) as store:
+            store.insert_message(reply, Status.ACKED, now, next_attempt_at=None)
+        retry.set()
+        advance_to_retry(runtime, pending)
+        assert wait_until(partial(persisted_dispatch, files, message_id, "terminal"), PROC_WAIT_S)
+        status = dispatch_status(cli, message_id)
+        assert status["acknowledged"] is False
+        assert status["delivery_status"] is None
+        assert ticket_designation(files, ticket)[0] is None
+        assert cli.call("message", {"source": "alice", "id": message_id})["status"] == "acked"
 
 
 @pytest.mark.parametrize("revocation", ["orchestrator", "recipient", "same-worker-new-version"])

@@ -336,9 +336,15 @@ class RelayService:
         if managed is None:
             return static
         roster = managed.roster(static)
-        if self._deps.runtime is not None:
-            return replace(roster, attempt_scope=self._deps.runtime.fence)
-        return roster
+        runtime = self._deps.runtime
+        if runtime is None:
+            return roster
+        # Managed roles are editable display text. Keep full values in project records.
+        agents = {
+            name: replace(spec, role=spec.role[:256]) if name in roster.projects else spec
+            for name, spec in roster.agents.items()
+        }
+        return replace(roster, agents=agents, attempt_scope=runtime.fence)
 
     def brief_for(self, spec: AgentSpec) -> str:
         """Who the agent is, whom it may message, the rules, extension lines and read-only line."""
