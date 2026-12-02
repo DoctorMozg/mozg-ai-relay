@@ -136,6 +136,10 @@ test("appends matching worker pages and starts over on a revision conflict", asy
 const streamEvent = (type, seq, data = { last_seq: seq }) => ({
   type, lastEventId: String(seq), data: JSON.stringify(data),
 });
+const eventTime = "2026-12-02T10:00:00Z";
+const managedChange = (seq) => ({
+  seq, time: eventTime, kind: "ext", ext: "managed", agent: "orchestrator",
+});
 
 test("reloads on reconnect and reset and discards a response from before the gap", async () => {
   const { view, request } = await started();
@@ -152,10 +156,64 @@ test("reloads on reconnect and reset and discards a response from before the gap
   assert.equal(view.getState().snapshot.revision, 8);
   assert.equal(view.getState().snapshot.watch_seq, 3);
   assert.equal(view.getState().stream, "live");
-  const change = view.handleStreamEvent(streamEvent("ext", 4, { seq: 4, kind: "ext", ext: "managed", agent: "orchestrator" }));
+  const change = view.handleStreamEvent(streamEvent("ext", 4, managedChange(4)));
   (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 9, watch_seq: 4 }));
   await change;
   assert.equal(view.getState().snapshot.revision, 9);
+});
+
+test("discards outstanding worker pages after a project switch or stream reset", async () => {
+  const first = worker("mz-worker-a");
+  const stale = worker("mz-worker-stale");
+  const fresh = worker("mz-worker-fresh");
+  for (const project of ["harbor", "atlas"]) {
+    const { view, request } = await started(snapshot("atlas", {
+      workers: [first], next_cursor: "7:mz-worker-a",
+    }));
+    const append = view.loadMoreWorkers();
+    const oldPage = await request({ project: "atlas", after: "7:mz-worker-a" });
+    const replace = project === "harbor"
+      ? view.selectProject(project)
+      : view.handleStreamEvent(streamEvent("reset", 3));
+    const current = snapshot(project, { revision: 8, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh] });
+    (await request({ project })).resolve(current);
+    await replace;
+    oldPage.resolve(snapshot("atlas", {
+      workers: [stale], watch_seq: 25, next_cursor: "7:mz-worker-stale",
+    }));
+    await append;
+    const state = view.getState();
+    assert.equal(state.projectId, project);
+    assert.deepEqual(state.snapshot.workers, [fresh]);
+    assert.equal(state.snapshot.revision, 8);
+    assert.equal(state.snapshot.watch_seq, current.watch_seq);
+    assert.equal(state.snapshot.next_cursor, null);
+  }
+});
+
+test("retains a managed change that arrives during a same-project refresh", async () => {
+  const { view, request, requests } = await started();
+  const refresh = view.refresh();
+  const old = await request({ project: "atlas" });
+  const change = view.handleStreamEvent(streamEvent("ext", 21, managedChange(21)));
+  await setImmediate();
+  const current = snapshot("atlas", { revision: 8, watch_seq: 21, workers: [worker("mz-worker-new")] });
+  const stale = snapshot("atlas", { watch_seq: 20, workers: [worker("mz-worker-stale")] });
+  if (requests.length) {
+    // If refreshes overlap, make the earlier response arrive last.
+    (await request({ project: "atlas" })).resolve(current);
+    await until(() => view.getState().snapshot?.watch_seq === 21, "the newer snapshot to commit");
+    old.resolve(stale);
+  } else {
+    // Serial refresh is also valid if it remembers the event and catches up.
+    old.resolve(stale);
+    await until(() => requests.length > 0, "the remembered change to request a fresh snapshot");
+    (await request({ project: "atlas" })).resolve(current);
+  }
+  await Promise.all([refresh, change]);
+  assert.equal(view.getState().snapshot.watch_seq, 21);
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.deepEqual(view.getState().snapshot.workers, current.workers);
 });
 
 const attempt = {
@@ -170,7 +228,7 @@ const dispatch = (delivery_status, delivered = false, acknowledged = false) => (
 });
 const logRow = (extra = {}) => ({
   id: messageId, source: "orchestrator", to: attempt.worker_id, kind: "request", status: "delivered",
-  reason: null, time: "2026-12-02T10:00:00Z", preview: `Ticket: ${ticket.id}`, ...extra,
+  reason: null, time: eventTime, preview: `Ticket: ${ticket.id}`, ...extra,
 });
 
 test("projects process, presence, job and ticket states independently and retains only approved activity", async () => {
@@ -203,13 +261,19 @@ test("uses dispatch transitions for delivery and ACK without inventing a sender 
     ["acked", true, true],
     ["acked", false, true],
   ]) {
-    const result = read(dispatch(status, delivered, acknowledged), [logRow(), logRow({ id: "unrelated" })]);
+    const result = read(dispatch(status, delivered, acknowledged), [logRow({ status }), logRow({ id: "unrelated" })]);
     assert.deepEqual([result.status, result.delivered, result.acknowledged], [status, delivered, acknowledged]);
     assert.equal(result.source, "orchestrator");
     assert.equal(result.pullReceived, null, "the wire status does not identify the delivery method");
   }
   assert.equal(read(dispatch("delivered", true), []).source, null);
   assert.equal(read(dispatch("delivered", true), [logRow(), logRow({ source: "other" })]).source, null);
+  const wrongRoute = logRow({ source: "other", to: "mz-worker-other" });
+  const wrongKind = logRow({ source: "other", kind: "inform" });
+  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind]).source, null);
+  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind, logRow()]).source, "orchestrator");
+  const pending = read({ ...dispatch(null), state: "pending" }, []);
+  assert.deepEqual([pending.status, pending.delivered, pending.acknowledged, pending.source], [null, false, false, null]);
 });
 
 const chromeNames = process.env.MZ_RELAY_LIVE_CHROME?.trim()
@@ -282,32 +346,68 @@ async function openChrome(t, binary) {
     navigate: (url) => call("Page.navigate", { url }, sessionId),
     evaluate,
     until: (expression) => until(() => evaluate(expression), expression),
+    resize: (width, height) => call("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: 1, mobile: false,
+    }, sessionId),
+    async enter() {
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r", unmodifiedText: "\r" }, sessionId);
+      await call("Input.dispatchKeyEvent", { ...enter, type: "keyUp" }, sessionId);
+    },
   };
 }
 
 const held = { ...logRow(), id: "held-message", status: "held", source_label: "personal", to_label: "personal", preview: "Held fixture" };
 const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user", body: "Inbox fixture" };
+const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
+const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t) {
+async function serveUi(t, { paginated = false } = {}) {
   const streams = new Set();
-  const requestedProjects = [];
-  const tickets = [
+  const requests = [];
+  let head = 20;
+  const boards = [
     { ...ticket, project: "atlas", ready: false, creator: "user", acceptance: "Atlas criterion", body: "Atlas ticket fixture" },
-    { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null, project: "harbor", ready: false, creator: "user", acceptance: "Harbor criterion", body: "Harbor ticket fixture" },
+    { ...harborTicket, project: "harbor", ready: false, creator: "user", acceptance: "Harbor criterion", body: "Harbor ticket fixture" },
   ];
+  const atlas = {
+    workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
+    reports: [report], dispatches: [dispatch("delivered", true)],
+    next_cursor: paginated ? "7:mz-worker-a" : null,
+  };
+  const snapshots = new Map([
+    ["atlas", snapshot("atlas", atlas)],
+    ["harbor", snapshot("harbor", { tickets: [harborTicket] })],
+  ]);
+  const workerPages = new Map([["7:mz-worker-a", {
+    ...atlas, workers: [worker("mz-worker-b")], attempts: [], next_cursor: "7:mz-worker-b",
+  }]]);
   const mime = { html: "text/html", js: "text/javascript", css: "text/css" };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
-    const json = (data) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
     if (url.pathname === "/api/managed" && req.method === "GET") {
-      const id = url.searchParams.get("project");
-      if (!id) return json(projects(["atlas", "harbor"]));
-      requestedProjects.push(id);
-      return json(snapshot(id, { tickets: tickets.filter((item) => item.project === id) }));
+      const project = url.searchParams.get("project");
+      const after = url.searchParams.get("after");
+      const request = { project, after, status: 200 };
+      requests.push(request);
+      if (!project && !after) {
+        return json(paginated ? projects(["atlas"], "atlas", head) : projects(["atlas", "harbor"], null, head));
+      }
+      if (!project && after === "atlas" && paginated) return json(projects(["harbor"], null, head));
+      const current = snapshots.get(project);
+      if (current && !after) return json(current);
+      if (current && after.split(":")[0] !== String(current.revision)) {
+        request.status = 409;
+        return json({ error: { code: "conflict", message: "project revision changed; restart pagination" } }, 409);
+      }
+      if (project === "atlas" && workerPages.has(after)) return json(snapshot(project, workerPages.get(after)));
+      request.status = 400;
+      return json({ error: { code: "invalid_args", message: "unexpected fixture cursor" } }, 400);
     }
     if (url.pathname === "/api/events") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
-      res.write('id: 20\nevent: hello\ndata: {"last_seq":20}\n\n');
+      res.write(`id: ${head}\nevent: hello\ndata: ${JSON.stringify({ last_seq: head })}\n\n`);
       streams.add(res);
       res.on("close", () => streams.delete(res));
       return;
@@ -315,16 +415,16 @@ async function serveUi(t) {
     if (url.pathname === "/api/state") {
       return json({
         status: { agents: [], extensions: ["board", "notes"], pid: 42, version: "fixture" },
-        peers: { agents: [] }, log: { messages: [] }, held: { messages: [held] }, head: 20,
+        peers: { agents: [] }, log: { messages: [logRow()] }, held: { messages: [held] }, head,
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
-    if (url.pathname === "/api/ext/board/overview") return json({ projects: ["atlas", "harbor"].map(boardProject), tasks: tickets });
+    if (url.pathname === "/api/ext/board/overview") return json({ projects: ["atlas", "harbor"].map(boardProject), tasks: boards });
     if (url.pathname === "/api/ext/board/task") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { id } = JSON.parse(Buffer.concat(chunks));
-      return json({ task: tickets.find((item) => item.id === id), deps: [], events: [] });
+      return json({ task: boards.find((item) => item.id === id), deps: [], events: [] });
     }
     if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
     const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
@@ -344,35 +444,67 @@ async function serveUi(t) {
     server.closeAllConnections();
   }));
   await once(server, "listening");
-  return { url: `http://127.0.0.1:${server.address().port}/`, streams, requestedProjects };
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    requests,
+    setSnapshot: (value) => snapshots.set(value.project_id, value),
+    emit(type, seq, data = { last_seq: seq }) {
+      assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
+      head = seq;
+      for (const stream of streams) stream.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
+  };
 }
 
-test("wires live App, scoped Board tickets, Notes, Relay and the managed action slot", {
+const browserOnly = {
   skip: chrome ? false : "Chrome or Chromium is required for the browser integration case",
-}, async (t) => {
-  const { url, streams, requestedProjects } = await serveUi(t);
-  const browser = await openChrome(t, chrome);
-  await browser.navigate(url);
-  const nav = (label) => `[...document.querySelectorAll('nav[aria-label="Views"] button')].find(button => button.textContent.trim().toLowerCase() === "${label}")`;
-  await browser.until(`!!${nav("dashboard")}`);
-  await browser.evaluate(`${nav("dashboard")}.click()`);
-  const picker = `document.querySelector('main:not([hidden]) select[aria-label="Project"]')`;
-  await browser.until(`${picker}?.value === 'atlas'`);
-  await browser.evaluate(`(() => {
+};
+const nav = (label) => `[...document.querySelectorAll('nav[aria-label="Views"] button')].find(button => button.textContent.trim().toLowerCase() === "${label}")`;
+const picker = `document.querySelector('main:not([hidden]) select[aria-label="Project"]')`;
+const dashboard = `document.querySelector('main:not([hidden])')`;
+const section = (name) => `[...${dashboard}.querySelectorAll('h2, h3')]
+  .find(heading => ${name}.test(heading.textContent.trim()))?.closest('section, [role="region"]')`;
+const activity = section(/^(?:recent )?(?:activity|work)\b/i);
+const team = section(/^(?:project )?(?:team(?: status)?|workers)\b/i);
+const board = section(/^(?:project )?(?:board(?: context)?|tickets)\b/i);
+
+function selectProject(browser, project) {
+  return browser.evaluate(`(() => {
     const select = ${picker};
-    select.value = 'harbor';
+    select.value = ${JSON.stringify(project)};
     select.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
-  const harborLink = `[...document.querySelectorAll('main:not([hidden]) a, main:not([hidden]) button')]
-    .find(control => control.textContent.includes('Add help examples'))`;
-  await browser.until(`!!(${harborLink})`);
-  const requestsFor = (id) => requestedProjects.filter((project) => project === id).length;
+}
+
+function hasText(scope, pattern) {
+  return `${pattern}.test((${scope})?.innerText ?? '')`;
+}
+
+async function openDashboard(t, url) {
+  const browser = await openChrome(t, chrome);
+  await browser.resize(1280, 800);
+  await browser.navigate(url);
+  await browser.until(`!!${nav("dashboard")}`);
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(`${picker}?.value === 'atlas'`);
+  return browser;
+}
+
+test("wires live App, scoped Board tickets, Notes, Relay and the managed action slot", browserOnly, async (t) => {
+  const { url, requests, setSnapshot, emit } = await serveUi(t);
+  const browser = await openDashboard(t, url);
+  await selectProject(browser, "harbor");
+  const ticketLink = (name) => `[...document.querySelectorAll('main:not([hidden]) a, main:not([hidden]) button')]
+    .find(control => control.textContent.includes(${JSON.stringify(name)}))`;
+  await browser.until(`!!(${ticketLink(harborTicket.title)})`);
+  const requestsFor = (id) => requests.filter(({ project }) => project === id).length;
   const before = requestsFor("harbor");
-  assert.ok(streams.size, "the App must use its existing SSE endpoint");
-  for (const stream of streams) stream.write('id: 2\nevent: reset\ndata: {"last_seq":2}\n\n');
+  const resetTitle = "Refresh help examples";
+  setSnapshot(snapshot("harbor", { revision: 8, watch_seq: 2, tickets: [{ ...harborTicket, title: resetTitle }] }));
+  emit("reset", 2);
   await until(() => requestsFor("harbor") > before, "the live App to refresh Harbor after reset");
-  await browser.until(`!!(${harborLink})`);
-  await browser.evaluate(`(${harborLink}).click()`);
+  await browser.until(`!!(${ticketLink(resetTitle)}) && !(${ticketLink(harborTicket.title)})`);
+  await browser.evaluate(`(${ticketLink(resetTitle)}).click()`);
   await browser.until(`document.querySelector('aside[aria-label="Task harbor-2"]')?.innerText.includes('Harbor criterion')`);
   assert.equal(await browser.evaluate(`${picker}.value`), "harbor");
   await browser.evaluate(`${nav("notes")}.click()`);
@@ -397,4 +529,115 @@ test("wires live App, scoped Board tickets, Notes, Relay and the managed action 
   const count = requestsFor("atlas");
   await browser.evaluate(`(${action}).click()`);
   await until(() => requestsFor("atlas") > count, "the action slot to refresh its selected project");
+});
+
+test("renders activity first at both widths and opens inline work details from the keyboard", browserOnly, async (t) => {
+  const { url, emit, setSnapshot } = await serveUi(t);
+  const atlas = {
+    workers: [worker(attempt.worker_id)], attempts: [attempt], reports: [report],
+    tickets: [{ ...ticket, title: "Atlas search migration" }], dispatches: [dispatch("delivered", true)],
+  };
+  setSnapshot(snapshot("atlas", atlas));
+  const browser = await openDashboard(t, url);
+  await browser.until(`!!(${activity}) && !!(${team}) && !!(${board})`);
+  const layout = `(() => {
+    const first = ${activity};
+    const context = [${team}, ${board}];
+    return context.map(section => ({
+      follows: !!(first.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING),
+      activity: first.getBoundingClientRect().toJSON(),
+      context: section.getBoundingClientRect().toJSON(),
+    }));
+  })()`;
+  const desktop = await browser.evaluate(layout);
+  for (const pair of desktop) {
+    assert.ok(pair.follows, "activity must lead in reading order");
+    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both desktop regions must render");
+    assert.ok(pair.activity.right <= pair.context.left + 1, "context must sit beside activity on desktop");
+  }
+  assert.ok(desktop[0].context.top < desktop[0].activity.bottom, "team status begins alongside activity");
+  await browser.resize(390, 844);
+  const narrow = await browser.evaluate(layout);
+  for (const pair of narrow) {
+    assert.ok(pair.follows && pair.activity.bottom <= pair.context.top + 1, "narrow context must stack after activity");
+    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both narrow regions must render");
+    assert.ok(pair.activity.right <= 391 && pair.context.right <= 391, "narrow regions must fit the viewport");
+  }
+  await browser.until(hasText(team, /process\s*:?\s*running/i));
+  await browser.until(hasText(team, /presence\s*:?\s*offline/i));
+  await browser.until(hasText(team, /job\s*:?\s*succeeded/i));
+  await browser.until(hasText(board, /\breview\b/i));
+  await browser.until(hasText(activity, /orchestrator[\s·]*(?:→|->|to:?)[\s·]*mz-worker-a/i));
+  await browser.until(hasText(activity, /\bdelivered\b/i));
+  await browser.until(hasText(activity, /(?:awaiting|pending|not)\s+ack(?:nowledg\w*)?\b|unacknowledged|ack(?:nowledged|nowledgement)?\s*:\s*(?:no|pending)/i));
+
+  const disclosure = `[...(${activity}).querySelectorAll('button[aria-expanded], details > summary')]
+    .find(control => /mz-worker-a|fixture-read|atlas search migration|details|peek/i.test(control.textContent) &&
+      control.getClientRects().length > 0 && control.tabIndex >= 0)`;
+  await browser.until(`!!(${disclosure})`);
+  assert.equal(await browser.evaluate(hasText(activity, /fixture-read.*index verified locally/is)), false, "combined work detail starts closed");
+  await browser.evaluate(`(() => {
+    window.fixtureDisclosure = ${disclosure};
+    window.fixtureDisclosure.focus();
+  })()`);
+  await browser.enter();
+  const inlineDetail = `(window.fixtureDisclosure.closest('details') ??
+    document.getElementById(window.fixtureDisclosure.getAttribute('aria-controls')))`;
+  await browser.until(`(${activity}).contains(${inlineDetail}) && ${hasText(inlineDetail, /fixture-read/i)} && ${hasText(inlineDetail, /index verified locally/i)}`);
+  await browser.until(hasText(inlineDetail, /changed files\s*:?\s*(?:unavailable|not available|unsupported)/i));
+  assert.equal(await browser.evaluate("document.activeElement === window.fixtureDisclosure"), true);
+  await browser.enter();
+  await browser.until(`window.fixtureDisclosure.closest('details')
+    ? !window.fixtureDisclosure.closest('details').open
+    : window.fixtureDisclosure.getAttribute('aria-expanded') === 'false'`);
+  assert.equal(await browser.evaluate("document.activeElement === window.fixtureDisclosure"), true);
+
+  setSnapshot(snapshot("atlas", { ...atlas, watch_seq: 21, dispatches: [dispatch("acked", true, true)] }));
+  emit("message", 21, {
+    seq: 21, time: eventTime, kind: "message", source: "orchestrator",
+    id: messageId, to: attempt.worker_id, status: "acked",
+  });
+  await browser.until(`${hasText(activity, /\b(?:acked|acknowledged)\b/i)} &&
+    !${hasText(activity, /(?:awaiting|pending|not)\s+ack|unacknowledged/i)}`);
+  await selectProject(browser, "harbor");
+  await browser.until(`${picker}.value === 'harbor' && ${hasText(team, /\bno (?:managed )?workers\b/i)}`);
+  assert.equal(await browser.evaluate(hasText(dashboard, /fixture-read|index verified locally/i)), false);
+});
+
+test("pages project and worker controls through App fetch and applies a normal managed SSE change", browserOnly, async (t) => {
+  const { url, requests, setSnapshot, emit } = await serveUi(t, { paginated: true });
+  const browser = await openDashboard(t, url);
+  const control = (scope, label) => `[...(${scope}).querySelectorAll('button')]
+    .find(button => ${label}.test(button.getAttribute('aria-label') ?? button.textContent.trim()) &&
+      !button.disabled && button.getClientRects().length > 0)`;
+  const projectsMore = control(dashboard, /(?:more|next) projects/i);
+  const workersMore = control(team, /(?:more|next)(?: workers)?\s*$/i);
+  await browser.until(`!!(${projectsMore}) && !!(${team})`);
+  await browser.evaluate(`(${projectsMore}).click()`);
+  await browser.until(`[...${picker}.options].some(option => option.value === 'harbor')`);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+  assert.ok(requests.some(({ project, after, status }) => project === null && after === "atlas" && status === 200));
+  await browser.until(`!!(${workersMore}) && ${hasText(team, /\bmz-worker-a\b/)}`);
+  await browser.evaluate(`(${workersMore}).click()`);
+  await browser.until(`${hasText(team, /\bmz-worker-a\b/)} && ${hasText(team, /\bmz-worker-b\b/)}`);
+  assert.ok(requests.some(({ project, after, status }) => project === "atlas" && after === "7:mz-worker-a" && status === 200));
+
+  const beforeConflict = requests.length;
+  setSnapshot(snapshot("atlas", { revision: 8, workers: [worker("mz-worker-c")], tickets: [ticket] }));
+  await browser.until(`!!(${workersMore})`);
+  await browser.evaluate(`(${workersMore}).click()`);
+  await browser.until(`${hasText(team, /\bmz-worker-c\b/)} && !${hasText(team, /\bmz-worker-[ab]\b/)}`);
+  const conflict = requests.slice(beforeConflict).findIndex(({ after, status }) => after === "7:mz-worker-b" && status === 409);
+  assert.ok(conflict >= 0, "the App must receive the real worker cursor conflict");
+  assert.ok(requests.slice(beforeConflict + conflict + 1).some(({ project, after, status }) =>
+    project === "atlas" && after === null && status === 200), "recover with a new first page");
+  assert.equal(await browser.evaluate(`!!(${workersMore})`), false);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+
+  const replacement = worker("mz-worker-d");
+  const changed = snapshot("atlas", { revision: 9, watch_seq: 21, workers: [replacement], tickets: [ticket] });
+  setSnapshot(changed);
+  emit("ext", 21, managedChange(21));
+  await browser.until(`${hasText(team, /\bmz-worker-d\b/)} && !${hasText(team, /\bmz-worker-c\b/)}`);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
 });
