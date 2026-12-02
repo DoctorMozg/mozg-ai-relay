@@ -24,12 +24,11 @@ import pytest
 from cdp_pipe import HeadlessChrome
 from mz_relay import cli, relayd
 from mz_relay.client import RelayClient
-from mz_relay.clock import Clock
+from mz_relay.delivery import HarnessAdapter
 from mz_relay.errors import DaemonUnavailable
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import ProbeState, wire_items, wire_object, wire_text
-from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
-from mz_relay.paths import Paths
+from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus
 from mz_relay.relayd import DaemonConfig
 from mz_relay.roster import Harness
 from relay_rig import SRC, daemon_pid, paths_in, wait_until
@@ -40,6 +39,7 @@ from test_managed_daemon import OfflineKeeper, dispatch
 pytestmark = pytest.mark.live_ui
 WAIT_S = 25.0
 EDITOR = '[aria-label="Team setup"]'
+EDITOR_PROJECT = "demo-editor"
 START = "^Start(?: team)?$"
 SAVE = "^Save team$"
 EDIT = "^(Edit team|Team setup)$"
@@ -60,7 +60,7 @@ def run_daemon_with_offline_workers(home: Path) -> int:
         def snapshot(self) -> KeeperStatus:
             state = super().snapshot()
             marker = home / "exited-attempt"
-            if marker.is_file() and marker.read_text() == self.attempt.attempt_id:
+            if marker.is_file() and self.attempt.attempt_id in marker.read_text().splitlines():
                 return replace(state, phase=KeeperPhase.EXITED)
             return state
 
@@ -75,8 +75,9 @@ def run_daemon_with_offline_workers(home: Path) -> int:
             keepers[ref] = Keeper(root, ref)
         return keepers[ref]
 
-    def config(paths: Paths, clock: Clock, idle_exit_s: float, ui_port: int | None) -> DaemonConfig:
-        return DaemonConfig(paths, clock, idle_exit_s, keeper_factory=keeper, ui_port=ui_port)
+    class OfflineDaemon(relayd.RelayDaemon):
+        def __init__(self, cfg: DaemonConfig, adapters: Mapping[Harness, HarnessAdapter]) -> None:
+            super().__init__(replace(cfg, keeper_factory=keeper), adapters)
 
     relay_call = RelayClient.call
 
@@ -87,10 +88,16 @@ def run_daemon_with_offline_workers(home: Path) -> int:
         if op == "managed_human" and args.get("action") == "team_save" and unavailable.is_file():
             unavailable.unlink()
             raise DaemonUnavailable("The relay is temporarily unavailable")
-        return relay_call(client, op, args, timeout_s=timeout_s)
+        result = relay_call(client, op, args, timeout_s=timeout_s)
+        lost_reply = home / "start-lost-reply"
+        if op == "managed_human" and args.get("action") == "start" and lost_reply.is_file():
+            lost_reply.unlink()
+            # Lose the reply after the durable write so the UI must replay the committed operation.
+            raise DaemonUnavailable("The relay is temporarily unavailable")
+        return result
 
     with (
-        patch.object(relayd, "DaemonConfig", new=config),
+        patch.object(relayd, "RelayDaemon", new=OfflineDaemon),
         patch.object(RelayClient, "call", new=call_with_outage),
     ):
         return cli.main(["daemon", "--ui"])
@@ -223,13 +230,13 @@ class Session:
         self.chrome.evaluate(f"window.relayTest.release({json.dumps(fail)})")
 
     @staticmethod
-    def button(label: str, within: str) -> str:
+    def button(label: str, within: str, *, index: int = 0) -> str:
         return (
             f"Array.from(document.querySelector({json.dumps(within)})"
-            "?.querySelectorAll('button') ?? []).find(button => "
+            "?.querySelectorAll('button') ?? []).filter(button => "
             "button.getClientRects().length && "
             f"new RegExp({json.dumps(label)}, 'i').test("
-            "(button.getAttribute('aria-label') || button.textContent).trim()))"
+            f"(button.getAttribute('aria-label') || button.textContent).trim()))[{index}]"
         )
 
     def button_disabled(
@@ -242,8 +249,10 @@ class Session:
             "button?.getAttribute('aria-disabled') === 'true'); })()"
         )
 
-    def click(self, label: str, *, within: str = "body", keyboard: bool = False) -> None:
-        lookup = self.button(label, within)
+    def click(
+        self, label: str, *, within: str = "body", keyboard: bool = False, index: int = 0
+    ) -> None:
+        lookup = self.button(label, within, index=index)
         self.until(f"Boolean(({lookup}) && !({lookup}).disabled)")
         if keyboard:
             assert (
@@ -275,7 +284,9 @@ class Session:
         return (
             f"Array.from(document.querySelector({json.dumps(within)})"
             "?.querySelectorAll('select, input, textarea') ?? []).find(field => "
-            f"(field.getAttribute('aria-label') || field.labels?.[0]?.textContent.trim()) "
+            "(field.getAttribute('aria-label') || (field.labels?.[0] && "
+            "Array.from(field.labels[0].childNodes).filter(node => node !== field)"
+            ".map(node => node.textContent).join('').trim())) "
             f"=== {json.dumps(label)}{match_slot})"
         )
 
@@ -294,6 +305,14 @@ class Session:
             "field.dispatchEvent(new Event(field.tagName === 'SELECT' ? 'change' : 'input', "
             "{bubbles: true})); })()"
         )
+
+    def check(self, label: str) -> None:
+        lookup = self.field(label, EDITOR)
+        self.until(f"({lookup})?.type === 'checkbox'")
+        self.chrome.evaluate(
+            f"(() => {{ const field = {lookup}; if (!field.checked) field.click(); }})()"
+        )
+        self.until(f"({lookup})?.checked === true")
 
     def upload(self, archive: Path) -> None:
         self.until("Boolean(document.querySelector('input[type=file]'))")
@@ -481,7 +500,7 @@ def editor_workers() -> dict[str, dict[str, object]]:
         "builder": {
             "slot_key": "builder",
             "harness": "opencode",
-            "profile_id": "opencode",
+            "profile_id": "local-builder",
             "role": "Build the feature",
             "grants": {
                 "board_read": True,
@@ -489,9 +508,9 @@ def editor_workers() -> dict[str, dict[str, object]]:
                 "actions": ["claim", "update"],
                 "send_peers": ["alice"],
             },
-            "workspace": {"mode": "current", "base_ref": None},
+            "workspace": {"mode": "worktree", "base_ref": "HEAD"},
             "guides": ["build-guide.md"],
-            "skills": [{"skill_id": "build", "mode": "request", "required": False}],
+            "skills": [{"skill_id": "build", "mode": "request", "required": True}],
             "initial_prompt": "Run the build checks.",
         },
         "reviewer": {
@@ -505,7 +524,7 @@ def editor_workers() -> dict[str, dict[str, object]]:
                 "actions": ["review"],
                 "send_peers": [],
             },
-            "workspace": {"mode": "worktree", "base_ref": "HEAD"},
+            "workspace": {"mode": "current", "base_ref": None},
             "guides": ["review-guide.md"],
             "skills": [{"skill_id": "review", "mode": "preload", "required": True}],
             "initial_prompt": "Read the acceptance criteria first.",
@@ -513,13 +532,41 @@ def editor_workers() -> dict[str, dict[str, object]]:
     }
 
 
+def configure_editor_workers(files: ManagedFiles) -> None:
+    home = files.paths.config_dir
+    resources = home / "resources"
+    for skill in ("build", "review"):
+        folder = resources / skill
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text(f"# Offline {skill} skill\n")
+        (resources / f"{skill}-guide.md").write_text(f"# Offline {skill} guide\n")
+    roots = json.dumps([str(resources)])
+    files.edit_config(
+        "[repositories]", f"guide_roots = {roots}\nskill_roots = {roots}\n[repositories]"
+    )
+    config = files.config.read_text()
+    profile = config.split("[profiles.opencode]\n", 1)[1].split("\n[", 1)[0]
+    files.config.write_text(f"{config}\n[profiles.local-builder]\n{profile}\n")
+
+
 def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     ui.click(EDIT, within=".managed")
     ui.click("^Add worker$", within=EDITOR)
     ui.fill("Slot", "builder", within=EDITOR)
     ui.fill("Harness", "opencode", within=EDITOR)
-    ui.fill("Profile", "opencode", within=EDITOR)
+    ui.fill("Profile", "local-builder", within=EDITOR)
     ui.fill("Role", "Initial builder", within=EDITOR)
+    for grant in ("Board read", "Board write", "Claim", "Update"):
+        ui.check(grant)
+    ui.fill("Send peers", "alice", within=EDITOR)
+    ui.fill("Workspace mode", "worktree", within=EDITOR)
+    ui.fill("Base ref", "HEAD", within=EDITOR)
+    ui.fill("Guides", "build-guide.md", within=EDITOR)
+    ui.click("^Add skill$", within=EDITOR)
+    ui.fill("Skill ID", "build", within=EDITOR)
+    ui.fill("Skill mode", "request", within=EDITOR)
+    ui.check("Required")
+    ui.fill("Initial prompt", "Run the build checks.", within=EDITOR)
     ui.button_disabled(START)
 
     path = "/api/managed/team_save"
@@ -550,13 +597,13 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     assert len(attempts) == 4
     assert attempts[3]["body"] == unavailable["body"]
     saved = worker_definitions(ui, project, revision=1)
-    assert set(saved) == {"builder"}
-    assert saved["builder"]["role"] == "Initial builder"
-    assert saved["builder"]["profile_id"] == "opencode"
+    expected = {**editor_workers()["builder"], "role": "Initial builder"}
+    assert saved == {"builder": expected}
+    assert wire_object(attempts[3]["body"])["workers"] == [expected]
 
 
 def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
-    project = "demo-editor"
+    project = EDITOR_PROJECT
     create_project(ui, project, "Editor project")
     ui.fill("Project", project, within=".managed")
     editor_create(ui, files, project)
@@ -588,8 +635,46 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.until("window.relayTest.mismatchDefinition === false")
     ui.text(r"revision|changed|incomplete", within='[role="alert"]')
     ui.button_disabled(SAVE, within=EDITOR, allow_absent=True)
+    ui.hold_next("definition-page")
     ui.click(RELOAD, within=".managed")
-    for slot, definition in seeded.items():
+    ui.await_held()
+    ui.button_disabled(SAVE, within=EDITOR, allow_absent=True)
+    stale_page = [
+        row
+        for row in ui.requests("/api/managed")
+        if wire_object(row["query"]).get("definitions") == "1"
+        and wire_object(row["query"]).get("after")
+        and "status" not in row
+    ][-1]
+    stale_cursor = wire_text(wire_object(stale_page["query"])["after"])
+    assert stale_cursor.startswith("2:")
+    after_cursor_change = {
+        **seeded,
+        "reviewer": {**seeded["reviewer"], "role": "Review the current plan"},
+    }
+    ui.action(
+        "team_save",
+        project=project,
+        expected_revision=2,
+        operation_id="peer-cursor-update",
+        workers=list(after_cursor_change.values()),
+    )
+    ui.release()
+    ui.text(r"conflict|revision.*changed|changed.*revision", within='[role="alert"]')
+    (refused_page,) = [
+        row
+        for row in ui.requests("/api/managed")
+        if wire_object(row["query"]).get("after") == stale_cursor and row.get("status") == 409
+    ]
+    assert wire_object(wire_object(refused_page["result"])["error"])["code"] == "conflict"
+    ui.button_disabled(SAVE, within=EDITOR, allow_absent=True)
+    assert len(ui.requests("/api/managed/team_save")) == 4
+    ui.hold_next("definition-page")
+    ui.click(RELOAD, within=".managed")
+    ui.await_held()
+    ui.button_disabled(SAVE, within=EDITOR, allow_absent=True)
+    ui.release()
+    for slot, definition in after_cursor_change.items():
         ui.field_value("Role", wire_text(definition["role"]), slot=slot)
     pages = [
         row
@@ -601,7 +686,7 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     first, later = pages[-2:]
     assert first["method"] == later["method"] == "GET"
     assert wire_object(later["query"])["after"] == wire_object(first["result"])["next_cursor"]
-    assert wire_object(first["result"])["revision"] == wire_object(later["result"])["revision"] == 2
+    assert wire_object(first["result"])["revision"] == wire_object(later["result"])["revision"] == 3
 
     ui.fill("Role", "Build and verify", within=EDITOR, slot="builder")
     ui.button_disabled(START)
@@ -611,11 +696,14 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.await_held()
     ui.text(r"saving|save in progress", within=".managed")
     ui.button_disabled(SAVE, within=EDITOR)
-    peer = {**seeded, "reviewer": {**seeded["reviewer"], "initial_prompt": "Peer update"}}
+    peer = {
+        **after_cursor_change,
+        "reviewer": {**after_cursor_change["reviewer"], "initial_prompt": "Peer update"},
+    }
     ui.action(
         "team_save",
         project=project,
-        expected_revision=2,
+        expected_revision=3,
         operation_id="peer-editor-update",
         workers=list(peer.values()),
     )
@@ -623,19 +711,114 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.text(r"conflict|revision.*changed|changed.*revision", within='[role="alert"]')
     stale = ui.requests(path)[-1]
     assert stale["status"] == 409
-    assert wire_object(stale["body"])["expected_revision"] == 2
-    assert worker_definitions(ui, project, revision=3) == peer
+    assert wire_object(stale["body"])["expected_revision"] == 3
+    assert worker_definitions(ui, project, revision=4) == peer
 
     ui.click(RELOAD, within=".managed")
     ui.field_value("Role", "Build the feature", slot="builder")
     ui.fill("Role", "Build and verify", within=EDITOR, slot="builder")
     ui.click(SAVE, within=EDITOR)
-    assert wait_until(lambda: ui.status(project)["revision"] == 4, WAIT_S)
+    assert wait_until(lambda: ui.status(project)["revision"] == 5, WAIT_S)
     expected = {**peer, "builder": {**peer["builder"], "role": "Build and verify"}}
-    assert worker_definitions(ui, project, revision=4) == expected
+    assert worker_definitions(ui, project, revision=5) == expected
     final = wire_object(ui.requests(path)[-1]["body"])
-    assert final["expected_revision"] == 3
+    assert final["expected_revision"] == 4
     assert final["operation_id"] != wire_object(stale["body"])["operation_id"]
+
+
+def start_saved_editor_team(ui: Session, files: ManagedFiles) -> None:
+    path = "/api/managed/start"
+    (files.paths.config_dir / "start-lost-reply").touch()
+    ui.click(START, within=".managed", keyboard=True)
+    ui.text(r"temporarily unavailable|outcome unknown", within='[role="alert"]')
+    (original,) = ui.requests(path)
+    assert original["status"] == 503
+    assert wire_object(wire_object(original["result"])["error"])["code"] == "daemon_unavailable"
+    request = wire_object(original["body"])
+    operation_id = wire_text(request["operation_id"])
+    assert operation_id
+    assert request == {
+        "project": EDITOR_PROJECT,
+        "expected_revision": 5,
+        "operation_id": operation_id,
+    }
+
+    committed = rows(ui.status(EDITOR_PROJECT), "attempts")
+    assert len(committed) == 2
+    ui.click("^Retry(?: start(?: team)?)?$", within=".managed")
+    ui.until(
+        "window.relayTest.requests.some(row => "
+        "row.path.endsWith('/start') && row.status === 200 && row.result)"
+    )
+    _, replay = ui.requests(path)
+    assert original["method"] == replay["method"] == "POST"
+    assert replay["body"] == original["body"]
+    receipt = wire_object(replay["result"])
+    jobs = set(wire_items(receipt["jobs"]))
+    assert len(jobs) == 2
+    assert jobs == {item["job_id"] for item in committed}
+    assert [item["attempt_id"] for item in rows(ui.status(EDITOR_PROJECT), "attempts")] == [
+        item["attempt_id"] for item in committed
+    ]
+    assert all(item["revision"] == 5 for item in committed)
+
+
+def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -> None:
+    assert wait_until(
+        lambda: (
+            [row["process_state"] for row in rows(ui.status(EDITOR_PROJECT), "attempts")]
+            == ["running", "running"]
+        ),
+        WAIT_S,
+    )
+    first, second = rows(ui.status(EDITOR_PROJECT), "attempts")
+    old_id = wire_text(second["attempt_id"])
+    marker = files.paths.config_dir / "exited-attempt"
+    marker.write_text("\n".join(wire_text(row["attempt_id"]) for row in (first, second)))
+    assert wait_until(
+        lambda: (
+            [row["process_state"] for row in rows(ui.status(EDITOR_PROJECT), "attempts")]
+            == ["exited", "exited"]
+        ),
+        WAIT_S,
+    )
+    restart = "^Restart(?: worker)?$"
+    dialog = 'dialog[open], [role="dialog"], [role="alertdialog"]'
+    path = "/api/managed/restart"
+    ui.click(restart, within=".managed", keyboard=True, index=1)
+    ui.text(old_id, r"revision\s+5\b", within=dialog)
+    assert not ui.requests(path)
+    ui.until("document.documentElement.scrollWidth <= window.innerWidth")
+    ui.capture(f"managed-restart-{width}")
+    ui.click("^Cancel$", within=dialog, keyboard=True)
+    ui.until("/restart/i.test(document.activeElement?.textContent ?? '')")
+    assert not ui.requests(path)
+    ui.click(restart, within=".managed", keyboard=True, index=1)
+    ui.text(old_id, r"revision\s+5\b", within=dialog)
+    assert not ui.requests(path)
+    ui.click("^(Confirm restart|Restart worker|Restart)$", within=dialog, keyboard=True)
+    ui.until("window.relayTest.requests.some(row => row.path.endsWith('/restart') && row.result)")
+    (approved,) = ui.requests(path)
+    assert approved["method"] == "POST"
+    assert approved["status"] == 200
+    approval = wire_object(approved["body"])
+    assert wire_text(approval.pop("approval_id"))
+    assert approval == {
+        "project": EDITOR_PROJECT,
+        "worker_id": second["worker_id"],
+        "attempt_id": old_id,
+        "expected_revision": 5,
+    }
+    untouched, replacement = rows(ui.status(EDITOR_PROJECT), "attempts")
+    for field in ("worker_id", "attempt_id", "job_id"):
+        assert untouched[field] == first[field]
+    assert untouched["process_state"] == "exited"
+    assert replacement["worker_id"] == second["worker_id"]
+    assert replacement["attempt_id"] != old_id
+    assert replacement["revision"] == 5
+    assert replacement["job_id"] != second["job_id"]
+    assert replacement["job_id"] == wire_object(approved["result"])["job_id"]
+    ui.capture(f"managed-dashboard-{width}")
 
 
 @pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "narrow"])
@@ -643,6 +826,7 @@ def test_signed_in_team_activity_and_recovery(
     managed_files: ManagedFiles, relay_env: dict[str, str], browser_binary: str, width: int
 ) -> None:
     files = managed_files
+    configure_editor_workers(files)
     with signed_in(files, relay_env, browser_binary) as ui:
         ui.chrome.call(
             "Emulation.setDeviceMetricsOverride",
@@ -658,6 +842,8 @@ def test_signed_in_team_activity_and_recovery(
         ui.observe_managed_requests()
         ui.click("^dashboard$")
         editor_round_trip(ui, files)
+        start_saved_editor_team(ui, files)
+        restart_second_editor_worker(ui, files, width)
         ui.fill("Project", "team", within=".managed")
         ui.text("Recent activity", "Team status", "Board context", "Implement")
         ui.click(START, within=".managed", keyboard=True)
@@ -666,13 +852,13 @@ def test_signed_in_team_activity_and_recovery(
         )
         current = attempt(ui)
         worker_id = wire_text(current["worker_id"])
-        old_id = wire_text(current["attempt_id"])
-        auth_files = list(files.paths.state_dir.rglob("attempt.auth"))
-        assert len(auth_files) == 1
+        ref = AttemptRef(worker_id, wire_text(current["attempt_id"]))
+        auth = KeeperClient(files.paths.state_dir / "keepers", ref).auth_file
+        assert auth.is_file()
 
         with (
             files.mcp(
-                relay_env, name=worker_id, harness="opencode", **{ATTEMPT_ENV: str(auth_files[0])}
+                relay_env, name=worker_id, harness="opencode", **{ATTEMPT_ENV: str(auth)}
             ) as worker,
             files.mcp(files.orchestrator(relay_env)) as controller,
         ):
@@ -736,44 +922,6 @@ def test_signed_in_team_activity_and_recovery(
             assert not ui.requests(f"/api/ext/notes/{action}")
         ui.click("^notes$", within="nav[aria-label=Views]")
         ui.text("Team only note")
-
-        ui.click("^dashboard$")
-        ui.fill("Project", "team", within=".managed")
-        (files.paths.config_dir / "exited-attempt").write_text(old_id)
-        ui.text(r"Process\s+Exited", within=".managed-team")
-        ui.click("^Restart(?: worker)?$", within=".managed", keyboard=True)
-        dialog = 'dialog[open], [role="dialog"], [role="alertdialog"]'
-        ui.text(old_id, r"revision\s+1\b", within=dialog)
-        restart_path = "/api/managed/restart"
-        assert not ui.requests(restart_path)
-        ui.until("document.documentElement.scrollWidth <= window.innerWidth")
-        ui.capture(f"managed-restart-{width}")
-        ui.click("^Cancel$", within=dialog, keyboard=True)
-        ui.until("/restart/i.test(document.activeElement?.textContent ?? '')")
-        assert not ui.requests(restart_path)
-        ui.click("^Restart(?: worker)?$", within=".managed", keyboard=True)
-        ui.text(old_id, r"revision\s+1\b", within=dialog)
-        assert not ui.requests(restart_path)
-        ui.click("^(Confirm restart|Restart worker|Restart)$", within=dialog, keyboard=True)
-        assert wait_until(lambda: attempt(ui)["attempt_id"] != old_id, WAIT_S)
-        ui.until(
-            "window.relayTest.requests.some(row => row.path.endsWith('/restart') && row.result)"
-        )
-        (restart,) = ui.requests(restart_path)
-        assert restart["method"] == "POST"
-        assert restart["status"] == 200
-        restart_body = wire_object(restart["body"])
-        assert wire_text(restart_body.pop("approval_id"))
-        assert restart_body == {
-            "project": "team",
-            "worker_id": worker_id,
-            "attempt_id": old_id,
-            "expected_revision": 1,
-        }
-        replacement = attempt(ui)
-        assert replacement["revision"] == 1
-        assert replacement["job_id"] == wire_object(restart["result"])["job_id"]
-        ui.capture(f"managed-dashboard-{width}")
 
 
 def test_signed_in_backend_authorizes_aliases_and_replays_writes(

@@ -198,7 +198,8 @@ test("requires explicit restart confirmation and expires it when attempt, projec
     show(project, revision, attempts);
     await noRequest(controls.confirmRestart());
   }
-  show("atlas", 8, [replacement]);
+  const firstDead = { ...oldAttempt, worker_id: "mz-worker-other", attempt_id: "other-attempt" };
+  show("atlas", 8, [firstDead, replacement]);
   controls.prepareRestart(replacement.worker_id);
   const confirming = controls.confirmRestart();
   (await request("restart", {
