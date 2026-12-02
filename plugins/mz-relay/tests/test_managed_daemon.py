@@ -304,12 +304,16 @@ def test_four_provider_routes_ack_and_reconnect(
                     )
                     worker.tool("ack", id=msg_id)
                     assert cli.call("message", message)["status"] == "acked"
+    # Use different attempts to prove each half independently.
+    probe_first, attestation_first, *_ = runtime.keepers
+    refs = (probe_first, attestation_first)
+    first, second = (runtime.keepers[ref] for ref in refs)
+    first_refreshes, second_refreshes = first.refreshes, second.refreshes
     with runtime.daemon(), files.client() as cli:
-        # Use different attempts to prove each half independently.
-        (probe_first, attestation_first, *_) = runtime.keepers
-        refs = (probe_first, attestation_first)
-        first, second = (runtime.keepers[ref] for ref in refs)
-        assert wait_until(lambda: min(first.refreshes, second.refreshes) > 0, PROC_WAIT_S)
+        assert wait_until(
+            lambda: first.refreshes > first_refreshes and second.refreshes > second_refreshes,
+            PROC_WAIT_S,
+        )
         first.state = replace(first.state, probe=ProbeState.SUCCEEDED)
         assert wait_until(
             lambda: attempt_status(cli, probe_first)["probe"] == "succeeded", PROC_WAIT_S
