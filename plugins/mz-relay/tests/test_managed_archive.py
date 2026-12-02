@@ -22,17 +22,19 @@ from typing import Never
 
 import pytest
 from mz_relay.client import RelayClient
+from mz_relay.clock import SystemClock
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
 from mz_relay.managed.driver import wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.protocol import Request
-from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.relayd import EXIT_CONFIG, DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
 from mz_relay.service import ConnState, RelayService
 from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_accepts, wait_until
 from test_managed_control import (
+    ATTEMPT_ENV,
     OPERATOR,
     ORCHESTRATOR,
     TICKET,
@@ -45,7 +47,7 @@ from test_managed_control import (
     worker_specs,
 )
 from test_managed_control import managed_files as managed_files
-from test_managed_daemon import OfflineRuntime
+from test_managed_daemon import OfflineRuntime, boot_team, is_ready
 
 PROJECT = "team"
 ARCHIVE_LIMIT = 512 * 1024
@@ -377,6 +379,65 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
 
 def restore(client: RelayClient, content: str, operation: str = RESTORE_OP) -> dict[str, object]:
     return human(client, "restore", archive=content, operation_id=operation)
+
+
+def test_startup_requires_managed_config_for_pending_restore(
+    destination: OfflineRuntime,
+) -> None:
+    files = destination.files
+    files.paths.roster.write_text(files.roster)
+    files.config.unlink()
+    journal = archive_root(files) / PENDING
+    journal.parent.mkdir(mode=0o700)
+    journal.write_text("{}")
+    daemon = RelayDaemon(DaemonConfig(files.paths, SystemClock(), idle_exit_s=0.1), {})
+    assert daemon.serve_forever() == EXIT_CONFIG
+    assert journal.is_file()
+    assert not files.paths.socket.exists()
+
+
+def test_restore_notifies_watchers_only_when_it_publishes(
+    destination: OfflineRuntime, portable: tuple[Snapshot, str]
+) -> None:
+    _, content = portable
+    with destination.daemon(), destination.files.client() as client:
+        sequence = client.call("watch", {})["last_seq"]
+        receipt = restore(client, content)
+        assert restore(client, content) == receipt
+        events = rows(client.call("watch", {"since": sequence}), "events")
+        assert [e["ext"] for e in events if e["kind"] == "ext"] == ["managed"]
+
+
+def test_managed_disconnect_retires_registration_during_restore_recovery(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    destination = OfflineRuntime(managed_files)
+    files = destination.files
+    with destination.daemon(), files.client() as cli:
+        boot_team(destination, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(destination.keepers.items()))
+        assert wait_until(lambda: keeper.state.native is not None, PROC_WAIT_S)
+
+        def retired() -> bool:
+            with closing(sqlite3.connect(files.paths.db)) as db:
+                flags = db.execute(
+                    "SELECT online, mcp_ready FROM registrations WHERE attempt_id=?",
+                    (ref.attempt_id,),
+                ).fetchall()
+            return flags == [(0, 0)]
+
+        journal = archive_root(files) / PENDING
+        try:
+            with files.mcp(
+                relay_env, name=ref.worker_id, **{ATTEMPT_ENV: str(keeper.auth_file)}
+            ) as session:
+                catalog(session)
+                session.tool("peers")
+                assert wait_until(lambda: is_ready(cli, ref), PROC_WAIT_S)
+                journal.write_text("{}")
+            assert wait_until(retired, PROC_WAIT_S)
+        finally:
+            journal.unlink(missing_ok=True)
 
 
 def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:

@@ -42,6 +42,7 @@ from mz_relay.managed.records import ManagedRecords, _Mutation, project_record
 from mz_relay.service import ManagedControlCall
 
 log = logging.getLogger(__name__)
+RESTORE_INTENT = Path("archives", "restore-pending.json")
 _JOURNAL_LIMIT = 2 * ARCHIVE_LIMIT
 _NEXT = {"board": "notes", "notes": "refs", "refs": "publish"}
 
@@ -146,7 +147,7 @@ class ProjectArchive:
         self.exports = self.root / "exports"
         self.checkpoints = self.root / "checkpoints"
         self.restores = self.root / "restores"
-        self.intent = self.root / "restore-pending.json"
+        self.intent = deps.state_dir / RESTORE_INTENT
         self._epoch = 0
         for directory in (self.root, self.exports, self.checkpoints, self.restores):
             _private_directory(directory)

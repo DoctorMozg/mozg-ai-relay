@@ -18,7 +18,7 @@ from mz_relay.errors import AuthError, BindingError, RelayError
 from mz_relay.extensions import Extensions
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
-from mz_relay.managed.archive import ArchiveDeps, ProjectArchive
+from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, ProcessState
@@ -241,6 +241,8 @@ class ManagedRuntime:
     @classmethod
     def open(cls, deps: ManagedDeps) -> ManagedRuntime | None:
         if load_managed_config(deps.paths) is None:
+            if (deps.paths.state_dir / RESTORE_INTENT).exists():
+                raise ManagedConfigError("managed configuration is required to recover a restore")
             return None
         missing = {"board", "notes"} - set(deps.extensions.names())
         if missing:

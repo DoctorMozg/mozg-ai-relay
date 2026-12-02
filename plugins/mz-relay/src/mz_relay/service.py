@@ -25,6 +25,7 @@ from mz_relay.errors import (
     PolicyViolation,
     ProtocolError,
     ProtocolMismatch,
+    RelayError,
 )
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
@@ -329,8 +330,14 @@ class RelayService:
         for token in conn.tokens:
             reg = store.registration(token) if managed is not None else None
             if managed is not None and reg is not None and reg.attempt_id is not None:
-                with self._attempt_fence(reg.name) as current:
-                    store.set_online(token, False, now, current_attempt=current)
+                try:
+                    with self._attempt_fence(reg.name) as current:
+                        store.set_online(token, False, now, current_attempt=current)
+                except RelayError as exc:
+                    if exc.code != "restore_pending":
+                        raise
+                    # Retire this token without projecting presence from a staged attempt.
+                    store.set_online(token, False, now)
             else:
                 store.set_online(token, False, now)
         with self._conn_lock:
@@ -567,8 +574,16 @@ class RelayService:
         if proof is None:
             raise AuthError("managed operator capability required")
         action = args.text("action")
+        epoch = runtime.archive.read_epoch() if action == "restore" else None
         result = runtime.operator(action, _object(args, "args"), proof)
-        if action in {"create", "team_save", "start", "restart", "notes_add", "notes_delete"}:
+        if (epoch is not None and runtime.archive.read_epoch() != epoch) or action in {
+            "create",
+            "team_save",
+            "start",
+            "restart",
+            "notes_add",
+            "notes_delete",
+        }:
             self.notify_managed_change(USER_NAME)
         return result
 
