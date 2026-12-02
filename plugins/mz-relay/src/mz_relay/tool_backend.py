@@ -54,6 +54,8 @@ CONTROL_TOOLS = {
         ControlAction.START,
         ControlAction.STATUS,
         ControlAction.DISPATCH,
+        ControlAction.SAVE,
+        ControlAction.EXPORT,
     )
 }
 

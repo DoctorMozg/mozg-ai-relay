@@ -15,22 +15,18 @@ from mz_relay.ext import board_data
 from mz_relay.ext.board_admin import designate_worker
 from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
+from mz_relay.managed.archive import ProjectArchive
+from mz_relay.managed.archive_data import decode_worker
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
     AttemptRef,
     ControlAction,
-    GrantSet,
     ProcessState,
     ProjectSpec,
-    SkillMode,
-    SkillRef,
-    WorkerAction,
     WorkerSpec,
-    WorkspaceMode,
-    WorkspaceSpec,
 )
-from mz_relay.managed.driver import DriverEvent, wire_items, wire_object, wire_text
+from mz_relay.managed.driver import DriverEvent, wire_items
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -41,7 +37,7 @@ from mz_relay.managed.records import (
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import current_attempt, worker_record
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
-from mz_relay.roster import NAME_RE, Harness, RosterCache
+from mz_relay.roster import NAME_RE, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
 from mz_relay.store import Store, StoredMessage
 
@@ -67,6 +63,8 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
     ControlAction.START: {**_PROJECT, **_REVISION, **_WRITE},
     ControlAction.STATUS: {**_PROJECT, **_PAGE_FIELDS},
     ControlAction.DISPATCH: {**_PROJECT, **_WRITE, "worker_id": _STRING, "ticket_id": _STRING},
+    ControlAction.SAVE: {**_PROJECT, **_WRITE},
+    ControlAction.EXPORT: {**_PROJECT, **_WRITE},
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -74,6 +72,8 @@ _DESCRIPTIONS = {
     ControlAction.START: "Queue missing worker attempts for the authorized project revision.",
     ControlAction.STATUS: "Read a bounded snapshot of a managed project.",
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
+    ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
+    ControlAction.EXPORT: "Create a portable export and return its opaque artifact ID.",
 }
 
 
@@ -91,70 +91,9 @@ def tool_catalog(actions: frozenset[ControlAction]) -> list[dict[str, object]]:
     ]
 
 
-def _flag(args: Mapping[str, object], field: str, default: bool = False) -> bool:
-    value = args.get(field, default)
-    if not isinstance(value, bool):
-        raise ValueError(f"{field} must be a boolean")
-    return value
-
-
-def _worker(value: object) -> WorkerSpec:
-    args = wire_object(value)
-    if args.keys() - {
-        "slot_key",
-        "harness",
-        "profile_id",
-        "role",
-        "grants",
-        "workspace",
-        "initial_prompt",
-        "guides",
-        "skills",
-    }:
-        raise ValueError("unsupported worker fields")
-    grants = wire_object(args.get("grants", {}))
-    workspace = wire_object(args.get("workspace", {}))
-    if grants.keys() - {"board_read", "board_write", "actions", "send_peers"}:
-        raise ValueError("unsupported worker grant fields")
-    if workspace.keys() - {"mode", "base_ref"}:
-        raise ValueError("unsupported worker workspace fields")
-    skills = tuple(
-        SkillRef(
-            wire_text(skill["skill_id"]),
-            _flag(skill, "required", True),
-            SkillMode(wire_text(skill.get("mode", "preload"))),
-        )
-        for skill in map(wire_object, wire_items(args.get("skills", [])))
-    )
-    prompt = args.get("initial_prompt", "")
-    if not isinstance(prompt, str):
-        raise ValueError("invalid initial prompt")
-    return WorkerSpec(
-        slot_key=wire_text(args["slot_key"]),
-        harness=Harness(wire_text(args["harness"])),
-        profile_id=wire_text(args["profile_id"]),
-        role=wire_text(args["role"]),
-        grants=GrantSet(
-            _flag(grants, "board_read"),
-            _flag(grants, "board_write"),
-            frozenset(
-                WorkerAction(wire_text(item)) for item in wire_items(grants.get("actions", []))
-            ),
-            frozenset(map(wire_text, wire_items(grants.get("send_peers", [])))),
-        ),
-        workspace=WorkspaceSpec(
-            WorkspaceMode(wire_text(workspace.get("mode", "current"))),
-            None if workspace.get("base_ref") is None else wire_text(workspace["base_ref"]),
-        ),
-        initial_prompt=prompt,
-        guides=tuple(map(wire_text, wire_items(args.get("guides", [])))),
-        skills=skills,
-    )
-
-
 def _workers(args: Mapping[str, object]) -> tuple[WorkerSpec, ...]:
     try:
-        return tuple(map(_worker, wire_items(args.get("workers"))))
+        return tuple(map(decode_worker, wire_items(args.get("workers"))))
     except (ValueError, KeyError) as exc:
         raise RelayError("invalid_args", "invalid managed worker specification") from exc
 
@@ -170,6 +109,7 @@ class ControlDeps:
     extensions: Extensions
     activity: Callable[[AttemptRef], tuple[DriverEvent, ...]]
     attestation_live: Callable[[AttemptRef], bool]
+    archive: ProjectArchive
 
 
 class ProjectControl:
@@ -212,7 +152,7 @@ class ProjectControl:
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
         project = self._project(slug)
-        if action is ControlAction.STATUS:
+        if action in {ControlAction.STATUS, ControlAction.SAVE, ControlAction.EXPORT}:
             with self.records.connect() as db:
                 profiles = frozenset(
                     row["profile_id"]
@@ -244,6 +184,8 @@ class ProjectControl:
         if action is ControlAction.STATUS:
             return self.status(slug, args)
         operation = args.message_id("operation_id")
+        if action in {ControlAction.SAVE, ControlAction.EXPORT}:
+            return self.deps.archive.save(call, operation)
         if action is ControlAction.CREATE:
             spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
             config.resolve_repository(spec)
@@ -611,6 +553,14 @@ class ProjectControl:
             return self.deps.extensions.human(
                 "notes", action.removeprefix("notes_"), arguments, self.deps.clock.now()
             )
+        if action == "download":
+            if arguments.keys() != {"export_id"}:
+                raise RelayError("invalid_args", "download requires only an export ID")
+            return self.deps.archive.download(args.message_id("export_id"))
+        if action == "restore":
+            if arguments.keys() != {"archive", "operation_id"}:
+                raise RelayError("invalid_args", "restore requires an archive and operation ID")
+            return self.deps.archive.restore(args.text("archive"), args.message_id("operation_id"))
         if action == "restart":
             slug = args.text("project")
             revision = args.integer("expected_revision", 0, _MAX_REVISION)

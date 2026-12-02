@@ -1,0 +1,1352 @@
+"""Portable archives through the authenticated offline relay daemon."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import signal
+import socketserver
+import sqlite3
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from threading import Event
+from typing import Never
+
+import pytest
+from mz_relay.client import RelayClient
+from mz_relay.errors import DaemonUnavailable, RelayError
+from mz_relay.managed.compose import ManagedRuntime
+from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
+from mz_relay.managed.driver import wire_object, wire_text
+from mz_relay.managed.records import ManagedRecords
+from mz_relay.protocol import Request
+from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.roster import Harness
+from mz_relay.service import ConnState, RelayService
+from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_accepts, wait_until
+from test_managed_control import (
+    OPERATOR,
+    ORCHESTRATOR,
+    TICKET,
+    ManagedFiles,
+    call,
+    catalog,
+    human,
+    post,
+    rows,
+    worker_specs,
+)
+from test_managed_control import managed_files as managed_files
+from test_managed_daemon import OfflineRuntime
+
+PROJECT = "team"
+ARCHIVE_LIMIT = 512 * 1024
+REPORT = "Durable fixture report"
+NATIVE_ID = "native-fixture-123"
+ATTEMPT_ID = "fixture-attempt"
+KEEPER_PID = 774_261_893
+TRACKED = "working.txt"
+UNTRACKED = "untracked.txt"
+RESTORE_OP = "restore-project"
+RESTORE_STAGES = ("journal", "board", "notes", "refs", "publish")
+PENDING = Path("restore-pending.json")
+RESTORE_RECEIPT = Path("restores") / f"{RESTORE_OP}.json"
+ACTIONS = '"create", "team_save", "start", "status", "dispatch"'
+ARGS = {"project": PROJECT, "operation_id": "save-project"}
+TOOLS = {"project_save", "project_export"}
+GIT_ENV = {
+    "PATH": os.environ.get("PATH", os.defpath),
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+}
+
+
+@pytest.fixture(autouse=True)
+def isolated_fixture_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The shared managed_files fixture inherits process environment for its initial commit.
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    for key, value in GIT_ENV.items():
+        if key.startswith("GIT_"):
+            monkeypatch.setenv(key, value)
+
+
+def git(repo: Path, *args: str, stdin: str | None = None) -> str:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            *args,
+        ],
+        env=GIT_ENV,
+        input=stdin,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def destination(managed_files: ManagedFiles, relay_home: Path) -> OfflineRuntime:
+    paths = paths_in(relay_home / "new")
+    paths.ensure_dirs()
+    root = paths.config_dir
+    runner = root / "runner"
+    runner.touch(mode=0o700)
+    for filename in ("alice.key", "operator.key"):
+        shutil.copy(managed_files.config.with_name(filename), root / filename)
+    config = root / "managed.toml"
+    config.write_text(
+        managed_files.config.read_text().replace(str(managed_files.paths.config_dir), str(root))
+    )
+    config.chmod(0o600)
+    repo = root / "repository"
+    git(root, "clone", "--no-local", "-q", str(managed_files.repo), str(repo))
+    return OfflineRuntime(ManagedFiles(paths, config, repo))
+
+
+def create_project(client: RelayClient, slug: str = PROJECT) -> None:
+    human(
+        client,
+        "create",
+        slug=slug,
+        title="Portable team",
+        repo_alias="local",
+        operation_id=f"create-{slug}",
+    )
+
+
+def export_id(response: dict[str, object]) -> str:
+    value = wire_text(response["export_id"])
+    assert 16 <= len(value) <= 64
+    assert all(char.isascii() and (char.isalnum() or char in "-_") for char in value)
+    return value
+
+
+def download(client: RelayClient, artifact: str) -> str:
+    result = human(client, "download", export_id=artifact)
+    content = wire_text(result["archive"])
+    assert result["export_id"] == artifact
+    assert 0 < len(base64.b64decode(content, validate=True)) <= ARCHIVE_LIMIT
+    return content
+
+
+def read_archive(content: str) -> dict[str, object]:
+    return wire_object(json.loads(base64.b64decode(content, validate=True)))
+
+
+def seal(data: object) -> str:
+    return base64.b64encode(json.dumps(data).encode()).decode("ascii")
+
+
+def operator_call(
+    client: RelayClient, action: str, proof: str | None, **args: object
+) -> dict[str, object]:
+    payload: dict[str, object] = {"action": action, "args": args}
+    if proof is not None:
+        payload["operator_credential"] = proof
+    return client.call("managed_human", payload)
+
+
+def archive_root(files: ManagedFiles) -> Path:
+    return files.paths.state_dir / "archives"
+
+
+def checkpoint_state(files: ManagedFiles, receipt: dict[str, object]) -> dict[str, object]:
+    checkpoint = wire_text(receipt["checkpoint_id"])
+    assert all(char.isascii() and (char.isalnum() or char == "-") for char in checkpoint)
+    path = archive_root(files) / "checkpoints" / f"{checkpoint}.json"
+    return wire_object(json.loads(path.read_bytes()))
+
+
+def git_refs(repo: Path, namespace: str) -> dict[str, str]:
+    return dict(
+        line.split(" ", 1)
+        for line in git(
+            repo, "for-each-ref", "--format=%(refname) %(objectname)", namespace
+        ).splitlines()
+    )
+
+
+def sql_rows(files: ManagedFiles, store: str, statement: str) -> list[tuple[object, ...]]:
+    path = files.paths.state_dir / "ext" / f"{store}.db"
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        return [tuple(row) for row in db.execute(statement)]
+
+
+def board_and_notes_state(files: ManagedFiles) -> dict[str, list[tuple[object, ...]]]:
+    return {
+        **{
+            table: sql_rows(files, "board", f"SELECT * FROM {table} ORDER BY rowid")
+            for table in (
+                "projects",
+                "managed_projects",
+                "managed_workers",
+                "grants",
+                "tasks",
+                "task_deps",
+                "task_events",
+                "managed_attempts",
+                "managed_launch_jobs",
+            )
+        },
+        "notes": sql_rows(files, "notes", "SELECT * FROM notes ORDER BY id"),
+    }
+
+
+def archive_files(files: ManagedFiles) -> dict[Path, bytes]:
+    root = archive_root(files)
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def legacy(client: RelayClient, ext: str, action: str, **args: object) -> dict[str, object]:
+    return client.call(
+        "ext_human",
+        {"ext": ext, "action": action, "args": args, "operator_credential": OPERATOR},
+    )
+
+
+def register(client: RelayClient, files: ManagedFiles, name: str) -> str:
+    return wire_text(
+        client.call(
+            "register",
+            {"name": name, "harness": "opencode", "pid": os.getpid(), "cwd": str(files.repo)},
+        )["token"]
+    )
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    worker: str
+    ticket: str
+    note: object
+    head: str
+    missing_commit: str
+    revision: int = 1
+
+
+@pytest.fixture
+def source_state(managed_files: ManagedFiles, destination: OfflineRuntime) -> Snapshot:
+    # The destination clone exists before the second commit and has its own Git storage.
+    source = managed_files
+    head = git(source.repo, "rev-parse", "HEAD")
+    tree = git(source.repo, "rev-parse", "HEAD^{tree}")
+    missing = git(source.repo, "commit-tree", tree, "-p", head, stdin="unavailable fixture\n")
+    git(source.repo, "update-ref", "refs/heads/unavailable", missing)
+    (source.repo / UNTRACKED).write_text("do not transfer these bytes")
+    (source.repo / TRACKED).write_text("fixture tracked content")
+    git(source.repo, "add", TRACKED)
+    (source.repo / TRACKED).write_text("do not transfer dirty bytes")
+    (source.paths.state_dir / "raw-worker.log").write_text("private raw fixture log")
+    runtime = OfflineRuntime(source)
+    with runtime.daemon(), source.client() as client:
+        create_project(client)
+        human(
+            client,
+            "team_save",
+            project=PROJECT,
+            expected_revision=0,
+            operation_id="populate-team",
+            workers=worker_specs((Harness.OPENCODE,)),
+        )
+        status = human(client, "status", project=PROJECT)
+        (member,) = rows(status, "workers")
+        worker = wire_text(member["worker_id"])
+        ticket = post(source)
+        revision = human(client, "status", project=PROJECT)["revision"]
+        assert type(revision) is int
+        note = human(client, "notes_add", project=PROJECT, title="Decision", body="Preserve this")
+        # Seed existing lifecycle rows without starting a real process or creating credentials.
+        db_path = source.paths.state_dir / "ext" / "board.db"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute(
+                "INSERT INTO managed_attempts "
+                "(attempt_id,worker_id,revision,process_state,native_state,native_session_id,"
+                "workspace_path) VALUES (?, ?, 1, 'lost', 'bound', ?, ?)",
+                (ATTEMPT_ID, worker, NATIVE_ID, str(source.repo)),
+            )
+            db.execute(
+                "INSERT INTO managed_launch_jobs "
+                "(attempt_id,job_id,owner,stage,job,keeper_pid) "
+                "VALUES (?, 'fixture-job', 'fixture-owner', 'handed_off', 'failed', ?)",
+                (ATTEMPT_ID, KEEPER_PID),
+            )
+            db.execute(
+                "UPDATE tasks SET state='in_progress',assignee=?,lease_until=2000000,"
+                "attempt_id=?,designated_worker=? WHERE id=?",
+                (worker, ATTEMPT_ID, worker, ticket),
+            )
+            db.execute(
+                "INSERT INTO task_events(task,at,actor,kind,note) VALUES(?,1,?,'note',?)",
+                (ticket, worker, REPORT),
+            )
+    return Snapshot(worker, ticket, note["id"], head, missing, revision=revision)
+
+
+def export_source(files: ManagedFiles) -> tuple[str, str]:
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        args = {"project": PROJECT, "operation_id": "source-export"}
+        artifact = export_id(human(client, "export", **args))
+        assert export_id(human(client, "export", **args)) == artifact
+        return artifact, download(client, artifact)
+
+
+@pytest.fixture
+def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
+    head = git(destination.files.repo, "rev-parse", "HEAD")
+    state = Snapshot("mzr-fixture", "fixture-ticket", 1, head, "f" * len(head))
+    archive = {
+        "version": 1,
+        "project": {
+            "slug": PROJECT,
+            "title": "Portable team",
+            "repo_alias": "local",
+            "revision": 1,
+            "archived": 0,
+            "created_at": 1,
+            "default_access": "none",
+        },
+        "workers": [{"worker_id": state.worker, **worker_specs((Harness.OPENCODE,))[0]}],
+        "grants": [
+            {"agent": "alice", "access": "write"},
+            {"agent": state.worker, "access": "write"},
+        ],
+        "tickets": [
+            {
+                "id": state.ticket,
+                "n": 1,
+                **TICKET,
+                "state": "open",
+                "priority": 0,
+                "creator": "alice",
+                "designated_worker": state.worker,
+                "version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            }
+        ],
+        "dependencies": [],
+        "reports": [
+            {"task": state.ticket, "actor": state.worker, "at": 1, "kind": "note", "note": REPORT}
+        ],
+        "notes": [
+            {
+                "id": state.note,
+                "author": "user",
+                "kind": "decision",
+                "title": "Decision",
+                "body": "Preserve this",
+                "created_at": 1,
+            }
+        ],
+        "sessions": [
+            {
+                "worker_id": state.worker,
+                "attempt_id": ATTEMPT_ID,
+                "native_session_id": NATIVE_ID,
+                "revision": 1,
+            }
+        ],
+        "git": {
+            "refs": [{"name": "refs/heads/fixture", "commit": head}],
+            "head": head,
+            "dirty": False,
+            "untracked": False,
+            "truncated": False,
+        },
+    }
+    return state, seal(archive)
+
+
+def restore(client: RelayClient, content: str, operation: str = RESTORE_OP) -> dict[str, object]:
+    return human(client, "restore", archive=content, operation_id=operation)
+
+
+def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
+    status = human(client, "status", project=PROJECT)
+    assert status["project_id"] == PROJECT
+    assert status["revision"] == snapshot.revision
+    (worker,) = rows(status, "workers")
+    assert worker["worker_id"] == snapshot.worker
+    assert worker["profile_id"] == "opencode"
+    assert worker["role"] == "worker"
+    (ticket,) = rows(status, "tickets")
+    assert ticket["id"] == snapshot.ticket
+    assert ticket["state"] == "open"
+    assert ticket["assignee"] is None
+    assert ticket["designated_worker"] == snapshot.worker
+    detail = wire_object(legacy(client, "board", "task", id=snapshot.ticket)["task"])
+    assert {field: detail[field] for field in TICKET} == TICKET
+    (report,) = rows(status, "reports")
+    assert (report["ticket_id"], report["actor"], report["text"]) == (
+        snapshot.ticket,
+        snapshot.worker,
+        REPORT,
+    )
+    (note,) = rows(human(client, "notes_list", project=PROJECT), "notes")
+    assert (note["id"], note["body"]) == (snapshot.note, "Preserve this")
+    for attempt in rows(status, "attempts"):
+        assert attempt["process_state"] == "lost"
+        assert attempt["ready"] is False
+        assert attempt["native_session_id"] is None
+
+
+def assert_restored_grants(files: ManagedFiles, snapshot: Snapshot) -> None:
+    grants = sql_rows(files, "board", "SELECT agent, access FROM grants WHERE project='team'")
+    assert set(grants) == {("alice", "write"), (snapshot.worker, "write")}
+    records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+    worker = records.worker(snapshot.worker)
+    assert worker is not None
+    assert worker.spec is not None
+    assert worker.spec.grants == GrantSet(
+        board_read=True,
+        board_write=True,
+        actions=frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE, WorkerAction.NOTE}),
+    )
+
+
+def assert_diagnostic_archive(content: str, snapshot: Snapshot) -> None:
+    (session,) = rows(read_archive(content), "sessions")
+    assert (
+        session["worker_id"],
+        session["attempt_id"],
+        session["native_session_id"],
+        session["revision"],
+    ) == (
+        snapshot.worker,
+        ATTEMPT_ID,
+        NATIVE_ID,
+        1,
+    )
+
+
+def assert_diagnostic_survived(client: RelayClient, snapshot: Snapshot) -> None:
+    card = human(client, "export", project=PROJECT, operation_id="verify-diagnostic")
+    assert_diagnostic_archive(download(client, export_id(card)), snapshot)
+
+
+def test_checkpoint_and_export_mcp_respect_current_grants(
+    managed_files: ManagedFiles,
+    relay_env: dict[str, str],
+) -> None:
+    files = managed_files
+    files.edit_config(ACTIONS, f'{ACTIONS}, "save", "export"')
+    runtime = OfflineRuntime(files)
+    with runtime.daemon(), files.client() as client:
+        create_project(client)
+        create_project(client, "blocked")
+        with files.mcp(relay_env, name="bob") as outsider:
+            assert not (catalog(outsider) & TOOLS)
+            for action in sorted(TOOLS):
+                reply = outsider.request("tools/call", {"name": action, "arguments": ARGS})
+                assert wire_object(reply["error"])["code"] == -32602
+        with files.mcp(files.orchestrator(relay_env)) as mcp:
+            assert catalog(mcp) >= TOOLS
+            assert call(mcp, "project_save", **ARGS)["project_id"] == PROJECT
+            for action in sorted(TOOLS):
+                denied = mcp.tool_result(action, project="blocked", operation_id=f"scope-{action}")
+                assert denied["isError"] is True
+            export_args = {"project": PROJECT, "operation_id": "publish-project"}
+            exported = call(mcp, "project_export", **export_args)
+            artifact = export_id(exported)
+            assert "archive" not in exported
+            assert read_archive(download(client, artifact))["version"] == 1
+            action_args = (
+                ("save", ARGS),
+                ("export", {**ARGS, "operation_id": "operator-export"}),
+                ("download", {"export_id": artifact}),
+            )
+            for action, args in action_args:
+                for proof in (None, ORCHESTRATOR):
+                    with pytest.raises(RelayError, match="operator"):
+                        operator_call(client, action, proof, **args)
+            files.edit_config(f'{ACTIONS}, "save", "export"', ACTIONS)
+            assert mcp.tool_result("project_save", **ARGS)["isError"] is True
+            assert mcp.tool_result("project_export", **export_args)["isError"] is True
+            assert not (catalog(mcp) & TOOLS)
+            for name, arguments in (("project_save", ARGS), ("project_export", export_args)):
+                reply = mcp.request("tools/call", {"name": name, "arguments": arguments})
+                assert wire_object(reply["error"])["code"] == -32602
+
+
+def test_checkpoint_persists_each_saved_board_and_notes_view(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        first_ticket = post(files)
+        human(client, "notes_add", project=PROJECT, title="First", body="Before save")
+        first = human(client, "save", **ARGS)
+        second_ticket = post(files, grant=False)
+        human(client, "notes_add", project=PROJECT, title="Second", body="After first save")
+        second_args = {**ARGS, "operation_id": "later-save"}
+        second = human(client, "save", **second_args)
+        assert first["checkpoint_id"] != second["checkpoint_id"]
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        old_view = checkpoint_state(files, first)
+        new_view = checkpoint_state(files, second)
+        assert [row["id"] for row in rows(old_view, "tickets")] == [first_ticket]
+        assert {row["id"] for row in rows(new_view, "tickets")} == {first_ticket, second_ticket}
+        assert [row["title"] for row in rows(old_view, "notes")] == ["First"]
+        assert {row["title"] for row in rows(new_view, "notes")} == {"First", "Second"}
+        assert human(client, "save", **ARGS) == first
+        assert human(client, "save", **second_args) == second
+        assert checkpoint_state(files, first) == old_view
+        assert checkpoint_state(files, second) == new_view
+
+
+def test_restore_preserves_records_refs_and_checkout(
+    source_state: Snapshot,
+    destination: OfflineRuntime,
+    managed_files: ManagedFiles,
+) -> None:
+    snapshot = source_state
+    _, content = export_source(managed_files)
+    files = destination.files
+    (files.repo / TRACKED).write_text("destination tracked")
+    git(files.repo, "add", TRACKED)
+    (files.repo / TRACKED).write_text("destination dirty")
+    (files.repo / UNTRACKED).write_text("destination untracked")
+    before = git(files.repo, "status", "--porcelain=v1")
+    staged = git(files.repo, "rev-parse", f":{TRACKED}")
+    symbolic_head = git(files.repo, "symbolic-ref", "HEAD")
+    branches = git_refs(files.repo, "refs/heads/")
+    with destination.daemon(), files.client() as client:
+        restored = restore(client, content)
+        assert restored["project_id"] == PROJECT
+        assert restore(client, content) == restored
+        altered = read_archive(content)
+        altered_project = wire_object(altered["project"])
+        altered_project["title"] = "Changed payload"
+        altered["project"] = altered_project
+        with pytest.raises(RelayError) as conflict:
+            restore(client, seal(altered))
+        assert conflict.value.code == "conflict"
+        assert_restored(client, snapshot)
+        assert_restored_grants(files, snapshot)
+        unresolved = rows(restored, "unresolved_refs")
+        assert {entry["commit"] for entry in unresolved} == {snapshot.missing_commit}
+        (available,) = [
+            entry for entry in rows(restored, "restored_refs") if entry["commit"] == snapshot.head
+        ]
+        restored_ref = wire_text(available["restored_ref"])
+        assert restored_ref.startswith("refs/mz-relay/")
+        assert git(files.repo, "rev-parse", restored_ref) == snapshot.head
+        # This uses the restored Board grant through the same authenticated posting path.
+        assert post(files, grant=False) != snapshot.ticket
+        assert sql_rows(files, "board", "SELECT assignee, lease_until, attempt_id FROM tasks") == [
+            (None, None, None),
+            (None, None, None),
+        ]
+        assert sql_rows(files, "board", "SELECT * FROM managed_launch_jobs") == []
+        assert (
+            sql_rows(
+                files,
+                "board",
+                "SELECT * FROM managed_attempts WHERE native_state='bound' "
+                "OR process_state IN ('starting', 'running')",
+            )
+            == []
+        )
+    fresh = OfflineRuntime(files)
+    with fresh.daemon(), files.client() as client:
+        assert_diagnostic_survived(client, snapshot)
+    assert not fresh.keepers
+    assert not destination.keepers
+    assert git(files.repo, "rev-parse", "HEAD") == snapshot.head
+    assert git(files.repo, "status", "--porcelain=v1") == before
+    assert git(files.repo, "rev-parse", f":{TRACKED}") == staged
+    assert git(files.repo, "symbolic-ref", "HEAD") == symbolic_head
+    assert git_refs(files.repo, "refs/heads/") == branches
+    assert (files.repo / TRACKED).read_text() == "destination dirty"
+    assert (files.repo / UNTRACKED).read_text() == "destination untracked"
+    assert (
+        subprocess.run(
+            ["git", "-C", str(files.repo), "cat-file", "-e", snapshot.missing_commit],
+            check=False,
+            env=GIT_ENV,
+        ).returncode
+        != 0
+    )
+
+
+def test_export_excludes_host_data_but_keeps_diagnostics(
+    source_state: Snapshot,
+    managed_files: ManagedFiles,
+) -> None:
+    assert sql_rows(managed_files, "board", "SELECT keeper_pid FROM managed_launch_jobs") == [
+        (KEEPER_PID,),
+    ]
+    _, content = export_source(managed_files)
+    data = read_archive(content)
+    assert data["version"] == 1
+    git_state = wire_object(data["git"])
+    assert git_state["head"] == source_state.head
+    assert git_state["dirty"] is True
+    assert git_state["untracked"] is True
+    head_name = git(managed_files.repo, "symbolic-ref", "HEAD")
+    assert {row["name"]: row["commit"] for row in rows(git_state, "refs")} == {
+        head_name: source_state.head,
+        "refs/heads/unavailable": source_state.missing_commit,
+    }
+    assert_diagnostic_archive(content, source_state)
+    raw = base64.b64decode(content).decode()
+    assert REPORT in raw
+    for secret in (
+        OPERATOR,
+        ORCHESTRATOR,
+        str(managed_files.paths.config_dir),
+        str(managed_files.repo),
+        "private raw fixture log",
+        "do not transfer",
+        "workspace_path",
+        "lease_until",
+        "keeper_pid",
+        str(KEEPER_PID),
+        "operator.key",
+        "raw-worker.log",
+        "fixture tracked content",
+    ):
+        assert secret not in raw
+
+
+@dataclass
+class ObservedRequest:
+    outcome: str | None = None
+    decided: Event = field(default_factory=Event)
+
+    def mark(self, outcome: str) -> None:
+        if self.outcome is None:
+            self.outcome = outcome
+            self.decided.set()
+
+    def wait(self) -> str:
+        assert self.decided.wait(PROC_WAIT_S)
+        assert self.outcome is not None
+        return self.outcome
+
+
+def observe_dispatch(
+    patch: pytest.MonkeyPatch,
+    observed: dict[str, ObservedRequest],
+) -> None:
+    original = RelayService.dispatch
+    current: ContextVar[ObservedRequest | None] = ContextVar("observed_request", default=None)
+
+    def waiting(_runtime: ManagedRuntime) -> None:
+        if (request := current.get()) is not None:
+            request.mark("waiting")
+
+    def watch(service: RelayService, conn: ConnState, request: Request) -> dict[str, object]:
+        action = str(request.args.get("action", request.args.get("tool", "")))
+        selected = observed.get(action)
+        marker = current.set(selected)
+        try:
+            return original(service, conn, request)
+        finally:
+            if selected is not None:
+                selected.mark("returned")
+            current.reset(marker)
+
+    patch.setattr(RelayService, "dispatch", watch)
+    patch.setattr(ManagedRuntime, "_archive_fence_wait", waiting, raising=False)
+
+
+def test_export_holds_project_writes_through_snapshot_capture(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = managed_files
+    paused, release = Event(), Event()
+
+    def pause(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("snapshot_board", "after"):
+            paused.set()
+            assert release.wait(PROC_WAIT_S)
+
+    with (
+        OfflineRuntime(files).daemon(),
+        files.client() as client,
+        files.client() as notes_client,
+        files.client("mcp") as board_client,
+    ):
+        create_project(client)
+        first = post(files)
+        human(client, "notes_add", project=PROJECT, title="First", body="Before snapshot")
+        token = register(board_client, files, "alice")
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        observed = {action: ObservedRequest() for action in ("board_post", "notes_add")}
+        observe_dispatch(monkeypatch, observed)
+        exporter = InThread(lambda: human(client, "export", **ARGS))
+        try:
+            assert wait_until(lambda: paused.is_set() or exporter.done(), PROC_WAIT_S)
+            if exporter.done():
+                pytest.fail(f"export returned before the snapshot boundary: {exporter.result()}")
+            board_writer = InThread(
+                lambda: board_client.call(
+                    "ext_call",
+                    {
+                        "token": token,
+                        "tool": "board_post",
+                        "args": {"project": PROJECT, **TICKET},
+                    },
+                )
+            )
+            notes_writer = InThread(
+                lambda: human(
+                    notes_client,
+                    "notes_add",
+                    project=PROJECT,
+                    title="Later",
+                    body="After snapshot",
+                )
+            )
+            assert all(request.wait() == "waiting" for request in observed.values())
+            assert sql_rows(files, "board", "SELECT id FROM tasks") == [(first,)]
+            assert sql_rows(files, "notes", "SELECT title FROM notes") == [("First",)]
+        finally:
+            release.set()
+        artifact = export_id(exporter.result())
+        second = board_writer.result()["id"]
+        later_note = notes_writer.result()["id"]
+        snapshot = read_archive(download(client, artifact))
+        assert [row["id"] for row in rows(snapshot, "tickets")] == [first]
+        assert [row["title"] for row in rows(snapshot, "notes")] == ["First"]
+        current = human(client, "status", project=PROJECT)
+        assert {row["id"] for row in rows(current, "tickets")} == {first, second}
+        notes = human(client, "notes_list", project=PROJECT)
+        assert {row["title"] for row in rows(notes, "notes")} == {"First", "Later"}
+        assert later_note in {row["id"] for row in rows(notes, "notes")}
+
+
+def published_exports(files: ManagedFiles) -> dict[str, bytes]:
+    exports = archive_root(files) / "exports"
+    return {path.stem: path.read_bytes() for path in exports.glob("*.json")}
+
+
+def test_export_refuses_a_project_that_exceeds_the_outbound_archive_limit(
+    managed_files: ManagedFiles,
+) -> None:
+    files = managed_files
+    body = "x" * 8_000
+    note_count = ARCHIVE_LIMIT // len(body) + 1
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        small_id = export_id(human(client, "export", **ARGS))
+        small_content = download(client, small_id)
+        for n in range(note_count):
+            human(client, "notes_add", project=PROJECT, title=f"Note {n}", body=body)
+        assert sql_rows(
+            files,
+            "notes",
+            "SELECT count(*), sum(length(CAST(body AS BLOB))) FROM notes WHERE project='team'",
+        ) == [(note_count, note_count * len(body))]
+        with pytest.raises(RelayError, match=r"size|limit|large"):
+            human(client, "export", project=PROJECT, operation_id="oversized-export")
+        assert published_exports(files) == {small_id: base64.b64decode(small_content)}
+        assert download(client, small_id) == small_content
+
+
+def test_download_refuses_an_oversized_stored_archive(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        artifact = export_id(human(client, "export", **ARGS))
+        original = base64.b64decode(download(client, artifact))
+        path = archive_root(files) / "exports" / f"{artifact}.json"
+        oversized = original.ljust(ARCHIVE_LIMIT + 1, b" ")
+        assert json.loads(oversized) == json.loads(original)
+        path.write_bytes(oversized)
+        try:
+            with pytest.raises(RelayError):
+                human(client, "download", export_id=artifact)
+        finally:
+            path.write_bytes(original)
+        assert base64.b64decode(download(client, artifact)) == original
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_export_publication_fault_preserves_complete_artifacts(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    files = managed_files
+    interrupted = Event()
+
+    def prevent_reply(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("archive_replace", when):
+            interrupted.set()
+            raise OSError("interrupted archive publication")
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        old_id = export_id(human(client, "export", **ARGS))
+        old_content = download(client, old_id)
+        assert published_exports(files) == {old_id: base64.b64decode(old_content)}
+        human(client, "notes_add", project=PROJECT, title="Later", body="Updated snapshot")
+        new_args = {**ARGS, "operation_id": "later-export"}
+        with monkeypatch.context() as patch:
+            patch.setattr(ManagedRuntime, "_archive_stage", prevent_reply, raising=False)
+            with pytest.raises(RelayError):
+                human(client, "export", **new_args)
+        assert interrupted.is_set()
+        published = published_exports(files)
+        assert published.pop(old_id) == base64.b64decode(old_content)
+        if when == "before":
+            assert published == {}
+            published_id = None
+        else:
+            (published_id,) = published
+            expected = read_archive(download(client, published_id))
+            assert [row["title"] for row in rows(expected, "notes")] == ["Later"]
+            assert published[published_id] == base64.b64decode(download(client, published_id))
+        assert download(client, old_id) == old_content
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        receipt = human(client, "export", **new_args)
+        identifier = export_id(receipt)
+        if published_id is not None:
+            assert identifier == published_id
+        assert human(client, "export", **new_args) == receipt
+        artifact = read_archive(download(client, identifier))
+        assert [row["title"] for row in rows(artifact, "notes")] == ["Later"]
+        assert download(client, old_id) == old_content
+        assert set(published_exports(files)) == {old_id, identifier}
+
+
+type FilePath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+PUBLICATION_ORDER = ("file_sync", "replace", "directory_sync")
+
+
+@pytest.mark.parametrize("fault", [None, *PUBLICATION_ORDER])
+def test_export_replaces_only_after_file_sync_and_receipts_follow_directory_sync(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str | None,
+) -> None:
+    files = managed_files
+    exports = archive_root(files) / "exports"
+    calls: list[str] = []
+    synced_files: set[tuple[int, int]] = set()
+    fsync, replace = os.fsync, os.replace
+
+    def observe(step: str) -> None:
+        calls.append(step)
+        if fault == step:
+            raise OSError(f"fixture {step} failure")
+
+    def sync_file(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path == exports:
+            observe("directory_sync")
+        elif path.parent == exports:
+            observe("file_sync")
+            fsync(fd)
+            info = os.fstat(fd)
+            synced_files.add((info.st_dev, info.st_ino))
+            return
+        fsync(fd)
+
+    def replace_file(
+        src: FilePath,
+        dst: FilePath,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        path = Path(os.fsdecode(dst))
+        if dst_dir_fd is not None and not path.is_absolute():
+            path = Path(os.readlink(f"/proc/self/fd/{dst_dir_fd}")) / path
+        if path.parent == exports and path.suffix == ".json":
+            source = os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False)
+            assert (source.st_dev, source.st_ino) in synced_files
+            synced_files.clear()
+            observe("replace")
+        replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        original = export_id(human(client, "export", **ARGS))
+        original_bytes = download(client, original)
+        human(client, "notes_add", project=PROJECT, title="Later", body="Durable bytes")
+        args = {**ARGS, "operation_id": "sync-export"}
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", sync_file)
+            patch.setattr(os, "replace", replace_file)
+            if fault is None:
+                receipt = human(client, "export", **args)
+                assert tuple(calls) == PUBLICATION_ORDER
+            else:
+                with pytest.raises(RelayError):
+                    human(client, "export", **args)
+                assert tuple(calls) == PUBLICATION_ORDER[: PUBLICATION_ORDER.index(fault) + 1]
+                calls.clear()
+                with pytest.raises(RelayError):
+                    human(client, "export", **args)
+                assert fault in calls
+        assert download(client, original) == original_bytes
+        recovered = human(client, "export", **args)
+        if fault is None:
+            assert recovered == receipt
+        archived = read_archive(download(client, export_id(recovered)))
+        assert [note["title"] for note in rows(archived, "notes")] == ["Later"]
+
+
+def crash_daemon(home: str, stage: str, when: str) -> int:
+    """Subprocess entry point. Stop at the boundary so the parent can kill the daemon."""
+    paths = paths_in(Path(home))
+
+    def pause(_runtime: ManagedRuntime, name: str, boundary: str) -> None:
+        if (name, boundary) == (stage, when):
+            (paths.runtime_dir / "archive-paused").touch()
+            os.kill(os.getpid(), signal.SIGSTOP)
+            # Signal delivery can lag the marker. This stage must never advance before the kill.
+            Event().wait()
+
+    def no_keeper(_root: Path, _ref: AttemptRef) -> Never:
+        (paths.runtime_dir / "archive-keeper-called").touch()
+        raise AssertionError("restore must not request a keeper")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        return RelayDaemon(
+            DaemonConfig(paths, FakeClock(), keeper_factory=no_keeper), {}
+        ).serve_forever()
+
+
+@contextmanager
+def crashing_daemon(
+    files: ManagedFiles, stage: str, when: str
+) -> Iterator[subprocess.Popen[bytes]]:
+    paths = files.paths
+    paths.roster.write_text(files.roster)
+    env = {**GIT_ENV, "PYTHONPATH": os.pathsep.join((str(SRC), str(Path(__file__).parent)))}
+    with (
+        (paths.runtime_dir / "archive-child.log").open("w+b") as log,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from test_managed_archive import crash_daemon; "
+                "sys.exit(crash_daemon(*sys.argv[1:]))",
+                str(paths.pw_home),
+                stage,
+                when,
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        ) as process,
+    ):
+        try:
+            assert wait_until(
+                lambda: process.poll() is not None or socket_accepts(paths.socket), PROC_WAIT_S
+            )
+            if process.poll() is not None:
+                log.seek(0)
+                pytest.fail(log.read().decode(errors="replace"))
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+
+
+def assert_archive_progress(
+    files: ManagedFiles,
+    snapshot: Snapshot,
+    content: str,
+    cursor: int,
+    effects: int,
+) -> None:
+    state = board_and_notes_state(files)
+    artifacts = archive_files(files)
+    project = wire_object(read_archive(content)["project"])
+    fields = ("slug", "title", "default_access", "archived", "created_at")
+    assert state["projects"] == ([tuple(project[key] for key in fields)] if effects >= 2 else [])
+    for table, count in (
+        ("managed_projects", 1),
+        ("managed_workers", 1),
+        ("grants", 2),
+        ("tasks", 1),
+        ("task_events", 1),
+    ):
+        assert len(state[table]) == (count if effects >= 2 else 0)
+    assert len(state["notes"]) == (1 if effects >= 3 else 0)
+    assert state["managed_launch_jobs"] == []
+    refs = git_refs(files.repo, "refs/mz-relay/")
+    assert list(refs.values()) == ([snapshot.head] if effects >= 4 else [])
+    assert (PENDING in artifacts) == (0 < cursor < len(RESTORE_STAGES))
+    assert (RESTORE_RECEIPT in artifacts) == (effects == len(RESTORE_STAGES))
+    if PENDING in artifacts:
+        pending = wire_object(json.loads(artifacts[PENDING]))
+        assert pending["operation_id"] == RESTORE_OP
+        assert pending["archive_sha256"] == sha256(base64.b64decode(content)).hexdigest()
+        assert pending["next_stage"] == RESTORE_STAGES[cursor]
+
+
+@pytest.mark.parametrize(
+    ("stage", "when"),
+    [(stage, when) for stage in RESTORE_STAGES for when in ("before", "after")]
+    + [(stage, "effect") for stage in RESTORE_STAGES[1:]],
+)
+def test_restore_recovers_each_durable_boundary(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    when: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    marker = files.paths.runtime_dir / "archive-paused"
+    index = RESTORE_STAGES.index(stage)
+    cursor = index + (when == "after")
+    effects = index + (when != "before")
+    with crashing_daemon(files, stage, when) as process, files.client() as client:
+        attempt = InThread(lambda: restore(client, content))
+        assert wait_until(lambda: marker.exists() or attempt.done(), PROC_WAIT_S)
+        if attempt.done():
+            pytest.fail(
+                f"restore returned before the {stage}/{when} interruption: {attempt.result()}"
+            )
+        assert_archive_progress(files, snapshot, content, cursor, effects)
+        process.kill()
+        assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+        with pytest.raises(DaemonUnavailable):
+            attempt.result()
+    assert not (files.paths.runtime_dir / "archive-keeper-called").exists()
+
+    bind = socketserver.UnixStreamServer.server_bind
+    checked = Event()
+
+    def check_before_bind(server: socketserver.UnixStreamServer) -> None:
+        expected = len(RESTORE_STAGES) if cursor else 0
+        assert_archive_progress(files, snapshot, content, expected, expected)
+        checked.set()
+        bind(server)
+
+    monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", check_before_bind)
+    fresh = OfflineRuntime(files)
+    with fresh.daemon(), files.client() as client:
+        assert checked.is_set()
+        if cursor == 0:
+            assert rows(human(client, "list"), "projects") == []
+            overview = legacy(client, "board", "overview")
+            assert overview["projects"] == []
+            assert overview["tasks"] == []
+            assert_archive_progress(files, snapshot, content, 0, 0)
+            receipt = restore(client, content)
+        else:
+            assert_restored(client, snapshot)
+            receipt = wire_object(
+                wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+            )
+        assert_diagnostic_survived(client, snapshot)
+        refs_before_retry = git_refs(files.repo, "refs/mz-relay/")
+        assert restore(client, content) == receipt
+        assert git_refs(files.repo, "refs/mz-relay/") == refs_before_retry
+        assert list(refs_before_retry.values()) == [snapshot.head]
+        assert_restored(client, snapshot)
+    assert not fresh.keepers
+
+
+@dataclass(frozen=True)
+class Reader:
+    client: RelayClient
+    op: str
+    args: dict[str, object]
+
+    def read(self) -> dict[str, object]:
+        return self.client.call(self.op, self.args)
+
+
+def project_readers(stack: ExitStack, files: ManagedFiles) -> dict[str, Reader]:
+    readers: dict[str, Reader] = {}
+    for action in ("status", "notes_list"):
+        readers[action] = Reader(
+            stack.enter_context(files.client()),
+            "managed_human",
+            {
+                "action": action,
+                "operator_credential": OPERATOR,
+                "args": {"project": PROJECT},
+            },
+        )
+    for ext, action, args in (
+        ("board", "overview", {}),
+        ("notes", "list", {"project": PROJECT}),
+    ):
+        readers[action] = Reader(
+            stack.enter_context(files.client()),
+            "ext_human",
+            {
+                "ext": ext,
+                "action": action,
+                "operator_credential": OPERATOR,
+                "args": args,
+            },
+        )
+    for tool in ("board_list", "notes_search"):
+        client = stack.enter_context(files.client("mcp"))
+        readers[tool] = Reader(
+            client,
+            "ext_call",
+            {
+                "tool": tool,
+                "token": register(client, files, "alice"),
+                "args": {"project": PROJECT},
+            },
+        )
+    return readers
+
+
+def assert_no_staged_read(name: str, response: InThread[dict[str, object]]) -> None:
+    try:
+        result = response.result()
+    except RelayError as error:
+        if error.code not in {"restore_pending", "not_found"}:
+            raise
+    else:
+        if name == "overview":
+            assert result["projects"] == []
+            assert result["tasks"] == []
+        elif name in {"notes_list", "list"}:
+            assert result["projects"] == []
+            assert result["notes"] == []
+        else:
+            pytest.fail(f"{name} exposed a staged project")
+
+
+def assert_published_reads(
+    results: dict[str, dict[str, object]],
+    snapshot: Snapshot,
+) -> None:
+    assert [row["id"] for row in rows(results["status"], "tickets")] == [snapshot.ticket]
+    overview = results["overview"]
+    assert [row["name"] for row in rows(overview, "projects")] == [PROJECT]
+    assert [row["id"] for row in rows(overview, "tasks")] == [snapshot.ticket]
+    for name in ("list", "notes_list"):
+        notes = results[name]
+        assert notes["projects"] == [PROJECT]
+        assert [row["id"] for row in rows(notes, "notes")] == [snapshot.note]
+    assert snapshot.ticket in wire_text(results["board_list"]["text"])
+    assert "Preserve this" in wire_text(results["notes_search"]["text"])
+
+
+def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    paused, release = Event(), Event()
+
+    def pause(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("board", "after"):
+            paused.set()
+            assert release.wait(PROC_WAIT_S)
+
+    with destination.daemon(), files.client() as client, ExitStack() as stack:
+        readers = project_readers(stack, files)
+        observed = {name: ObservedRequest() for name in readers}
+        observe_dispatch(monkeypatch, observed)
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        writer = InThread(lambda: restore(client, content))
+        try:
+            assert wait_until(lambda: paused.is_set() or writer.done(), PROC_WAIT_S)
+            if writer.done():
+                pytest.fail(f"restore returned before Board publication barrier: {writer.result()}")
+            assert sql_rows(files, "board", "SELECT project FROM managed_projects") == [(PROJECT,)]
+            assert sql_rows(files, "notes", "SELECT id FROM notes") == []
+            pending = {name: InThread(reader.read) for name, reader in readers.items()}
+            outcomes = {name: request.wait() for name, request in observed.items()}
+            for name, outcome in outcomes.items():
+                if outcome == "returned":
+                    assert_no_staged_read(name, pending[name])
+                else:
+                    assert outcome == "waiting"
+        finally:
+            release.set()
+        assert writer.result()["project_id"] == PROJECT
+        published = {
+            name: pending[name].result() if outcome == "waiting" else readers[name].read()
+            for name, outcome in outcomes.items()
+        }
+        assert_published_reads(published, snapshot)
+    assert not destination.keepers
+
+
+@pytest.mark.parametrize(
+    ("problem", "code"),
+    [
+        ("bad_format", "invalid_args"),
+        ("malformed_json", "invalid_args"),
+        ("unknown_version", "invalid_args"),
+        ("unknown_resource", "invalid_args"),
+        ("invalid_ref", "invalid_args"),
+        ("stale_alias", "invalid_args"),
+        ("stale_profile", "invalid_args"),
+        ("revoked_principal", "not_allowed"),
+        ("invalid_grant", "invalid_args"),
+        ("project_collision", "conflict"),
+        ("note_collision", "conflict"),
+    ],
+)
+def test_restore_rejects_invalid_archive_before_publishing(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    problem: str,
+    code: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    if problem == "stale_alias":
+        files.edit_config("local =", "other =")
+        files.edit_config('repositories = ["local"]', 'repositories = ["other"]')
+    if problem == "stale_profile":
+        files.edit_config("[profiles.opencode]", "[profiles.replacement]")
+        files.edit_config('"pi", "opencode"', '"pi", "replacement"')
+    with destination.daemon(), files.client() as client:
+        expected: list[object] = []
+        if problem == "bad_format":
+            content = "%%%not-base64"
+        elif problem == "malformed_json":
+            content = base64.b64encode(b'{"version": 1,').decode("ascii")
+        elif problem == "invalid_grant":
+            data = read_archive(content)
+            grants = rows(data, "grants")
+            (grant,) = [row for row in grants if row["agent"] == "alice"]
+            assert grant["access"] == "write"
+            grant["access"] = "owner"
+            data["grants"] = grants
+            content = seal(data)
+        elif problem in {"unknown_version", "unknown_resource", "revoked_principal", "invalid_ref"}:
+            data = read_archive(content)
+            if problem == "revoked_principal":
+                create_project(client, "control")
+                legacy(
+                    client, "board", "set_access", project="control", agent="carol", access="read"
+                )
+                with files.client("mcp") as reader:
+                    token = register(reader, files, "carol")
+                    reader.call(
+                        "ext_call",
+                        {"token": token, "tool": "board_list", "args": {"project": "control"}},
+                    )
+                data["grants"] = [*rows(data, "grants"), {"agent": "carol", "access": "read"}]
+                roster = files.paths.roster.read_text()
+                assert "[agents.carol]" in roster
+                files.paths.roster.write_text(
+                    roster.partition("[agents.carol]")[0]
+                    + "[extensions]\n"
+                    + roster.partition("[extensions]\n")[2]
+                )
+                expected = ["control"]
+            elif problem == "unknown_resource":
+                data["files"] = [{"path": "../../operator.key"}]
+            elif problem == "invalid_ref":
+                refs = wire_object(data["git"])
+                refs["refs"] = [{"name": "refs/heads/../operator.key", "commit": snapshot.head}]
+                data["git"] = refs
+            else:
+                data["version"] = 2
+            content = seal(data)
+        elif problem == "project_collision":
+            create_project(client)
+            expected = [PROJECT]
+        elif problem == "note_collision":
+            create_project(client, "blocked")
+            note = human(client, "notes_add", project="blocked", title="Local", body="Local body")
+            assert note["id"] == snapshot.note
+            expected = ["blocked"]
+        stores_before = board_and_notes_state(files)
+        archive_before = archive_files(files)
+        refs_before = git_refs(files.repo, "refs/")
+        with pytest.raises(RelayError) as rejected:
+            restore(client, content)
+        assert rejected.value.code == code
+        assert "unknown managed operator action" not in rejected.value.message
+        assert [row["project_id"] for row in rows(human(client, "list"), "projects")] == expected
+        if problem == "note_collision":
+            (original,) = rows(human(client, "notes_list", project="blocked"), "notes")
+            assert original["body"] == "Local body"
+        assert board_and_notes_state(files) == stores_before
+        assert git_refs(files.repo, "refs/") == refs_before
+        assert archive_files(files) == archive_before
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        assert board_and_notes_state(files) == stores_before
+        assert git_refs(files.repo, "refs/") == refs_before
+        assert archive_files(files) == archive_before
+        assert [row["project_id"] for row in rows(human(client, "list"), "projects")] == expected
+    assert not destination.keepers
+
+
+def test_restore_checks_decoded_size_of_valid_json(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+) -> None:
+    snapshot, content = portable
+    raw = base64.b64decode(content)
+    at_limit = raw.ljust(ARCHIVE_LIMIT, b" ")
+    over_limit = at_limit + b" "
+    assert len(at_limit) == ARCHIVE_LIMIT
+    assert json.loads(over_limit) == json.loads(raw)
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        before = board_and_notes_state(files), archive_files(files), git_refs(files.repo, "refs/")
+        with pytest.raises(RelayError, match=r"size|limit|large") as refused:
+            restore(client, base64.b64encode(over_limit).decode(), "excessive-archive")
+        assert refused.value.code == "invalid_args"
+        assert (
+            board_and_notes_state(files),
+            archive_files(files),
+            git_refs(files.repo, "refs/"),
+        ) == before
+        restore(client, base64.b64encode(at_limit).decode(), "at-limit-archive")
+        assert_restored(client, snapshot)
+
+
+def test_archive_transfer_requires_operator_and_rejects_paths(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+) -> None:
+    _, content = portable
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        for action, args in (
+            ("download", {"export_id": "01HX0QC8T241RG2FT2TQTXNVZH"}),
+            ("restore", {"archive": content, "operation_id": "unauthorized"}),
+        ):
+            with pytest.raises(RelayError, match="operator"):
+                client.call(
+                    "managed_human",
+                    {"action": action, "args": args, "operator_credential": ORCHESTRATOR},
+                )
+        for action, args in (
+            ("download", {"export_id": "../operator.key"}),
+            ("restore", {"path": str(files.config), "operation_id": "refuse-path"}),
+        ):
+            with pytest.raises(RelayError) as error:
+                human(client, action, **args)
+            assert error.value.code == "invalid_args"
+            assert "unknown managed operator action" not in error.value.message
+        assert rows(human(client, "list"), "projects") == []
