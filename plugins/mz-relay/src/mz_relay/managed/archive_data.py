@@ -8,7 +8,7 @@ import json
 import math
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +17,7 @@ from typing import TypedDict, cast
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ids import valid_id
+from mz_relay.managed.config import ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
     GrantSet,
     ProjectSpec,
@@ -28,9 +29,12 @@ from mz_relay.managed.contracts import (
     WorkspaceSpec,
 )
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
-from mz_relay.managed.team_data import _WORKER_SELECT, ManagedWorker, _worker
+from mz_relay.managed.resources import ResourceError, ResourceRequest, resolve_resources
+from mz_relay.managed.team_data import _WORKER_SELECT, ManagedWorker, _launch, _limits, _worker
 from mz_relay.managed.workspace import (
+    WorkspaceError,
     WorkspaceRequest,
+    _common_dir,
     _git,
     _output,
     inspect_workspace,
@@ -480,7 +484,7 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
             " AS native_session_id,a.revision FROM managed_attempts a"
             " JOIN managed_workers w ON w.worker_id=a.worker_id"
             " LEFT JOIN managed_archive_sessions s ON s.attempt_id=a.attempt_id"
-            " WHERE w.project=? AND (a.is_current OR s.attempt_id IS NOT NULL)"
+            " WHERE w.project=?"
             " ORDER BY a.worker_id,a.revision,a.attempt_id",
             project,
         ),
@@ -567,3 +571,211 @@ def restore_git(repo: Path, archive: ParsedArchive) -> RefResult:
             )
         result["restored_refs"].append({**card, "restored_ref": name})
     return result
+
+
+def validate_local(
+    archive: ParsedArchive, config: ManagedConfig, principals: Collection[str]
+) -> Path:
+    known = set(principals) | {worker.worker_id for worker in archive.workers}
+    grants = {wire_text(row["agent"]): row["access"] for row in archive.data["grants"]}
+    if grants.keys() - known:
+        raise RelayError("not_allowed", "archive grant names a principal unavailable on this host")
+    try:
+        repo = config.resolve_repository(archive.project)
+        _common_dir(repo)
+        for worker in archive.workers:
+            spec = worker.spec
+            access = grants.get(worker.worker_id, archive.data["project"]["default_access"])
+            if spec is None:
+                if access != "none":
+                    raise ValueError("retired identity cannot receive Board access")
+                continue
+            if spec.grants.send_peers - known:
+                raise RelayError("not_allowed", "archive peer grant names an unavailable principal")
+            if (spec.grants.board_read, spec.grants.board_write) != (
+                access in {"read", "write"},
+                access == "write",
+            ):
+                raise ValueError("worker and Board grants disagree")
+            config.resolve_profile(spec)
+            resolve_resources(ResourceRequest(spec, config.guide_roots, config.skill_roots, True))
+    except (ManagedConfigError, WorkspaceError, ResourceError, ValueError) as exc:
+        raise RelayError("invalid_args", "archive has an invalid local mapping or grant") from exc
+    validate_git(repo, archive)
+    return repo
+
+
+def check_collisions(
+    board: sqlite3.Connection, notes: sqlite3.Connection, archive: ParsedArchive
+) -> None:
+    project = archive.project.slug
+    if board.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone():
+        raise RelayError("conflict", "archive project already exists")
+    if notes.execute("SELECT 1 FROM notes WHERE project=?", (project,)).fetchone():
+        raise RelayError("conflict", "archive project already has local notes")
+    for db, statement, identities in (
+        (
+            board,
+            "SELECT 1 FROM managed_workers WHERE worker_id=?",
+            (w.worker_id for w in archive.workers),
+        ),
+        (board, "SELECT 1 FROM tasks WHERE id=?", (t["id"] for t in archive.data["tickets"])),
+        (
+            board,
+            "SELECT 1 FROM managed_attempts WHERE attempt_id=?",
+            (s["attempt_id"] for s in archive.data["sessions"]),
+        ),
+        (notes, "SELECT 1 FROM notes WHERE id=?", (n["id"] for n in archive.data["notes"])),
+    ):
+        if any(db.execute(statement, (value,)).fetchone() for value in identities):
+            raise RelayError("conflict", "archive record ID is already in use")
+
+
+def migrate_archive(board: sqlite3.Connection, notes: sqlite3.Connection) -> None:
+    for db in (board, notes):
+        db.execute("""CREATE TABLE IF NOT EXISTS managed_archive_applied(
+            operation_id TEXT PRIMARY KEY, input_hash TEXT NOT NULL)""")
+    board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_sessions(
+        attempt_id TEXT PRIMARY KEY REFERENCES managed_attempts(attempt_id),
+        native_session_id TEXT)""")
+    board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_artifacts(
+        principal TEXT NOT NULL, operation_id TEXT NOT NULL, artifact_id TEXT NOT NULL UNIQUE,
+        pending BLOB,
+        PRIMARY KEY(principal, operation_id),
+        FOREIGN KEY(principal, operation_id)
+        REFERENCES managed_mutations(principal, operation_id))""")
+
+
+@dataclass(frozen=True)
+class RestoreIdentity:
+    operation: str
+    digest: str
+
+    def applied(self, db: sqlite3.Connection) -> bool:
+        row = db.execute(
+            "SELECT input_hash FROM managed_archive_applied WHERE operation_id=?",
+            (self.operation,),
+        ).fetchone()
+        if row is None:
+            return False
+        if row["input_hash"] != self.digest:
+            raise RelayError("conflict", "restore operation ID was already applied")
+        return True
+
+    def record(self, db: sqlite3.Connection) -> None:
+        db.execute(
+            "INSERT INTO managed_archive_applied VALUES (?, ?)",
+            (self.operation, self.digest),
+        )
+
+
+def _values(record: Row, fields: Mapping[str, Predicate]) -> tuple[object, ...]:
+    return tuple(record[key] for key in fields)
+
+
+def _insert_workers(
+    db: sqlite3.Connection,
+    project: str,
+    workers: tuple[ArchiveWorker, ...],
+) -> None:
+    for worker in workers:
+        spec = worker.spec
+        db.execute(
+            "INSERT INTO managed_workers(worker_id,project,slot_key,profile_id,launch_spec,limits)"
+            " VALUES (?,?,?,?,?,?)",
+            (
+                worker.worker_id,
+                project,
+                worker.slot_key,
+                None if spec is None else spec.profile_id,
+                None if spec is None else json.dumps(_launch(spec)),
+                None if spec is None else json.dumps(_limits(spec.grants)),
+            ),
+        )
+
+
+def _insert_sessions(db: sqlite3.Connection, sessions: list[Row]) -> None:
+    latest: dict[object, tuple[int, str]] = {}
+    for row in sessions:
+        worker = row["worker_id"]
+        pointer = (cast(int, row["revision"]), wire_text(row["attempt_id"]))
+        latest[worker] = max(latest.get(worker, pointer), pointer)
+    for row in sessions:
+        worker = row["worker_id"]
+        attempt = row["attempt_id"]
+        db.execute(
+            "INSERT INTO managed_attempts(attempt_id,worker_id,revision,is_current,process_state)"
+            " VALUES (?,?,?,?,'lost')",
+            (attempt, worker, row["revision"], attempt == latest[worker][1]),
+        )
+        db.execute(
+            "INSERT INTO managed_archive_sessions VALUES (?,?)", (attempt, row["native_session_id"])
+        )
+
+
+def restore_board(
+    db: sqlite3.Connection,
+    archive: ParsedArchive,
+    restore: RestoreIdentity,
+) -> None:
+    db.execute("PRAGMA synchronous=FULL")
+    with board_data.transaction(db):
+        if restore.applied(db):
+            return
+        slug = archive.project.slug
+        project = archive.data["project"]
+        db.execute(
+            "INSERT INTO projects(name,title,default_access,archived,created_at)"
+            " VALUES (?,?,?,?,?)",
+            (
+                slug,
+                project["title"],
+                project["default_access"],
+                project["archived"],
+                project["created_at"],
+            ),
+        )
+        db.execute(
+            "INSERT INTO managed_projects(project,repo_alias,revision) VALUES (?,?,?)",
+            (slug, archive.project.repo_alias, archive.revision),
+        )
+        _insert_workers(db, slug, archive.workers)
+        db.executemany(
+            "INSERT INTO grants(project,agent,access) VALUES (?,?,?)",
+            ((slug, *_values(row, _GRANT_FIELDS)) for row in archive.data["grants"]),
+        )
+        for row in archive.data["tickets"]:
+            clean = {**row, "state": "open"} if row["state"] == "in_progress" else row
+            db.execute(
+                "INSERT INTO tasks(project,id,n,title,body,acceptance,state,priority,creator,"
+                " designated_worker,version,created_at,updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (slug, *_values(clean, _TICKET_FIELDS)),
+            )
+        db.executemany(
+            "INSERT INTO task_deps(task,depends_on) VALUES (?,?)",
+            (_values(row, _DEPENDENCY_FIELDS) for row in archive.data["dependencies"]),
+        )
+        db.executemany(
+            "INSERT INTO task_events(task,actor,at,kind,note) VALUES (?,?,?,?,?)",
+            (_values(row, _REPORT_FIELDS) for row in archive.data["reports"]),
+        )
+        _insert_sessions(db, archive.data["sessions"])
+        restore.record(db)
+
+
+def restore_notes(
+    db: sqlite3.Connection,
+    archive: ParsedArchive,
+    restore: RestoreIdentity,
+) -> None:
+    db.execute("PRAGMA synchronous=FULL")
+    with board_data.transaction(db):
+        if restore.applied(db):
+            return
+        db.executemany(
+            "INSERT INTO notes(project,id,author,kind,title,body,created_at)"
+            " VALUES (?,?,?,?,?,?,?)",
+            ((archive.project.slug, *_values(row, _NOTE_FIELDS)) for row in archive.data["notes"]),
+        )
+        restore.record(db)
