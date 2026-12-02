@@ -26,6 +26,8 @@ from mz_relay.clock import Clock, SystemClock
 from mz_relay.delivery import DeliveryEngine, EngineDeps, HarnessAdapter
 from mz_relay.errors import PathError, ProtocolError, RelayError, RosterError, StoreError
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
+from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
+from mz_relay.managed.keeper_client import KeeperClient
 from mz_relay.paths import Paths
 from mz_relay.protocol import LineReader, Response, decode_request, encode
 from mz_relay.roster import Harness, RosterCache
@@ -65,6 +67,7 @@ class DaemonConfig:
     idle_exit_s: float = DEFAULT_IDLE_EXIT_S
     sweep_s: float = 5.0
     version: str = __version__
+    keeper_factory: KeeperFactory = KeeperClient
 
     def __post_init__(self) -> None:
         if not self.idle_exit_s > 0:
@@ -190,6 +193,18 @@ class RelayDaemon:
         return False
 
     def _run(self, roster: RosterCache, store: Store, extensions: Extensions) -> int:
+        try:
+            self._managed = ManagedRuntime.open(
+                ManagedDeps(
+                    self._paths, store, roster, extensions, self._clock, self._cfg.keeper_factory
+                )
+            )
+        except (RelayError, OSError, sqlite3.Error) as exc:
+            log.error("relayd cannot configure managed mode: %s", exc)
+            return EXIT_CONFIG
+        if self._managed is not None:
+            self._adapters = self._managed.adapters(self._adapters)
+            self.worker_passes = dict.fromkeys(self._adapters, 0)
         self._service = RelayService(
             ServiceDeps(
                 store=store,
@@ -200,12 +215,18 @@ class RelayDaemon:
                 changed=self._changed,
                 version=self._cfg.version,
                 extensions=extensions,
+                managed=None if self._managed is None else self._managed.identity,
+                managed_control=None if self._managed is None else self._managed.control,
+                runtime=self._managed,
             )
         )
         self._store, self._extensions = store, extensions
         self._engine = DeliveryEngine(
             EngineDeps(
-                store=store, roster=roster.current, adapters=self._adapters, clock=self._clock
+                store=store,
+                roster=self._service.effective_roster,
+                adapters=self._adapters,
+                clock=self._clock,
             )
         )
         store.mark_all_offline()
@@ -237,6 +258,8 @@ class RelayDaemon:
         pumps = []
         if self._extensions.names():
             pumps.append(threading.Thread(target=self._pump, name="relayd-extensions"))
+        if self._managed is not None:
+            pumps.append(threading.Thread(target=self._reconcile, name="relayd-managed"))
         return [accept, *workers, sweep, *pumps]
 
     @contextlib.contextmanager
@@ -372,7 +395,8 @@ class RelayDaemon:
     def _sweep(self) -> None:
         while not self._stop.wait(self._cfg.sweep_s):
             try:
-                swept = self._engine.sweep()
+                with self._service.project_lock():
+                    swept = self._engine.sweep()
             except Exception:
                 log.exception("sweep failed")
                 continue
@@ -384,12 +408,23 @@ class RelayDaemon:
         while not self._stop.is_set():
             generation = self._store.generation()
             try:
-                handed = self._extensions.pump(self._store, self._clock.now())
+                with self._service.project_lock():
+                    handed = self._extensions.pump(self._store, self._clock.now())
             except Exception:
                 log.exception("extension event pass failed")
                 handed = 0
             if not handed:
                 self._store.wait_commit(generation, EVENT_WAIT_S)
+
+    def _reconcile(self) -> None:
+        runtime = self._managed
+        assert runtime is not None
+        while not self._stop.is_set():
+            try:
+                runtime.reconcile(self._service)
+            except Exception:
+                log.exception("managed reconciliation pass failed")
+            self._stop.wait(POLL_S)
 
     def _notify(self) -> None:
         with self._changed:

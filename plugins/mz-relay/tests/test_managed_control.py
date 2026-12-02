@@ -1,0 +1,472 @@
+"""Project controls over the actual MCP stdio and daemon socket."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+import pytest
+from mz_relay.client import RelayClient
+from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import wire_items, wire_object
+from mz_relay.managed.records import ManagedRecords
+from mz_relay.paths import Paths
+from mz_relay.roster import Harness
+from relay_rig import McpProc, pull_roster, running_daemon
+
+OPERATOR = "fixture-operator-proof"
+ORCHESTRATOR = "fixture-orchestrator-proof"
+CONTROL_ENV = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
+ATTEMPT_ENV = "MZ_RELAY_MANAGED_AUTH_FILE"
+CONTROL_TOOLS = {
+    "project_create",
+    "project_team_save",
+    "project_start",
+    "project_status",
+    "project_dispatch",
+}
+TICKET = {"title": "Implement", "body": "Make it work", "acceptance": "Tests pass"}
+NOTE = {"project": "team", "title": "Decision", "body": "Keep it"}
+
+
+@dataclass(frozen=True)
+class ManagedFiles:
+    paths: Paths
+    config: Path
+    repo: Path
+
+    @property
+    def roster(self) -> str:
+        return pull_roster(self.paths.config_dir) + '\n[extensions]\nenabled = ["board", "notes"]\n'
+
+    def edit_config(self, before: str, after: str) -> None:
+        text = self.config.read_text()
+        assert before in text
+        self.config.write_text(text.replace(before, after, 1))
+
+    @contextmanager
+    def mcp(
+        self, env: dict[str, str], name: str = "alice", *, harness: str = "opencode", **extra: str
+    ) -> Iterator[McpProc]:
+        child = McpProc(
+            name, {**env, **extra}, cwd=self.repo, log=self.repo / f"{name}.log", harness=harness
+        )
+        try:
+            child.initialize()
+            yield child
+        finally:
+            child.close()
+
+    def orchestrator(self, env: dict[str, str]) -> dict[str, str]:
+        return {**env, CONTROL_ENV: str(self.config.with_name("alice.key"))}
+
+    @contextmanager
+    def client(self, kind: str = "cli") -> Iterator[RelayClient]:
+        with closing(RelayClient(self.paths.socket)) as client:
+            client.connect(client=kind)
+            yield client
+
+
+@pytest.fixture
+def managed_files(relay_paths: Paths) -> ManagedFiles:
+    root = relay_paths.config_dir
+    repo = root / "repository"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "initial",
+        ],
+        check=True,
+    )
+    runner = root / "runner"
+    runner.touch(mode=0o700)
+    for name, proof in (("alice", ORCHESTRATOR), ("operator", OPERATOR)):
+        key = root / f"{name}.key"
+        key.write_text(f"{proof}\n")
+        key.chmod(0o600)
+    config = root / "managed.toml"
+    profiles = "".join(
+        f"""
+[profiles.{harness.value}]
+harness = "{harness.value}"
+executable = "{runner}"
+account = "fixture"
+model = "fixture-{harness.value}"
+label = "personal"
+tools = "{"read_only" if harness is Harness.CODEX else "full"}"
+scope = "{"read_only" if harness is Harness.CODEX else "workspace"}"
+"""
+        for harness in Harness
+    )
+    config.write_text(f"""
+operator_capability = "operator.key"
+executable_roots = ["{root}"]
+[repositories]
+local = "{repo}"
+[orchestrators.alice]
+capability = "alice.key"
+projects = ["team", "demo-*"]
+profiles = {json.dumps([h.value for h in Harness])}
+repositories = ["local"]
+actions = ["create", "team_save", "start", "status", "dispatch"]
+{profiles}
+""")
+    config.chmod(0o600)
+    return ManagedFiles(relay_paths, config, repo)
+
+
+def call(mcp: McpProc, tool: str, **args: object) -> dict[str, object]:
+    result: object = json.loads(mcp.tool(tool, **args))
+    assert isinstance(result, dict)
+    return cast(dict[str, object], result)
+
+
+def catalog(mcp: McpProc) -> set[str]:
+    return {str(tool["name"]) for tool in mcp.request("tools/list", {})["result"]["tools"]}
+
+
+def create(mcp: McpProc, slug: str = "team") -> dict[str, object]:
+    return call(
+        mcp,
+        "project_create",
+        slug=slug,
+        title="Fixture",
+        repo_alias="local",
+        operation_id=f"create-{slug}",
+    )
+
+
+def worker_specs(profiles: tuple[Harness, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "slot_key": harness.value,
+            "harness": harness.value,
+            "profile_id": harness.value,
+            "role": "reviewer" if harness is Harness.CODEX else "worker",
+            "grants": {
+                "board_read": True,
+                "board_write": True,
+                "actions": ["review"] if harness is Harness.CODEX else ["claim", "update", "note"],
+            },
+        }
+        for harness in profiles
+    ]
+
+
+def team(mcp: McpProc, *, profiles: tuple[Harness, ...] = (Harness.OPENCODE,)) -> dict[str, object]:
+    return call(
+        mcp,
+        "project_team_save",
+        project="team",
+        operation_id="save-team",
+        expected_revision=0,
+        workers=worker_specs(profiles),
+    )
+
+
+def rows(response: dict[str, object], field: str) -> list[dict[str, object]]:
+    return [wire_object(item) for item in wire_items(response[field])]
+
+
+def start(mcp: McpProc) -> dict[str, object]:
+    return call(
+        mcp, "project_start", project="team", operation_id="start-team", expected_revision=1
+    )
+
+
+def human(client: RelayClient, action: str, **args: object) -> dict[str, object]:
+    return client.call(
+        "managed_human", {"action": action, "operator_credential": OPERATOR, "args": args}
+    )
+
+
+def test_scoped_tools_retry_and_page_over_stdio(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    with running_daemon(files.paths, roster_text=files.roster):
+        with files.mcp(relay_env, name="bob") as outsider:
+            assert not (catalog(outsider) & CONTROL_TOOLS)
+        with files.mcp(files.orchestrator(relay_env)) as mcp:
+            assert catalog(mcp) >= CONTROL_TOOLS
+            made = create(mcp)
+            assert made["project_id"] == "team"
+            assert create(mcp) == made
+            assert mcp.tool_result(
+                "project_create",
+                slug="team",
+                title="Changed",
+                repo_alias="local",
+                operation_id="create-team",
+            )["isError"]
+            assert mcp.tool_result(
+                "project_create",
+                slug="outside",
+                title="Outside",
+                repo_alias="local",
+                operation_id="outside",
+            )["isError"]
+            saved = team(mcp, profiles=(Harness.OPENCODE, Harness.CLAUDE))
+            assert saved["revision"] == 1
+            assert team(mcp, profiles=(Harness.OPENCODE, Harness.CLAUDE)) == saved
+            assert mcp.tool_result(
+                "project_start", project="team", expected_revision=0, operation_id="stale-start"
+            )["isError"]
+            page = call(mcp, "project_status", project="team", limit=1)
+            assert page["revision"] == 1
+            rest = call(mcp, "project_status", project="team", limit=1, after=page["next_cursor"])
+            assert rest["revision"] == page["revision"]
+            (first,) = rows(page, "workers")
+            (last,) = rows(rest, "workers")
+            assert {first["slot_key"], last["slot_key"]} == {"opencode", "claude"}
+            assert str(first["worker_id"]) < str(last["worker_id"])
+            assert rest.get("next_cursor") is None
+            assert mcp.tool_result("project_status", project="team", limit=0)["isError"]
+            files.edit_config('"status", ', "")
+            reply = mcp.request(
+                "tools/call", {"name": "project_status", "arguments": {"project": "team"}}
+            )
+            assert "error" in reply or reply["result"]["isError"]
+            assert "project_status" not in catalog(mcp)
+            assert "project_create" in catalog(mcp)
+
+
+def test_discovery_refreshes_capability_on_same_stdio_connection(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    configured = files.config.with_name("alice.key")
+    separate = files.config.with_name("mcp.key")
+    separate.write_text("wrong-fixture-proof\n")
+    separate.chmod(0o600)
+    with running_daemon(files.paths, roster_text=files.roster):
+        with files.mcp(relay_env) as unspecified:
+            base = catalog(unspecified)
+            assert "peers" in base
+            assert not (base & CONTROL_TOOLS)
+        with files.mcp(relay_env, **{CONTROL_ENV: str(separate)}) as mcp:
+            assert catalog(mcp) == base
+            separate.write_text(configured.read_text())
+            assert catalog(mcp) == base | CONTROL_TOOLS
+            configured.write_text("rotated-fixture-proof\n")
+            assert catalog(mcp) == base
+            separate.write_text(configured.read_text())
+            assert catalog(mcp) == base | CONTROL_TOOLS
+            separate.unlink()
+            assert catalog(mcp) == base
+
+
+def test_live_scope_fences_valid_repository_and_profile_selections(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    files.edit_config(f'local = "{files.repo}"', f'local = "{files.repo}"\nother = "{files.repo}"')
+    all_profiles = json.dumps([h.value for h in Harness])
+    narrower = json.dumps([h.value for h in Harness if h is not Harness.OPENCODE])
+    files.edit_config(f"profiles = {all_profiles}", f"profiles = {narrower}")
+    repo = {
+        "slug": "demo-other",
+        "title": "Other",
+        "repo_alias": "other",
+        "operation_id": "create-other",
+    }
+    save = {
+        "project": "team",
+        "expected_revision": 0,
+        "operation_id": "save-scoped",
+        "workers": worker_specs((Harness.OPENCODE,)),
+    }
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+    ):
+        assert catalog(mcp) >= CONTROL_TOOLS
+        create(mcp)
+        assert mcp.tool_result("project_create", **repo)["isError"]
+        assert mcp.tool_result("project_team_save", **save)["isError"]
+        untouched = call(mcp, "project_status", project="team")
+        assert untouched["revision"] == 0
+        assert rows(untouched, "workers") == []
+        files.edit_config('repositories = ["local"]', 'repositories = ["local", "other"]')
+        files.edit_config(f"profiles = {narrower}", f"profiles = {all_profiles}")
+        assert call(mcp, "project_create", **repo)["project_id"] == "demo-other"
+        assert call(mcp, "project_team_save", **save)["revision"] == 1
+        assert call(mcp, "project_status", project="demo-other")["project_id"] == "demo-other"
+        assert call(mcp, "project_status", project="team")["revision"] == 1
+        files.edit_config('repositories = ["local", "other"]', 'repositories = ["local"]')
+        files.edit_config(f"profiles = {all_profiles}", f"profiles = {narrower}")
+        assert mcp.tool_result("project_create", **repo)["isError"]
+        assert mcp.tool_result("project_team_save", **save)["isError"]
+        assert mcp.tool_result("project_status", project="demo-other")["isError"]
+        assert mcp.tool_result("project_status", project="team")["isError"]
+
+
+def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with running_daemon(files.paths, roster_text=files.roster), files.client() as cli:
+        unauthorized = {"action": "list", "args": {}, "operator_credential": ORCHESTRATOR}
+        with pytest.raises(RelayError, match="operator"):
+            cli.call("managed_human", unauthorized)
+        assert human(cli, "list")["projects"] == []
+        made = human(
+            cli,
+            "create",
+            slug="team",
+            title="Operator project",
+            repo_alias="local",
+            operation_id="operator-create",
+        )
+        assert made["project_id"] == "team"
+        (project,) = rows(human(cli, "list", limit=1), "projects")
+        assert project["project_id"] == "team"
+        assert {row["id"] for row in rows(human(cli, "profiles"), "profiles")} == {
+            h.value for h in Harness
+        }
+        (repo,) = rows(human(cli, "repositories"), "repositories")
+        assert repo["alias"] == "local"
+        saved = human(
+            cli,
+            "team_save",
+            project="team",
+            expected_revision=0,
+            workers=worker_specs((Harness.OPENCODE,)),
+            operation_id="operator-save",
+        )
+        assert saved["revision"] == 1
+        started = human(
+            cli, "start", project="team", expected_revision=1, operation_id="operator-start"
+        )
+        (job,) = wire_items(started["jobs"])
+        (attempt,) = rows(human(cli, "status", project="team"), "attempts")
+        assert attempt["job_id"] == job
+        assert attempt["attempt_id"]
+        ticket = post(files)
+        ticket_action = {
+            "ext": "board",
+            "action": "reprioritize",
+            "args": {"id": ticket, "priority": 7},
+        }
+        with pytest.raises(RelayError, match="operator"):
+            cli.call("ext_human", ticket_action)
+        cli.call("ext_human", {**ticket_action, "operator_credential": OPERATOR})
+        (summary,) = rows(human(cli, "status", project="team"), "tickets")
+        assert (summary["id"], summary["priority"]) == (ticket, 7)
+        for ext, action, args in (
+            ("board", "set_access", {"project": "team", "access": "write"}),
+            ("board", "archive_project", {"name": "team"}),
+            ("notes", "add", NOTE),
+        ):
+            with pytest.raises(RelayError, match="operator"):
+                cli.call("ext_human", {"ext": ext, "action": action, "args": args})
+        note = human(cli, "notes_add", **NOTE)
+        assert human(cli, "notes_list", project="team")["notes"]
+        with pytest.raises(RelayError, match="operator"):
+            cli.call("ext_human", {"ext": "notes", "action": "delete", "args": {"id": note["id"]}})
+        human(cli, "notes_delete", id=note["id"])
+        assert human(cli, "notes_list", project="team")["notes"] == []
+        cli.call("ext_human", {"ext": "board", "action": "create_project", "args": {"name": "old"}})
+        assert cli.call(
+            "ext_human", {"ext": "notes", "action": "add", "args": {**NOTE, "project": "old"}}
+        )["id"]
+
+
+def test_restart_approval_is_exact_and_single_use(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    board = files.paths.state_dir / "ext" / "board.db"
+    records = ManagedRecords(board)
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+    ):
+        catalog(mcp)
+        create(mcp)
+        team(mcp)
+    (worker,) = records.team("team")
+    old = AttemptRef.fresh(worker.worker_id)
+    with records.connect() as db:
+        db.execute(
+            "INSERT INTO managed_attempts(attempt_id, worker_id, revision, process_state)"
+            " VALUES (?, ?, 1, 'lost')",
+            (old.attempt_id, old.worker_id),
+        )
+    args = {
+        "project": "team",
+        "worker_id": old.worker_id,
+        "attempt_id": old.attempt_id,
+        "expected_revision": 1,
+    }
+    receipt = new_id()
+    with running_daemon(files.paths, roster_text=files.roster), files.client() as cli:
+        with pytest.raises(RelayError, match="approval"):
+            human(cli, "restart", **args)
+        with pytest.raises(RelayError, match="revision"):
+            human(cli, "restart", **{**args, "expected_revision": 0}, approval_id=receipt)
+        with pytest.raises(RelayError, match=r"exact|current attempt"):
+            human(cli, "restart", **{**args, "attempt_id": new_id()}, approval_id=receipt)
+        restarted = human(cli, "restart", **args, approval_id=receipt)
+        assert restarted["job_id"]
+        (current,) = rows(human(cli, "status", project="team"), "attempts")
+        assert current["attempt_id"] != old.attempt_id
+        assert current["job_id"] == restarted["job_id"]
+    with records.connect() as db:
+        stored = db.execute(
+            "SELECT old_attempt FROM managed_restart_receipts WHERE receipt_id=?", (receipt,)
+        ).fetchone()
+        assert stored is not None
+        assert stored["old_attempt"] == old.attempt_id
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.client() as cli,
+        pytest.raises(RelayError, match="consumed"),
+    ):
+        human(cli, "restart", **args, approval_id=receipt)
+
+
+def post(files: ManagedFiles, *, grant: bool = True) -> str:
+    if grant:
+        with files.client() as operator:
+            operator.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "set_access",
+                    "operator_credential": OPERATOR,
+                    "args": {"project": "team", "agent": "alice", "access": "write"},
+                },
+            )
+    with files.client("mcp") as client:
+        reg = client.call(
+            "register",
+            {
+                "name": "alice",
+                "harness": "opencode",
+                "pid": os.getpid(),
+                "cwd": str(files.repo),
+            },
+        )
+        result = client.call(
+            "ext_call",
+            {"token": reg["token"], "tool": "board_post", "args": {"project": "team", **TICKET}},
+        )
+    return str(result["id"])

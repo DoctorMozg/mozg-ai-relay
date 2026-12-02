@@ -8,10 +8,10 @@ import secrets
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from mz_relay import texts
 from mz_relay.clock import Clock, iso_utc
@@ -29,7 +29,7 @@ from mz_relay.errors import (
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
-from mz_relay.managed.config import ControlSelection
+from mz_relay.managed.config import ControlSelection, ManagedConfigError
 from mz_relay.managed.contracts import AttemptRef, ControlAction
 from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
@@ -54,6 +54,9 @@ from mz_relay.store import (
     Store,
     StoredMessage,
 )
+
+if TYPE_CHECKING:
+    from mz_relay.managed.compose import ManagedRuntime
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +142,7 @@ class ServiceDeps:
     extensions: Extensions
     managed: ManagedIdentity | None = None
     managed_control: ManagedControl | None = None
+    runtime: ManagedRuntime | None = None
 
 
 @dataclass(frozen=True)
@@ -257,6 +261,8 @@ class RelayService:
             "register": self._register,
             "mcp_ready": self._mcp_ready,
             "managed_control": self._managed_control,
+            "managed_discover": self._managed_discover,
+            "managed_human": self._managed_human,
             "send": self._send,
             "send_as_user": self._send_as_user,
             "user_inbox": self._user_inbox,
@@ -292,7 +298,18 @@ class RelayService:
             if req.op in {"send", "ack"}:
                 self._notify()
             return result
+        if req.op in {"ext_call", "ext_human", "managed_control", "managed_human", "mcp_ready"}:
+            with self.project_lock():
+                return handler(conn, args)
         return handler(conn, args)
+
+    def project_lock(self) -> AbstractContextManager[object]:
+        runtime = self._deps.runtime
+        return nullcontext() if runtime is None else runtime.project_lock
+
+    def _attempt_fence(self, worker: str) -> AbstractContextManager[str | None]:
+        runtime = self._deps.runtime
+        return self._managed_identity().fence(worker) if runtime is None else runtime.fence(worker)
 
     def connection_closed(self, conn: ConnState) -> None:
         """Takes every registration made on the connection offline."""
@@ -301,7 +318,7 @@ class RelayService:
         for token in conn.tokens:
             reg = store.registration(token) if managed is not None else None
             if managed is not None and reg is not None and reg.attempt_id is not None:
-                with managed.fence(reg.name) as current:
+                with self._attempt_fence(reg.name) as current:
                     store.set_online(token, False, now, current_attempt=current)
             else:
                 store.set_online(token, False, now)
@@ -316,7 +333,12 @@ class RelayService:
     def effective_roster(self) -> Roster:
         static = self._deps.roster.current()
         managed = self._deps.managed
-        return static if managed is None else managed.roster(static)
+        if managed is None:
+            return static
+        roster = managed.roster(static)
+        if self._deps.runtime is not None:
+            return replace(roster, attempt_scope=self._deps.runtime.fence)
+        return roster
 
     def brief_for(self, spec: AgentSpec) -> str:
         """Who the agent is, whom it may message, the rules, extension lines and read-only line."""
@@ -384,7 +406,14 @@ class RelayService:
             else roster.get(access.attempt.worker_id)
         )
         adapter = self._deps.adapters.get(spec.harness)
-        if adapter is None:
+        if access is not None and self._deps.runtime is not None:
+            # Only the authenticated MCP connection gets the daemon-owned keeper route.
+            binding = (
+                adapter.validate_binding(spec, {"keeper": True})
+                if adapter is not None and conn.client == "mcp"
+                else None
+            )
+        elif adapter is None:
             if delivery is not None:
                 raise BindingError(f"no delivery adapter for {spec.harness}")
             binding = None
@@ -394,7 +423,7 @@ class RelayService:
             binding = adapter.validate_binding(spec, delivery)
         store, now = self._deps.store, self._deps.clock.now()
         token = secrets.token_hex(16)
-        fence = nullcontext() if access is None else self._managed_identity().fence(spec.name)
+        fence = nullcontext() if access is None else self._attempt_fence(spec.name)
         with fence as current:
             if access is not None and current != access.attempt.attempt_id:
                 raise AuthError("managed attempt is no longer active")
@@ -456,13 +485,15 @@ class RelayService:
         reg = self._registration(args)
         if conn.client != "mcp" or reg.client != "mcp" or reg.token not in conn.tokens:
             raise AuthError("readiness requires the registered MCP connection")
-        with self._managed_identity().fence(reg.name) as current:
+        with self._attempt_fence(reg.name) as current:
             if current is None or current != reg.attempt_id or not reg.online:
                 raise AuthError("managed attempt is no longer active")
             # The MCP subprocess attests after initialize and tools/list; relayd observed peers.
             store = self._deps.store
             if not store.mark_mcp_ready(reg.token, self._deps.clock.now()):
                 raise AuthError("managed MCP readiness requires a successful peers probe")
+            if self._deps.runtime is not None:
+                self._deps.runtime.attest(AttemptRef(reg.name, current), reg.token, conn.conn_id)
         self._notify()
         return {"ready": True}
 
@@ -471,14 +502,58 @@ class RelayService:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
         self._notify()
 
+    def _static_mcp(self, conn: ConnState, args: _Args) -> Registration:
+        reg = self._registration(args)
+        if (
+            conn.client != "mcp"
+            or reg.client != "mcp"
+            or reg.token not in conn.tokens
+            or reg.name.startswith(MANAGED_PREFIX)
+            or not reg.online
+        ):
+            raise AuthError("managed control requires the registered static MCP connection")
+        return reg
+
+    def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        from mz_relay.managed.control import tool_catalog
+
+        managed = self._deps.managed
+        if managed is None or self._deps.managed_control is None:
+            return {"tools": []}
+        reg = self._static_mcp(conn, args)
+        proof = args.text("orchestrator_credential")
+        try:
+            config = managed.config()
+        except ManagedConfigError as exc:
+            log.debug("managed discovery unavailable: %s", exc.code)
+            return {"tools": []}
+        actions = (
+            frozenset()
+            if config is None
+            else config.discover_actions(reg, self._deps.roster.current(), proof)
+        )
+        return {"tools": tool_catalog(actions)}
+
+    def _managed_human(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "managed_human")
+        runtime = self._deps.runtime
+        if runtime is None:
+            raise AuthError("managed operator controls are unavailable")
+        proof = args.optional_text("operator_credential")
+        if proof is None:
+            raise AuthError("managed operator capability required")
+        action = args.text("action")
+        result = runtime.operator(action, _object(args, "args"), proof)
+        if action in {"create", "team_save", "start", "restart", "notes_add", "notes_delete"}:
+            self.notify_managed_change(USER_NAME)
+        return result
+
     def _managed_control(self, conn: ConnState, args: _Args) -> dict[str, object]:
         control = self._deps.managed_control
         if control is None:
             raise AuthError("managed control is unavailable")
         identity = self._managed_identity()
-        reg = self._registration(args)
-        if conn.client != "mcp" or reg.client != "mcp" or reg.name.startswith(MANAGED_PREFIX):
-            raise AuthError("managed control requires a static MCP orchestrator")
+        reg = self._static_mcp(conn, args)
         action = ControlAction(
             args.choice("action", frozenset(item.value for item in ControlAction))
         )
@@ -519,7 +594,7 @@ class RelayService:
 
     def dispatch_to_worker(self, dispatch: ProjectDispatch) -> dict[str, object]:
         """Enqueue an internal dispatch through the same current route and message policy."""
-        with self._managed_identity().fence(dispatch.worker):
+        with self._attempt_fence(dispatch.worker):
             roster = self.effective_roster()
             if roster.projects.get(dispatch.worker) != dispatch.project:
                 raise PolicyViolation(
@@ -896,9 +971,19 @@ class RelayService:
         _require_cli(conn, "ext_human")
         ext, action = args.text("ext"), args.text("action")
         extensions, now = self._deps.extensions, self._deps.clock.now()
-        result = extensions.human(ext, action, _object(args, "args"), now)
+        arguments = _object(args, "args")
+        mutates = extensions.human_mutates(ext, action)
+        if mutates:
+            from mz_relay.managed.control import legacy_managed_target
+
+            if legacy_managed_target(ext, action, arguments, self._deps.paths.state_dir):
+                runtime = self._deps.runtime
+                if runtime is None:
+                    raise AuthError("managed operator controls are unavailable")
+                runtime.authorize_operator(args.optional_text("operator_credential"))
+        result = extensions.human(ext, action, arguments, now)
         log.info("user ran %s.%s", ext, action)
-        if extensions.human_mutates(ext, action):
+        if mutates:
             self._deps.store.record_ext_change(ext, USER_NAME, now)
         return result
 
@@ -932,17 +1017,22 @@ class RelayService:
         timeout_s = args.integer("timeout_s", 1, WAIT_TIMEOUT_MAX_S)
         clock, store, changed = self._deps.clock, self._deps.store, self._deps.changed
         deadline = clock.now() + timeout_s
-        # Checking under the condition means a notify between check and wait is not lost.
-        with changed:
-            while True:
-                # A stopping relayd closes the store after a bounded drain, so leave before that.
-                if self.stop_requested.is_set():
-                    log.info(
-                        "waiter of %s (session %r) released: relayd stopping", me.name, session_id
-                    )
-                    return {"timeout": True}
-                with self._token_fence(args) as attempt:
-                    leased = store.lease_fallback(me.name, clock.now(), LEASE_S, attempt_id=attempt)
+        while True:
+            with ExitStack() as waiter:
+                with self.project_lock():
+                    # Keep the condition until wait releases it, so a commit cannot lose a wakeup.
+                    waiter.enter_context(changed)
+                    if self.stop_requested.is_set():
+                        log.info(
+                            "waiter of %s (session %r) released: relayd stopping",
+                            me.name,
+                            session_id,
+                        )
+                        return {"timeout": True}
+                    with self._token_fence(args) as attempt:
+                        leased = store.lease_fallback(
+                            me.name, clock.now(), LEASE_S, attempt_id=attempt
+                        )
                 if leased is not None:
                     log.info(
                         "waiter of %s (session %r) took %s", me.name, session_id, leased.envelope.id
@@ -1020,7 +1110,7 @@ class RelayService:
     def _token_fence(self, args: _Args) -> Iterator[str | None]:
         reg = self._maybe_registration(args)
         if reg is not None and reg.name.startswith(MANAGED_PREFIX):
-            with self._managed_identity().fence(reg.name) as current:
+            with self._attempt_fence(reg.name) as current:
                 registered = self._registration(args)
                 if current is None or registered.attempt_id != current or not registered.online:
                     raise AuthError("managed attempt is no longer active")
@@ -1028,7 +1118,7 @@ class RelayService:
             return
         to = args.raw("to")
         if isinstance(to, str) and to.startswith(MANAGED_PREFIX) and self._deps.managed:
-            with self._deps.managed.fence(to):
+            with self._attempt_fence(to):
                 yield None
         else:
             yield None
