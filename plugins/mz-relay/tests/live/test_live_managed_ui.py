@@ -263,12 +263,7 @@ class Session:
                 )
                 is True
             )
-            for event in ("keyDown", "keyUp"):
-                self.chrome.call(
-                    "Input.dispatchKeyEvent",
-                    {"type": event, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13},
-                    self.chrome._session,
-                )
+            self.key("Enter", "Enter", 13)
         else:
             self.chrome.evaluate(f"({lookup})?.click()")
 
@@ -313,18 +308,20 @@ class Session:
         self.until(f"document.activeElement === ({lookup})")
 
     def key(self, key: str, code: str, virtual_key: int, *, modifiers: int = 0) -> None:
-        for event in ("rawKeyDown", "keyUp"):
-            self.chrome.call(
-                "Input.dispatchKeyEvent",
-                {
-                    "type": event,
-                    "key": key,
-                    "code": code,
-                    "windowsVirtualKeyCode": virtual_key,
-                    "modifiers": modifiers,
-                },
-                self.chrome._session,
-            )
+        params = {
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": virtual_key,
+            "modifiers": modifiers,
+        }
+        down = {**params, "type": "rawKeyDown"}
+        if key == "Enter":
+            # Chrome uses the Enter text event to activate focused buttons.
+            down.update(type="keyDown", text="\r", unmodifiedText="\r")
+        self.chrome.call("Input.dispatchKeyEvent", down, self.chrome._session)
+        self.chrome.call(
+            "Input.dispatchKeyEvent", {**params, "type": "keyUp"}, self.chrome._session
+        )
 
     def fill_editor(self, label: str, value: str, *, slot: str | None = None) -> None:
         lookup = self.field(label, EDITOR, slot)
@@ -943,6 +940,7 @@ def test_signed_in_team_activity_and_recovery(
             files.mcp(files.orchestrator(relay_env)) as controller,
         ):
             assert {"board_claim", "board_update"} <= catalog(worker)
+            assert "project_status" in catalog(controller)
             assert all(
                 "definition" not in row
                 for row in rows(call(controller, "project_status", project="team"), "workers")
