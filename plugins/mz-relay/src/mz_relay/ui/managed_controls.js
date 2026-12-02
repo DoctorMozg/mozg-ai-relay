@@ -126,6 +126,10 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
 
   const send = (name, body) => {
     if (state.pending) return null;
+    if (replay?.name === name) {
+      const candidate = { ...body, operation_id: replay.body.operation_id };
+      if (JSON.stringify(candidate) === JSON.stringify(replay.body)) return execute(replay);
+    }
     return execute({ name, body: { ...body, operation_id: newId() }, epoch: generation });
   };
   const project = () => context.projectId;
@@ -402,6 +406,12 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
     setEditor(null);
     setLoadError(null);
   }, [projectId]);
+  useLayoutEffect(() => {
+    const { action, result } = state;
+    if (action === "team_save" && result?.project_id === projectId) {
+      setEditor((previous) => previous && { ...previous, revision: result.revision, dirty: false });
+    }
+  }, [projectId, state.action, state.result]);
 
   async function open(kind) {
     const ticket = ++read.current;
@@ -435,9 +445,6 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
     if (result.archive) downloadArchive(result);
     const active = controls.getState().action;
     if (active === "create") setPanel(null);
-    if (active === "team_save") {
-      setEditor((previous) => previous && { ...previous, dirty: false, revision: result.revision });
-    }
   }
 
   function submitTeam(event) {

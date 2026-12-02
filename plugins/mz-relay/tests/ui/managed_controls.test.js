@@ -110,7 +110,7 @@ test("replays saved-revision writes after daemon unavailability and rejected fet
   (await request("team_save", team)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
   await saving;
   assert.ok(controls.getState().error);
-  const rejectedSave = controls.retry();
+  const rejectedSave = controls.saveTeam([reviewer]);
   (await request("team_save", team)).reject(new TypeError("Failed to fetch"));
   await rejectedSave;
   assert.ok(controls.getState().error);
@@ -125,7 +125,7 @@ test("replays saved-revision writes after daemon unavailability and rejected fet
   initial.reject(new TypeError("Failed to fetch"));
   await starting;
   assert.ok(controls.getState().error);
-  const unavailableStart = controls.retry();
+  const unavailableStart = controls.start();
   (await request("start", body)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
   await unavailableStart;
   assert.ok(controls.getState().error);
