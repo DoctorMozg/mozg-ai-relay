@@ -52,6 +52,7 @@ ARCHIVE_LIMIT = 512 * 1024
 REPORT = "Durable fixture report"
 NATIVE_ID = "native-fixture-123"
 ATTEMPT_ID = "fixture-attempt"
+KEEPER_PID = 774_261_893
 TRACKED = "working.txt"
 UNTRACKED = "untracked.txt"
 RESTORE_OP = "restore-project"
@@ -279,6 +280,12 @@ def source_state(managed_files: ManagedFiles, destination: OfflineRuntime) -> Sn
                 (ATTEMPT_ID, worker, NATIVE_ID, str(source.repo)),
             )
             db.execute(
+                "INSERT INTO managed_launch_jobs "
+                "(attempt_id,job_id,owner,stage,job,keeper_pid) "
+                "VALUES (?, 'fixture-job', 'fixture-owner', 'handed_off', 'failed', ?)",
+                (ATTEMPT_ID, KEEPER_PID),
+            )
+            db.execute(
                 "UPDATE tasks SET state='in_progress',assignee=?,lease_until=2000000,"
                 "attempt_id=?,designated_worker=? WHERE id=?",
                 (worker, ATTEMPT_ID, worker, ticket),
@@ -322,9 +329,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
             {
                 "id": state.ticket,
                 "n": 1,
-                "title": "Implement",
-                "body": "Make it work",
-                "acceptance": "Tests pass",
+                **TICKET,
                 "state": "open",
                 "priority": 0,
                 "creator": "alice",
@@ -384,6 +389,8 @@ def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
     assert ticket["state"] == "open"
     assert ticket["assignee"] is None
     assert ticket["designated_worker"] == snapshot.worker
+    detail = wire_object(legacy(client, "board", "task", id=snapshot.ticket)["task"])
+    assert {field: detail[field] for field in TICKET} == TICKET
     (report,) = rows(status, "reports")
     assert (report["ticket_id"], report["actor"], report["text"]) == (
         snapshot.ticket,
@@ -576,6 +583,9 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
     source_state: Snapshot,
     managed_files: ManagedFiles,
 ) -> None:
+    assert sql_rows(managed_files, "board", "SELECT keeper_pid FROM managed_launch_jobs") == [
+        (KEEPER_PID,),
+    ]
     _, content = export_source(managed_files)
     data = read_archive(content)
     assert data["version"] == 1
@@ -600,6 +610,8 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         "do not transfer",
         "workspace_path",
         "lease_until",
+        "keeper_pid",
+        str(KEEPER_PID),
         "operator.key",
         "raw-worker.log",
         "fixture tracked content",
@@ -721,6 +733,47 @@ def published_exports(files: ManagedFiles) -> dict[str, bytes]:
     return {path.stem: path.read_bytes() for path in exports.glob("*.json")}
 
 
+def test_export_refuses_a_project_that_exceeds_the_outbound_archive_limit(
+    managed_files: ManagedFiles,
+) -> None:
+    files = managed_files
+    body = "x" * 8_000
+    note_count = ARCHIVE_LIMIT // len(body) + 1
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        small_id = export_id(human(client, "export", **ARGS))
+        small_content = download(client, small_id)
+        for n in range(note_count):
+            human(client, "notes_add", project=PROJECT, title=f"Note {n}", body=body)
+        assert sql_rows(
+            files,
+            "notes",
+            "SELECT count(*), sum(length(CAST(body AS BLOB))) FROM notes WHERE project='team'",
+        ) == [(note_count, note_count * len(body))]
+        with pytest.raises(RelayError, match=r"size|limit|large"):
+            human(client, "export", project=PROJECT, operation_id="oversized-export")
+        assert published_exports(files) == {small_id: base64.b64decode(small_content)}
+        assert download(client, small_id) == small_content
+
+
+def test_download_refuses_an_oversized_stored_archive(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        artifact = export_id(human(client, "export", **ARGS))
+        original = base64.b64decode(download(client, artifact))
+        path = archive_root(files) / "exports" / f"{artifact}.json"
+        oversized = original.ljust(ARCHIVE_LIMIT + 1, b" ")
+        assert json.loads(oversized) == json.loads(original)
+        path.write_bytes(oversized)
+        try:
+            with pytest.raises(RelayError):
+                human(client, "download", export_id=artifact)
+        finally:
+            path.write_bytes(original)
+        assert base64.b64decode(download(client, artifact)) == original
+
+
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_export_publication_fault_preserves_complete_artifacts(
     managed_files: ManagedFiles,
@@ -784,6 +837,7 @@ def test_export_replaces_only_after_file_sync_and_receipts_follow_directory_sync
     files = managed_files
     exports = archive_root(files) / "exports"
     calls: list[str] = []
+    synced_files: set[tuple[int, int]] = set()
     fsync, replace = os.fsync, os.replace
 
     def observe(step: str) -> None:
@@ -797,6 +851,10 @@ def test_export_replaces_only_after_file_sync_and_receipts_follow_directory_sync
             observe("directory_sync")
         elif path.parent == exports:
             observe("file_sync")
+            fsync(fd)
+            info = os.fstat(fd)
+            synced_files.add((info.st_dev, info.st_ino))
+            return
         fsync(fd)
 
     def replace_file(
@@ -810,6 +868,9 @@ def test_export_replaces_only_after_file_sync_and_receipts_follow_directory_sync
         if dst_dir_fd is not None and not path.is_absolute():
             path = Path(os.readlink(f"/proc/self/fd/{dst_dir_fd}")) / path
         if path.parent == exports and path.suffix == ".json":
+            source = os.stat(src, dir_fd=src_dir_fd, follow_symlinks=False)
+            assert (source.st_dev, source.st_ino) in synced_files
+            synced_files.clear()
             observe("replace")
         replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
@@ -908,6 +969,9 @@ def assert_archive_progress(
 ) -> None:
     state = board_and_notes_state(files)
     artifacts = archive_files(files)
+    project = wire_object(read_archive(content)["project"])
+    fields = ("slug", "title", "default_access", "archived", "created_at")
+    assert state["projects"] == ([tuple(project[key] for key in fields)] if effects >= 2 else [])
     for table, count in (
         ("managed_projects", 1),
         ("managed_workers", 1),
@@ -976,6 +1040,9 @@ def test_restore_recovers_each_durable_boundary(
         assert checked.is_set()
         if cursor == 0:
             assert rows(human(client, "list"), "projects") == []
+            overview = legacy(client, "board", "overview")
+            assert overview["projects"] == []
+            assert overview["tasks"] == []
             assert_archive_progress(files, snapshot, content, 0, 0)
             receipt = restore(client, content)
         else:
@@ -1123,12 +1190,14 @@ def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
     ("problem", "code"),
     [
         ("bad_format", "invalid_args"),
+        ("malformed_json", "invalid_args"),
         ("unknown_version", "invalid_args"),
         ("unknown_resource", "invalid_args"),
         ("invalid_ref", "invalid_args"),
         ("stale_alias", "invalid_args"),
         ("stale_profile", "invalid_args"),
         ("revoked_principal", "not_allowed"),
+        ("invalid_grant", "invalid_args"),
         ("project_collision", "conflict"),
         ("note_collision", "conflict"),
     ],
@@ -1151,6 +1220,16 @@ def test_restore_rejects_invalid_archive_before_publishing(
         expected: list[object] = []
         if problem == "bad_format":
             content = "%%%not-base64"
+        elif problem == "malformed_json":
+            content = base64.b64encode(b'{"version": 1,').decode("ascii")
+        elif problem == "invalid_grant":
+            data = read_archive(content)
+            grants = rows(data, "grants")
+            (grant,) = [row for row in grants if row["agent"] == "alice"]
+            assert grant["access"] == "write"
+            grant["access"] = "owner"
+            data["grants"] = grants
+            content = seal(data)
         elif problem in {"unknown_version", "unknown_resource", "revoked_principal", "invalid_ref"}:
             data = read_archive(content)
             if problem == "revoked_principal":
