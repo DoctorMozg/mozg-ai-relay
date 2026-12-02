@@ -567,14 +567,6 @@ def _offline_git(
 
 def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
     _common_dir(repo)
-    head = _output(
-        _offline_git(repo, "rev-parse", "--verify", "HEAD^{commit}"),
-        "could not read portable Git HEAD",
-    )
-    symbolic = _offline_git(repo, "symbolic-ref", "-q", "HEAD")
-    head_ref = (
-        None if symbolic.returncode == 1 else _output(symbolic, "could not read Git HEAD ref")
-    )
     listed = _offline_git(
         repo,
         "for-each-ref",
@@ -594,7 +586,16 @@ def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
     imported = board.execute(
         "SELECT document FROM managed_archive_git WHERE project=?", (project,)
     ).fetchone()
-    if imported is not None:
+    if imported is None:
+        head = _output(
+            _offline_git(repo, "rev-parse", "--verify", "HEAD^{commit}"),
+            "could not read portable Git HEAD",
+        )
+        symbolic = _offline_git(repo, "symbolic-ref", "-q", "HEAD")
+        head_ref = (
+            None if symbolic.returncode == 1 else _output(symbolic, "could not read Git HEAD ref")
+        )
+    else:
         origin = wire_object(json.loads(imported["document"]))
         head, head_ref = wire_text(origin["head"]), cast(str | None, origin["head_ref"])
         # Original names and commit pointers win over coincident destination branches.

@@ -1740,3 +1740,26 @@ def test_restore_ref_plan_bound_keeps_large_replies_readable(
     with OfflineRuntime(files).daemon(), files.client() as client:
         assert restore(client, content) == receipt
         assert PENDING not in archive_files(files)
+
+
+def test_restored_manifest_reexports_with_an_unborn_destination_head(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    empty = files.repo.with_name("empty-repository")
+    empty.mkdir()
+    git(empty, "init", "-q")
+    local_head = git(empty, "symbolic-ref", "HEAD")
+    files.edit_config(str(files.repo), str(empty))
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert rows(receipt, "unresolved_refs") == [
+            {"name": "refs/heads/fixture", "commit": snapshot.head, "reason": "object_missing"},
+        ]
+        card = human(client, "export", **ARGS)
+        reexport = read_archive(download(client, export_id(card)))
+        assert wire_object(reexport["git"]) == wire_object(read_archive(content)["git"])
+    assert git(empty, "symbolic-ref", "HEAD") == local_head
+    assert git_refs(empty, "refs/") == {}
