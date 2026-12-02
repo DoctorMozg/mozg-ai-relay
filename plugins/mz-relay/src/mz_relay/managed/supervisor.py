@@ -353,7 +353,8 @@ class ManagedSupervisor:
             )
             probe = self._probes[ref] = _Probe(now + _WAIT_S, startup)
         elif probe.done:
-            if probe.epoch == epoch:
+            retry_timeout = row.reason == "probe_timed_out" and now >= probe.retry_at
+            if probe.epoch == epoch and not retry_timeout:
                 return row
             probe = self._probes[ref] = _Probe(now + _WAIT_S, False)
         reason = None
@@ -387,6 +388,9 @@ class ManagedSupervisor:
             reason = f"probe_{observed.value}"
         if ready or reason is not None:
             probe.done, probe.epoch = True, epoch
+            if reason == "probe_timed_out":
+                # A live native turn can outlast the probe window without changing the MCP epoch.
+                probe.retry_at = now + _WAIT_S
         job = JobState.RUNNING
         if ready:
             job = JobState.SUCCEEDED
