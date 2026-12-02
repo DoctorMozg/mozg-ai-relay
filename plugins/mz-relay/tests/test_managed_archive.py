@@ -452,7 +452,8 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
         with files.mcp(relay_env, name="bob") as outsider:
             assert not (catalog(outsider) & TOOLS)
             for action in sorted(TOOLS):
-                assert outsider.tool_result(action, **ARGS)["isError"] is True
+                reply = outsider.request("tools/call", {"name": action, "arguments": ARGS})
+                assert wire_object(reply["error"])["code"] == -32602
         with files.mcp(files.orchestrator(relay_env)) as mcp:
             assert catalog(mcp) >= TOOLS
             assert call(mcp, "project_save", **ARGS)["project_id"] == PROJECT
@@ -474,9 +475,12 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
                     with pytest.raises(RelayError, match="operator"):
                         operator_call(client, action, proof, **args)
             files.edit_config(f'{ACTIONS}, "save", "export"', ACTIONS)
-            assert not (catalog(mcp) & TOOLS)
             assert mcp.tool_result("project_save", **ARGS)["isError"] is True
             assert mcp.tool_result("project_export", **export_args)["isError"] is True
+            assert not (catalog(mcp) & TOOLS)
+            for name, arguments in (("project_save", ARGS), ("project_export", export_args)):
+                reply = mcp.request("tools/call", {"name": name, "arguments": arguments})
+                assert wire_object(reply["error"])["code"] == -32602
 
 
 def test_checkpoint_persists_each_saved_board_and_notes_view(managed_files: ManagedFiles) -> None:
