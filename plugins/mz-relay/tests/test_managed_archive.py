@@ -368,6 +368,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
         "git": {
             "refs": [{"name": "refs/heads/fixture", "commit": head}],
             "head": head,
+            "head_ref": "refs/heads/fixture",
             "dirty": False,
             "untracked": False,
             "truncated": False,
@@ -1439,3 +1440,45 @@ def test_archive_preserves_exact_current_attempt_at_same_revision(
             "zz-superseded-attempt": 0,
         }
     assert not destination.keepers
+
+
+def test_archive_carries_detached_head_and_named_refs_across_exports(
+    managed_files: ManagedFiles,
+    destination: OfflineRuntime,
+) -> None:
+    source, target = managed_files, destination.files
+    base = git(source.repo, "rev-parse", "HEAD")
+    tree = git(source.repo, "rev-parse", "HEAD^{tree}")
+    detached = git(source.repo, "commit-tree", tree, "-p", base, stdin="detached fixture\n")
+    assert git(target.repo, "commit-tree", tree, "-p", base, stdin="detached fixture\n") == detached
+    absent = git(source.repo, "commit-tree", tree, "-p", base, stdin="unavailable fixture\n")
+    git(source.repo, "checkout", "--detach", detached)
+    git(source.repo, "update-ref", "refs/heads/source-only", absent)
+    git(target.repo, "update-ref", "refs/heads/source-only", base)
+    git(target.repo, "update-ref", "refs/heads/target-only", base)
+    with OfflineRuntime(source).daemon(), source.client() as client:
+        create_project(client)
+        identifier = export_id(human(client, "export", **ARGS))
+        content = download(client, identifier)
+        manifest = wire_object(read_archive(content)["git"])
+        assert manifest["head_ref"] is None
+        assert manifest["head"] == detached
+    target_head = git(target.repo, "symbolic-ref", "HEAD")
+    with destination.daemon(), target.client() as client:
+        receipt = restore(client, content)
+        (head,) = [row for row in rows(receipt, "restored_refs") if row["name"] == "HEAD"]
+        assert git(target.repo, "rev-parse", wire_text(head["restored_ref"])) == detached
+        assert {row["name"]: row["commit"] for row in rows(receipt, "unresolved_refs")} == {
+            "refs/heads/source-only": absent,
+        }
+    with OfflineRuntime(target).daemon(), target.client() as client:
+        identifier = export_id(human(client, "export", **ARGS))
+        manifest = wire_object(read_archive(download(client, identifier))["git"])
+        assert manifest["head_ref"] is None
+        assert manifest["head"] == detached
+        refs = {row["name"]: row["commit"] for row in rows(manifest, "refs")}
+        assert refs["refs/heads/source-only"] == absent
+        assert refs["refs/heads/target-only"] == base
+        assert all(str(name).startswith("refs/heads/") for name in refs)
+    assert git(target.repo, "symbolic-ref", "HEAD") == target_head
+    assert git(target.repo, "rev-parse", "HEAD") == base

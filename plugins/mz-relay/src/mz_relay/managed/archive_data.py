@@ -6,8 +6,10 @@ import base64
 import binascii
 import json
 import math
+import os
 import re
 import sqlite3
+import subprocess
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -33,12 +35,9 @@ from mz_relay.managed.resources import ResourceError, ResourceRequest, resolve_r
 from mz_relay.managed.team_data import _WORKER_SELECT, ManagedWorker, _launch, _limits, _worker
 from mz_relay.managed.workspace import (
     WorkspaceError,
-    WorkspaceRequest,
     _common_dir,
-    _git,
     _output,
-    inspect_workspace,
-    prepare_workspace,
+    _read_git_prefix,
 )
 from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness
 
@@ -202,7 +201,7 @@ def _optional(check: Predicate) -> Predicate:
 def _ref(value: object) -> bool:
     return (
         isinstance(value, str)
-        and value.startswith(("refs/heads/", "refs/tags/", "refs/mz-relay/"))
+        and value.startswith(("refs/heads/", "refs/tags/"))
         and len(value) <= 512
         and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
     )
@@ -257,6 +256,7 @@ _SESSION_FIELDS = {
 }
 _GIT_FIELDS = {
     "head": _oid,
+    "head_ref": _optional(_ref),
     "dirty": _bool,
     "untracked": _bool,
     "truncated": _bool,
@@ -341,6 +341,10 @@ def _parse_payload(raw: object) -> ParsedArchive:
     git = _row(top["git"], _GIT_FIELDS)
     refs = _rows(git["refs"], {"name": _ref, "commit": _oid})
     _unique(refs, "name")
+    if git["head_ref"] is not None and not any(
+        ref["name"] == git["head_ref"] and ref["commit"] == git["head"] for ref in refs
+    ):
+        raise ValueError("archive HEAD does not match its named ref")
     portable: ArchiveData = {
         "version": _VERSION,
         "project": project,
@@ -514,32 +518,110 @@ def capture_notes(db: sqlite3.Connection, project: str) -> list[Row]:
     )
 
 
-def capture_git(repo: Path) -> Row:
-    view = inspect_workspace(prepare_workspace(WorkspaceRequest(repo, WorkspaceSpec())))
-    result = _git(
+def _offline_git(
+    repo: Path, *args: str, stdout_limit: int = ARCHIVE_LIMIT
+) -> subprocess.CompletedProcess[bytes]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    # The empty transport allowlist also prevents subprocess fetches on older Git.
+    env.update(
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_OPTIONAL_LOCKS="0",
+        GIT_NO_REPLACE_OBJECTS="1",
+        LC_ALL="C",
+    )
+    command = [
+        "git",
+        "-C",
+        str(repo),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.fsync=reference",
+        "-c",
+        "core.fsyncMethod=fsync",
+        *args,
+    ]
+    try:
+        with subprocess.Popen(
+            command,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            try:
+                result = _read_git_prefix(process, stdout_limit)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    except (OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise WorkspaceError("local Git operation failed for the project archive") from exc
+    return result
+
+
+def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
+    _common_dir(repo)
+    head = _output(
+        _offline_git(repo, "rev-parse", "--verify", "HEAD^{commit}"),
+        "could not read portable Git HEAD",
+    )
+    symbolic = _offline_git(repo, "symbolic-ref", "-q", "HEAD")
+    head_ref = (
+        None if symbolic.returncode == 1 else _output(symbolic, "could not read Git HEAD ref")
+    )
+    listed = _offline_git(
         repo,
         "for-each-ref",
         "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)",
         "refs/heads/",
         "refs/tags/",
-        stdout_limit=ARCHIVE_LIMIT,
     )
-    if len(result.stdout) > ARCHIVE_LIMIT:
+    if len(listed.stdout) > ARCHIVE_LIMIT:
         raise _budget_error()
-    refs: list[Row] = []
-    for line in _output(result, "could not list portable Git refs").splitlines():
+    refs: dict[str, str] = {}
+    for line in _output(listed, "could not list portable Git refs").splitlines():
         name, kind, obj, target_kind, target = line.split("\t")
         if kind == "commit":
-            refs.append({"name": name, "commit": obj})
+            refs[name] = obj
         elif target_kind == "commit":
-            refs.append({"name": name, "commit": target})
+            refs[name] = target
+    imported = board.execute(
+        "SELECT document FROM managed_archive_git WHERE project=?", (project,)
+    ).fetchone()
+    if imported is not None:
+        origin = wire_object(json.loads(imported["document"]))
+        head, head_ref = wire_text(origin["head"]), cast(str | None, origin["head_ref"])
+        # Original names and commit pointers win over coincident destination branches.
+        for ref in _rows(origin["refs"], {"name": _ref, "commit": _oid}):
+            refs[wire_text(ref["name"])] = wire_text(ref["commit"])
+    if head_ref is not None and refs.get(head_ref) != head:
+        raise RelayError("conflict", "Git HEAD does not match the portable ref listing")
+    result = _offline_git(
+        repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"
+    )
+    status = _output(result, "could not read portable Git status")
+    truncated = len(result.stdout) > ARCHIVE_LIMIT
+    if truncated:
+        status = status.rpartition("\0")[0]
+    entries = [entry for entry in status.split("\0") if entry]
     return {
-        "head": view.head_commit,
-        "dirty": any(change.status != "??" for change in view.changed_files),
-        "untracked": any(change.status == "??" for change in view.changed_files),
-        "truncated": view.changes_truncated,
-        "refs": refs,
+        "head": head,
+        "head_ref": head_ref,
+        "dirty": any(not change.startswith("??") for change in entries),
+        "untracked": any(change.startswith("??") for change in entries),
+        "truncated": truncated,
+        "refs": [{"name": name, "commit": commit} for name, commit in sorted(refs.items())],
     }
+
+
+def _desired_refs(archive: ParsedArchive) -> tuple[GitRef, ...]:
+    git = archive.data["git"]
+    if git["head_ref"] is None:
+        return (*archive.refs, GitRef("HEAD", wire_text(git["head"])))
+    return archive.refs
 
 
 class RefResult(TypedDict):
@@ -552,15 +634,15 @@ def _restore_ref_name(project: str, ref: GitRef) -> str:
 
 
 def _ref_value(repo: Path, name: str) -> str | None:
-    if _git(repo, "symbolic-ref", "-q", name).returncode == 0:
+    if _offline_git(repo, "symbolic-ref", "-q", name).returncode == 0:
         raise RelayError("conflict", "portable Git ref collides with a local symbolic ref")
-    result = _git(repo, "show-ref", "--hash", "--verify", name)
+    result = _offline_git(repo, "show-ref", "--hash", "--verify", name)
     return _output(result, "could not read portable Git ref") if result.returncode == 0 else None
 
 
 def validate_git(repo: Path, archive: ParsedArchive) -> None:
-    for ref in archive.refs:
-        if _git(repo, "check-ref-format", ref.name).returncode != 0:
+    for ref in _desired_refs(archive):
+        if ref.name != "HEAD" and _offline_git(repo, "check-ref-format", ref.name).returncode != 0:
             raise RelayError("invalid_args", "archive contains an invalid Git ref")
         existing = _ref_value(repo, _restore_ref_name(archive.project.slug, ref))
         if existing is not None and existing != ref.commit:
@@ -569,15 +651,15 @@ def validate_git(repo: Path, archive: ParsedArchive) -> None:
 
 def restore_git(repo: Path, archive: ParsedArchive) -> RefResult:
     result: RefResult = {"restored_refs": [], "unresolved_refs": []}
-    for ref in archive.refs:
+    for ref in _desired_refs(archive):
         name = _restore_ref_name(archive.project.slug, ref)
         card: Row = {"name": ref.name, "commit": ref.commit}
-        kind = _git(repo, "cat-file", "-t", ref.commit)
+        kind = _offline_git(repo, "cat-file", "-t", ref.commit)
         if kind.returncode != 0 or kind.stdout.strip() != b"commit":
             result["unresolved_refs"].append(card)
             continue
         if _ref_value(repo, name) is None:
-            _git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
+            _offline_git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
         if _ref_value(repo, name) != ref.commit:
             raise RelayError(
                 "conflict", "could not restore portable Git ref without replacing local state"
@@ -648,6 +730,8 @@ def migrate_archive(board: sqlite3.Connection, notes: sqlite3.Connection) -> Non
     for db in (board, notes):
         db.execute("""CREATE TABLE IF NOT EXISTS managed_archive_applied(
             operation_id TEXT PRIMARY KEY, input_hash TEXT NOT NULL)""")
+    board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_git(
+        project TEXT PRIMARY KEY REFERENCES managed_projects(project), document TEXT NOT NULL)""")
     board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_sessions(
         attempt_id TEXT PRIMARY KEY REFERENCES managed_attempts(attempt_id),
         native_session_id TEXT)""")
@@ -746,6 +830,10 @@ def restore_board(
         db.execute(
             "INSERT INTO managed_projects(project,repo_alias,revision) VALUES (?,?,?)",
             (slug, archive.project.repo_alias, archive.revision),
+        )
+        db.execute(
+            "INSERT INTO managed_archive_git VALUES (?,?)",
+            (slug, json.dumps(archive.data["git"], separators=(",", ":"))),
         )
         _insert_workers(db, slug, archive.workers)
         db.executemany(

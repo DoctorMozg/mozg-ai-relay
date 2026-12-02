@@ -182,7 +182,9 @@ class ProjectArchive:
                         data["notes"] = capture_notes(notes, project)
                     spec = project_record(board, project)
                     assert spec is not None
-                    data["git"] = capture_git(self.deps.config().resolve_repository(spec.spec))
+                    data["git"] = capture_git(
+                        self.deps.config().resolve_repository(spec.spec), board, project
+                    )
                     pending = encode_archive(data)
                     identifier = new_id()
                     revision = spec.revision
