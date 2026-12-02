@@ -5,16 +5,19 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import os
 import re
 import signal
 import socket
+import stat
 import subprocess
+import sys
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import pytest
 from mz_relay.ids import new_id
@@ -24,14 +27,14 @@ from mz_relay.managed.driver import wire_object
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.roster import USER_NAME, Harness
 from mz_relay.ui_server import MAX_BODY_BYTES
-from relay_rig import BIN, PROC_WAIT_S, running_daemon
+from relay_rig import BIN, PROC_WAIT_S, running_daemon, wait_until
 from test_managed_archive import destination as destination
 from test_managed_archive import isolated_fixture_git as isolated_fixture_git
+from test_managed_archive import sql_rows
 from test_managed_control import OPERATOR, ManagedFiles, human, rows, worker_specs
 from test_managed_control import managed_files as managed_files
 from test_managed_daemon import OfflineRuntime
 from test_relayd_lifecycle import Home, lock_is_free, run_cli
-from test_ui_server import read_event
 
 MANAGED = "/api/managed"
 CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "create"}
@@ -73,15 +76,42 @@ class Browser:
 
     def expect(
         self,
-        status: int,
+        status: int | tuple[int, ...],
         path: str,
         payload: Mapping[str, object] | None = None,
         *,
         headers: Mapping[str, str] | None = None,
-    ) -> None:
+    ) -> dict[str, object]:
         with self.request(path, payload, headers=headers) as response:
-            assert OPERATOR.encode() not in response.read()
-            assert response.status == status
+            raw = response.read()
+            assert OPERATOR.encode() not in raw
+            assert response.status in ((status,) if isinstance(status, int) else status)
+            return wire_object(json.loads(raw))
+
+
+def sse_events(response: http.client.HTTPResponse) -> Iterator[dict[str, str]]:
+    assert response.status == 200
+    assert response.headers.get_content_type() == "text/event-stream"
+    assert response.fp is not None
+    buffered = b""
+    deadline = time.monotonic() + 5
+    while True:
+        assert time.monotonic() < deadline, "timed out waiting for an SSE event"
+        if b"\n\n" not in buffered:
+            chunk = response.fp.read1(4096)
+            assert chunk, "SSE connection closed before the expected frame"
+            buffered += chunk
+            assert len(buffered) <= 16_384, "unexpectedly large SSE frame"
+            continue
+        frame, buffered = buffered.split(b"\n\n", 1)
+        fields = {}
+        for line in frame.decode().splitlines():
+            name, separator, value = line.partition(": ")
+            if name and separator:
+                fields[name] = value
+        if "event" in fields:
+            yield fields
+            deadline = time.monotonic() + 5
 
 
 @dataclass(frozen=True)
@@ -91,6 +121,7 @@ class DaemonUi:
     stdout: Path
     stderr: Path
     token: str
+    page: Path
 
     def sign_in(self) -> None:
         with self.browser.request(f"/?token={self.token}") as response:
@@ -105,57 +136,136 @@ class DaemonUi:
 
 def home_for(files: ManagedFiles, env: Mapping[str, str]) -> Home:
     files.paths.roster.write_text(files.roster, encoding="utf-8")
+    root = files.paths.config_dir
+    browser = root / "fake-browser"
+    browser.write_text(f"""#!{sys.executable}
+import json
+import sys
+from pathlib import Path
+from urllib.parse import urlsplit
+
+record = Path(__file__).with_name("browser-handoff.json")
+argument = urlsplit(sys.argv[1]) if len(sys.argv) == 2 else urlsplit("")
+local_file = argument.scheme == "file" and not (
+    argument.netloc or argument.query or argument.fragment
+)
+pending = record.with_suffix(".pending")
+pending.write_text(json.dumps({{"argc": len(sys.argv) - 1,
+                              "file": argument.path if local_file else None}}))
+pending.replace(record)
+""")
+    browser.chmod(0o700)
     return Home(
-        files.paths.config_dir,
+        root,
         files.paths,
-        {**env, "MZ_RELAY_HOME": str(files.paths.config_dir), "BROWSER": "/bin/true"},
+        {**env, "MZ_RELAY_HOME": str(root), "BROWSER": str(browser), "LC_ALL": "C"},
     )
 
 
-def ready_url(process: subprocess.Popen[bytes], stdout: Path, stderr: Path) -> str:
-    deadline = time.monotonic() + PROC_WAIT_S
-    while time.monotonic() < deadline:
-        found = URL_PATTERN.search(stdout.read_text())
-        if found:
-            return found.group()
-        if process.poll() is not None:
-            break
-        time.sleep(0.02)
-    pytest.fail(
-        f"daemon UI did not announce a sign-in URL (exit={process.poll()}): {stderr.read_text()}"
-    )
+def launched_page(home: Home, record: Path) -> tuple[Path, str]:
+    handoff = wire_object(json.loads(record.read_text()))
+    assert handoff["argc"] == 1
+    assert isinstance(handoff["file"], str), "browser was not given a plain local file URI"
+    page = Path(unquote(handoff["file"]))
+    assert page.parent == home.paths.runtime_dir
+    assert page.stat().st_uid == os.getuid()
+    assert stat.S_IMODE(page.stat().st_mode) == 0o600
+    html = page.read_text()
+    match = URL_PATTERN.search(html)
+    assert match is not None, "launch page lacks a loopback sign-in URL"
+    assert f'content="0;url={match.group()}"' in html
+    return page, match.group()
+
+
+def listener_addresses(pid: int, port: int) -> set[str]:
+    proc = Path(f"/proc/{pid}")
+    owned = set()
+    for descriptor in (proc / "fd").iterdir():
+        try:
+            owned.add(os.readlink(descriptor))
+        except FileNotFoundError:
+            continue
+    addresses = set()
+    for table in ("tcp", "tcp6"):
+        for line in (proc / "net" / table).read_text().splitlines()[1:]:
+            fields = line.split()
+            address, local_port = fields[1].split(":")
+            if (
+                fields[3] == "0A"
+                and int(local_port, 16) == port
+                and f"socket:[{fields[9]}]" in owned
+            ):
+                addresses.add(address)
+    return addresses
+
+
+def wait_for_handoff(record: Path, process: subprocess.Popen[bytes], stderr: Path) -> None:
+    completed = wait_until(lambda: record.exists() or process.poll() is not None, PROC_WAIT_S)
+    assert completed, f"timed out waiting for the browser handoff; see {stderr}"
 
 
 @contextmanager
-def launch_ui(home: Home, *args: str) -> Iterator[DaemonUi]:
-    stdout, stderr = home.path / "ui.stdout", home.path / "ui.stderr"
-    with stdout.open("wb") as out, stderr.open("wb") as err:
-        process = subprocess.Popen(
-            [str(BIN), "daemon", "--ui", *args],
-            env=home.env,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-        )
+def launch_ui(home: Home, *, port_kind: str = "default") -> Iterator[DaemonUi]:
+    record = home.path / "browser-handoff.json"
+    process: subprocess.Popen[bytes] | None = None
     try:
-        url = urlsplit(ready_url(process, stdout, stderr))
-        assert url.port is not None
-        with closing(home.connect(process)) as relay:
-            assert relay.call("status", {})["pid"] == process.pid
-        yield DaemonUi(Browser(url.port), process, stdout, stderr, url.query.removeprefix("token="))
+        for _ in range(3 if port_kind == "fixed" else 1):
+            record.unlink(missing_ok=True)
+            index = len(home.procs)
+            stdout, stderr = home.path / f"daemon-stdout-{index}.txt", home.stderr_file(index)
+            port = 0
+            if port_kind == "fixed":
+                with socket.socket() as candidate:
+                    candidate.bind(("127.0.0.1", 0))
+                    port = int(candidate.getsockname()[1])
+            args = () if port_kind == "default" else ("--ui-port", str(port))
+            with stdout.open("wb") as out, stderr.open("wb") as err:
+                child = subprocess.Popen(
+                    [str(BIN), "daemon", "--ui", *args],
+                    env=home.env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=err,
+                )
+            process = child
+            home.procs.append(child)
+            wait_for_handoff(record, process, stderr)
+            if (
+                port
+                and not record.exists()
+                and process.poll() not in (None, 0)
+                and "Address already in use" in stderr.read_text()
+            ):
+                assert not home.paths.socket.exists()
+                continue
+            assert record.exists(), f"no browser handoff (exit={process.poll()}); see {stderr}"
+            page, address = launched_page(home, record)
+            url = urlsplit(address)
+            assert url.port is not None
+            assert url.port == port if port else url.port > 0
+            token = url.query.removeprefix("token=")
+            assert token not in str(page)
+            with closing(home.connect(process)) as relay:
+                assert relay.call("status", {})["pid"] == process.pid
+            yield DaemonUi(Browser(url.port), process, stdout, stderr, token, page)
+            return
+        pytest.fail("fixed UI port was claimed during startup in all three attempts")
     finally:
         try:
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 process.terminate()
-            process.wait(timeout=PROC_WAIT_S)
+                process.wait(timeout=PROC_WAIT_S)
         finally:
-            home.procs.append(process)
             home.cleanup()
 
 
 @pytest.fixture
-def managed_home(managed_files: ManagedFiles, relay_env: dict[str, str]) -> Home:
-    return home_for(managed_files, relay_env)
+def managed_home(managed_files: ManagedFiles, relay_env: dict[str, str]) -> Iterator[Home]:
+    home = home_for(managed_files, relay_env)
+    try:
+        yield home
+    finally:
+        home.cleanup()
 
 
 @pytest.fixture
@@ -188,14 +298,9 @@ def test_daemon_ui_flag_validation(
 def test_daemon_ui_and_relay_share_the_foreground_lifecycle(
     managed_home: Home, port_kind: str
 ) -> None:
-    port = 0
-    if port_kind == "fixed":
-        with socket.socket() as candidate:
-            candidate.bind(("127.0.0.1", 0))
-            port = int(candidate.getsockname()[1])
-    args = () if port_kind == "default" else ("--ui-port", str(port))
-    with launch_ui(managed_home, *args) as ui:
-        assert ui.browser.port == port if port else ui.browser.port > 0
+    with launch_ui(managed_home, port_kind=port_kind) as ui:
+        loopback = f"{int.from_bytes(socket.inet_aton('127.0.0.1'), sys.byteorder):08X}"
+        assert listener_addresses(ui.process.pid, ui.browser.port) == {loopback}
         ui.sign_in()
         with ui.browser.request("/") as page:
             assert page.status == 200
@@ -204,6 +309,7 @@ def test_daemon_ui_and_relay_share_the_foreground_lifecycle(
         ui.process.send_signal(signal.SIGTERM)
         assert ui.process.wait(timeout=PROC_WAIT_S) == 0
         assert not managed_home.paths.socket.exists()
+        assert not ui.page.exists()
         assert lock_is_free(managed_home.paths.lock)
         with closing(socket.socket()) as connection:
             assert connection.connect_ex(("127.0.0.1", ui.browser.port)) != 0
@@ -232,7 +338,7 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     assert browser.ok(MANAGED)["projects"] == []
     assert browser.ok(f"{MANAGED}/create", CREATE)["project_id"] == "team"
     browser.expect(404, f"{MANAGED}/unlisted", {})
-    assert OPERATOR not in signed_in_ui.stderr.read_text()
+    assert OPERATOR not in signed_in_ui.stdout.read_text() + signed_in_ui.stderr.read_text()
 
 
 def test_revisioned_snapshot_pagination_and_stream_rehydration(
@@ -257,31 +363,48 @@ def test_revisioned_snapshot_pagination_and_stream_rehydration(
     second = browser.ok(f"{MANAGED}?project=team&limit=1&after={cursor}")
     assert second["revision"] == first["revision"]
     assert second["next_cursor"] is None
-    assert rows(first, "workers")[0]["worker_id"] != rows(second, "workers")[0]["worker_id"]
+    (first_worker,) = rows(first, "workers")
+    (second_worker,) = rows(second, "workers")
+    assert first_worker["worker_id"] != second_worker["worker_id"]
     message = {"id": new_id(), "to": "bob", "kind": "request", "body": "stream fixture"}
     with managed_files.client() as local:
         local.call("send_as_user", message)
     with browser.request("/api/events", headers={"Last-Event-ID": str(first["watch_seq"])}) as sse:
-        assert read_event(sse)["id"] == str(first["watch_seq"])
-        event = read_event(sse)
+        events = sse_events(sse)
+        hello = next(events)
+        assert (hello["event"], hello["id"]) == ("hello", str(first["watch_seq"]))
+        event = next(events)
         assert event["event"] == "message"
         assert wire_object(json.loads(event["data"]))["id"] == message["id"]
         assert int(event["id"]) > int(str(first["watch_seq"]))
     # A browser can carry a cursor from a relay database with a higher event head.
     resume = str(int(event["id"]) + 100)
     with browser.request("/api/events", headers={"Last-Event-ID": resume}) as sse:
-        assert read_event(sse)["event"] == "hello"
-        reset = read_event(sse)
+        events = sse_events(sse)
+        assert next(events)["event"] == "hello"
+        reset = next(events)
         assert reset["event"] == "reset"
+        with managed_files.client() as local:
+            changed = human(
+                local,
+                "team_save",
+                project="team",
+                expected_revision=1,
+                operation_id="team-after-reconnect",
+                workers=worker_specs((Harness.OPENCODE,)),
+            )
     fresh = browser.ok(f"{MANAGED}?project=team&limit=1")
-    assert fresh["revision"] == first["revision"]
+    assert fresh["revision"] == changed["revision"] == 2
+    (remaining,) = rows(fresh, "workers")
+    assert remaining["harness"] == Harness.OPENCODE.value
+    assert fresh["next_cursor"] is None
     assert int(str(fresh["watch_seq"])) >= int(reset["id"])
     started = browser.ok(
-        f"{MANAGED}/start", {"project": "team", "expected_revision": 1, "operation_id": "start"}
+        f"{MANAGED}/start", {"project": "team", "expected_revision": 2, "operation_id": "start"}
     )
     jobs = started["jobs"]
     assert isinstance(jobs, list)
-    assert len(set(jobs)) == 2
+    assert len(jobs) == 1
 
 
 def test_restart_requires_exact_fresh_confirmation(
@@ -318,16 +441,28 @@ def test_restart_requires_exact_fresh_confirmation(
     with launch_ui(managed_home) as ui:
         ui.sign_in()
         browser = ui.browser
-        browser.expect(400, f"{MANAGED}/restart", args)
-        confirmed = {**args, "approval_id": new_id()}
-        with browser.request(f"{MANAGED}/restart", {**confirmed, "expected_revision": 0}) as stale:
-            assert 400 <= stale.status < 500
-        restarted = browser.ok(f"{MANAGED}/restart", confirmed)
+        path = f"{MANAGED}/restart"
+        missing = wire_object(browser.expect(400, path, args)["error"])
+        assert "approval" in str(missing["message"])
+        approval_id = new_id()
+        confirmed = {**args, "approval_id": approval_id}
+        for overrides, reason in (
+            ({"expected_revision": 0}, "revision changed"),
+            ({"attempt_id": new_id()}, "exact current confirmed dead attempt"),
+        ):
+            rejected = browser.expect((400, 409), path, {**confirmed, **overrides})
+            error = wire_object(rejected["error"])
+            assert error["code"] == "conflict"
+            assert reason in str(error["message"])
+        restarted = browser.ok(path, confirmed)
         (current,) = rows(browser.ok(f"{MANAGED}?project=team"), "attempts")
         assert current["attempt_id"] != old.attempt_id
         assert current["job_id"] == restarted["job_id"]
-        with browser.request(f"{MANAGED}/restart", confirmed) as replay:
-            assert 400 <= replay.status < 500
+        replay = browser.expect((400, 409), path, confirmed)
+        assert "already consumed" in str(wire_object(replay["error"])["message"])
+    assert sql_rows(
+        managed_files, "board", "SELECT receipt_id, old_attempt FROM managed_restart_receipts"
+    ) == [(approval_id, old.attempt_id)]
 
 
 def test_managed_notes_use_operator_routes_and_legacy_inbox_still_works(
@@ -371,8 +506,9 @@ def test_archive_download_and_restore_across_two_daemons(
 ) -> None:
     source = signed_in_ui.browser
     source.ok(f"{MANAGED}/create", CREATE)
-    for index in range(8):
-        source.ok(f"{MANAGED}/notes_add", {**NOTE, "title": f"Note {index}", "body": "n" * 7900})
+    note_count = 64
+    for index in range(note_count):
+        source.ok(f"{MANAGED}/notes_add", {**NOTE, "title": f"Note {index}", "body": "n" * 8000})
     checkpoint = source.ok(f"{MANAGED}/save", {"project": "team", "operation_id": "save"})
     assert checkpoint["checkpoint_id"]
     export = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export"})
@@ -382,7 +518,7 @@ def test_archive_download_and_restore_across_two_daemons(
     assert isinstance(archive, str)
     assert len(archive) > MAX_BODY_BYTES
     decoded = base64.b64decode(archive, validate=True)
-    assert 0 < len(decoded) <= ARCHIVE_LIMIT
+    assert ARCHIVE_LIMIT - 8192 <= len(decoded) <= ARCHIVE_LIMIT
     assert OPERATOR.encode() not in decoded
     with launch_ui(home_for(destination.files, relay_env)) as restore:
         restore.sign_in()
@@ -394,6 +530,6 @@ def test_archive_download_and_restore_across_two_daemons(
         target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": "n" * MAX_BODY_BYTES})
         assert target.ok(MANAGED)["projects"] == []
         assert target.ok(f"{MANAGED}/restore", payload)["project_id"] == "team"
-        restored = rows(target.ok(f"{MANAGED}/notes_list", {"project": "team"}), "notes")
-        assert {note["title"] for note in restored} == {f"Note {index}" for index in range(8)}
+        restored = sql_rows(destination.files, "notes", "SELECT title, length(body) FROM notes")
+        assert set(restored) == {(f"Note {index}", 8000) for index in range(note_count)}
         assert target.ok(f"{MANAGED}?project=team")["attempts"] == []
