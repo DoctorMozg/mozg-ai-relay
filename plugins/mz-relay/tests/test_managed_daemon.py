@@ -200,7 +200,9 @@ def boot_team(runtime: OfflineRuntime, env: dict[str, str], profiles: tuple[Harn
 def test_status_pages_without_loading_entire_team(
     runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from mz_relay.managed import control
     from mz_relay.managed.records import ManagedRecords
+    from mz_relay.protocol import Response, encode
 
     def reject_unpaged(_records: ManagedRecords, _project: str) -> object:
         raise AssertionError("status loaded the whole team")
@@ -217,6 +219,14 @@ def test_status_pages_without_loading_entire_team(
             (last_worker,) = rows(last, "workers")
             assert {first_worker["slot_key"], last_worker["slot_key"]} == {"opencode", "pi"}
             assert last["next_cursor"] is None
+
+            one_row_budget = max(
+                len(encode(Response(0, True, result=entry))) for entry in (page, last)
+            )
+            patch.setattr(control, "_STATUS_PAGE_BYTES", one_row_budget)
+            limited = call(mcp, "project_status", project="team", limit=2)
+            assert len(rows(limited, "workers")) == 1
+            assert limited["next_cursor"] == page["next_cursor"]
 
 
 def dispatch(mcp: McpProc, worker: str, ticket: str) -> dict[str, object]:

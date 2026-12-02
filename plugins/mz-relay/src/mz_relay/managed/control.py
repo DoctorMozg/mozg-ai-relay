@@ -40,6 +40,7 @@ from mz_relay.managed.records import (
 )
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import current_attempt, worker_record
+from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
 from mz_relay.roster import NAME_RE, Harness, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
 from mz_relay.store import Store
@@ -48,6 +49,8 @@ log = logging.getLogger(__name__)
 _MAX_REVISION = 2**63 - 1
 _PAGE = 32
 _STATUS_PREVIEW_CHARS = 256
+# Allow room for the wire envelope and MCP text encoding.
+_STATUS_PAGE_BYTES = MAX_LINE_BYTES // 2
 _STRING = {"type": "string", "minLength": 1}
 _PAGE_FIELDS = {"after": _STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 64}}
 _PROJECT = {"project": _STRING}
@@ -499,28 +502,35 @@ class ProjectControl:
                 "ORDER BY message_id DESC LIMIT ?",
                 (slug, limit),
             ).fetchall()
-        page = workers[:limit]
-        ids = {member["worker_id"] for member in page}
-        attempts = [
-            self._attempt_card(row)
+        attempts = {
+            row.attempt.ref.worker_id: self._attempt_card(row)
             for row in self.deps.supervisor.status(slug, after=after, limit=limit)
-            if row.attempt.ref.worker_id in ids
-        ]
-        return {
+        }
+        result: dict[str, object] = {
             **asdict(project.spec),
             "title": project.spec.title[:_STATUS_PREVIEW_CHARS],
             "project_id": slug,
             "revision": project.revision,
-            "workers": [dict(row) for row in page],
-            "attempts": attempts,
             "tickets": [dict(row) for row in tickets],
             "reports": [dict(row) for row in reports],
             "dispatches": [self._dispatch_card(row) for row in dispatches],
-            "next_cursor": f"{project.revision}:{page[-1]['worker_id']}"
-            if len(workers) > limit
-            else None,
             "watch_seq": self.deps.store.events_after(None, 1).last_seq,
         }
+        count = min(limit, len(workers))
+        while True:
+            page = workers[:count]
+            result["workers"] = [dict(row) for row in page]
+            result["attempts"] = [
+                attempts[row["worker_id"]] for row in page if row["worker_id"] in attempts
+            ]
+            result["next_cursor"] = (
+                f"{project.revision}:{page[-1]['worker_id']}" if len(workers) > count else None
+            )
+            if len(encode(Response(0, True, result=result))) <= _STATUS_PAGE_BYTES:
+                return result
+            if count <= 1:
+                raise RelayError("invalid_request", "managed status exceeds its response budget")
+            count //= 2
 
     def _attempt_card(self, row: AttemptStatus) -> dict[str, object]:
         attempt = row.attempt
