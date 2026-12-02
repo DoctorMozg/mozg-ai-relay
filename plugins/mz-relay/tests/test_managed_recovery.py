@@ -374,6 +374,40 @@ def test_late_provider_success_cannot_pass_expired_registration(runtime: Runtime
     assert not supervisor.status("first")[0].ready
 
 
+def test_timed_out_refresh_retries_with_same_epoch_after_backoff(runtime: Runtime) -> None:
+    make, rig, keepers, epochs, _ = runtime
+    first = make()
+    first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    first.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    epochs[ref] = "before-restart"
+    first.reconcile("first")
+    assert first.status("first")[0].ready
+
+    del epochs[ref]
+    recovered = make()
+    recovered.reconcile("first")
+    assert keeper.refreshes == 1
+    rig.clock.advance(30)
+    recovered.reconcile("first")
+    assert recovered.status("first")[0].reason == "probe_timed_out"
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    recovered.reconcile("first")
+    assert keeper.refreshes == 1
+    assert not recovered.status("first")[0].ready
+
+    rig.clock.advance(30)
+    recovered.reconcile("first")
+    assert keeper.refreshes == 2
+    assert not recovered.status("first")[0].ready
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    epochs[ref] = "after-restart"
+    recovered.reconcile("first")
+    assert recovered.status("first")[0].ready
+    assert keeper.starts == 1
+
+
 def test_replacement_during_delivery_fences_late_result(
     runtime: Runtime,
     monkeypatch: pytest.MonkeyPatch,
