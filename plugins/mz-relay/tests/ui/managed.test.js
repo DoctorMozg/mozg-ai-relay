@@ -558,6 +558,38 @@ test("reloads a missing selected snapshot after catalog retry", async () => {
   assert.equal(view.getState().snapshot, current);
 });
 
+for (const switchProject of [true, false]) {
+  const read = switchProject ? "selection" : "refresh";
+  test(`reuses the pending project ${read} after catalog retry`, async () => {
+    const { view, request, requests } = await controller();
+    const start = view.start();
+    (await request()).resolve(projects(["atlas", "harbor"], "harbor"));
+    (await request({ project: "atlas" })).resolve(snapshot("atlas", { attempts: [attempt] }));
+    await start;
+
+    const project = switchProject ? "harbor" : "atlas";
+    const readProject = switchProject ? view.selectProject(project) : view.refresh();
+    const original = await request({ project });
+    const more = view.loadMoreProjects();
+    (await request({ after: "harbor" })).reject(Object.assign(new Error("catalog unavailable"), { status: 502 }));
+    await more;
+    const catalogRetry = view.retry();
+    (await request({ after: "harbor" })).resolve(projects(["tundra"]));
+    await setImmediate();
+    assert.equal(requests.length, 0, "catalog retry must not start a duplicate project read");
+    await catalogRetry;
+
+    assert.equal(view.getState().status, switchProject ? "loading" : "refreshing");
+    await view.refreshActivity();
+    assert.equal(requests.length, 0, "activity poll must not overtake the foreground project read");
+    const current = snapshot(project, { watch_seq: 21 });
+    original.resolve(current);
+    await readProject;
+    assert.equal(view.getState().snapshot, current);
+    assert.equal(view.getState().status, "ready");
+  });
+}
+
 test("keeps catalog retry after a concurrent selected-project refresh succeeds", async () => {
   const { view, request, requests } = await controller();
   const initial = snapshot("atlas", { attempts: [attempt] });

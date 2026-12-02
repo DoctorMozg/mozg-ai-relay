@@ -36,6 +36,7 @@ export function createManagedDashboard({ api }) {
   let catalogRequest = 0;
   let pendingCatalogPage = false;
   let snapshotGeneration = 0;
+  let pendingSnapshotGeneration = null;
   let lastEvent = null;
   let activityPolling = false;
 
@@ -52,6 +53,7 @@ export function createManagedDashboard({ api }) {
 
   async function fetchSnapshot(projectId, { firstPageOnly = false, background = false } = {}) {
     const generation = ++snapshotGeneration;
+    pendingSnapshotGeneration = generation;
     const previous = projectId === state.projectId ? state.snapshot : null;
     update({ projectId, snapshot: previous, loadingWorkers: false, error: null, status: previous ? "refreshing" : "loading" });
     const current = () =>
@@ -82,6 +84,8 @@ export function createManagedDashboard({ api }) {
       if (!current()) return;
       if (background && isTransientRead(error)) update({ status: "ready" });
       else showError("project", error, error.status === 404 || error.code === "not_found" ? reconcile : refresh);
+    } finally {
+      if (pendingSnapshotGeneration === generation) pendingSnapshotGeneration = null;
     }
   }
 
@@ -118,11 +122,15 @@ export function createManagedDashboard({ api }) {
       if (hasProject(missingProjectId)) missingProjectId = null;
       if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
       const recovered = after && state.error?.source === "catalog-page";
-      const reloadProject = !after || (recovered && !state.snapshot);
-      update({
-        projects, projectCursor: cursor, missingProjectId,
-        ...(recovered && !reloadProject ? { status: "ready", error: null } : {}),
-      });
+      const pendingSnapshot = pendingSnapshotGeneration === snapshotGeneration;
+      const reloadProject = !after || (recovered && !state.snapshot && !pendingSnapshot);
+      const catalog = { projects, projectCursor: cursor, missingProjectId };
+      if (recovered && !reloadProject) {
+        const status = pendingSnapshot ? (state.snapshot ? "refreshing" : "loading") : "ready";
+        update({ ...catalog, status, error: null });
+      } else {
+        update(catalog);
+      }
       if (reloadProject && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
         await fetchSnapshot(selected.project_id);
