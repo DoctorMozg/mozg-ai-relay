@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import select
+import socket
 import subprocess
 import threading
 import time
@@ -39,6 +40,8 @@ from mz_relay.paths import user_home, xdg_base
 from mz_relay.roster import Harness, ToolMode
 
 log = logging.getLogger(__name__)
+
+_PROMPT_REJECTED = frozenset({400, 401, 403, 404, 422})
 _MCP = "mz_relay"
 _PEERS = f"{_MCP}_peers"
 _BOOTSTRAP = f"Call {_PEERS} once with no arguments, then end this turn. Do not use other tools."
@@ -152,8 +155,8 @@ class OpenCodeDriver:
         self._transition = threading.Lock()
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
-        if profile.harness is not Harness.OPENCODE or not profile.account:
-            raise ValueError("OpenCode requires a resolved OpenCode account profile")
+        if profile.harness is not Harness.OPENCODE or profile.account != "env":
+            raise ValueError("OpenCode requires account='env' and scoped environment credentials")
         _model(profile.model)
         try:
             version = subprocess.run(
@@ -269,7 +272,23 @@ class OpenCodeDriver:
     ) -> object:
         end = deadline if deadline is not None else time.monotonic() + _IO_S
         conn = HTTPConnection("127.0.0.1", self._port, timeout=_remaining(end))
+        timer = None
         try:
+            conn.connect()
+            transport = conn.sock
+            if transport is None:
+                raise _NativeError()
+
+            def interrupt() -> None:
+                try:
+                    transport.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    log.debug("OpenCode request socket already closed at deadline")
+
+            # The socket timeout measures inactivity, so also interrupt a slow active response.
+            timer = threading.Timer(_remaining(end), interrupt)
+            timer.daemon = True
+            timer.start()
             conn.request(
                 method,
                 path,
@@ -290,8 +309,11 @@ class OpenCodeDriver:
         except TimeoutError:
             raise TimeoutError("OpenCode native operation timed out") from None
         except (OSError, HTTPException, KeyError, ValueError, RecursionError):
+            _remaining(end)
             raise _NativeError() from None
         finally:
+            if timer is not None:
+                timer.cancel()
             conn.close()
 
     def _owns(self, reference: NativeSession) -> bool:
@@ -350,7 +372,7 @@ class OpenCodeDriver:
                 return DeliveryAcceptance.REJECTED
             self._prompt(request.session, request.body)
         except _NativeError as error:
-            if error.status in {400, 401, 403, 404, 422}:
+            if error.status in _PROMPT_REJECTED:
                 log.debug("OpenCode rejected native delivery with status %d", error.status)
                 return DeliveryAcceptance.REJECTED
             return DeliveryAcceptance.UNKNOWN
@@ -444,7 +466,12 @@ class OpenCodeDriver:
         )
         if ready and self._initial:
             initial, self._initial = self._initial, ""
-            self._prompt(session, initial, deadline=deadline)
+            try:
+                self._prompt(session, initial, deadline=deadline)
+            except _NativeError as error:
+                if error.status in _PROMPT_REJECTED:
+                    self._initial = initial
+                raise
         return ready
 
     def stop(self, reference: NativeSession) -> None:
