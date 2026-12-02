@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import shlex
 import shutil
 import signal
@@ -214,7 +215,7 @@ def _profile(executable: Path) -> HarnessProfile:
         "test",
         Harness.CLAUDE,
         executable,
-        "test-account",
+        "env",
         "test-model",
         Label.LOCAL,
         frozenset({"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}),
@@ -434,6 +435,72 @@ def test_unknown_cli_version_is_unsupported(tmp_path: Path, version: str) -> Non
         ClaudeDriver().validate(_profile(binary))
 
 
+def test_named_account_profile_is_unsupported(claude_executable: Path) -> None:
+    from mz_relay.managed.claude_driver import ClaudeDriver
+
+    profile = replace(_profile(claude_executable), account="named-account")
+    with pytest.raises(ValueError, match="account"):
+        ClaudeDriver().validate(profile)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_write_timeout_preserves_only_an_intact_stream(
+    monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    import time
+
+    from mz_relay.managed import claude_driver
+    from mz_relay.managed.driver import NativeSession
+
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        try:
+            stream = claude_driver._Stream(process, NativeSession("session", process.pid))
+            select_calls = iter([True, False] if partial else [False])
+
+            def writable(
+                _read: list[int], write: list[int], _error: list[int], _timeout: float
+            ) -> tuple[list[int], list[int], list[int]]:
+                return [], write if next(select_calls) else [], []
+
+            with monkeypatch.context() as patch:
+                patch.setattr(select, "select", writable)
+                patch.setattr(os, "write", lambda _fd, _data: 1)
+                with pytest.raises(TimeoutError, match="write timed out"):
+                    stream.submit("task", time.monotonic() + 1)
+
+            if partial:
+                assert stream.closed
+                with pytest.raises(claude_driver._ProtocolError, match="ended"):
+                    stream.submit("another task", time.monotonic() + 1)
+            else:
+                assert not stream.closed
+                assert stream.turn is None
+                assert stream.submit("another task", time.monotonic() + 1) is stream.turn
+        finally:
+            process.terminate()
+            process.wait(timeout=2)
+
+
+def test_full_tool_worker_preloads_skill_into_context(
+    claude_rig: _ClaudeRig, tmp_path: Path
+) -> None:
+    from mz_relay.managed.claude_driver import _stage_resources
+
+    request = claude_rig.request
+    request = replace(
+        request, profile=replace(request.profile, scope=ProfileScope.WORKSPACE, tools=ToolMode.FULL)
+    )
+    skills, flags = _stage_resources(request, tmp_path)
+    assert "relay-check" in skills
+    assert "--plugin-dir" in flags
+    prompt = Path(flags[flags.index("--append-system-prompt-file") + 1])
+    assert "isolated skill body" in prompt.read_text()
+
+
 def _managed_invocation(binary: Path, pid: int, model: str) -> str:
     argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().removesuffix("\0").split("\0")
     forbidden = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}
@@ -480,14 +547,13 @@ def _managed_invocation(binary: Path, pid: int, model: str) -> str:
 
 @pytest.mark.live_claude
 def test_live_managed_claude_compatibility(claude_rig: _ClaudeRig) -> None:
-    """Run explicitly with an authorized API key, account alias, and model."""
+    """Run explicitly with an authorized environment API key and model."""
     account = os.environ.get("MZ_RELAY_LIVE_CLAUDE_ACCOUNT")
     model = os.environ.get("MZ_RELAY_LIVE_CLAUDE_MODEL")
     executable = shutil.which(os.environ.get("MZ_RELAY_LIVE_CLAUDE_EXE", "claude"))
     key = os.environ.get("ANTHROPIC_API_KEY")
-    if not account or not model or not executable or not key:
-        pytest.skip("requires an authorized Claude executable, account alias, model and API key")
-    assert safe_identifier(account, 80)
+    if account != "env" or not model or not executable or not key:
+        pytest.skip("requires an authorized Claude executable, env account, model and API key")
     assert safe_identifier(model, 80)
     rig = claude_rig
     # Build the live client with the explicitly authorized key and the otherwise isolated relay env.
