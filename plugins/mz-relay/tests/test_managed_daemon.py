@@ -186,6 +186,28 @@ def boot_team(runtime: OfflineRuntime, env: dict[str, str], profiles: tuple[Harn
     )
 
 
+def test_status_pages_without_loading_entire_team(
+    runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mz_relay.managed.records import ManagedRecords
+
+    def reject_unpaged(_records: ManagedRecords, _project: str) -> object:
+        raise AssertionError("status loaded the whole team")
+
+    files = runtime.files
+    with runtime.daemon():
+        boot_team(runtime, relay_env, (Harness.OPENCODE, Harness.PI))
+        with files.mcp(files.orchestrator(relay_env)) as mcp, monkeypatch.context() as patch:
+            catalog(mcp)
+            patch.setattr(ManagedRecords, "team", reject_unpaged)
+            page = call(mcp, "project_status", project="team", limit=1)
+            last = call(mcp, "project_status", project="team", limit=1, after=page["next_cursor"])
+            (first_worker,) = rows(page, "workers")
+            (last_worker,) = rows(last, "workers")
+            assert {first_worker["slot_key"], last_worker["slot_key"]} == {"opencode", "pi"}
+            assert last["next_cursor"] is None
+
+
 def dispatch(mcp: McpProc, worker: str, ticket: str) -> dict[str, object]:
     assert "project_dispatch" in catalog(mcp)
     return call(
@@ -505,7 +527,9 @@ def logical_dispatches(files: ManagedFiles) -> list[tuple[str, str, str, str]]:
         ]
 
 
-@pytest.mark.parametrize("interrupt", ["same-daemon", "before-insert", "after-insert"])
+@pytest.mark.parametrize(
+    "interrupt", ["same-daemon", "before-insert", "after-insert", "after-insert-revoked"]
+)
 def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
     runtime: OfflineRuntime,
     relay_env: dict[str, str],
@@ -522,8 +546,10 @@ def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
         attempted.append(request)
         if retry.is_set():
             retried.set()
+            if interrupt == "after-insert-revoked":
+                raise RelayError("not_allowed", "fixture scope changed during replay")
             return original(service, request)
-        if interrupt == "after-insert":
+        if interrupt.startswith("after-insert"):
             original(service, request)
         raise OSError("fixture interrupts dispatch before durable completion")
 
@@ -557,7 +583,7 @@ def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
         designated = ticket_designation(files, ticket)
         assert designated[0] == ref.worker_id
         assert [message[0] for message in logical_dispatches(files)] == (
-            [message_id] if interrupt == "after-insert" else []
+            [message_id] if interrupt.startswith("after-insert") else []
         )
         if interrupt == "same-daemon":
             retry.set()

@@ -209,6 +209,17 @@ class ProjectControl:
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
         project = self._project(slug)
+        if action is ControlAction.STATUS:
+            with self.records.connect() as db:
+                profiles = frozenset(
+                    row["profile_id"]
+                    for row in db.execute(
+                        "SELECT DISTINCT profile_id FROM managed_workers "
+                        "WHERE project=? AND profile_id IS NOT NULL",
+                        (slug,),
+                    )
+                )
+            return ControlSelection(action, slug, project.spec.repo_alias, profiles)
         specs: tuple[WorkerSpec, ...]
         if action is ControlAction.DISPATCH:
             member = self.records.worker(args.text("worker_id"))
@@ -389,16 +400,6 @@ class ProjectControl:
     ) -> None:
         reason = self._dispatch_refusal(db, row)
         message_id: str = row["message_id"]
-        if reason is not None:
-            # A durable relay record can prove that an earlier, authorized enqueue completed.
-            stored = self.deps.store.get(row["principal"], message_id)
-            if stored is not None and (
-                stored.envelope.to,
-                stored.envelope.kind,
-                stored.envelope.body,
-            ) == (row["worker_id"], Kind.REQUEST, row["body"]):
-                self._finish_dispatch(db, row, None)
-                return
         if reason is None:
             try:
                 send(
@@ -419,6 +420,15 @@ class ProjectControl:
                     self._retry(db, row, now, exc.code)
                     return
                 reason = exc.code
+        if reason is not None:
+            # A durable relay record can prove that an earlier, authorized enqueue completed.
+            stored = self.deps.store.get(row["principal"], message_id)
+            if stored is not None and (
+                stored.envelope.to,
+                stored.envelope.kind,
+                stored.envelope.body,
+            ) == (row["worker_id"], Kind.REQUEST, row["body"]):
+                reason = None
         self._finish_dispatch(db, row, reason)
 
     @staticmethod
@@ -463,27 +473,15 @@ class ProjectControl:
             if revision != str(project.revision):
                 raise RelayError("conflict", "project revision changed; restart pagination")
             after = worker
-        team = sorted(self.records.team(slug), key=lambda member: member.worker_id)
-        visible = [member for member in team if after is None or member.worker_id > after]
-        page = visible[:limit]
-        workers = [
-            {
-                "worker_id": member.worker_id,
-                "slot_key": member.slot_key,
-                "harness": member.spec.harness,
-                "profile_id": member.spec.profile_id,
-                "role": member.spec.role[:_STATUS_PREVIEW_CHARS],
-            }
-            for member in page
-            if member.spec is not None
-        ]
-        ids = {member.worker_id for member in page}
-        attempts = [
-            self._attempt_card(row)
-            for row in self.deps.supervisor.status(slug, after=after, limit=limit)
-            if row.attempt.ref.worker_id in ids
-        ]
         with self.records.connect() as db:
+            workers = db.execute(
+                "SELECT worker_id,slot_key,profile_id,"
+                "json_extract(launch_spec,'$.harness') AS harness,"
+                "substr(json_extract(launch_spec,'$.role'),1,?) AS role FROM managed_workers "
+                "WHERE project=? AND profile_id IS NOT NULL AND worker_id>? "
+                "ORDER BY worker_id LIMIT ?",
+                (_STATUS_PREVIEW_CHARS, slug, after or "", limit + 1),
+            ).fetchall()
             tickets = db.execute(
                 "SELECT id,title,state,priority,assignee,designated_worker FROM tasks "
                 "WHERE project=? ORDER BY n DESC LIMIT ?",
@@ -501,18 +499,25 @@ class ProjectControl:
                 "ORDER BY message_id DESC LIMIT ?",
                 (slug, limit),
             ).fetchall()
+        page = workers[:limit]
+        ids = {member["worker_id"] for member in page}
+        attempts = [
+            self._attempt_card(row)
+            for row in self.deps.supervisor.status(slug, after=after, limit=limit)
+            if row.attempt.ref.worker_id in ids
+        ]
         return {
             **asdict(project.spec),
             "title": project.spec.title[:_STATUS_PREVIEW_CHARS],
             "project_id": slug,
             "revision": project.revision,
-            "workers": workers,
+            "workers": [dict(row) for row in page],
             "attempts": attempts,
             "tickets": [dict(row) for row in tickets],
             "reports": [dict(row) for row in reports],
             "dispatches": [self._dispatch_card(row) for row in dispatches],
-            "next_cursor": f"{project.revision}:{page[-1].worker_id}"
-            if len(visible) > limit
+            "next_cursor": f"{project.revision}:{page[-1]['worker_id']}"
+            if len(workers) > limit
             else None,
             "watch_seq": self.deps.store.events_after(None, 1).last_seq,
         }
@@ -550,10 +555,11 @@ class ProjectControl:
             after = args.optional_text("after") or ""
             with self.records.connect() as db:
                 rows = db.execute(
-                    "SELECT p.name AS project_id,p.title,p.archived,m.repo_alias,m.revision "
+                    "SELECT p.name AS project_id,substr(p.title,1,?) AS title,"
+                    "p.archived,m.repo_alias,m.revision "
                     "FROM managed_projects m JOIN projects p ON p.name=m.project "
                     "WHERE p.name>? ORDER BY p.name LIMIT ?",
-                    (after, limit + 1),
+                    (_STATUS_PREVIEW_CHARS, after, limit + 1),
                 ).fetchall()
             return {
                 "projects": [dict(row) for row in rows[:limit]],
