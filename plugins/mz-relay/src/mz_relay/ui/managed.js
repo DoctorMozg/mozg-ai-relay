@@ -1,4 +1,4 @@
-import { html, useEffect, useState } from "./preact-htm.module.js";
+import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
 import { statusTone } from "./view.js";
 
 const ACTIVITY_REFRESH_MS = 5000;
@@ -32,7 +32,6 @@ export function createManagedDashboard({ api }) {
   };
   const listeners = new Set();
   let catalogRequest = 0;
-  let catalogWatchSeq = null;
   let snapshotGeneration = 0;
   let lastEvent = null;
   let activityPolling = false;
@@ -94,7 +93,6 @@ export function createManagedDashboard({ api }) {
       if (request !== catalogRequest) return;
       let projects = after ? mergeById(state.projects, response.projects, "project_id") : response.projects;
       let cursor = response.next_cursor;
-      let watchSeq = response.watch_seq;
       const hasSelected = () => projects.some((project) => project.project_id === state.projectId);
       // Refresh the visible range and follow the selected slug if a mutation moved it further back.
       while (!after && cursor && (projects.length < loadedCount || (state.projectId && !hasSelected()))) {
@@ -102,9 +100,7 @@ export function createManagedDashboard({ api }) {
         if (request !== catalogRequest) return;
         projects = mergeById(projects, page.projects, "project_id");
         cursor = page.next_cursor;
-        watchSeq = Math.min(watchSeq, page.watch_seq);
       }
-      catalogWatchSeq = after && catalogWatchSeq !== null ? Math.min(catalogWatchSeq, watchSeq) : watchSeq;
       update({ projects, projectCursor: cursor });
       if (!after && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
@@ -116,7 +112,6 @@ export function createManagedDashboard({ api }) {
     } catch (error) {
       if (request === catalogRequest) {
         if (!after && error.status === 404) {
-          catalogWatchSeq = null;
           update({ status: "unavailable", projects: [], projectId: null, projectCursor: null, snapshot: null });
         }
         else showError(error, () => loadCatalog(after));
@@ -179,11 +174,10 @@ export function createManagedDashboard({ api }) {
       return;
     }
     if (event.type === "hello" || event.type === "reset") {
-      const initial = state.stream === "connecting" && event.type === "hello";
       lastEvent = Number(event.lastEventId);
       update({ stream: "live" });
-      const baseline = Math.min(catalogWatchSeq ?? -1, state.projectId ? (state.snapshot?.watch_seq ?? -1) : Infinity);
-      if (state.status !== "idle" && (!initial || lastEvent > baseline)) return reconcile();
+      // GET samples the Store head after assembling data, so equal watermarks can hide a mutation.
+      if (state.status !== "idle") return reconcile();
       return;
     }
     const entry = parsed ?? JSON.parse(event.data);
@@ -231,6 +225,7 @@ export function projectActivity(snapshot) {
         job: attempt?.job ?? null,
         probe: attempt?.probe ?? null,
         workspace: attempt?.workspace_path ?? null,
+        hasAttempt: Boolean(attempt),
         activity: attempt?.activity.map(({ kind, tool }) => ({ kind, tool })) ?? [],
         changedFiles: null,
       };
@@ -261,47 +256,49 @@ function pullReceiptLabel(received) {
   return "Unavailable";
 }
 
+function TicketReports({ reports, tickets, openTicket }) {
+  const byTicket = new Map();
+  for (const report of reports) {
+    if (!byTicket.has(report.ticket_id)) byTicket.set(report.ticket_id, []);
+    byTicket.get(report.ticket_id).push(report);
+  }
+  return html`
+    <section class="managed-reports" aria-labelledby="managed-reports-heading">
+    <h3 id="managed-reports-heading">Ticket reports</h3>
+    <ul>${[...byTicket].map(([id, group]) => html`
+      <li key=${id}>
+        <p><code>${id}</code> ${tickets.find((ticket) => ticket.id === id)?.title}</p>
+        <ul>${group.map((report) => html`
+          <li key=${`${report.at}:${report.actor}:${report.text}`}>
+            <p>${report.text}</p>
+            <span class="muted">${report.actor} · <time datetime=${new Date(report.at * 1000).toISOString()}>${reportTime.format(report.at * 1000)}</time></span>
+          </li>`)}</ul>
+        ${openTicket && html`<button class="link" aria-label=${`Older ticket history for ${id}`}
+          onClick=${() => openTicket(id)}>Older ticket history in Board</button>`}
+      </li>`)}</ul>
+    </section>`;
+}
+
 function Activity({ data, openTicket }) {
-  const tickets = new Map(data.tickets.map((ticket) => [ticket.id, ticket]));
-  const workerIds = new Set(data.workers.map((worker) => worker.worker_id));
-  const relatedWorker = (report) => {
-    const ticket = tickets.get(report.ticket_id);
-    return [report.actor, ticket?.assignee, ticket?.designated_worker].find((id) => workerIds.has(id));
-  };
-  const reportItem = (report) => html`
-    <li key=${`${report.ticket_id}:${report.at}:${report.actor}:${report.text}`}>
-      <p>${report.text}</p>
-      <div class="muted managed-report-meta">
-        <span>${report.actor} · <time datetime=${new Date(report.at * 1000).toISOString()}>${reportTime.format(report.at * 1000)}</time></span>
-        ${openTicket ? html`<button class="link" onClick=${() => openTicket(report.ticket_id)}>${report.ticket_id}</button>` : report.ticket_id}
-      </div>
-    </li>`;
-  const work = data.workers.filter((worker) =>
-    worker.activity.length || data.reports.some((report) => relatedWorker(report) === worker.worker_id));
-  const otherReports = data.reports.filter((report) => !relatedWorker(report));
-  const hasActivity = work.length || otherReports.length || data.messages.length;
+  const hasActivity = data.workers.length || data.reports.length || data.messages.length;
   return html`
     <section class="panel managed-activity">
       <h2>Recent activity</h2>
       ${!hasActivity && html`<p class="muted">No recent activity.</p>`}
       <ul>
-        ${work.map((worker) => {
-          const reports = data.reports.filter((report) => relatedWorker(report) === worker.worker_id);
-          return html`
+        ${data.workers.map((worker) => html`
             <li key=${worker.worker_id}>
               <details>
                 <summary><strong>${worker.worker_id}</strong><span class="muted"> Work details</span></summary>
                 <div class="managed-detail">
-                  <h3>Tool activity</h3>
+                  <h3>Current attempt tool activity</h3>
                   ${worker.activity.length ? html`<ul>${worker.activity.map((event) =>
                     html`<li>${event.tool ? html`<code>${event.tool}</code> · ` : null}${event.kind}</li>`)}</ul>`
-                    : html`<p class="muted">${worker.probe === "unsupported" ? "Unavailable" : "No recent tool activity."}</p>`}
+                    : html`<p class="muted">${worker.hasAttempt ? "Tool inspection unavailable." : "No worker attempt in this snapshot."}</p>`}
                   <p class="muted">Changed files: Unavailable</p>
-                  ${reports.length > 0 && html`<h3>Ticket reports</h3><ul>${reports.map(reportItem)}</ul>`}
                 </div>
               </details>
-            </li>`;
-        })}
+            </li>`)}
         ${data.messages.map((message) => html`
           <li key=${message.id}>
             <div class="managed-activity-row">
@@ -312,8 +309,9 @@ function Activity({ data, openTicket }) {
             ${message.delivered && message.status !== "delivered" && html`<p class="muted">Delivery recorded</p>`}
             <p class="muted">Pull receipt: ${pullReceiptLabel(message.pullReceived)}</p>
           </li>`)}
-        ${otherReports.map(reportItem)}
       </ul>
+      ${data.reports.length > 0 && html`
+        <${TicketReports} reports=${data.reports} tickets=${data.tickets} openTicket=${openTicket} />`}
       ${hasActivity > 0 && html`<p class="muted managed-source-note">Older activity is unavailable.</p>`}
     </section>`;
 }
@@ -391,8 +389,14 @@ function watchActivity(dashboard) {
 export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions = noActions }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
   const [state, setState] = useState(dashboard.getState);
+  const grid = useRef(null);
+  const picker = useRef(null);
+  const previousFocus = useRef(null);
   useEffect(() => {
-    const unsubscribe = dashboard.subscribe(setState);
+    const unsubscribe = dashboard.subscribe((next) => {
+      if (grid.current?.contains(document.activeElement)) previousFocus.current = document.activeElement;
+      setState(next);
+    });
     setState(dashboard.getState());
     dashboard.start();
     const stopWatching = watchActivity(dashboard);
@@ -401,6 +405,11 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       unsubscribe();
     };
   }, [dashboard]);
+  useLayoutEffect(() => {
+    const previous = previousFocus.current;
+    previousFocus.current = null;
+    if (previous && !previous.isConnected && document.activeElement === document.body) picker.current?.focus();
+  });
   useEffect(() => {
     onProjectChange?.(state.projectId);
   }, [state.projectId, onProjectChange]);
@@ -412,7 +421,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       <div class="managed-toolbar">
         ${state.projects.length > 0 && html`
           <label>Project
-            <select aria-label="Project" value=${projectId ?? ""} onChange=${(event) => dashboard.selectProject(event.target.value)}>
+            <select ref=${picker} aria-label="Project" value=${projectId ?? ""} onChange=${(event) => dashboard.selectProject(event.target.value)}>
               ${state.projects.map((project) => html`
                 <option key=${project.project_id} value=${project.project_id}>${project.title} (${project.project_id})${project.archived ? " · archived" : ""}</option>`)}
             </select>
@@ -427,7 +436,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
       ${(status === "idle" || status === "loading") && html`<p class="panel muted" role="status">Loading ${projectId ? "project" : "projects"}…</p>`}
       ${data && html`
-        <div class="managed-grid" key=${projectId}>
+        <div class="managed-grid" key=${projectId} ref=${grid}>
           <${Activity} data=${data} openTicket=${openTicket} />
           <div class="managed-context">
             <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers} />

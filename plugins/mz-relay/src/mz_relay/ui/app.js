@@ -330,8 +330,8 @@ function App() {
     setTab("board");
   };
   const showTab = (name) => {
-    if (name === "board" && tab !== "board") openBoard(dashboard.getState().projectId);
-    else setTab(name);
+    if (name === "board" && tab !== "board") setBoardTarget(null);
+    setTab(name);
   };
   return html`
     <header class="app-header">

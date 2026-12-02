@@ -224,6 +224,29 @@ test("reconciles a first hello newer than a loaded or in-flight dashboard baseli
   }
 });
 
+test("revalidates a started dashboard even when the first hello has the same watermark", async () => {
+  const { view, request } = await started();
+  // GET can assemble older rows, then sample the same head announced by hello.
+  const hello = view.handleStreamEvent(streamEvent("hello", 20));
+  (await request()).resolve(projects(["atlas", "harbor", "tundra"], null, 20));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, watch_seq: 20 }));
+  await hello;
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.equal(view.getState().projects.at(-1).project_id, "tundra");
+});
+
+test("waits for Dashboard to start when the first hello comes before any reads", async () => {
+  const { view, request, requests } = await controller();
+  await view.handleStreamEvent(streamEvent("hello", 20));
+  assert.deepEqual(requests, []);
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"]));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await start;
+  assert.equal(view.getState().stream, "live");
+  assert.deepEqual(requests, []);
+});
+
 test("reloads on reconnect and reset and discards a response from before the gap", async () => {
   const { view, request } = await started();
   await view.handleStreamEvent({ type: "error" });
@@ -467,6 +490,11 @@ async function openChrome(t, binary) {
     resize: (width, height) => call("Emulation.setDeviceMetricsOverride", {
       width, height, deviceScaleFactor: 1, mobile: false,
     }, sessionId),
+    async tab() {
+      const key = { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 };
+      await call("Input.dispatchKeyEvent", { ...key, type: "keyDown" }, sessionId);
+      await call("Input.dispatchKeyEvent", { ...key, type: "keyUp" }, sessionId);
+    },
     async enter() {
       const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
       await call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r", unmodifiedText: "\r" }, sessionId);
@@ -488,6 +516,8 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
     { ...ticket, project: "atlas", ready: false, creator: "user", acceptance: "Atlas criterion", body: "Atlas ticket fixture" },
     { ...harborTicket, project: "harbor", ready: false, creator: "user", acceptance: "Harbor criterion", body: "Harbor ticket fixture" },
   ];
+  let boardProjects = ["atlas", "harbor"];
+  const hiddenDetails = new Set();
   const atlas = {
     workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
     reports: [report], dispatches: [dispatch("delivered", true)],
@@ -544,11 +574,12 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
-    if (url.pathname === "/api/ext/board/overview") return json({ projects: ["atlas", "harbor"].map(boardProject), tasks: boards });
+    if (url.pathname === "/api/ext/board/overview") return json({ projects: boardProjects.map(boardProject), tasks: boards });
     if (url.pathname === "/api/ext/board/task") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { id } = JSON.parse(Buffer.concat(chunks));
+      if (hiddenDetails.has(id)) return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
       return json({ task: boards.find((item) => item.id === id), deps: [], events: [] });
     }
     if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
@@ -572,6 +603,8 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     requests,
+    setBoardProjects: (names) => { boardProjects = names; },
+    hideBoardDetail: (id) => hiddenDetails.add(id),
     setSnapshot: (value) => snapshots.set(value.project_id, value),
     setWorkerPage: (cursor, page) => workerPages.set(cursor, page),
     holdSnapshot() {
@@ -612,6 +645,14 @@ function selectProject(browser, project) {
 
 function hasText(scope, pattern) {
   return `${pattern}.test((${scope})?.innerText ?? '')`;
+}
+
+async function tabTo(browser, focused) {
+  for (let count = 0; count < 30; count++) {
+    if (await browser.evaluate(focused)) return;
+    await browser.tab();
+  }
+  assert.fail(`Tab did not reach ${focused}`);
 }
 
 async function openDashboard(t, url, script) {
@@ -719,7 +760,9 @@ test("renders activity first at both widths and opens inline work details from t
   await browser.enter();
   const inlineDetail = `(window.fixtureDisclosure.closest('details') ??
     document.getElementById(window.fixtureDisclosure.getAttribute('aria-controls')))`;
-  await browser.until(`(${activity}).contains(${inlineDetail}) && ${hasText(inlineDetail, /fixture-read/i)} && ${hasText(inlineDetail, /index verified locally/i)}`);
+  await browser.until(`(${activity}).contains(${inlineDetail}) && ${hasText(inlineDetail, /fixture-read/i)}`);
+  await browser.until(hasText(activity, /index verified locally/i));
+  assert.equal(await browser.evaluate(hasText(inlineDetail, /index verified locally/i)), false);
   await browser.until(hasText(inlineDetail, /changed files\s*:?\s*(?:unavailable|not available|unsupported)/i));
   assert.equal(await browser.evaluate("document.activeElement === window.fixtureDisclosure"), true);
   await browser.enter();
@@ -779,7 +822,7 @@ test("pages project and worker controls through App fetch and applies a normal m
 });
 
 test("keeps an expanded later-page disclosure focused through a same-revision SSE refresh", browserOnly, async (t) => {
-  const { url, requests, setWorkerPage, emit } = await serveUi(t, { paginated: true });
+  const { url, requests, setSnapshot, setWorkerPage, emit } = await serveUi(t, { paginated: true });
   const browser = await openDashboard(t, url);
   const more = `[...document.querySelectorAll('button')].find(x => /load more workers/i.test(x.textContent))`;
   await browser.until(`!!(${more})`);
@@ -800,6 +843,68 @@ test("keeps an expanded later-page disclosure focused through a same-revision SS
   assert.equal(await browser.evaluate("document.activeElement === window.laterDisclosure && window.laterDisclosure.parentElement.open"), true);
   assert.ok(requests.slice(before).some(({ project, after }) => project === "atlas" && after === "7:mz-worker-a"));
   assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+  setSnapshot(snapshot("atlas", { revision: 8, watch_seq: 22, workers: [worker("mz-worker-c")] }));
+  emit("ext", 22, managedChange(22));
+  await browser.until(hasText(team, /mz-worker-c/));
+  assert.equal(await browser.evaluate(`!window.laterDisclosure.isConnected && document.activeElement === ${picker}`), true);
+});
+
+test("keeps reports with their ticket and actor and identifies missing inspection evidence", browserOnly, async (t) => {
+  const { url, setSnapshot } = await serveUi(t);
+  const noAttempt = worker("mz-worker-b");
+  const historical = { ...report, actor: "former-reviewer", text: "Prior ticket review" };
+  setSnapshot(snapshot("atlas", {
+    workers: [worker(attempt.worker_id), noAttempt],
+    attempts: [{ ...attempt, activity: [], probe: "succeeded" }],
+    tickets: [ticket], reports: [historical],
+  }));
+  const browser = await openDashboard(t, url);
+  const detail = (id) => `[...document.querySelectorAll('.managed-activity details')]
+    .find(item => item.querySelector('summary').textContent.includes(${JSON.stringify(id)}))`;
+  await browser.until(`!!(${detail(attempt.worker_id)}) && !!(${detail(noAttempt.worker_id)})`);
+  await browser.evaluate(`(${detail(attempt.worker_id)}).open = true; (${detail(noAttempt.worker_id)}).open = true;`);
+  await browser.until(hasText(detail(attempt.worker_id), /tool inspection unavailable/i));
+  await browser.until(hasText(detail(noAttempt.worker_id), /no (?:worker )?attempt/i));
+  assert.equal(await browser.evaluate(hasText(detail(attempt.worker_id), /Prior ticket review/i)), false);
+  await browser.until(hasText(activity, /former-reviewer/));
+  await browser.until(hasText(activity, /Prior ticket review/));
+  await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /older ticket history/i.test(document.activeElement.textContent)");
+  await browser.enter();
+  await browser.until(`document.querySelector('aside[aria-label="Task atlas-3"]')?.innerText.includes('Events')`);
+});
+
+test("hands keyboard focus to a scoped Board drawer and restores it on close", browserOnly, async (t) => {
+  const { url, emit, hideBoardDetail, setBoardProjects } = await serveUi(t);
+  const browser = await openDashboard(t, url);
+  const ticketFocused = "document.activeElement.tagName === 'BUTTON' && /Review index migration/.test(document.activeElement.textContent)";
+  const closeFocused = "document.activeElement.tagName === 'BUTTON' && document.activeElement.textContent === 'Close'";
+  const drawerFocused = "document.activeElement.closest('aside[aria-label=\"Task atlas-3\"]') !== null";
+  await tabTo(browser, ticketFocused);
+  await browser.enter();
+  await browser.until(drawerFocused);
+  await tabTo(browser, closeFocused);
+  await browser.enter();
+  await browser.until(`(${ticketFocused}) && document.activeElement.closest('.board') !== null`);
+
+  await browser.enter();
+  await browser.until(drawerFocused);
+  hideBoardDetail("atlas-3");
+  emit("ext", 21, { ...managedChange(21), ext: "board" });
+  await browser.until(hasText("document.querySelector('.board')", /ticket atlas-3 is unavailable/i));
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+  await tabTo(browser, closeFocused);
+  await browser.enter();
+  await browser.until(`document.activeElement === ${picker}`);
+
+  await tabTo(browser, "document.activeElement.textContent === 'dashboard'");
+  await browser.enter();
+  await browser.until(`!!${picker} && ${picker}.value === 'atlas'`);
+  setBoardProjects(["harbor"]);
+  await tabTo(browser, "document.activeElement.textContent === 'Open Board'");
+  await browser.enter();
+  await browser.until(hasText("document.querySelector('.board')", /project atlas is unavailable/i));
+  assert.equal(await browser.evaluate(`${picker}.value === 'harbor'`), false);
+  assert.equal(await browser.evaluate("document.activeElement.closest('.board') !== null"), true);
 });
 
 const controlledActivityClock = `(() => {
