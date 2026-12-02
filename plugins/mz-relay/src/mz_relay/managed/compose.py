@@ -1,0 +1,297 @@
+"""Compose the managed runtime before accepting relay clients."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+
+from mz_relay.clock import Clock
+from mz_relay.delivery import DeliveryBinding, DeliveryJob, DeliveryResult, HarnessAdapter, Outcome
+from mz_relay.envelope import Status
+from mz_relay.errors import AuthError, BindingError
+from mz_relay.extensions import Extensions
+from mz_relay.identity import ManagedIdentity
+from mz_relay.ids import new_id
+from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
+from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
+from mz_relay.managed.contracts import AttemptRef, ProcessState
+from mz_relay.managed.control import ControlDeps, ProjectControl
+from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.records import ManagedRecords, migrate_managed
+from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.paths import Paths
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
+from mz_relay.service import RelayService
+from mz_relay.store import Store
+
+log = logging.getLogger(__name__)
+_BATCH = 8
+_KEEPER_BINDING = DeliveryBinding("keeper", {"keeper": True})
+type KeeperFactory = Callable[[Path, AttemptRef], KeeperClient]
+
+
+def keeper_drivers() -> DriverRegistry:
+    from mz_relay.managed.claude_driver import ClaudeDriver
+    from mz_relay.managed.codex_driver import CodexDriver
+    from mz_relay.managed.opencode_driver import OpenCodeDriver
+    from mz_relay.managed.pi_driver import PiDriver
+
+    return {
+        Harness.CLAUDE: ClaudeDriver,
+        Harness.CODEX: CodexDriver,
+        Harness.PI: PiDriver,
+        Harness.OPENCODE: OpenCodeDriver,
+    }
+
+
+class _KeeperRoute:
+    via = "keeper"
+
+    def __init__(
+        self, legacy: HarnessAdapter | None, keeper: Callable[[AttemptRef], KeeperClient]
+    ) -> None:
+        self._legacy = legacy
+        self._keeper = keeper
+        self.exhausted_status = Status.FALLBACK if legacy is None else legacy.exhausted_status
+
+    def validate_binding(
+        self, spec: AgentSpec, binding: Mapping[str, object] | None
+    ) -> DeliveryBinding | None:
+        if spec.name.startswith(MANAGED_PREFIX):
+            if binding != _KEEPER_BINDING.data:
+                raise BindingError("managed delivery requires the current keeper route")
+            return _KEEPER_BINDING
+        return None if self._legacy is None else self._legacy.validate_binding(spec, binding)
+
+    def deliver(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == _KEEPER_BINDING.mode:
+            return self._deliver(job)
+        if self._legacy is None:
+            return DeliveryResult(Outcome.FALLBACK)
+        return self._legacy.deliver(job)
+
+    def confirm(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == _KEEPER_BINDING.mode:
+            return self._deliver(job)
+        if self._legacy is None:
+            return DeliveryResult(Outcome.FALLBACK)
+        return self._legacy.confirm(job)
+
+    def _deliver(self, job: DeliveryJob) -> DeliveryResult:
+        if job.attempt_id is None or not job.spec.name.startswith(MANAGED_PREFIX):
+            return DeliveryResult(Outcome.UNREACHABLE, "missing current keeper attempt")
+        ref = AttemptRef(job.spec.name, job.attempt_id)
+        envelope = job.message.envelope
+        try:
+            accepted = self._keeper(ref).deliver(envelope.id, job.text, source=envelope.source)
+        except (KeeperError, OSError, ValueError):
+            log.debug("keeper delivery receipt unavailable for %s", envelope.id)
+            return DeliveryResult(Outcome.HANDED_OFF, "keeper receipt unavailable")
+        match accepted:
+            case DeliveryAcceptance.ACCEPTED:
+                return DeliveryResult(Outcome.CONFIRMED)
+            case DeliveryAcceptance.REJECTED:
+                return DeliveryResult(Outcome.DEFERRED, "keeper deferred input")
+            case DeliveryAcceptance.UNSUPPORTED:
+                return DeliveryResult(Outcome.UNREACHABLE, "keeper delivery unsupported")
+            case DeliveryAcceptance.UNKNOWN:
+                return DeliveryResult(Outcome.HANDED_OFF, "keeper acceptance unknown")
+
+
+class _CoordinatedAttempts(AttemptRecords):
+    def __init__(self, records: ManagedRecords, lock: threading.RLock) -> None:
+        super().__init__(records)
+        self._lock = lock
+
+    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+        with self._lock:
+            return super().transition(previous, update, now)
+
+
+@dataclass(frozen=True)
+class _Attestation:
+    ref: AttemptRef
+    token: str
+    connection_id: int
+    epoch: str
+
+
+@dataclass(frozen=True)
+class ManagedDeps:
+    paths: Paths
+    store: Store
+    roster: RosterCache
+    extensions: Extensions
+    clock: Clock
+    keeper_factory: KeeperFactory = KeeperClient
+
+
+class ManagedRuntime:
+    def __init__(self, deps: ManagedDeps) -> None:
+        self._deps = deps
+        self.project_lock = threading.RLock()
+        self.keeper_root = (deps.paths.state_dir / "keepers").resolve()
+        self.records = ManagedRecords(deps.paths.state_dir / "ext" / "board.db")
+        with self.records.connect() as db:
+            migrate_managed(db)
+        self.identity = ManagedIdentity(self.records, self._load)
+        self.attempts = _CoordinatedAttempts(self.records, self.project_lock)
+        self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
+        self._epochs: dict[str, _Attestation] = {}
+        self._after_project = ""
+        self._after_worker: dict[str, str] = {}
+        self._activity: dict[str, tuple[AttemptRef, tuple[DriverEvent, ...]]] = {}
+        self.supervisor = ManagedSupervisor(
+            self.records,
+            self.attempts,
+            SupervisorDeps(
+                config=self.config,
+                worktree_root=deps.paths.state_dir / "worktrees",
+                keeper=self.keeper,
+                set_credential=self._set_credential,
+                mcp_epoch=self._mcp_epoch,
+                authorize_restart=self._approved_restart,
+                notify=self._notify,
+                now=deps.clock.now,
+                online=self._online,
+            ),
+        )
+        self.control = ProjectControl(
+            ControlDeps(
+                self.records,
+                self.supervisor,
+                self.config,
+                deps.roster,
+                deps.store,
+                deps.clock,
+                deps.extensions,
+                self._attempt_activity,
+                self._attestation_live,
+            )
+        )
+
+    @classmethod
+    def open(cls, deps: ManagedDeps) -> ManagedRuntime | None:
+        if load_managed_config(deps.paths) is None:
+            return None
+        missing = {"board", "notes"} - set(deps.extensions.names())
+        if missing:
+            raise ManagedConfigError(
+                f"managed mode requires extensions: {', '.join(sorted(missing))}"
+            )
+        return cls(deps)
+
+    def _load(self) -> ManagedConfig | None:
+        return load_managed_config(self._deps.paths)
+
+    def config(self) -> ManagedConfig:
+        config = self._load()
+        if config is None:
+            raise ManagedConfigError("managed configuration is unavailable")
+        return config
+
+    def keeper(self, ref: AttemptRef) -> KeeperClient:
+        return self._deps.keeper_factory(self.keeper_root, ref)
+
+    def adapters(self, legacy: Mapping[Harness, HarnessAdapter]) -> dict[Harness, HarnessAdapter]:
+        return {harness: _KeeperRoute(legacy.get(harness), self.keeper) for harness in Harness}
+
+    @contextmanager
+    def fence(self, worker: str) -> Iterator[str | None]:
+        with self.project_lock, self.identity.fence(worker) as attempt:
+            yield attempt
+
+    def _set_credential(self, ref: AttemptRef, credential: str) -> None:
+        with self.project_lock:
+            self.identity.set_credential(ref, credential)
+
+    def attest(self, ref: AttemptRef, token: str, connection_id: int) -> None:
+        current = self._epochs.get(ref.worker_id)
+        if current is None or connection_id > current.connection_id:
+            self._epochs[ref.worker_id] = _Attestation(ref, token, connection_id, new_id())
+
+    def _attestation(self, ref: AttemptRef) -> _Attestation | None:
+        attested = self._epochs.get(ref.worker_id)
+        return attested if attested is not None and attested.ref == ref else None
+
+    def _mcp_epoch(self, ref: AttemptRef) -> str | None:
+        # Keep the epoch across disconnects so socket liveness can change independently.
+        attestation = self._attestation(ref)
+        return None if attestation is None else attestation.epoch
+
+    def _attestation_live(self, ref: AttemptRef) -> bool:
+        attestation = self._attestation(ref)
+        if attestation is None:
+            return False
+        reg = self._deps.store.registration(attestation.token)
+        return reg is not None and reg.online
+
+    def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
+        observed = self._activity.get(ref.worker_id)
+        return () if observed is None or observed[0] != ref else observed[1]
+
+    def _online(self, ref: AttemptRef) -> bool:
+        return ref.worker_id in self._deps.store.online_names({ref.worker_id: ref.attempt_id})
+
+    def _notify(self, actor: str) -> None:
+        self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
+
+    def authorize_operator(self, proof: str | None) -> ManagedConfig:
+        if proof is None or (config := self.config().authorize_operator(proof)) is None:
+            raise AuthError("managed operator capability required")
+        return config
+
+    def _approved_restart(self, approval: RestartApproval) -> bool:
+        return self._restart.get() == approval
+
+    def operator(
+        self, action: str, arguments: Mapping[str, object], proof: str
+    ) -> dict[str, object]:
+        with self.project_lock:
+            config = self.authorize_operator(proof)
+
+            def restart(approval: RestartApproval) -> str:
+                self.authorize_operator(proof)
+                token = self._restart.set(approval)
+                try:
+                    return self.supervisor.restart_attempt(approval)
+                finally:
+                    self._restart.reset(token)
+
+            return self.control.operator(action, arguments, config, restart)
+
+    def reconcile(self, service: RelayService) -> None:
+        with self.project_lock:
+            if self.control.drain(service.dispatch_to_worker):
+                self._notify("outbox")
+        with self.records.connect() as db:
+            projects = db.execute(
+                "SELECT project FROM managed_projects WHERE project>? ORDER BY project LIMIT ?",
+                (self._after_project, _BATCH),
+            ).fetchall()
+        self._after_project = projects[-1]["project"] if len(projects) == _BATCH else ""
+        for row in projects:
+            project = row["project"]
+            self.supervisor.reconcile(project)
+            self._read_activity(project)
+
+    def _read_activity(self, project: str) -> None:
+        page = self.attempts.status(project, after=self._after_worker.get(project), limit=_BATCH)
+        if len(page) == _BATCH:
+            self._after_worker[project] = page[-1].attempt.ref.worker_id
+        else:
+            self._after_worker.pop(project, None)
+        for row in page:
+            attempt = row.attempt
+            if attempt.process_state is ProcessState.RUNNING:
+                try:
+                    events = self.keeper(attempt.ref).snapshot().events
+                    self._activity[attempt.ref.worker_id] = (attempt.ref, events)
+                except (KeeperError, OSError, ValueError):
+                    log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)

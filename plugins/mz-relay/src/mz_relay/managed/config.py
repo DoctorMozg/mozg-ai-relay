@@ -129,6 +129,24 @@ class ManagedConfig:
             )
         )
 
+    def discover_actions(
+        self, registration: Registration, static_roster: Roster, proof: str
+    ) -> frozenset[ControlAction]:
+        """Authenticate discovery against the freshly loaded local authority."""
+        agent = static_roster.agents.get(registration.name)
+        authority = self._orchestrators.get(registration.name)
+        if (
+            not registration.online
+            or agent is None
+            or agent.harness is not registration.harness
+            or authority is None
+            or not authority.projects
+            or not authority.repositories
+            or not _matches(proof, authority.digest)
+        ):
+            return frozenset()
+        return authority.actions
+
     def authorize_orchestrator(
         self,
         registration: Registration,

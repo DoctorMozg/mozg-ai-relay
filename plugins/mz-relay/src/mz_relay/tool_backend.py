@@ -141,6 +141,38 @@ class RelayToolBackend:
     def extension_tools(self) -> list[dict[str, object]]:
         return list(self._presence.current().ext_tools)
 
+    def managed_tools(self) -> list[dict[str, object]]:
+        auth = self._orchestrator_auth
+        if auth is None or self._discovery is not None:
+            return []
+        try:
+            registered = self.extension_tools()
+        except DaemonUnavailable:
+            # The registered call below can reconnect an owned socket.
+            registered = []
+        # Older daemons may send a fixed catalog on registration.
+        if any(
+            isinstance(name := entry.get("name"), str) and name in CONTROL_TOOLS
+            for entry in registered
+        ):
+            return []
+        try:
+            proof = read_orchestrator_proof(auth)
+            result = self._result("managed_discover", {"orchestrator_credential": proof})
+        except RelayError as exc:
+            log.debug("managed discovery unavailable: %s", exc.code)
+            return []
+        tools = result.get("tools")
+        if not isinstance(tools, list):
+            return []
+        return [
+            dict(entry)
+            for entry in tools
+            if isinstance(entry, dict)
+            and isinstance(entry.get("name"), str)
+            and entry["name"] in CONTROL_TOOLS
+        ]
+
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
         if (action := CONTROL_TOOLS.get(name)) is not None:
             return self.managed_control(action, arguments)
@@ -228,6 +260,9 @@ class LateRegistrationBackend:
         # Unregistered at initialize means no extension tools this session; the list is fixed then.
         return [] if self._backend is None else self._backend.extension_tools()
 
+    def managed_tools(self) -> list[dict[str, object]]:
+        return [] if self._backend is None else self._backend.managed_tools()
+
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
         return self._call(lambda backend: backend.ext_call(name, arguments))
 
@@ -299,6 +334,9 @@ def run_mcp(harness: Harness, env: Mapping[str, str]) -> int:
         if isinstance(backend, RelayToolBackend):
             backend.tools_listed()
 
+    def discover_tools() -> list[dict[str, object]]:
+        return backend.managed_tools() if backend is not None else []
+
     try:
         if managed:
             server = McpServer(
@@ -310,7 +348,11 @@ def run_mcp(harness: Harness, env: Mapping[str, str]) -> int:
             except RelayError as exc:
                 log.warning("serving without relayd: %s: %s", exc.code, exc.message)
                 backend = LateRegistrationBackend(exc, register)
-            server = McpServer(backend, version=__version__)
+            server = McpServer(
+                backend,
+                version=__version__,
+                discover_tools=discover_tools if orchestrator_auth is not None else None,
+            )
         return server.serve(_utf8(sys.stdin), _utf8(sys.stdout))
     except _Terminated:
         log.info("SIGTERM; MCP server stops")

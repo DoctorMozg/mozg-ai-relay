@@ -174,6 +174,7 @@ class McpServer:
         version: str,
         discover: Callable[[], ToolBackend] | None = None,
         on_tools_list: Callable[[], None] | None = None,
+        discover_tools: Callable[[], list[dict[str, object]]] | None = None,
     ) -> None:
         if not isinstance(version, str) or not version:
             raise ValueError(f"version must be a non-empty string, got {version!r}")
@@ -181,6 +182,7 @@ class McpServer:
         self._version = version
         self._discover = discover
         self._on_tools_list = on_tools_list
+        self._discover_tools = discover_tools
         self._methods: dict[str, Callable[[Mapping[str, object]], dict[str, object]]] = {
             "initialize": self._initialize,
             "ping": lambda _params: {},
@@ -194,6 +196,7 @@ class McpServer:
             "peers": self._peers,
         }
         self._ext_tools: list[dict[str, object]] = []
+        self._dynamic_tools: list[dict[str, object]] = []
 
     def handle_line(self, line: str) -> str | None:
         """One JSON-RPC line in, one reply line out, or None for a notification."""
@@ -258,6 +261,7 @@ class McpServer:
         backend = self._active_backend
         # Harnesses fix the tool list at connect (list_changed is unreliable), so it is read once.
         self._ext_tools = backend.extension_tools()
+        self._dynamic_tools = []
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {}},
@@ -274,12 +278,16 @@ class McpServer:
     def _list_tools(self, _params: Mapping[str, object]) -> dict[str, object]:
         if self._backend is not None and self._on_tools_list is not None:
             self._on_tools_list()
-        return {"tools": [*TOOLS, *self._ext_tools]}
+        if self._discover_tools is not None:
+            self._dynamic_tools = self._discover_tools()
+        return {"tools": [*TOOLS, *self._ext_tools, *self._dynamic_tools]}
 
     def _call_tool(self, params: Mapping[str, object]) -> dict[str, object]:
         name = params.get("name")
         tool = self._tools.get(name) if isinstance(name, str) else None
-        if tool is None and any(entry["name"] == name for entry in self._ext_tools):
+        if tool is None and any(
+            entry["name"] == name for entry in (*self._ext_tools, *self._dynamic_tools)
+        ):
             tool = partial(self._active_backend.ext_call, str(name))
         if tool is None:
             raise _RpcError(INVALID_PARAMS, f"unknown tool: {name!r}")
