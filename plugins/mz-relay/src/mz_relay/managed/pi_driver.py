@@ -173,14 +173,16 @@ class _PiRpc:
             fd = os.dup(stdin.fileno())
             self.pending = rid
             self.response = None
+        frame_size = len(payload)
         try:
             while payload:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
-                    # A truncated JSONL frame makes it unsafe to reuse the write channel.
-                    with self.changed:
-                        self.closed = True
-                        stdin.close()
+                    if len(payload) < frame_size:
+                        # A truncated JSONL frame makes it unsafe to reuse the write channel.
+                        with self.changed:
+                            self.closed = True
+                            stdin.close()
                     raise TimeoutError("timed out writing to Pi RPC")
                 try:
                     payload = payload[os.write(fd, payload) :]
@@ -359,6 +361,8 @@ class PiDriver:
             if rpc is None or not self.attach(request.session):
                 return False
             while True:
+                if time.monotonic() >= request.deadline:
+                    raise TimeoutError("Pi session did not become idle before relay probe")
                 state = _state(rpc.command("get_state", request.deadline))
                 if state.get("sessionId") != request.session.reference:
                     return False
