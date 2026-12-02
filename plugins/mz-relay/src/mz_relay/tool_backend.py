@@ -261,22 +261,32 @@ class LateRegistrationBackend:
         return [] if self._backend is None else self._backend.extension_tools()
 
     def managed_tools(self) -> list[dict[str, object]]:
-        return [] if self._backend is None else self._backend.managed_tools()
+        try:
+            backend = self._ensure_registered()
+        except RelayUnavailable:
+            return []
+        return backend.managed_tools()
 
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
         return self._call(lambda backend: backend.ext_call(name, arguments))
 
-    def _call(self, tool: Callable[[RelayToolBackend], str]) -> str:
+    def _ensure_registered(self) -> RelayToolBackend:
         if self._backend is not None:
-            return tool(self._backend)
+            return self._backend
         try:
             backend = self._register()
         except RelayError as exc:
             log.info("registration still fails: %s: %s", exc.code, exc.message)
             self._error = exc
             raise _unavailable(exc) from exc
-        log.info("registered on a later tool call")
+        log.info("registered after initial failure")
         self._backend = backend
+        return backend
+
+    def _call(self, tool: Callable[[RelayToolBackend], str]) -> str:
+        if self._backend is not None:
+            return tool(self._backend)
+        backend = self._ensure_registered()
         # The agent got the unavailable text at initialize, so its first answer carries the brief.
         return f"{backend.instructions()}\n\n{tool(backend)}"
 

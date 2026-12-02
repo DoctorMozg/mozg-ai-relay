@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -275,6 +276,29 @@ def test_discovery_refreshes_capability_on_same_stdio_connection(
             assert catalog(mcp) == base
 
 
+def test_managed_discovery_retries_failed_initial_registration() -> None:
+    from unittest.mock import create_autospec
+
+    from mz_relay.tool_backend import LateRegistrationBackend, RelayToolBackend
+
+    backend = create_autospec(RelayToolBackend, instance=True)
+    backend.managed_tools.return_value = [{"name": "project_status"}]
+    attempts = 0
+
+    def register() -> RelayToolBackend:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RelayError("daemon_unavailable", "fixture daemon unavailable")
+        return cast(RelayToolBackend, backend)
+
+    late = LateRegistrationBackend(RelayError("daemon_unavailable", "fixture startup"), register)
+    assert late.managed_tools() == []
+    assert late.managed_tools() == [{"name": "project_status"}]
+    assert late.managed_tools() == [{"name": "project_status"}]
+    assert attempts == 2
+
+
 def test_live_scope_fences_valid_repository_and_profile_selections(
     managed_files: ManagedFiles, relay_env: dict[str, str]
 ) -> None:
@@ -387,6 +411,63 @@ def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFil
         assert cli.call(
             "ext_human", {"ext": "notes", "action": "add", "args": {**NOTE, "project": "old"}}
         )["id"]
+
+
+def test_legacy_mutation_classifies_canonical_managed_targets(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    from mz_relay.managed.control import legacy_managed_target
+
+    files = managed_files
+    with running_daemon(files.paths, roster_text=files.roster):
+        with files.mcp(files.orchestrator(relay_env)) as mcp:
+            catalog(mcp)
+            create(mcp)
+        ticket = post(files)
+        state_dir = files.paths.state_dir
+        assert legacy_managed_target("board", "reprioritize", {"id": f" {ticket} "}, state_dir)
+        assert legacy_managed_target("board", "archive_project", {"name": " team "}, state_dir)
+        assert legacy_managed_target("board", "set_access", {"project": " team "}, state_dir)
+        assert legacy_managed_target("notes", "add", {"project": " team "}, state_dir)
+
+
+def test_status_bounds_large_display_fields_without_losing_stored_text(
+    managed_files: ManagedFiles,
+) -> None:
+    files = managed_files
+    with running_daemon(files.paths, roster_text=files.roster), files.client() as cli:
+        human(cli, "create", slug="team", title="Team", repo_alias="local", operation_id=new_id())
+        workers = worker_specs((Harness.OPENCODE,))
+        role = "reviewer " + "r" * 1_030_000
+        workers[0]["role"] = role
+        human(
+            cli,
+            "team_save",
+            project="team",
+            workers=workers,
+            expected_revision=0,
+            operation_id=new_id(),
+        )
+        ticket = post(files)
+        report = "report " + "x" * 1_990
+        board = files.paths.state_dir / "ext" / "board.db"
+        with closing(sqlite3.connect(board)) as db, db:
+            db.executemany(
+                "INSERT INTO task_events(task, at, actor, kind, note) VALUES (?, ?, ?, 'note', ?)",
+                [(ticket, index, "alice", report) for index in range(16)],
+            )
+        status = human(cli, "status", project="team", limit=64)
+        (worker,) = rows(status, "workers")
+        assert 0 < len(str(worker["role"])) < len(role)
+        reports = rows(status, "reports")
+        assert len(reports) == 16
+        assert all(0 < len(str(row["text"])) < len(report) for row in reports)
+        (record,) = ManagedRecords(board).worker_specs("team")
+        assert record.role == role
+        with closing(sqlite3.connect(board)) as db:
+            assert db.execute(
+                "SELECT note FROM task_events WHERE task=? AND kind='note' LIMIT 1", (ticket,)
+            ).fetchone() == (report,)
 
 
 def test_restart_approval_is_exact_and_single_use(

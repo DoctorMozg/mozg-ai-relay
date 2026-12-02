@@ -13,7 +13,7 @@ from mz_relay.envelope import Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ext.board_admin import designate_worker
-from mz_relay.extensions import Extensions, object_schema
+from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
@@ -40,6 +40,7 @@ from mz_relay.managed.records import (
 )
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import current_attempt, worker_record
+from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
 from mz_relay.roster import NAME_RE, Harness, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
 from mz_relay.store import Store
@@ -47,6 +48,9 @@ from mz_relay.store import Store
 log = logging.getLogger(__name__)
 _MAX_REVISION = 2**63 - 1
 _PAGE = 32
+_STATUS_PREVIEW_CHARS = 256
+# Allow room for the wire envelope and MCP text encoding.
+_STATUS_PAGE_BYTES = MAX_LINE_BYTES // 2
 _STRING = {"type": "string", "minLength": 1}
 _PAGE_FIELDS = {"after": _STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 64}}
 _PROJECT = {"project": _STRING}
@@ -208,6 +212,17 @@ class ProjectControl:
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
         project = self._project(slug)
+        if action is ControlAction.STATUS:
+            with self.records.connect() as db:
+                profiles = frozenset(
+                    row["profile_id"]
+                    for row in db.execute(
+                        "SELECT DISTINCT profile_id FROM managed_workers "
+                        "WHERE project=? AND profile_id IS NOT NULL",
+                        (slug,),
+                    )
+                )
+            return ControlSelection(action, slug, project.spec.repo_alias, profiles)
         specs: tuple[WorkerSpec, ...]
         if action is ControlAction.DISPATCH:
             member = self.records.worker(args.text("worker_id"))
@@ -388,16 +403,6 @@ class ProjectControl:
     ) -> None:
         reason = self._dispatch_refusal(db, row)
         message_id: str = row["message_id"]
-        if reason is not None:
-            # A durable relay record can prove that an earlier, authorized enqueue completed.
-            stored = self.deps.store.get(row["principal"], message_id)
-            if stored is not None and (
-                stored.envelope.to,
-                stored.envelope.kind,
-                stored.envelope.body,
-            ) == (row["worker_id"], Kind.REQUEST, row["body"]):
-                self._finish_dispatch(db, row, None)
-                return
         if reason is None:
             try:
                 send(
@@ -418,6 +423,15 @@ class ProjectControl:
                     self._retry(db, row, now, exc.code)
                     return
                 reason = exc.code
+        if reason is not None:
+            # A durable relay record can prove that an earlier, authorized enqueue completed.
+            stored = self.deps.store.get(row["principal"], message_id)
+            if stored is not None and (
+                stored.envelope.to,
+                stored.envelope.kind,
+                stored.envelope.body,
+            ) == (row["worker_id"], Kind.REQUEST, row["body"]):
+                reason = None
         self._finish_dispatch(db, row, reason)
 
     @staticmethod
@@ -462,57 +476,61 @@ class ProjectControl:
             if revision != str(project.revision):
                 raise RelayError("conflict", "project revision changed; restart pagination")
             after = worker
-        team = sorted(self.records.team(slug), key=lambda member: member.worker_id)
-        visible = [member for member in team if after is None or member.worker_id > after]
-        page = visible[:limit]
-        workers = [
-            {
-                "worker_id": member.worker_id,
-                "slot_key": member.slot_key,
-                "harness": member.spec.harness,
-                "profile_id": member.spec.profile_id,
-                "role": member.spec.role,
-            }
-            for member in page
-            if member.spec is not None
-        ]
-        ids = {member.worker_id for member in page}
-        attempts = [
-            self._attempt_card(row)
-            for row in self.deps.supervisor.status(slug, after=after, limit=limit)
-            if row.attempt.ref.worker_id in ids
-        ]
         with self.records.connect() as db:
+            workers = db.execute(
+                "SELECT worker_id,slot_key,profile_id,"
+                "json_extract(launch_spec,'$.harness') AS harness,"
+                "substr(json_extract(launch_spec,'$.role'),1,?) AS role FROM managed_workers "
+                "WHERE project=? AND profile_id IS NOT NULL AND worker_id>? "
+                "ORDER BY worker_id LIMIT ?",
+                (_STATUS_PREVIEW_CHARS, slug, after or "", limit + 1),
+            ).fetchall()
             tickets = db.execute(
                 "SELECT id,title,state,priority,assignee,designated_worker FROM tasks "
                 "WHERE project=? ORDER BY n DESC LIMIT ?",
                 (slug, limit),
             ).fetchall()
             reports = db.execute(
-                "SELECT e.task AS ticket_id,e.at,e.actor,e.note AS text FROM task_events e "
+                "SELECT e.task AS ticket_id,e.at,e.actor,substr(e.note,1,?) AS text "
+                "FROM task_events e "
                 "JOIN tasks t ON t.id=e.task WHERE t.project=? AND e.kind='note' "
                 "ORDER BY e.id DESC LIMIT ?",
-                (slug, limit),
+                (_STATUS_PREVIEW_CHARS, slug, limit),
             ).fetchall()
             dispatches = db.execute(
                 "SELECT * FROM managed_dispatch_outbox WHERE project=? "
                 "ORDER BY message_id DESC LIMIT ?",
                 (slug, limit),
             ).fetchall()
-        return {
+        attempts = {
+            row.attempt.ref.worker_id: self._attempt_card(row)
+            for row in self.deps.supervisor.status(slug, after=after, limit=limit)
+        }
+        result: dict[str, object] = {
             **asdict(project.spec),
+            "title": project.spec.title[:_STATUS_PREVIEW_CHARS],
             "project_id": slug,
             "revision": project.revision,
-            "workers": workers,
-            "attempts": attempts,
             "tickets": [dict(row) for row in tickets],
             "reports": [dict(row) for row in reports],
             "dispatches": [self._dispatch_card(row) for row in dispatches],
-            "next_cursor": f"{project.revision}:{page[-1].worker_id}"
-            if len(visible) > limit
-            else None,
             "watch_seq": self.deps.store.events_after(None, 1).last_seq,
         }
+        count = min(limit, len(workers))
+        while True:
+            page = workers[:count]
+            result["workers"] = [dict(row) for row in page]
+            result["attempts"] = [
+                attempts[row["worker_id"]] for row in page if row["worker_id"] in attempts
+            ]
+            result["next_cursor"] = (
+                f"{project.revision}:{page[-1]['worker_id']}" if len(workers) > count else None
+            )
+            if len(encode(Response(0, True, result=result))) <= _STATUS_PAGE_BYTES:
+                return result
+            if count <= 1:
+                raise RelayError("invalid_request", "managed status exceeds its response budget")
+            count //= 2
 
     def _attempt_card(self, row: AttemptStatus) -> dict[str, object]:
         attempt = row.attempt
@@ -547,10 +565,11 @@ class ProjectControl:
             after = args.optional_text("after") or ""
             with self.records.connect() as db:
                 rows = db.execute(
-                    "SELECT p.name AS project_id,p.title,p.archived,m.repo_alias,m.revision "
+                    "SELECT p.name AS project_id,substr(p.title,1,?) AS title,"
+                    "p.archived,m.repo_alias,m.revision "
                     "FROM managed_projects m JOIN projects p ON p.name=m.project "
                     "WHERE p.name>? ORDER BY p.name LIMIT ?",
-                    (after, limit + 1),
+                    (_STATUS_PREVIEW_CHARS, after, limit + 1),
                 ).fetchall()
             return {
                 "projects": [dict(row) for row in rows[:limit]],
@@ -613,16 +632,17 @@ def legacy_managed_target(
     board = state_dir / "ext" / "board.db"
     if ext not in {"board", "notes"} or not board.is_file():
         return False
-    project = arguments.get("project")
+    args = ExtArgs(arguments, set(arguments))
+    project: str | None = None
     records = ManagedRecords(board)
     with records.connect() as db:
         if not board_data.managed_schema(db):
             return False
         if ext == "board" and action in {"create_project", "archive_project"}:
-            project = arguments.get("name")
+            project = args.optional_text("name")
         elif ext == "board" and action != "set_access":
-            ticket = arguments.get("id")
-            if not isinstance(ticket, str):
+            ticket = args.optional_text("id")
+            if ticket is None:
                 return False
             found = db.execute("SELECT project FROM tasks WHERE id=?", (ticket,)).fetchone()
             project = None if found is None else found["project"]
@@ -637,4 +657,6 @@ def legacy_managed_target(
                     "SELECT project FROM notes WHERE id=?", (note_id,)
                 ).fetchone()
                 project = None if found is None else found["project"]
-        return isinstance(project, str) and board_data.managed_project(db, project)
+        else:
+            project = args.optional_text("project")
+        return project is not None and board_data.managed_project(db, project)

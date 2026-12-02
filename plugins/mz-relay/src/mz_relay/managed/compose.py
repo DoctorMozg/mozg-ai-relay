@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mz_relay.clock import Clock
@@ -74,14 +74,16 @@ class _KeeperRoute:
             return self._deliver(job)
         if self._legacy is None:
             return DeliveryResult(Outcome.FALLBACK)
-        return self._legacy.deliver(job)
+        result = self._legacy.deliver(job)
+        return replace(result, via=result.via or self._legacy.via)
 
     def confirm(self, job: DeliveryJob) -> DeliveryResult:
         if job.binding.mode == _KEEPER_BINDING.mode:
             return self._deliver(job)
         if self._legacy is None:
             return DeliveryResult(Outcome.FALLBACK)
-        return self._legacy.confirm(job)
+        result = self._legacy.confirm(job)
+        return replace(result, via=result.via or self._legacy.via)
 
     def _deliver(self, job: DeliveryJob) -> DeliveryResult:
         if job.attempt_id is None or not job.spec.name.startswith(MANAGED_PREFIX):
@@ -221,16 +223,15 @@ class ManagedRuntime:
         return attested if attested is not None and attested.ref == ref else None
 
     def _mcp_epoch(self, ref: AttemptRef) -> str | None:
-        # Keep the epoch across disconnects so socket liveness can change independently.
-        attestation = self._attestation(ref)
-        return None if attestation is None else attestation.epoch
-
-    def _attestation_live(self, ref: AttemptRef) -> bool:
+        # Keep the connection watermark but stop trusting a disconnected socket.
         attestation = self._attestation(ref)
         if attestation is None:
-            return False
+            return None
         reg = self._deps.store.registration(attestation.token)
-        return reg is not None and reg.online
+        return attestation.epoch if reg is not None and reg.online else None
+
+    def _attestation_live(self, ref: AttemptRef) -> bool:
+        return self._mcp_epoch(ref) is not None
 
     def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
         observed = self._activity.get(ref.worker_id)

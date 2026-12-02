@@ -50,6 +50,7 @@ class Outcome(StrEnum):
 class DeliveryResult:
     outcome: Outcome
     detail: str = ""
+    via: str | None = None
 
 
 @dataclass(frozen=True)
@@ -347,7 +348,7 @@ class DeliveryEngine:
             self._deferred.discard(key)
         match result.outcome:
             case Outcome.CONFIRMED:
-                change = StatusChange(Status.DELIVERED, via=attempt.adapter.via)
+                change = StatusChange(Status.DELIVERED, via=result.via or attempt.adapter.via)
             case Outcome.HANDED_OFF:
                 # A confirm that is still waiting keeps the original hand-off time.
                 handed_off_at = now if expected is Status.DELIVERING else None
@@ -368,6 +369,14 @@ class DeliveryEngine:
             case _:
                 assert_never(result.outcome)
         if not self._write(row, change, expected, what):
+            if change.via is not None and attempt.attempt_id is not None:
+                self._deps.store.record_acked_delivery(
+                    row.envelope.source,
+                    row.envelope.id,
+                    change.via,
+                    now,
+                    attempt_id=attempt.attempt_id,
+                )
             return
         env = row.envelope
         if result.outcome is Outcome.DEFERRED and deferred_before:

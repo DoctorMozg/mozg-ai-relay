@@ -29,7 +29,18 @@ from mz_relay.managed.keeper_client import KeeperPhase
 from mz_relay.relayd import EXIT_CONFIG, EXIT_OK, DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
 from mz_relay.service import ProjectDispatch, RelayService
-from relay_rig import PROC_WAIT_S, WAIT_S, FakeClock, InThread, McpProc, socket_accepts, wait_until
+from relay_rig import (
+    BOB_SOCKET,
+    PROC_WAIT_S,
+    WAIT_S,
+    FakeAdapter,
+    FakeClock,
+    InThread,
+    MakeRig,
+    McpProc,
+    socket_accepts,
+    wait_until,
+)
 from test_managed_control import (
     ATTEMPT_ENV,
     CONTROL_TOOLS,
@@ -186,6 +197,38 @@ def boot_team(runtime: OfflineRuntime, env: dict[str, str], profiles: tuple[Harn
     )
 
 
+def test_status_pages_without_loading_entire_team(
+    runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mz_relay.managed import control
+    from mz_relay.managed.records import ManagedRecords
+    from mz_relay.protocol import Response, encode
+
+    def reject_unpaged(_records: ManagedRecords, _project: str) -> object:
+        raise AssertionError("status loaded the whole team")
+
+    files = runtime.files
+    with runtime.daemon():
+        boot_team(runtime, relay_env, (Harness.OPENCODE, Harness.PI))
+        with files.mcp(files.orchestrator(relay_env)) as mcp, monkeypatch.context() as patch:
+            catalog(mcp)
+            patch.setattr(ManagedRecords, "team", reject_unpaged)
+            page = call(mcp, "project_status", project="team", limit=1)
+            last = call(mcp, "project_status", project="team", limit=1, after=page["next_cursor"])
+            (first_worker,) = rows(page, "workers")
+            (last_worker,) = rows(last, "workers")
+            assert {first_worker["slot_key"], last_worker["slot_key"]} == {"opencode", "pi"}
+            assert last["next_cursor"] is None
+
+            one_row_budget = max(
+                len(encode(Response(0, True, result=entry))) for entry in (page, last)
+            )
+            patch.setattr(control, "_STATUS_PAGE_BYTES", one_row_budget)
+            limited = call(mcp, "project_status", project="team", limit=2)
+            assert len(rows(limited, "workers")) == 1
+            assert limited["next_cursor"] == page["next_cursor"]
+
+
 def dispatch(mcp: McpProc, worker: str, ticket: str) -> dict[str, object]:
     assert "project_dispatch" in catalog(mcp)
     return call(
@@ -261,12 +304,16 @@ def test_four_provider_routes_ack_and_reconnect(
                     )
                     worker.tool("ack", id=msg_id)
                     assert cli.call("message", message)["status"] == "acked"
+    # Use different attempts to prove each half independently.
+    probe_first, attestation_first, *_ = runtime.keepers
+    refs = (probe_first, attestation_first)
+    first, second = (runtime.keepers[ref] for ref in refs)
+    first_refreshes, second_refreshes = first.refreshes, second.refreshes
     with runtime.daemon(), files.client() as cli:
-        # Use different attempts to prove each half independently.
-        (probe_first, attestation_first, *_) = runtime.keepers
-        refs = (probe_first, attestation_first)
-        first, second = (runtime.keepers[ref] for ref in refs)
-        assert wait_until(lambda: min(first.refreshes, second.refreshes) > 0, PROC_WAIT_S)
+        assert wait_until(
+            lambda: first.refreshes > first_refreshes and second.refreshes > second_refreshes,
+            PROC_WAIT_S,
+        )
         first.state = replace(first.state, probe=ProbeState.SUCCEEDED)
         assert wait_until(
             lambda: attempt_status(cli, probe_first)["probe"] == "succeeded", PROC_WAIT_S
@@ -294,6 +341,31 @@ def test_four_provider_routes_ack_and_reconnect(
                 for field in ("attempt_id", "native_session_id", "job_id"):
                     assert current[field] == before[ref][field]
         assert all(keeper.starts == 1 for keeper in runtime.keepers.values())
+
+
+def test_disconnect_refreshes_live_keeper_without_daemon_restart(
+    runtime: OfflineRuntime, relay_env: dict[str, str]
+) -> None:
+    files = runtime.files
+    with runtime.daemon(), files.client() as cli:
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        attempt_env = {ATTEMPT_ENV: str(keeper.auth_file)}
+        with files.mcp(relay_env, name=ref.worker_id, **attempt_env) as worker:
+            catalog(worker)
+            worker.tool("peers")
+            assert wait_until(partial(is_ready, cli, ref), PROC_WAIT_S)
+            before = attempt_status(cli, ref)
+            refreshes = keeper.refreshes
+        assert wait_until(lambda: keeper.refreshes > refreshes, PROC_WAIT_S)
+        assert not is_ready(cli, ref)
+        with files.mcp(relay_env, name=ref.worker_id, **attempt_env) as worker:
+            catalog(worker)
+            worker.tool("peers")
+            keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+            assert wait_until(partial(is_ready, cli, ref), PROC_WAIT_S)
+        assert attempt_status(cli, ref)["native_session_id"] == before["native_session_id"]
+        assert keeper.starts == 1
 
 
 def test_superseded_mcp_cannot_attest_or_route_for_replacement(
@@ -350,6 +422,66 @@ def test_superseded_mcp_cannot_attest_or_route_for_replacement(
                 assert (
                     cli.call("message", {"id": message_id, "source": source})["status"] == "acked"
                 )
+
+
+def test_ack_before_keeper_reply_keeps_both_delivery_facts(
+    runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = Event(), Event()
+    normal_deliver = OfflineKeeper.deliver
+
+    def delayed(
+        keeper: OfflineKeeper, message_id: str, body: str, *, source: str
+    ) -> DeliveryAcceptance:
+        entered.set()
+        if not release.wait(PROC_WAIT_S):
+            raise TimeoutError("fixture did not release keeper")
+        return normal_deliver(keeper, message_id, body, source=source)
+
+    monkeypatch.setattr(OfflineKeeper, "deliver", delayed)
+    files = runtime.files
+    with runtime.daemon(), files.client() as cli:
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        ticket = post(files)
+        with (
+            files.mcp(files.orchestrator(relay_env)) as planner,
+            files.mcp(
+                relay_env, name=ref.worker_id, **{ATTEMPT_ENV: str(keeper.auth_file)}
+            ) as worker,
+        ):
+            catalog(worker)
+            worker.tool("peers")
+            message_id = str(dispatch(planner, ref.worker_id, ticket)["message_id"])
+            try:
+                assert entered.wait(PROC_WAIT_S)
+                worker.tool("ack", id=message_id)
+                initial = dispatch_status(cli, message_id)
+                assert initial["acknowledged"] is True
+                assert initial["delivered"] is False
+            finally:
+                release.set()
+            assert wait_until(
+                lambda: dispatch_status(cli, message_id)["delivered"] is True, PROC_WAIT_S
+            )
+            final = dispatch_status(cli, message_id)
+            assert final["delivery_status"] == "acked"
+            assert final["acknowledged"] is True
+
+
+def test_legacy_route_keeps_delivery_label_in_managed_mode(make_rig: MakeRig) -> None:
+    from mz_relay.managed.compose import _KeeperRoute
+    from mz_relay.managed.keeper_client import KeeperClient
+
+    def no_keeper(_ref: AttemptRef) -> KeeperClient:
+        raise AssertionError("legacy delivery selected a keeper")
+
+    rig = make_rig(_KeeperRoute(FakeAdapter(via="legacy-native"), no_keeper))
+    rig.register("bob", BOB_SOCKET)
+    message_id = rig.queue()
+
+    assert rig.engine.run_once(Harness.OPENCODE) == 1
+    assert rig.row(message_id).via == "legacy-native"
 
 
 def ticket_designation(files: ManagedFiles, ticket: str) -> tuple[object, object]:
@@ -480,7 +612,9 @@ def logical_dispatches(files: ManagedFiles) -> list[tuple[str, str, str, str]]:
         ]
 
 
-@pytest.mark.parametrize("interrupt", ["same-daemon", "before-insert", "after-insert"])
+@pytest.mark.parametrize(
+    "interrupt", ["same-daemon", "before-insert", "after-insert", "after-insert-revoked"]
+)
 def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
     runtime: OfflineRuntime,
     relay_env: dict[str, str],
@@ -497,8 +631,10 @@ def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
         attempted.append(request)
         if retry.is_set():
             retried.set()
+            if interrupt == "after-insert-revoked":
+                raise RelayError("not_allowed", "fixture scope changed during replay")
             return original(service, request)
-        if interrupt == "after-insert":
+        if interrupt.startswith("after-insert"):
             original(service, request)
         raise OSError("fixture interrupts dispatch before durable completion")
 
@@ -532,7 +668,7 @@ def test_dispatch_drains_without_caller_and_recovers_both_boundaries(
         designated = ticket_designation(files, ticket)
         assert designated[0] == ref.worker_id
         assert [message[0] for message in logical_dispatches(files)] == (
-            [message_id] if interrupt == "after-insert" else []
+            [message_id] if interrupt.startswith("after-insert") else []
         )
         if interrupt == "same-daemon":
             retry.set()
