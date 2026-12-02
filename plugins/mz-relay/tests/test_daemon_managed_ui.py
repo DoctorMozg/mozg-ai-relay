@@ -721,8 +721,9 @@ def test_archive_download_and_restore_across_two_daemons(
         assert target.ok(f"{MANAGED}?project=team")["attempts"] == []
 
 
-def test_restore_bridge_uses_a_separate_response_budget_and_keeps_retry_identity(
-    managed_files: ManagedFiles, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("action", ["restore", "save", "export"])
+def test_archive_bridge_uses_a_separate_response_budget_and_keeps_retry_identity(
+    action: str, managed_files: ManagedFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     daemon = relayd.RelayDaemon(relayd.DaemonConfig(managed_files.paths, SystemClock()), {})
     client = RelayClient(managed_files.paths.socket)
@@ -739,11 +740,17 @@ def test_restore_bridge_uses_a_separate_response_budget_and_keeps_retry_identity
     monkeypatch.setattr(client, "call", call)
     monkeypatch.setattr(daemon, "_connect_ui", lambda: client)
     assert daemon._managed_ui("list", {}) == {"project_id": "team"}
-    payload = {"archive": "e30=", "operation_id": "test-restore"}
-    with pytest.raises(RelayError, match="same archive and operation ID") as lost:
-        daemon._managed_ui("restore", payload)
-    assert lost.value.code == "restore_outcome_unknown"
-    assert daemon._managed_ui("restore", payload) == {"project_id": "team"}
+    payload = {"operation_id": f"test-{action}"}
+    if action == "restore":
+        payload["archive"] = "e30="
+        code, match = "restore_outcome_unknown", "same archive and operation ID"
+    else:
+        payload["project"] = "team"
+        code, match = "archive_outcome_unknown", "same project and operation ID"
+    with pytest.raises(RelayError, match=match) as lost:
+        daemon._managed_ui(action, payload)
+    assert lost.value.code == code
+    assert daemon._managed_ui(action, payload) == {"project_id": "team"}
     assert calls[0][2] is None
     _, _, timeout = calls[1]
     assert timeout is not None
@@ -753,7 +760,7 @@ def test_restore_bridge_uses_a_separate_response_budget_and_keeps_retry_identity
         == calls[2]
         == (
             "managed_human",
-            {"action": "restore", "args": payload, "operator_credential": OPERATOR},
+            {"action": action, "args": payload, "operator_credential": OPERATOR},
             timeout,
         )
     )

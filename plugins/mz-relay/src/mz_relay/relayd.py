@@ -62,8 +62,8 @@ MAX_WAIT_S = 1.0
 # Bounded so a stuck `wait` op or adapter call cannot keep a stopping daemon alive.
 DRAIN_S = 2.0
 JOIN_S = 5.0
-# Restore may run several Git commands with individual 20-second budgets.
-RESTORE_RESPONSE_TIMEOUT_S = 120.0
+# Archive mutations can run several Git commands with individual 20-second budgets.
+ARCHIVE_RESPONSE_TIMEOUT_S = 120.0
 _PEERCRED = struct.Struct("iII")
 LOG_FORMAT = "%(asctime)s relayd[%(process)d] %(levelname)s %(name)s: %(message)s"
 
@@ -322,16 +322,21 @@ class RelayDaemon:
         proof = _operator_proof(self._paths)
         request = {"action": action, "args": dict(args), "operator_credential": proof}
         with contextlib.closing(self._connect_ui()) as client:
-            if action != "restore":
+            if action not in {"save", "export", "restore"}:
                 return client.call("managed_human", request)
             try:
-                return client.call("managed_human", request, timeout_s=RESTORE_RESPONSE_TIMEOUT_S)
+                return client.call("managed_human", request, timeout_s=ARCHIVE_RESPONSE_TIMEOUT_S)
             except DaemonUnavailable:
-                # A lost reply does not cancel the journaled restore.
-                log.warning("restore response lost; outcome is unknown")
+                # The relay may finish a mutation after its caller loses the reply.
+                log.warning("response lost during archive action %s; outcome is unknown", action)
+                if action == "restore":
+                    raise RelayError(
+                        "restore_outcome_unknown",
+                        "Restore may still finish. Retry with the same archive and operation ID.",
+                    ) from None
                 raise RelayError(
-                    "restore_outcome_unknown",
-                    "Restore may still finish. Retry with the same archive and operation ID.",
+                    "archive_outcome_unknown",
+                    "Archive may still finish. Retry with the same project and operation ID.",
                 ) from None
 
     def _background_threads(self, server: _Server) -> list[threading.Thread]:
