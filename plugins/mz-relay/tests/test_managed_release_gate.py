@@ -12,6 +12,19 @@ from pathlib import Path
 from typing import TypedDict, cast, get_type_hints
 
 import pytest
+from managed_live_rig import (
+    LiveRelay,
+    expect_policy_error,
+    probe_unsupported_profile,
+    require_ack_order,
+    require_native_observations,
+)
+from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.keeper_client import ProcessIdentity
+from mz_relay.roster import Harness, Label, ToolMode
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESSES = ("claude", "codex", "pi", "opencode")
@@ -532,14 +545,32 @@ def test_reviewer_must_have_a_different_grant_even_when_both_can_review(
         validate_release_evidence(evidence)
 
 
-def pytest_project(root: Path, source: str) -> Path:
+def pytest_project(root: Path, source: str, *, canonical_gate: bool = False) -> Path:
     for name in ("Makefile", "pyproject.toml"):
         shutil.copyfile(ROOT / name, root / name)
+    if not canonical_gate:
+        # These synthetic suites exercise marker selection and outcome handling only.
+        makefile = root / "Makefile"
+        makefile.write_text(makefile.read_text().replace(" --managed-release", ""))
     suite = root / "plugins/mz-relay/tests/live"
     suite.mkdir(parents=True)
     test = suite / "test_live_managed.py"
     test.write_text(source)
     return test.relative_to(root)
+
+
+@pytest.mark.parametrize("case", ["test_other_provider", "test_real_managed_mixed_team_release"])
+def test_real_make_gate_requires_canonical_node_with_evidence(tmp_path: Path, case: str) -> None:
+    pytest_project(
+        tmp_path,
+        f"import pytest\npytestmark = pytest.mark.live_managed\ndef {case}(): pass\n",
+        canonical_gate=True,
+    )
+    result = run_offline(tmp_path, "make", "live-managed")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "1 passed" in output, output
+    assert "canonical managed release scenario and evidence are required" in output, output
 
 
 def run_offline(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -650,3 +681,138 @@ def test_live_target_rejects_collection_skip_even_with_a_passing_case(tmp_path: 
     assert result.returncode != 0, output
     assert "1 passed" in output, output
     assert "1 skipped" in output, output
+
+
+@pytest.mark.parametrize("ack_seq", [3, 4, 5, 6])
+def test_ack_must_follow_delivery_of_its_instruction(ack_seq: int) -> None:
+    events = [
+        {
+            "seq": seq,
+            "message_id": message,
+            "status": status,
+            "actor": actor,
+            "attempt_id": "attempt",
+        }
+        for seq, message, status, actor in (
+            (1, "work", "queued", "alice"),
+            (2, "work", "delivered", "worker"),
+            (3, "instruction", "queued", "user"),
+            (5, "instruction", "delivered", "worker"),
+            (ack_seq, "work", "acked", "worker"),
+        )
+    ]
+    receipt = {
+        "delivery_trace": [*events[:2], events[-1]],
+        "ack_instruction": events[2:4],
+        "ack_instruction_for": "work",
+    }
+    if ack_seq > 5:
+        require_ack_order(receipt)
+    else:
+        with pytest.raises(ValueError, match="ACK must follow"):
+            require_ack_order(receipt)
+
+
+@pytest.mark.parametrize("actual", ["not_found", "invalid_args", "internal_error"])
+def test_policy_evidence_requires_the_specific_result(actual: str) -> None:
+    def read() -> None:
+        raise RelayError(actual, "no project private")
+
+    if actual == "not_found":
+        assert expect_policy_error(read, "not_found", "no project private") == actual
+    else:
+        with pytest.raises(AssertionError, match="specific not_found"):
+            expect_policy_error(read, "not_found", "no project private")
+
+
+@pytest.mark.parametrize("harness", list(Harness))
+def test_native_profile_rejection_is_observed_without_launch(harness: Harness) -> None:
+    profile = HarnessProfile(
+        harness.value,
+        harness,
+        Path("/nonexistent/release-fixture"),
+        "env",
+        "fixture-model",
+        Label.PERSONAL,
+        frozenset(),
+        ToolMode.FULL,
+        ProfileScope.WORKSPACE,
+    )
+    ref = AttemptRef("mzr-offline", new_id())
+    observed = probe_unsupported_profile(profile, ref)
+    assert observed["attempt_id"] == ref.attempt_id
+    assert observed["harness"] == harness.value
+    assert observed["result"] == "profile_rejected"
+
+
+def test_native_preload_evidence_rejects_ambient_or_reused_challenges() -> None:
+    unsupported = {
+        "harness": "pi",
+        "attempt_id": "attempt",
+        "probe": "read_only_scope",
+        "result": "profile_rejected",
+    }
+    skill = {
+        "attempt_id": "attempt",
+        "skill": "relay-release-pi",
+        "availability": "scoped_guidance",
+        "admission": "appended_system_prompt",
+        "challenge_sha256": "a" * 64,
+    }
+    row = {
+        "harness": "pi",
+        "attempt_id": "attempt",
+        "unsupported_profile": unsupported,
+        "skill_observation": skill,
+        "transport": "pi_native",
+        "transport_observation": {"route": "scoped_builtin_stdio", "registered_mcp_pid": 123},
+    }
+    seen: set[str] = set()
+    require_native_observations(row, seen)
+    with pytest.raises(ValueError, match="unique challenge"):
+        require_native_observations(row, seen)
+    with pytest.raises(ValueError, match="native preload"):
+        require_native_observations(
+            {**row, "skill_observation": dict(skill) | {"admission": "ambient"}}, set()
+        )
+    with pytest.raises(ValueError, match=r"unsupported_profile\.attempt_id"):
+        require_native_observations(
+            {**row, "unsupported_profile": {**unsupported, "attempt_id": "old-attempt"}}, set()
+        )
+    with pytest.raises(ValueError, match=r"transport_observation\.route"):
+        require_native_observations(
+            {**row, "transport_observation": {"route": "legacy_socket"}}, set()
+        )
+
+
+def test_cleanup_continues_after_daemon_and_record_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = LiveRelay.__new__(LiveRelay)
+    rig.child = None
+    rig.keepers = tmp_path
+    rig.tracked = {}
+    existing = tmp_path / "broken"
+    existing.mkdir()
+    corrupt = existing / "status.json"
+    corrupt.write_text("fixture sensitive value")
+    corrupt.chmod(0o600)
+
+    def failed_stop() -> None:
+        raise TimeoutError("fixture sensitive value")
+
+    monkeypatch.setattr(rig, "stop", failed_stop)
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]) as process:
+        try:
+            owner = ProcessIdentity.capture(process.pid)
+            assert owner is not None
+            rig.owned_processes = {owner}
+            with pytest.raises(
+                AssertionError, match=r"daemon: TimeoutError.*keeper status"
+            ) as error:
+                rig.close()
+            assert "fixture sensitive value" not in str(error.value)
+            assert process.wait(timeout=2) != 0
+        finally:
+            if process.poll() is None:
+                process.kill()

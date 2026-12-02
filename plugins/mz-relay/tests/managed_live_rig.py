@@ -7,35 +7,42 @@ import logging
 import os
 import re
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 from mz_relay.adapters import AdapterContext, build_adapters
 from mz_relay.cli import main
 from mz_relay.client import RelayClient
 from mz_relay.clock import SystemClock
-from mz_relay.launcher import daemon_env
+from mz_relay.errors import RelayError
+from mz_relay.launcher import daemon_env, relay_command
+from mz_relay.managed.codex_driver import CodexDriver, CodexDriverError, _descends_from
 from mz_relay.managed.compose import keeper_drivers
-from mz_relay.managed.config import load_managed_config
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.config import HarnessProfile, ProfileScope, load_managed_config
+from mz_relay.managed.contracts import AttemptRef, SkillMode
 from mz_relay.managed.driver import (
     DriverEvent,
     DriverInspection,
+    LaunchRequest,
     NativeSession,
+    ProbeState,
     safe_identifier,
     wire_items,
     wire_object,
     wire_text,
 )
-from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperStatus, ProcessIdentity
 from mz_relay.managed.opencode_driver import OpenCodeDriver
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
@@ -214,10 +221,149 @@ def require_release_evidence(raw: object) -> None:
     log.info("Managed release evidence verified for all four harnesses")
 
 
+def require_ack_order(raw: object) -> None:
+    delivery = Evidence(raw, "delivery")
+    original = delivery.items("delivery_trace")
+    instruction = delivery.items("ack_instruction")
+    delivery.require("ack_instruction", len(original) == 3 and len(instruction) == 2)
+    events = [
+        Evidence(item, "delivery event") for item in original[:2] + instruction + original[2:]
+    ]
+    expected = ("queued", "delivered", "queued", "delivered", "acked")
+    sequence: list[int] = []
+    worker = events[1].text("actor")
+    attempt = events[1].text("attempt_id")
+    message = events[0].text("message_id")
+    command = events[2].text("message_id")
+    delivery.require("ack_instruction", command != message)
+    delivery.require("ack_instruction_for", delivery.text("ack_instruction_for") == message)
+    for index, (event, status) in enumerate(zip(events, expected, strict=True)):
+        seq = event.data.get("seq")
+        if type(seq) is not int or seq <= 0:
+            raise ValueError("delivery event sequence is missing")
+        sequence.append(seq)
+        event.require("status", event.text("status") == status)
+        event.require("attempt_id", event.text("attempt_id") == attempt)
+        event.require(
+            "message_id", event.text("message_id") == (command if index in (2, 3) else message)
+        )
+        allowed = (
+            event.text("actor") != worker if status == "queued" else event.text("actor") == worker
+        )
+        event.require("actor", allowed)
+    if len(set(sequence)) != len(sequence) or sequence != sorted(sequence):
+        raise ValueError("ACK must follow keeper delivery of its explicit instruction")
+
+
+class UnsupportedProfile(TypedDict):
+    harness: str
+    attempt_id: str
+    probe: str
+    result: str
+
+
+UNSUPPORTED_PROFILES = {
+    Harness.CLAUDE: ("account", "Claude managed account must be env"),
+    Harness.CODEX: ("account", "Codex profile needs a local absolute account directory"),
+    Harness.PI: ("read_only_scope", "Pi cannot enforce the read-only profile"),
+    Harness.OPENCODE: (
+        "account",
+        "OpenCode requires account='env' and scoped environment credentials",
+    ),
+}
+
+SKILL_MECHANISMS = {
+    Harness.CLAUDE: ("command_catalog", "managed_context"),
+    Harness.CODEX: ("typed_catalog", "typed_initial_turn"),
+    Harness.PI: ("scoped_guidance", "appended_system_prompt"),
+    Harness.OPENCODE: ("v2_catalog", "v2_prompt_receipt"),
+}
+
+
+def probe_unsupported_profile(profile: HarnessProfile, ref: AttemptRef) -> UnsupportedProfile:
+    harness = profile.harness
+    probe, expected = UNSUPPORTED_PROFILES[harness]
+    invalid = (
+        replace(profile, scope=ProfileScope.READ_ONLY)
+        if probe == "read_only_scope"
+        else replace(profile, account="release-unsupported-account")
+    )
+    driver = keeper_drivers()[harness]()
+    try:
+        driver.validate(invalid)
+    except (ValueError, CodexDriverError) as error:
+        if str(error) == expected:
+            return {
+                "harness": harness.value,
+                "attempt_id": ref.attempt_id,
+                "probe": probe,
+                "result": "profile_rejected",
+            }
+    raise ValueError(f"{harness.value}: expected {probe} rejection from native driver")
+
+
+def require_native_observations(raw: object, challenges: set[str]) -> None:
+    row = Evidence(raw, "provider")
+    harness = Harness(row.text("harness"))
+    rejected = row.child("unsupported_profile")
+    rejected.require("harness", rejected.text("harness") == harness.value)
+    rejected.require("attempt_id", rejected.text("attempt_id") == row.text("attempt_id"))
+    rejected.require("probe", rejected.text("probe") == UNSUPPORTED_PROFILES[harness][0])
+    rejected.require("result", rejected.text("result") == "profile_rejected")
+    skill = row.child("skill_observation")
+    skill.require("attempt_id", skill.text("attempt_id") == row.text("attempt_id"))
+    skill.require("skill", skill.text("skill") == release_skill(harness))
+    observed = (skill.text("availability"), skill.text("admission"))
+    skill.require("native preload", observed == SKILL_MECHANISMS[harness])
+    digest = skill.text("challenge_sha256")
+    skill.require("unique challenge", re.fullmatch(r"[0-9a-f]{64}", digest) is not None)
+    skill.require("unique challenge", digest not in challenges)
+    challenges.add(digest)
+    if harness is Harness.PI:
+        route = row.child("transport_observation")
+        route.require("route", route.text("route") == "scoped_builtin_stdio")
+        route.require("transport", row.text("transport") == "pi_native")
+        pid = route.data.get("registered_mcp_pid")
+        route.require("registered_mcp_pid", type(pid) is int and pid > 0)
+
+
+CANONICAL_RELEASE = (
+    "plugins/mz-relay/tests/live/test_live_managed.py::test_real_managed_mixed_team_release"
+)
+
+
 class _StrictOutcomes:
-    def __init__(self) -> None:
+    def __init__(self, require_release: bool) -> None:
         self.invalid = False
         self.passes = 0
+        self.require_release = require_release
+        self.selected: pytest.Item | None = None
+        self.release_passed = False
+        self.release_recorded = False
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        matches = [item for item in session.items if item.nodeid == CANONICAL_RELEASE]
+        if len(matches) == 1 and matches[0].get_closest_marker("live_managed") is not None:
+            self.selected = matches[0]
+
+    def record(self, request: pytest.FixtureRequest, evidence: object) -> None:
+        if not self.require_release or request.node is not self.selected:
+            raise ValueError("only the canonical managed scenario can record release evidence")
+        require_release_evidence(evidence)
+        combined = Evidence(evidence, "release")
+        challenges: set[str] = set()
+        for row in combined.items("providers"):
+            require_ack_order(row)
+            require_native_observations(row, challenges)
+            policy = Evidence(row, "provider").child("policy_observation")
+            for field, expected in (
+                ("board_write", "not_allowed"),
+                ("cross_project_notes", "not_found"),
+                ("project_control", "bad_token"),
+            ):
+                policy.require(field, policy.text(field) == expected)
+        require_ack_order(combined.child("shared").data.get("dispatch_delivery"))
+        self.release_recorded = True
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         self.invalid |= report.skipped
@@ -226,20 +372,52 @@ class _StrictOutcomes:
         self.invalid |= report.skipped or hasattr(report, "wasxfail")
         if report.when == "call" and report.passed:
             self.passes += 1
+            if report.nodeid == CANONICAL_RELEASE:
+                self.release_passed = True
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
-        if session.exitstatus == pytest.ExitCode.OK and (self.invalid or self.passes == 0):
+        missing = self.require_release and not (self.release_passed and self.release_recorded)
+        if missing:
+            reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+            if reporter is not None:
+                reporter.write_line("canonical managed release scenario and evidence are required")
+        invalid = self.invalid or self.passes == 0 or missing
+        if session.exitstatus == pytest.ExitCode.OK and invalid:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--managed-release", action="store_true", default=False)
+
+
 def pytest_configure(config: pytest.Config) -> None:
-    config.pluginmanager.register(_StrictOutcomes())
+    require_release: bool = config.getoption("--managed-release")
+    config.pluginmanager.register(_StrictOutcomes(require_release), "managed-release-outcomes")
+
+
+@pytest.fixture
+def record_managed_release(request: pytest.FixtureRequest) -> Callable[[object], None]:
+    plugin = request.config.pluginmanager.get_plugin("managed-release-outcomes")
+    if not isinstance(plugin, _StrictOutcomes):
+        raise ValueError("managed release outcome plugin is unavailable")
+    return partial(plugin.record, request)
 
 
 PROJECT = "team"
 SKILL = "relay-release"
 LIVE_PROFILES_ENV = "MZ_RELAY_LIVE_MANAGED_PROFILES"
 WAIT = 150.0
+
+
+def release_skill(harness: Harness) -> str:
+    return f"{SKILL}-{harness.value}"
+
+
+def release_skill_root(repo: Path, harness: Harness) -> Path:
+    if harness is Harness.CODEX:
+        # Codex indexes skills under the disposable repo's native catalog.
+        return repo / ".agents" / "skills"
+    return repo.parent / "release-skills"
 
 
 @dataclass(frozen=True)
@@ -326,6 +504,106 @@ def await_observation[T](description: str, read: Callable[[], T | None]) -> T:
     return observed
 
 
+def expect_policy_error(operation: Callable[[], object], code: str, message: str) -> str:
+    try:
+        operation()
+    except RelayError as error:
+        if (error.code, error.message) == (code, message):
+            return error.code
+    raise AssertionError(f"expected the specific {code} release policy result")
+
+
+def observed_pi_route(keeper: KeeperClient, state: KeeperStatus, mcp_pid: int) -> str:
+    native = state.native_process
+    probe = ProcessIdentity.capture(mcp_pid)
+    assert native is not None
+    assert probe is not None
+    proc = Path("/proc")
+    command = (proc / str(native.pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    scopes = [inner for flag, inner in pairwise(command) if flag == b"--extension"]
+    assert b"builtin:mcp" in scopes
+    cwd = Path(os.fsdecode(command[command.index(b"--agent-dir") + 1]))
+    assert cwd.resolve().is_relative_to(keeper.directory)
+    catalog = wire_object(json.loads((cwd / "mcp.json").read_bytes()))
+    relay = wire_object(wire_object(catalog["mcpServers"])["relay"])
+    expected = relay_command("mcp", "--harness", "pi")
+    assert [relay.get("command"), *wire_items(relay.get("args"))] == expected
+    assert relay.get("exposure") == "direct"
+    executed = (proc / str(mcp_pid) / "cmdline").read_bytes()
+    assert executed == b"\0".join(map(os.fsencode, expected)) + b"\0"
+    assert _descends_from(mcp_pid, native.pid)
+    assert native.is_current()
+    assert probe.is_current()
+    return "pi_native"
+
+
+def observe_managed_preload(
+    keeper: KeeperClient, state: KeeperStatus, harness: Harness, challenge: str
+) -> tuple[str, str]:
+    name = release_skill(harness)
+    assert state.attempt == keeper.attempt
+    assert state.probe is ProbeState.SUCCEEDED
+    with keeper.open_directory() as directory:
+        launch = keeper.read_launch(directory)
+    assert launch.attempt == state.attempt
+    (skill,) = launch.resources.skills
+    assert skill.reference == name
+    assert skill.required
+    assert skill.mode is SkillMode.PRELOAD
+    root = release_skill_root(launch.workspace.path, harness)
+    assert skill.path == root / name / "SKILL.md"
+    assert challenge in skill.content
+    events = {(event.kind, event.tool) for event in state.events}
+    if harness is Harness.CLAUDE:
+        assert ("skill_available", name) in events, "Claude command catalog lacks the preload"
+        _check_appended_prompt(keeper, state, "--append-system-prompt-file", skill.content)
+    elif harness is Harness.PI:
+        _check_appended_prompt(keeper, state, "--append-system-prompt", skill.content)
+    else:
+        assert ("release_skill_available", name) in events, "native catalog lacks the preload"
+        assert ("release_skill_admitted", name) in events, "no native preload admission"
+    return SKILL_MECHANISMS[harness]
+
+
+def _check_appended_prompt(
+    keeper: KeeperClient, state: KeeperStatus, flag: str, content: str
+) -> None:
+    process = state.native_process
+    assert process is not None
+    assert process.is_current()
+    argv = Path(f"/proc/{process.pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    if flag == "--append-system-prompt":
+        assert b"--no-skills" in argv, "Pi ambient skill discovery was enabled"
+    prompt = Path(os.fsdecode(argv[argv.index(os.fsencode(flag)) + 1])).resolve()
+    assert prompt.is_relative_to(keeper.directory)
+    assert content in prompt.read_text(encoding="utf-8")
+    assert process.is_current()
+
+
+def stop_owned_process(owner: ProcessIdentity) -> None:
+    if not owner.is_current():
+        return
+    try:
+        fd = os.pidfd_open(owner.pid)
+    except ProcessLookupError:
+        return
+    try:
+        if not owner.is_current():
+            return
+        if Path(f"/proc/{owner.pid}").stat().st_uid != os.getuid():
+            raise PermissionError("cleanup target has a different owner")
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                signal.pidfd_send_signal(fd, sig)
+            except ProcessLookupError:
+                return
+            if wait_until(lambda: not owner.is_current(), 2):
+                return
+        raise TimeoutError("owned process did not exit")
+    finally:
+        os.close(fd)
+
+
 class LiveRelay:
     def __init__(self, home: Path, repo: Path, profiles: Mapping[Harness, LiveProfile]) -> None:
         self.paths = paths_in(home)
@@ -344,6 +622,8 @@ class LiveRelay:
         self.board = self.paths.state_dir / "ext" / "board.db"
         self.notes = self.paths.state_dir / "ext" / "notes.db"
         self.keepers = self.paths.state_dir / "keepers"
+        self.tracked: dict[AttemptRef, KeeperStatus] = {}
+        self.owned_processes: set[ProcessIdentity] = set()
         self._configure(profiles)
 
     def _configure(self, profiles: Mapping[Harness, LiveProfile]) -> None:
@@ -353,10 +633,11 @@ class LiveRelay:
                 for p in profiles.values()
             }
         )
+        skill_roots = sorted({str(release_skill_root(self.repo, harness)) for harness in Harness})
         text = f"""
 operator_capability = "operator.key"
 executable_roots = {json.dumps(roots)}
-skill_roots = [{json.dumps(str(self.repo / ".agents" / "skills"))}]
+skill_roots = {json.dumps(skill_roots)}
 [repositories]
 local = {json.dumps(str(self.repo))}
 [orchestrators.alice]
@@ -421,13 +702,49 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
             child.wait(timeout=5)
             raise
 
+    def track(self, ref: AttemptRef) -> KeeperStatus:
+        state = KeeperClient(self.keepers, ref).snapshot()
+        self._remember(state)
+        return state
+
+    def _remember(self, state: KeeperStatus) -> None:
+        self.tracked[state.attempt] = state
+        self.owned_processes.update(
+            owner for owner in (state.keeper, state.native_process) if owner is not None
+        )
+
     def close(self) -> None:
-        self.stop()
+        failures: list[str] = []
+        daemon = self.child
+        if daemon is not None and daemon.poll() is None:
+            owner = ProcessIdentity.capture(daemon.pid)
+            if owner is not None:
+                self.owned_processes.add(owner)
+        try:
+            self.stop()
+        except (OSError, subprocess.SubprocessError) as error:
+            failures.append(f"daemon: {type(error).__name__}")
         for path in self.keepers.glob("*/status.json"):
-            state = KeeperClient.read_status(path)
+            try:
+                state = KeeperClient.read_status(path)
+                if KeeperClient(self.keepers, state.attempt).status_file != path:
+                    raise ValueError("keeper status path does not match its attempt")
+                self._remember(state)
+            except (KeeperError, OSError, ValueError, TypeError, KeyError) as error:
+                failures.append(f"keeper status: {type(error).__name__}")
+        for ref, state in self.tracked.items():
             if state.keeper is not None and state.keeper.is_current():
-                with suppress(KeeperError):
-                    KeeperClient(self.keepers, state.attempt).stop()
+                try:
+                    KeeperClient(self.keepers, ref).stop()
+                except (KeeperError, OSError, ValueError) as error:
+                    failures.append(f"keeper stop: {type(error).__name__}")
+        for owner in self.owned_processes:
+            try:
+                stop_owned_process(owner)
+            except (OSError, ValueError) as error:
+                failures.append(f"owned process cleanup: {type(error).__name__}")
+        if failures:
+            raise AssertionError("managed release cleanup: " + ", ".join(failures))
 
     @contextmanager
     def mcp(
@@ -463,10 +780,44 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
             return client.call(operation, args)
 
 
+class _ObservedCodex(CodexDriver):
+    _release_skills: tuple[str, ...] = ()
+
+    def start(self, request: LaunchRequest) -> NativeSession:
+        try:
+            native = super().start(request)
+        except CodexDriverError as error:
+            if (
+                request.auth_file is not None
+                and error.message == "required preload is not an enabled Codex skill"
+            ):
+                marker = request.auth_file.with_name("release-preload-unavailable")
+                marker.touch(mode=0o600)
+            raise
+        selected = {item.get("path") for item in self._initial if item.get("type") == "skill"}
+        self._release_skills = tuple(
+            skill.reference for skill in request.resources.skills if str(skill.path) in selected
+        )
+        return native
+
+    def inspect(self, reference: NativeSession) -> DriverInspection:
+        result = super().inspect(reference)
+        if not result.running:
+            return result
+        events = [DriverEvent("release_skill_available", name) for name in self._release_skills]
+        if self._initial_ready.is_set():
+            events.extend(
+                DriverEvent("release_skill_admitted", name) for name in self._release_skills
+            )
+        return replace(result, events=(*result.events, *events)[-32:])
+
+
 class _ObservedOpenCode(OpenCodeDriver):
     """Record only model IDs from the V2 assistant messages the driver already reads."""
 
     _observed_model: str | None = None
+    _available_skills: tuple[str, ...] = ()
+    _admitted_skills: tuple[str, ...] = ()
 
     def _api(
         self,
@@ -477,6 +828,18 @@ class _ObservedOpenCode(OpenCodeDriver):
         deadline: float | None = None,
     ) -> object:
         result = super()._api(method, path, body=body, deadline=deadline)
+        if method == "GET" and path == "/api/skill" and isinstance(result, list):
+            self._available_skills = _skill_ids(result)
+        if (
+            method == "POST"
+            and path.endswith("/prompt")
+            and body is not None
+            and isinstance(result, dict)
+            and result.get("type") == "user"
+            and result.get("id") == body.get("id")
+            and result.get("sessionID") == path.split("/")[-2]
+        ):
+            self._admitted_skills = _skill_ids(body.get("skills"))
         if method == "GET" and "/message?type=assistant" in path and isinstance(result, list):
             for item in result:
                 if not isinstance(item, dict):
@@ -499,12 +862,29 @@ class _ObservedOpenCode(OpenCodeDriver):
 
     def inspect(self, reference: NativeSession) -> DriverInspection:
         result = super().inspect(reference)
-        if self._observed_model is None:
+        if not result.running:
             return result
+        events = [DriverEvent("release_skill_available", name) for name in self._available_skills]
+        events.extend(DriverEvent("release_skill_admitted", name) for name in self._admitted_skills)
+        if self._observed_model is not None:
+            events.append(DriverEvent("release_model", self._observed_model))
         return replace(
             result,
-            events=(*result.events[-31:], DriverEvent("release_model", self._observed_model)),
+            events=(*result.events, *events)[-32:],
         )
+
+
+def _skill_ids(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        value
+        for item in raw
+        if isinstance(item, dict)
+        and isinstance(value := item.get("id"), str)
+        and value.startswith(f"{SKILL}-")
+        and safe_identifier(value, 80)
+    )
 
 
 def _release_command(*args: str) -> list[str]:
@@ -525,4 +905,9 @@ if __name__ == "__main__":
         adapters = build_adapters(AdapterContext(paths, clock, paths.pw_home, os.environ))
         daemon = RelayDaemon(DaemonConfig(paths, clock, keeper_factory=factory), adapters)
         raise SystemExit(daemon.serve_forever())
-    raise SystemExit(main(keeper_drivers={**keeper_drivers(), Harness.OPENCODE: _ObservedOpenCode}))
+    drivers = {
+        **keeper_drivers(),
+        Harness.CODEX: _ObservedCodex,
+        Harness.OPENCODE: _ObservedOpenCode,
+    }
+    raise SystemExit(main(keeper_drivers=drivers))
