@@ -16,23 +16,30 @@ import stat
 import struct
 import sys
 import threading
+import tomllib
+import webbrowser
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from types import FrameType
 
 from mz_relay import __version__
 from mz_relay.adapters import AdapterContext, build_adapters
+from mz_relay.client import RelayClient
 from mz_relay.clock import Clock, SystemClock
 from mz_relay.delivery import DeliveryEngine, EngineDeps, HarnessAdapter
-from mz_relay.errors import PathError, ProtocolError, RelayError, RosterError, StoreError
+from mz_relay.errors import AuthError, PathError, ProtocolError, RelayError, RosterError, StoreError
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
+from mz_relay.managed.config import _MAX_CONFIG, _read_private
 from mz_relay.managed.keeper_client import KeeperClient
 from mz_relay.paths import Paths
+from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
 from mz_relay.roster import Harness, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
 from mz_relay.store import Store
+from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
 
 log = logging.getLogger(__name__)
 
@@ -68,12 +75,15 @@ class DaemonConfig:
     sweep_s: float = 5.0
     version: str = __version__
     keeper_factory: KeeperFactory = KeeperClient
+    ui_port: int | None = None
 
     def __post_init__(self) -> None:
         if not self.idle_exit_s > 0:
             raise ValueError(f"idle_exit_s must be positive, got {self.idle_exit_s}")
         if not self.sweep_s > 0:
             raise ValueError(f"sweep_s must be positive, got {self.sweep_s}")
+        if self.ui_port is not None and not 0 <= self.ui_port <= 65535:
+            raise ValueError("UI port must be in 0..65535")
 
 
 class _Server(socketserver.ThreadingUnixStreamServer):
@@ -88,7 +98,11 @@ class _Server(socketserver.ThreadingUnixStreamServer):
 
     def server_bind(self) -> None:
         super().server_bind()
-        os.chmod(self._socket_path, SOCKET_MODE)
+        try:
+            os.chmod(self._socket_path, SOCKET_MODE)
+        except OSError:
+            self._socket_path.unlink(missing_ok=True)
+            raise
 
     def handle_error(self, request: object, client_address: object) -> None:
         log.exception("connection handler failed")
@@ -233,18 +247,66 @@ class RelayDaemon:
         requeued = self._engine.recover()
         if requeued:
             log.info("requeued %d messages a previous relayd left in delivery", requeued)
+        return self._serve_listeners()
+
+    def _serve_listeners(self) -> int:
         # Handlers go in before the socket exists: a client may connect and send SIGTERM at once.
-        with self._signals_stop():
+        with self._signals_stop(), contextlib.ExitStack() as cleanup:
+            ui, page = None, None
+            port = self._cfg.ui_port
+            if port is not None:
+                config = UiConfig(self._connect_ui, new_token(), bundled_static(), self._managed_ui)
+                try:
+                    ui = cleanup.enter_context(UiServer(config, port))
+                except OSError as exc:
+                    log.error("cannot listen on 127.0.0.1:%d: %s", port, exc.strerror or exc)
+                    return EXIT_CONFIG
+                try:
+                    page = write_launch_page(self._paths.runtime_dir, ui.url())
+                except OSError as exc:
+                    log.error("cannot create the UI sign-in page: %s", exc.strerror or exc)
+                    return EXIT_CONFIG
+                cleanup.callback(page.unlink, missing_ok=True)
             server = _Server(self._cfg, self._serve_connection)
             threads = self._background_threads(server)
+            ui_thread = None
+            if ui is not None:
+                ui_thread = threading.Thread(
+                    target=ui.serve_forever, kwargs={"poll_interval": POLL_S}, name="relayd-ui"
+                )
+                threads.append(ui_thread)
+            started = []
             try:
                 for thread in threads:
                     thread.start()
+                    started.append(thread)
                 log.info("relayd pid %d serving %s", os.getpid(), self._paths.socket)
+                if ui is not None and page is not None:
+                    log.info("UI listening on 127.0.0.1:%d; sign-in page %s", ui.port, page)
+                    threading.Thread(
+                        target=_open_ui_page, args=(page,), name="relayd-ui-browser", daemon=True
+                    ).start()
                 self._wait_for_stop()
             finally:
-                self._shut_down(server, threads)
+                try:
+                    if ui is not None and ui_thread in started:
+                        ui.shutdown()
+                finally:
+                    self._shut_down(server, started)
         return EXIT_OK
+
+    def _connect_ui(self) -> RelayClient:
+        client = RelayClient(self._paths.socket)
+        client.connect(client="cli")
+        return client
+
+    def _managed_ui(self, action: str, args: Mapping[str, object]) -> dict[str, object]:
+        proof = _operator_proof(self._paths)
+        with contextlib.closing(self._connect_ui()) as client:
+            return client.call(
+                "managed_human",
+                {"action": action, "args": dict(args), "operator_credential": proof},
+            )
 
     def _background_threads(self, server: _Server) -> list[threading.Thread]:
         accept = threading.Thread(
@@ -306,7 +368,8 @@ class RelayDaemon:
         # Parked `wait` ops see this and return before the drain ends and the store closes.
         self._service.stop_requested.set()
         self._notify()
-        server.shutdown()
+        if threads:
+            server.shutdown()
         server.server_close()
         self._paths.socket.unlink(missing_ok=True)
         with self._conn_lock:
@@ -438,10 +501,45 @@ def _peer_uid(sock: socket.socket) -> int:
     return int(uid)
 
 
-def run_daemon(paths: Paths, idle_exit_s: float = DEFAULT_IDLE_EXIT_S) -> int:
+def _operator_proof(paths: Paths) -> str:
+    config = _read_private(paths.config_dir / "managed.toml", "managed.toml", _MAX_CONFIG)
+    if config is None:
+        raise AuthError("managed operator capability required")
+    try:
+        name: object = tomllib.loads(config.decode("utf-8")).get("operator_capability")
+    except (ValueError, RecursionError):
+        raise AuthError("managed operator configuration is invalid") from None
+    if (
+        not isinstance(name, str)
+        or Path(name).name != name
+        or name in {"", ".", "..", "managed.toml"}
+        or "\0" in name
+    ):
+        raise AuthError("managed operator capability required")
+    raw = _read_private(paths.config_dir / name, "managed operator capability", MAX_PROOF)
+    if raw is None:
+        raise AuthError("managed operator capability required")
+    try:
+        return _credential(raw.decode("utf-8").removesuffix("\n"))
+    except UnicodeError:
+        raise AuthError("invalid managed operator capability") from None
+
+
+def _open_ui_page(page: Path) -> None:
+    try:
+        if webbrowser.open(page.as_uri()):
+            return
+    except webbrowser.Error:
+        log.debug("browser launcher reported an error")
+    log.warning("could not open the browser; open the local sign-in page at %s", page)
+
+
+def run_daemon(
+    paths: Paths, idle_exit_s: float = DEFAULT_IDLE_EXIT_S, *, ui_port: int | None = None
+) -> int:
     """Runs relayd in this process with the harness adapters, logging to stderr."""
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, stream=sys.stderr)
     clock = SystemClock()
     ctx = AdapterContext(paths=paths, clock=clock, pw_home=paths.pw_home, base_env=dict(os.environ))
-    cfg = DaemonConfig(paths=paths, clock=clock, idle_exit_s=idle_exit_s)
+    cfg = DaemonConfig(paths=paths, clock=clock, idle_exit_s=idle_exit_s, ui_port=ui_port)
     return RelayDaemon(cfg, build_adapters(ctx)).serve_forever()

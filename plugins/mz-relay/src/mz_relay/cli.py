@@ -209,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=f"exit after N seconds without connections (default {DEFAULT_IDLE_EXIT_S:g})",
     )
+    daemon.add_argument("--ui", action="store_true", help="serve the local operator UI")
+    daemon.add_argument("--ui-port", type=_port, metavar="PORT", help="UI port (default 0)")
     commands.add_parser("stop", help="shut down the running relayd")
     mcp = commands.add_parser("mcp", help="serve the relay tools to a harness over stdio")
     mcp.add_argument(
@@ -326,8 +328,13 @@ def main(
     if args.command == "version":
         sys.stdout.write(f"{PROG} {__version__}\n")
         return EXIT_OK
-    if args.command == "daemon" and args.ensure and args.idle_exit_s is not None:
-        parser.error("--idle-exit-s applies to a foreground daemon, not to --ensure")
+    if args.command == "daemon":
+        if args.ensure and args.idle_exit_s is not None:
+            parser.error("--idle-exit-s applies to a foreground daemon, not to --ensure")
+        if args.ensure and args.ui:
+            parser.error("--ui cannot be combined with --ensure")
+        if args.ui_port is not None and not args.ui:
+            parser.error("--ui-port requires --ui")
     if args.command == "mcp":
         # Path errors become an unavailable server there, so the harness still gets a reply.
         return run_mcp(Harness(args.harness), os.environ)
@@ -346,7 +353,8 @@ def main(
         if args.ensure:
             return _ensure(paths)
         idle_exit_s = DEFAULT_IDLE_EXIT_S if args.idle_exit_s is None else args.idle_exit_s
-        return run_daemon(paths, idle_exit_s)
+        ui_port = (args.ui_port or 0) if args.ui else None
+        return run_daemon(paths, idle_exit_s, ui_port=ui_port)
     if args.command == "stop":
         return _stop(paths)
     if args.command == "install":
