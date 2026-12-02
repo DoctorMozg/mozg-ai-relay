@@ -428,12 +428,8 @@ def _select(db: sqlite3.Connection, statement: str, project: str) -> list[Row]:
     return result
 
 
-def _worker_wire(worker: ManagedWorker) -> Row:
-    spec = worker.spec
-    if spec is None:
-        return {"worker_id": worker.worker_id, "slot_key": worker.slot_key, "retired": True}
+def worker_definition(spec: WorkerSpec) -> Row:
     return {
-        "worker_id": worker.worker_id,
         **asdict(spec),
         "grants": {
             "board_read": spec.grants.board_read,
@@ -442,6 +438,12 @@ def _worker_wire(worker: ManagedWorker) -> Row:
             "send_peers": sorted(spec.grants.send_peers),
         },
     }
+
+
+def _worker_wire(worker: ManagedWorker) -> Row:
+    if worker.spec is None:
+        return {"worker_id": worker.worker_id, "slot_key": worker.slot_key, "retired": True}
+    return {"worker_id": worker.worker_id, **worker_definition(worker.spec)}
 
 
 def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
