@@ -348,12 +348,11 @@ class OpenCodeDriver:
         text: str,
         *,
         deadline: float | None = None,
-        skills: tuple[str, ...] = (),
     ) -> None:
         message = "msg_" + secrets.token_hex(16)
         body: dict[str, object] = {"id": message, "text": text, "delivery": "queue"}
-        if skills:
-            body["skills"] = [{"id": skill} for skill in skills]
+        if self._preload:
+            body["skills"] = [{"id": skill} for skill in self._preload]
         result = wire_object(
             self._api("POST", self._path(session) + "/prompt", body=body, deadline=deadline)
         )
@@ -458,7 +457,7 @@ class OpenCodeDriver:
             if not set(self._preload) <= ids:
                 return False
         before = {message for message, _ in self._tools(session, deadline=deadline)}
-        self._prompt(session, _BOOTSTRAP, deadline=deadline, skills=self._preload)
+        self._prompt(session, _BOOTSTRAP, deadline=deadline)
         self._api("POST", wait, deadline=deadline)
         ready = any(
             message not in before and event == DriverEvent("tool.completed", _PEERS)

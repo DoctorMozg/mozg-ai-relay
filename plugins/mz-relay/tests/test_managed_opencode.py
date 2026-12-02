@@ -225,6 +225,11 @@ def test_v2_scope_and_delivery(
     assert driver.deliver(replace(request, body="invalid")) is DeliveryAcceptance.REJECTED
     for body in ("ambiguous", "wrong session"):
         assert driver.deliver(replace(request, body=body)) is DeliveryAcceptance.UNKNOWN
+    posted = [body for _, path, body in wire(launch) if str(path).endswith("/prompt")]
+    assert posted
+    for call_body in posted:
+        assert isinstance(call_body, dict)
+        assert call_body.get("skills") == [{"id": "scope"}]
     assert all("ack" not in str(path) for _, path, _ in wire(launch))
 
 
@@ -248,7 +253,12 @@ def check_start_and_refresh(
     assert len(prompts) == 2 + bool(initial)
     assert all(isinstance(body, dict) for body in prompts)
     if initial:
-        assert any(isinstance(body, dict) and body["text"] == initial for body in prompts)
+        assert any(
+            isinstance(body, dict)
+            and body["text"] == initial
+            and body.get("skills") == [{"id": "scope"}]
+            for body in prompts
+        )
     boot = prompts[0]
     assert isinstance(boot, dict)
     assert boot["skills"] == [{"id": "scope"}]
