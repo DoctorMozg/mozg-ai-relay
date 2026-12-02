@@ -159,6 +159,27 @@ test("retains an uncertain operation when switching panels and projects", async 
   }
 });
 
+test("keeps an unreadable Start receipt recoverable after a checkpoint", async () => {
+  const { controls, request } = await rig();
+  const bodies = { project: "atlas", expected_revision: 7, operation_id: "operation-1" };
+  const start = controls.start();
+  // The signed-in client returns an empty object when a successful response body cannot be read.
+  (await request("start", bodies)).resolve({});
+  await start;
+  assert.equal(controls.getState().result, null);
+  assert.equal(controls.getState().canRetry, true);
+
+  const checkpoint = controls.saveCheckpoint();
+  (await request("save", { project: "atlas", operation_id: "operation-2" }))
+    .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-a" });
+  await checkpoint;
+
+  const replay = controls.start();
+  (await request("start", bodies)).resolve({ project_id: "atlas", revision: 7, jobs: ["job-atlas"] });
+  await replay;
+  assert.equal(controls.getState().canRetry, false);
+});
+
 test("refuses to start a newer team on behalf of a stale editor", async () => {
   const { controls, noRequest, request, show } = await rig();
   show("atlas", 8);

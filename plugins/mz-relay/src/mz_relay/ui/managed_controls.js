@@ -5,6 +5,7 @@ const actionUrl = (action) => `/api/managed/${action}`;
 const canReplace = (attempt) => ["lost", "exited"].includes(attempt?.process_state);
 const conflict = (error) => error?.status === 409 || error?.code === "conflict";
 const uncertain = (error) => error instanceof TypeError || error?.status >= 500;
+const unreadableReceipt = () => new TypeError("The relay receipt could not be read. The outcome is unknown.");
 const changedRevision = () => Object.assign(
   new Error("The saved team revision changed. Reload the saved team."), { code: "conflict" },
 );
@@ -33,7 +34,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     if (changed) {
       generation += 1;
       savedRevision = null;
-      const write = writes.get(next.projectId);
+      const write = [...(writes.get(next.projectId)?.values() ?? [])].findLast((entry) => entry.error);
       const restoredHere = state.action === "restore" && state.result?.project_id === next.projectId;
       update({
         pending: false, error: write?.error ?? null, approval: null,
@@ -95,24 +96,38 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     const epoch = generation;
     const scope = project();
     const write = { operation, error: null };
-    if (name !== "restart") writes.set(scope, write);
+    if (name !== "restart") {
+      if (!writes.has(scope)) writes.set(scope, new Map());
+      writes.get(scope).set(name, write);
+    }
+    const currentWrite = () => writes.get(scope)?.get(name) === write;
+    const forgetWrite = () => {
+      const actions = writes.get(scope);
+      actions.delete(name);
+      if (actions.size === 0) writes.delete(scope);
+    };
     update({ pending: true, action: name, error: null, result: null });
     let result;
     try {
       result = await api(actionUrl(name), body);
+      const target = body.project ?? body.slug;
+      if (!result?.project_id || !Number.isInteger(result.revision)
+        || (target && result.project_id !== target)) throw unreadableReceipt();
       if (name === "export") {
+        if (!result.export_id) throw unreadableReceipt();
         const download = await api(actionUrl("download"), { export_id: result.export_id });
+        if (!download?.archive) throw unreadableReceipt();
         const { git } = JSON.parse(new TextDecoder().decode(archiveBytes(download.archive)));
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {
       const problem = name === "team_save" && conflict(error) ? changedRevision() : error;
-      if (writes.get(scope) === write) {
+      if (currentWrite()) {
         if (uncertain(error)) write.error = problem;
-        else writes.delete(scope);
+        else forgetWrite();
       }
       if (epoch !== generation) {
-        if (scope === project() && state.action === null && writes.get(scope) === write
+        if (scope === project() && state.action === null && currentWrite()
           && write.error) update({ action: name, error: problem });
         return null;
       }
@@ -120,10 +135,10 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       if (conflict(error) && context.projectId) await context.refresh?.();
       return null;
     }
-    if (writes.get(scope) === write) {
+    if (currentWrite()) {
       if (name === "export" && epoch !== generation) {
         write.error = new Error("Archive ready. Retry export to download it.");
-      } else writes.delete(scope);
+      } else forgetWrite();
     }
     if (epoch !== generation) return null;
     if (name === "team_save") savedRevision = Math.max(savedRevision ?? 0, result.revision);
@@ -139,8 +154,8 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
 
   const send = (name, body) => {
     if (state.pending) return null;
-    const replay = writes.get(project())?.operation;
-    if (replay?.name === name) {
+    const replay = writes.get(project())?.get(name)?.operation;
+    if (replay) {
       const candidate = { ...body, operation_id: replay.body.operation_id };
       if (JSON.stringify(candidate) === JSON.stringify(replay.body)) return execute(replay);
     }
@@ -157,7 +172,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
   return {
     setContext, loadCatalog, loadTeam,
     getState: () => ({
-      ...state, canRetry: Boolean(state.error && state.error === writes.get(project())?.error),
+      ...state, canRetry: Boolean(state.error && state.error === writes.get(project())?.get(state.action)?.error),
     }),
     subscribe(listener) {
       listeners.add(listener);
@@ -169,7 +184,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       }
     },
     retry() {
-      const write = writes.get(project());
+      const write = writes.get(project())?.get(state.action);
       return write?.error ? execute(write.operation) : null;
     },
     create({ slug, title, repo_alias }) {
