@@ -414,7 +414,12 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
             child.kill()
         else:
             child.terminate()
-        child.wait(timeout=15)
+        try:
+            child.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+            raise
 
     def close(self) -> None:
         self.stop()
@@ -429,7 +434,7 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
         self, *, name: str = "alice", ref: AttemptRef | None = None, harness: str = "opencode"
     ) -> Iterator[McpProc]:
         env = daemon_env(self.env, user_home())
-        if name == "alice":
+        if ref is None and name == "alice":
             env[ORCHESTRATOR_AUTH_FILE] = str(self.paths.config_dir / "alice.key")
         if ref is not None:
             env[MANAGED_AUTH_FILE] = str(KeeperClient(self.keepers, ref).auth_file)
@@ -442,6 +447,7 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
         )
         try:
             peer.initialize()
+            assert "result" in peer.request("tools/list", {}), "release MCP discovery failed"
             yield peer
         finally:
             peer.close()
@@ -475,11 +481,14 @@ class _ObservedOpenCode(OpenCodeDriver):
             for item in result:
                 if not isinstance(item, dict):
                     continue
-                model = item.get("model")
+                info = item.get("info", item)
+                if not isinstance(info, dict):
+                    continue
+                model = info.get("model")
                 provider, name = (
-                    (model.get("providerID"), model.get("id"))
+                    (model.get("providerID"), model.get("id", model.get("modelID")))
                     if isinstance(model, dict)
-                    else (item.get("providerID"), item.get("modelID"))
+                    else (info.get("providerID"), info.get("modelID"))
                 )
                 if isinstance(provider, str) and isinstance(name, str):
                     observed = f"{provider}/{name}"
