@@ -14,9 +14,10 @@ from pathlib import Path
 import pytest
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
+from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.driver import wire_object, wire_text
 from mz_relay.roster import Harness
-from relay_rig import paths_in
+from relay_rig import paths_in, socket_accepts
 from test_managed_control import (
     OPERATOR,
     ORCHESTRATOR,
@@ -181,6 +182,68 @@ def export_source(files: ManagedFiles) -> tuple[str, str]:
         return artifact, download(client, artifact)
 
 
+@pytest.fixture
+def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
+    head = git(destination.files.repo, "rev-parse", "HEAD")
+    state = Snapshot("mzr-fixture", "fixture-ticket", 1, head, "f" * len(head))
+    archive = {
+        "version": 1,
+        "project": {
+            "slug": PROJECT,
+            "title": "Portable team",
+            "repo_alias": "local",
+            "revision": 1,
+            "archived": 0,
+            "created_at": 1,
+            "default_access": "none",
+        },
+        "workers": [{"worker_id": state.worker, **worker_specs((Harness.OPENCODE,))[0]}],
+        "grants": [
+            {"agent": "alice", "access": "write"},
+            {"agent": state.worker, "access": "write"},
+        ],
+        "tickets": [
+            {
+                "id": state.ticket,
+                "n": 1,
+                "title": "Implement",
+                "body": "Make it work",
+                "acceptance": "Tests pass",
+                "state": "open",
+                "priority": 0,
+                "creator": "alice",
+                "designated_worker": state.worker,
+                "version": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            }
+        ],
+        "dependencies": [],
+        "reports": [
+            {"task": state.ticket, "actor": state.worker, "at": 1, "kind": "note", "note": REPORT}
+        ],
+        "notes": [
+            {
+                "id": state.note,
+                "author": "user",
+                "kind": "decision",
+                "title": "Decision",
+                "body": "Preserve this",
+                "created_at": 1,
+            }
+        ],
+        "sessions": [],
+        "git": {
+            "refs": [{"name": "refs/heads/fixture", "commit": head}],
+            "head": head,
+            "dirty": False,
+            "untracked": False,
+            "truncated": False,
+        },
+    }
+    return state, seal(archive)
+
+
 def restore(
     client: RelayClient, content: str, operation: str = "restore-project"
 ) -> dict[str, object]:
@@ -328,3 +391,156 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         "fixture tracked content",
     ):
         assert secret not in raw
+
+
+@pytest.mark.parametrize("stage", ["journal", "board", "notes", "refs", "publish"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_restore_recovers_each_durable_boundary(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    when: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    failure: list[tuple[str, str]] = []
+
+    def interrupt(_runtime: ManagedRuntime, name: str, boundary: str) -> None:
+        if (name, boundary) == (stage, when):
+            failure.append((name, boundary))
+            raise OSError("injected archive interruption")
+
+    with destination.daemon(), files.client() as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(ManagedRuntime, "_archive_stage", interrupt, raising=False)
+            with pytest.raises(RelayError):
+                restore(client, content)
+            assert failure
+            if (stage, when) != ("publish", "after"):
+                # During interruption, a reader may fail closed or see the old view.
+                try:
+                    projects = rows(human(client, "list"), "projects")
+                except RelayError as error:
+                    if error.code not in {"internal", "restore_pending"}:
+                        raise
+                else:
+                    assert projects == []
+                try:
+                    notes = human(client, "notes_list", project=PROJECT)
+                except RelayError as error:
+                    if error.code not in {"internal", "restore_pending"}:
+                        raise
+                else:
+                    assert notes["notes"] == []
+            else:
+                assert_restored(client, snapshot)
+        assert socket_accepts(files.paths.socket)
+    with destination.daemon(), files.client() as client:
+        if (stage, when) == ("journal", "before"):
+            assert rows(human(client, "list"), "projects") == []
+            restore(client, content)
+        else:
+            assert_restored(client, snapshot)
+        receipt = restore(client, content)
+        assert restore(client, content) == receipt
+        assert_restored(client, snapshot)
+    assert not destination.keepers
+
+
+@pytest.mark.parametrize(
+    ("problem", "code"),
+    [
+        ("bad_format", "invalid_args"),
+        ("too_large", "invalid_args"),
+        ("unknown_version", "invalid_args"),
+        ("unknown_resource", "invalid_args"),
+        ("invalid_ref", "invalid_args"),
+        ("stale_alias", "invalid_args"),
+        ("stale_profile", "invalid_args"),
+        ("revoked_principal", "not_allowed"),
+        ("project_collision", "conflict"),
+        ("note_collision", "conflict"),
+    ],
+)
+def test_restore_rejects_invalid_archive_before_publishing(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    problem: str,
+    code: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    if problem == "stale_alias":
+        files.edit_config("local =", "other =")
+        files.edit_config('repositories = ["local"]', 'repositories = ["other"]')
+    if problem == "stale_profile":
+        files.edit_config("[profiles.opencode]", "[profiles.replacement]")
+        files.edit_config('"pi", "opencode"', '"pi", "replacement"')
+    with destination.daemon(), files.client() as client:
+        expected: list[object] = []
+        if problem == "bad_format":
+            content = "%%%not-base64"
+        elif problem == "too_large":
+            content = base64.b64encode(b"x" * (ARCHIVE_LIMIT + 1)).decode()
+        elif problem in {"unknown_version", "unknown_resource", "revoked_principal", "invalid_ref"}:
+            data = read_archive(content)
+            if problem == "revoked_principal":
+                (grant,) = [row for row in rows(data, "grants") if row["agent"] == "alice"]
+                grant["agent"] = "revoked-user"
+                data["grants"] = [
+                    grant if row["agent"] == "alice" else row for row in rows(data, "grants")
+                ]
+            elif problem == "unknown_resource":
+                data["files"] = [{"path": "../../operator.key"}]
+            elif problem == "invalid_ref":
+                refs = wire_object(data["git"])
+                refs["refs"] = [{"name": "refs/heads/../operator.key", "commit": snapshot.head}]
+                data["git"] = refs
+            else:
+                data["version"] = 2
+            content = seal(data)
+        elif problem == "project_collision":
+            create_project(client)
+            expected = [PROJECT]
+        elif problem == "note_collision":
+            create_project(client, "blocked")
+            note = human(client, "notes_add", project="blocked", title="Local", body="Local body")
+            assert note["id"] == snapshot.note
+            expected = ["blocked"]
+        with pytest.raises(RelayError) as rejected:
+            restore(client, content)
+        assert rejected.value.code == code
+        assert "unknown managed operator action" not in rejected.value.message
+        assert [row["project_id"] for row in rows(human(client, "list"), "projects")] == expected
+        if problem == "note_collision":
+            (original,) = rows(human(client, "notes_list", project="blocked"), "notes")
+            assert original["body"] == "Local body"
+    assert not destination.keepers
+
+
+def test_archive_transfer_requires_operator_and_rejects_paths(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+) -> None:
+    _, content = portable
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        for action, args in (
+            ("download", {"export_id": "01HX0QC8T241RG2FT2TQTXNVZH"}),
+            ("restore", {"archive": content, "operation_id": "unauthorized"}),
+        ):
+            with pytest.raises(RelayError, match="operator"):
+                client.call(
+                    "managed_human",
+                    {"action": action, "args": args, "operator_credential": ORCHESTRATOR},
+                )
+        for action, args in (
+            ("download", {"export_id": "../operator.key"}),
+            ("restore", {"path": str(files.config), "operation_id": "refuse-path"}),
+        ):
+            with pytest.raises(RelayError) as error:
+                human(client, action, **args)
+            assert error.value.code == "invalid_args"
+            assert "unknown managed operator action" not in error.value.message
+        assert rows(human(client, "list"), "projects") == []
