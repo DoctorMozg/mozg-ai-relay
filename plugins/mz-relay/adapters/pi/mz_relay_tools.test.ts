@@ -54,7 +54,7 @@ describe("tool registration", () => {
     assert.equal(props("mz_relay_inbox").limit?.minimum, 1);
     assert.equal(props("mz_relay_inbox").limit?.maximum, 50);
     assert.deepEqual(r.pi.tool("mz_relay_ack").parameters.required, ["id"]);
-    assert.deepEqual(props("mz_relay_peers"), {});
+    assert.equal(props("mz_relay_peers").after?.type, "string");
   });
 });
 
@@ -138,11 +138,13 @@ describe("tool calls", () => {
     assert.equal(ack.args.token, FAKE_TOKEN);
   });
 
-  test("peers passes the token and shows relayd's text", TEST_TIMEOUT, async () => {
+  test("peers passes the token and cursor and shows relayd's text", TEST_TIMEOUT, async () => {
     const r = await registeredRig("peers", "architect : architect — Designs the system [online]");
-    const result = await r.pi.tool("mz_relay_peers").execute("call-1", {});
+    const result = await r.pi.tool("mz_relay_peers").execute("call-1", { after: "alice" });
     assert.deepEqual(result, textResult("architect : architect — Designs the system [online]"));
-    assert.equal((await r.fakeRelayd.waitFor("peers")).args.token, FAKE_TOKEN);
+    const peers = await r.fakeRelayd.waitFor("peers");
+    assert.equal(peers.args.token, FAKE_TOKEN);
+    assert.equal(peers.args.after, "alice");
   });
 
   test("a call while relayd is gone returns an error text instead of throwing", TEST_TIMEOUT, async () => {

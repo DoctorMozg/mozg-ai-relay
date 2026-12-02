@@ -46,7 +46,7 @@ class ToolBackend(Protocol):
     def send(self, args: SendArgs) -> str: ...
     def inbox(self, limit: int) -> str: ...
     def ack(self, msg_id: str) -> str: ...
-    def peers(self) -> str: ...
+    def peers(self, after: str | None = None) -> str: ...
     def extension_tools(self) -> list[dict[str, object]]: ...
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str: ...
 
@@ -126,7 +126,9 @@ TOOLS: list[dict[str, object]] = [
     {
         "name": "peers",
         "description": "List the other agents on mz-relay, their roles, and who is online.",
-        "inputSchema": _schema({}),
+        "inputSchema": _schema(
+            {"after": {"type": "string", "description": "The next_cursor from the previous page."}}
+        ),
     },
 ]
 
@@ -344,8 +346,8 @@ class McpServer:
         return self._active_backend.ack(_Arguments("ack", arguments, {"id"}).required_string("id"))
 
     def _peers(self, arguments: Mapping[str, object]) -> str:
-        _Arguments("peers", arguments, set())
-        return self._active_backend.peers()
+        after = _Arguments("peers", arguments, {"after"}).optional_string("after")
+        return self._active_backend.peers(after)
 
     def _error(self, rid: object, code: int, message: str) -> str:
         return self._encode(

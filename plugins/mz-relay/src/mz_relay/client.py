@@ -7,7 +7,7 @@ import itertools
 import logging
 import os
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from mz_relay.errors import DaemonUnavailable, ProtocolError, ProtocolMismatch, RelayError
@@ -24,6 +24,26 @@ from mz_relay.protocol import (
 log = logging.getLogger(__name__)
 
 CLIENT_KINDS = frozenset({"mcp", "cli", "hook", "pi", "opencode"})
+
+
+def peer_cards(
+    call: Callable[[str, Mapping[str, object]], dict[str, object]],
+) -> list[dict[str, object]]:
+    """Collect peer cards for operator views that consume the whole roster."""
+    cards: list[dict[str, object]] = []
+    after = ""
+    while True:
+        page = call("peers", {"after": after} if after else {})
+        agents = page.get("agents")
+        if not isinstance(agents, list) or not all(isinstance(agent, dict) for agent in agents):
+            raise ProtocolError("invalid_request", "relayd sent a malformed 'agents' list")
+        cards.extend(agents)
+        cursor = page.get("next_cursor")
+        if cursor is None:
+            return cards
+        if not isinstance(cursor, str) or cursor <= after:
+            raise ProtocolError("invalid_request", "relayd sent a non-advancing peer cursor")
+        after = cursor
 
 
 class RelayClient:

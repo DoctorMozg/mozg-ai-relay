@@ -125,8 +125,8 @@ class RelayToolBackend:
             raise EnvelopeError(f"ack needs a message id, got {msg_id!r}")
         return self._call("ack", {"id": msg_id})
 
-    def peers(self) -> str:
-        text = self._call("peers", {})
+    def peers(self, after: str | None = None) -> str:
+        text = self._call("peers", {} if after is None else {"after": after})
         if self._listed and self._discovery is self._presence.current():
             # A retried peers call may have succeeded on a new socket with no client discovery.
             result = self._presence.call_registered("mcp_ready", {})
@@ -253,8 +253,8 @@ class LateRegistrationBackend:
     def ack(self, msg_id: str) -> str:
         return self._call(lambda backend: backend.ack(msg_id))
 
-    def peers(self) -> str:
-        return self._call(lambda backend: backend.peers())
+    def peers(self, after: str | None = None) -> str:
+        return self._call(lambda backend: backend.peers(after))
 
     def extension_tools(self) -> list[dict[str, object]]:
         # Unregistered at initialize means no extension tools this session; the list is fixed then.

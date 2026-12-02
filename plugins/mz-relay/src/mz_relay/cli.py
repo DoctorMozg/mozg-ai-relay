@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mz_relay import __version__
-from mz_relay.client import RelayClient
+from mz_relay.client import RelayClient, peer_cards
 from mz_relay.clock import SystemClock
 from mz_relay.doctor import Doctor, Finding
 from mz_relay.envelope import Status
@@ -518,7 +518,7 @@ class UserCommands:
             with closing(
                 DaemonLauncher(self._paths, clock=SystemClock()).connect(client="cli")
             ) as client:
-                agents = _records(client.call("peers", {}), "agents")
+                agents = peer_cards(client.call)
         except RelayError as exc:
             return _fail(exc, EXIT_ERROR)
         for agent in agents:

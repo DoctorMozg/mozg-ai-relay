@@ -69,6 +69,11 @@ SENT_LIMIT = 20
 WAIT_TIMEOUT_MAX_S = 3600
 WAIT_SLICE_S = 1.0
 PREVIEW_CHARS = 200
+PEER_FIELD_CHARS = 256
+# A page repeats role and description in JSON cards and the tool text. Even with
+# six bytes per character of JSON escaping, this leaves room in the 1 MiB frame.
+PEER_PAGE_SIZE = 64
+BRIEF_PEER_LIMIT = 16
 CONTEXT_EXTEND_MAX = 100
 WATCH_TIMEOUT_MAX_S = 60
 WATCH_LIMIT_MAX = 500
@@ -102,6 +107,12 @@ READ_ONLY_LINES: Mapping[Harness, str] = {
         'sandbox_mode = "read-only" in your config.toml.'
     ),
 }
+
+
+def _peer_preview(spec: AgentSpec) -> AgentSpec:
+    return replace(
+        spec, role=spec.role[:PEER_FIELD_CHARS], description=spec.description[:PEER_FIELD_CHARS]
+    )
 
 
 @dataclass
@@ -341,7 +352,7 @@ class RelayService:
             return roster
         # Managed roles are editable display text. Keep full values in project records.
         agents = {
-            name: replace(spec, role=spec.role[:256]) if name in roster.projects else spec
+            name: _peer_preview(spec) if name in roster.projects else spec
             for name, spec in roster.agents.items()
         }
         return replace(roster, agents=agents, attempt_scope=runtime.fence)
@@ -354,10 +365,17 @@ class RelayService:
 
     def _brief(self, roster: Roster, spec: AgentSpec) -> str:
         peers = [roster.agents[name] for name in sorted(spec.may_send_to) if name in roster.agents]
+        omitted = bool(roster.projects) and len(peers) > BRIEF_PEER_LIMIT
+        if roster.projects:
+            peers = [_peer_preview(peer) for peer in peers[:BRIEF_PEER_LIMIT]]
         lines = [
             f'You are "{spec.name}" on mz-relay, role {spec.role}: {spec.description}',
             "Peers you may message (name : role — description):",
             *(f"- {peer.name} : {peer.role} — {peer.description}" for peer in peers),
+        ]
+        if omitted:
+            lines.append("More peers are available through the peers tool.")
+        lines += [
             f"- {USER_NAME} : your user — reads it in the mz-relay UI or with `mz-relay inbox`",
             BRIEF_RULES,
         ]
@@ -755,19 +773,39 @@ class RelayService:
     def _peers(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
         me = None if args.optional_text("token") is None else self._caller(roster, args)
+        after = args.optional_text("after")
+        if after is not None and not NAME_RE.fullmatch(after):
+            raise EnvelopeError("peers: after must be a valid peer name", {"field": "after"})
+        names = sorted(name for name in roster.agents if after is None or name > after)
+        next_cursor = None
+        if roster.projects and len(names) > PEER_PAGE_SIZE:
+            names = names[:PEER_PAGE_SIZE]
+            next_cursor = names[-1]
         online = self._deps.store.online_names(roster.attempts)
-        agents: list[dict[str, object]] = [
-            {
-                **spec.card(),
-                "online": spec.name in online,
-                "may_receive_from_me": me is not None and spec.name in me.may_send_to,
-            }
-            for spec in sorted(roster.agents.values(), key=lambda s: s.name)
-        ]
+        agents: list[dict[str, object]] = []
+        for name in names:
+            spec = roster.agents[name]
+            if roster.projects:
+                spec = _peer_preview(spec)
+            agents.append(
+                {
+                    **spec.card(),
+                    "online": name in online,
+                    "may_receive_from_me": me is not None and name in me.may_send_to,
+                }
+            )
         result: dict[str, object] = {"agents": agents}
+        if next_cursor is not None:
+            result["next_cursor"] = next_cursor
         if me is not None:
             pending = self._deps.store.pending_notices(me.name)
-            result["text"] = texts.with_notice_suffix(texts.peers_text(me.name, agents), pending)
+            text = texts.with_notice_suffix(texts.peers_text(me.name, agents), pending)
+            if next_cursor is not None:
+                text += (
+                    "\nMore peers are available. Pass next_cursor as after."
+                    f"\nnext_cursor: {next_cursor}"
+                )
+            result["text"] = text
             token = args.text("token")
             if me.name.startswith(MANAGED_PREFIX) and conn.client == "mcp" and token in conn.tokens:
                 self._deps.store.record_mcp_probe(token)
