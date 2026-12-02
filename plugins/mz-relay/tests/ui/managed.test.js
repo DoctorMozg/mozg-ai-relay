@@ -175,7 +175,7 @@ test("discards outstanding worker pages after a project switch or stream reset",
     const replace = project === "harbor"
       ? view.selectProject(project)
       : view.handleStreamEvent(streamEvent("reset", 3));
-    const current = snapshot(project, { revision: 8, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh] });
+    const current = snapshot(project, { revision: 7, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh] });
     (await request({ project })).resolve(current);
     await replace;
     oldPage.resolve(snapshot("atlas", {
@@ -185,7 +185,7 @@ test("discards outstanding worker pages after a project switch or stream reset",
     const state = view.getState();
     assert.equal(state.projectId, project);
     assert.deepEqual(state.snapshot.workers, [fresh]);
-    assert.equal(state.snapshot.revision, 8);
+    assert.equal(state.snapshot.revision, 7);
     assert.equal(state.snapshot.watch_seq, current.watch_seq);
     assert.equal(state.snapshot.next_cursor, null);
   }
@@ -569,7 +569,8 @@ test("renders activity first at both widths and opens inline work details from t
   await browser.until(hasText(board, /\breview\b/i));
   await browser.until(hasText(activity, /orchestrator[\s·]*(?:→|->|to:?)[\s·]*mz-worker-a/i));
   await browser.until(hasText(activity, /\bdelivered\b/i));
-  await browser.until(hasText(activity, /(?:awaiting|pending|not)\s+ack(?:nowledg\w*)?\b|unacknowledged|ack(?:nowledged|nowledgement)?\s*:\s*(?:no|pending)/i));
+  const awaitingAcknowledgement = /(?:awaiting|pending|not)\s+ack(?:nowledg\w*)?\b|unacknowledged|ack(?:nowledged|nowledgement)?\s*:\s*(?:no|pending)/i;
+  await browser.until(hasText(activity, awaitingAcknowledgement));
 
   const disclosure = `[...(${activity}).querySelectorAll('button[aria-expanded], details > summary')]
     .find(control => /mz-worker-a|fixture-read|atlas search migration|details|peek/i.test(control.textContent) &&
@@ -598,7 +599,7 @@ test("renders activity first at both widths and opens inline work details from t
     id: messageId, to: attempt.worker_id, status: "acked",
   });
   await browser.until(`${hasText(activity, /\b(?:acked|acknowledged)\b/i)} &&
-    !${hasText(activity, /(?:awaiting|pending|not)\s+ack|unacknowledged/i)}`);
+    !${hasText(activity, awaitingAcknowledgement)}`);
   await selectProject(browser, "harbor");
   await browser.until(`${picker}.value === 'harbor' && ${hasText(team, /\bno (?:managed )?workers\b/i)}`);
   assert.equal(await browser.evaluate(hasText(dashboard, /fixture-read|index verified locally/i)), false);
