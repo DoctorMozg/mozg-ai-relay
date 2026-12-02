@@ -37,7 +37,7 @@ from mz_relay.managed.driver import (
     wire_text,
 )
 from mz_relay.managed.keeper_client import ProcessIdentity, encode, read_record, write_record
-from mz_relay.managed.resources import ResolvedSkill
+from mz_relay.managed.resources import ResolvedSkill, ResourceError, _read_file
 from mz_relay.paths import user_home
 from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
 from mz_relay.roster import Harness, ToolMode
@@ -60,6 +60,10 @@ class _Rejected(CodexDriverError):
     def __init__(self, method: str, code: object) -> None:
         super().__init__(f"Codex App Server rejected {method}")
         self.definitive = type(code) is int and code in {-32601, -32602}
+
+
+class _Unsent(TimeoutError):
+    """The write deadline elapsed before any of this request was submitted."""
 
 
 def _remaining(deadline: float) -> float:
@@ -126,14 +130,26 @@ class _AppServer:
         with self._lock:
             self._events.append(event)
 
+    def _running(self) -> bool:
+        return not self._closed and self._input_usable and self.process.poll() is None
+
+    def running(self) -> bool:
+        with self._lock:
+            return self._running()
+
     def inspect(self) -> DriverInspection:
         with self._lock:
-            return DriverInspection(self.process.poll() is None, tuple(self._events))
+            return DriverInspection(self._running(), tuple(self._events))
+
+    def _close_input(self) -> None:
+        with self._lock:
+            self._input_usable = False
+        self._input.close()
 
     def close(self) -> None:
         # EOF lets the provider finish its protocol cleanup before a forced stop.
         with self._write_lock:
-            self._input.close()
+            self._close_input()
         try:
             self.process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
@@ -149,8 +165,8 @@ class _AppServer:
         view = memoryview(data)
         if len(view) > _MAX_FRAME:
             raise CodexDriverError("Codex App Server request is too large")
-        if not self._write_lock.acquire(timeout=_remaining(deadline)):
-            raise TimeoutError("Codex App Server write deadline exceeded")
+        if not self._write_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise _Unsent("Codex App Server write deadline exceeded")
         try:
             if not self._input_usable:
                 raise CodexDriverError("Codex App Server control input is unavailable")
@@ -163,12 +179,13 @@ class _AppServer:
                 except BlockingIOError:
                     continue
         except TimeoutError:
-            # An incomplete line would corrupt every subsequent request on this pipe.
-            if len(view) != len(data):
-                self._input_usable = False
+            if len(view) == len(data):
+                raise _Unsent("Codex App Server write deadline exceeded") from None
+            # A truncated JSONL frame cannot share a pipe with further requests.
+            self._close_input()
             raise
         except (OSError, ValueError):
-            self._input_usable = False
+            self._close_input()
             raise CodexDriverError("Codex App Server write failed") from None
         finally:
             self._write_lock.release()
@@ -257,9 +274,15 @@ def _descends_from(pid: int, parent: int) -> bool:
     return pid == parent
 
 
-def _renew_mcp(path: Path, app_pid: int, deadline: float) -> ProcessIdentity:
+def _renew_mcp(
+    path: Path, app_pid: int, deadline: float, last_verified: ProcessIdentity | None
+) -> ProcessIdentity:
     child = _recorded_process(path)
-    if not child.is_current() or child.pid == app_pid:
+    current = ProcessIdentity.capture(child.pid)
+    if current is None and child == last_verified:
+        # Reload may have been interrupted after stopping this previously verified child.
+        return child
+    if child != current or child.pid == app_pid:
         raise CodexDriverError("Codex MCP child identity changed")
     fd = os.pidfd_open(child.pid)
     try:
@@ -298,7 +321,8 @@ def _launch_parameters(request: LaunchRequest) -> Wire:
         "env_vars": sorted(ENV_NAMES),
     }
     if request.profile.tools is ToolMode.READ_ONLY:
-        mcp["enabled_tools"] = ["inbox", "peers"]
+        # Preserve explicit ACK and the Board/Notes catalog granted by the relay.
+        mcp["disabled_tools"] = ["send"]
     context = [guide.content for guide in request.resources.guides]
     context.extend(
         f"Request the skill {skill.reference} at {skill.path} if relevant."
@@ -363,8 +387,11 @@ def _preload_candidates(request: LaunchRequest) -> list[ResolvedSkill]:
         if skill.mode is not SkillMode.PRELOAD:
             continue
         try:
-            matches = skill.path.is_absolute() and skill.path.read_text() == skill.content
-        except (OSError, UnicodeError):
+            matches = (
+                skill.path.is_absolute()
+                and _read_file(skill.path.parent, (skill.path.name,)) == skill.content
+            )
+        except ResourceError:
             matches = False
         if matches:
             skills.append(skill)
@@ -414,6 +441,7 @@ class CodexDriver:
 
     def __init__(self) -> None:
         self._session: _Session | None = None
+        self._mcp_identity: ProcessIdentity | None = None
         self._initial: list[Wire] = []
         self._initial_lock = threading.Lock()
         self._initial_ready = threading.Event()
@@ -498,7 +526,7 @@ class CodexDriver:
 
     def _active(self, reference: NativeSession) -> _Session | None:
         session = self._session
-        if session is None or session.native != reference or session.app.process.poll() is not None:
+        if session is None or session.native != reference or not session.app.running():
             return None
         return session
 
@@ -535,17 +563,37 @@ class CodexDriver:
         session.app.note(DriverEvent("thread/resume"))
         return True
 
-    def _submit_initial(self, session: _Session, initial: list[Wire]) -> None:
-        try:
-            session.app.call(
-                "turn/start",
-                {"threadId": session.native.reference, "input": initial},
-                time.monotonic() + _CONTROL_S,
-            )
-        except (CodexDriverError, TimeoutError, ValueError):
-            log.warning("Codex initial turn submission could not be confirmed")
-        finally:
-            self._initial_ready.set()
+    def _submit_initial(self, session: _Session, deadline: float) -> bool:
+        with self._initial_lock:
+            if not self._initial:
+                return self._initial_ready.is_set()
+            try:
+                result = session.app.call(
+                    "turn/start",
+                    {"threadId": session.native.reference, "input": self._initial},
+                    deadline,
+                )
+                turn_id = wire_text(wire_object(result.get("turn")).get("id"))
+                if safe_identifier(turn_id, 256):
+                    self._initial = []
+                    self._initial_ready.set()
+                    return True
+            except _Unsent:
+                raise
+            except _Rejected as exc:
+                if exc.definitive:
+                    session.app.note(DriverEvent("initial/rejected"))
+                    return False
+            except TimeoutError:
+                self._initial = []
+                session.app.note(DriverEvent("initial/unknown"))
+                raise
+            except (CodexDriverError, ValueError):
+                log.debug("Codex initial turn receipt was unavailable")
+            # Never replay a turn when its provider admission is uncertain.
+            self._initial = []
+            session.app.note(DriverEvent("initial/unknown"))
+            return False
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         session = self._active(request.session)
@@ -567,6 +615,8 @@ class CodexDriver:
                 if safe_identifier(turn_id, 256)
                 else (DeliveryAcceptance.UNKNOWN)
             )
+        except _Unsent:
+            return DeliveryAcceptance.REJECTED
         except _Rejected as exc:
             return DeliveryAcceptance.REJECTED if exc.definitive else DeliveryAcceptance.UNKNOWN
         except (CodexDriverError, TimeoutError, ValueError):
@@ -574,8 +624,10 @@ class CodexDriver:
             return DeliveryAcceptance.UNKNOWN
 
     def inspect(self, reference: NativeSession) -> DriverInspection:
-        session = self._active(reference)
-        return DriverInspection(False) if session is None else session.app.inspect()
+        session = self._session
+        if session is None or session.native != reference:
+            return DriverInspection(False)
+        return session.app.inspect()
 
     def probe(self, request: ProbeRequest) -> bool:
         session = self._active(request.session)
@@ -586,7 +638,7 @@ class CodexDriver:
         try:
             previous = None
             if request.refresh:
-                previous = _renew_mcp(session.record, app.process.pid, deadline)
+                previous = _renew_mcp(session.record, app.process.pid, deadline, self._mcp_identity)
                 app.call("config/mcpServer/reload", None, deadline)
             listed = app.call(
                 "mcpServerStatus/list",
@@ -610,7 +662,12 @@ class CodexDriver:
             ):
                 return False
             active = _recorded_process(session.record)
-            if active == previous or not active.is_current():
+            if (
+                active == previous
+                or active.pid == app.process.pid
+                or not _descends_from(active.pid, app.process.pid)
+                or not active.is_current()
+            ):
                 return False
             result = app.call(
                 "mcpServer/tool/call",
@@ -624,22 +681,18 @@ class CodexDriver:
             )
             if result.get("isError") is True or not wire_items(result.get("content")):
                 return False
+            self._mcp_identity = active
+            if not self._submit_initial(session, deadline):
+                return False
         except TimeoutError:
             raise
         except (OSError, IndexError, RelayError, ValueError):
             log.debug("Codex MCP readiness probe failed")
             return False
-        with self._initial_lock:
-            initial, self._initial = self._initial, []
-        if initial:
-            thread = threading.Thread(
-                target=self._submit_initial, args=(session, initial), daemon=True
-            )
-            thread.start()
         log.debug("Codex MCP peers probe succeeded")
         return True
 
     def stop(self, reference: NativeSession) -> None:
-        session = self._active(reference)
-        if session is not None:
+        session = self._session
+        if session is not None and session.native == reference:
             session.app.close()
