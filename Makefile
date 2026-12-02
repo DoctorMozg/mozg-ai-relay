@@ -1,6 +1,6 @@
 LIVE := claude codex pi opencode demo board ui
 
-.PHONY: help fmt lint types test js validate hooks static check $(LIVE:%=live-%)
+.PHONY: help fmt lint types test js validate hooks static check live-managed $(LIVE:%=live-%)
 
 SUITES := tests $(patsubst %/,%,$(wildcard plugins/*/tests/))
 PLUGINS := $(patsubst %/,%,$(wildcard plugins/*/))
@@ -21,6 +21,7 @@ help:
 	@echo "  hooks   pre-commit on all tracked and untracked files"
 	@echo "  static  lint + types + js + validate + hooks, in parallel"
 	@echo "  check   static, then test"
+	@echo "  live-managed  strict four-harness managed release scenario"
 	@echo "  live-<harness>  live tests against the real harness: $(LIVE)"
 
 fmt:
@@ -79,3 +80,8 @@ check: static test
 # A static pattern rule, because make skips implicit rule search for phony targets.
 $(LIVE:%=live-%): live-%:
 	pytest -m live_$* plugins/mz-relay/tests/live -p no:xdist -o addopts=""
+
+live-managed:
+	PYTHONPATH="plugins/mz-relay/tests:plugins/mz-relay/src$${PYTHONPATH:+:$$PYTHONPATH}" \
+		pytest --disable-plugin-autoload -p managed_live_rig --strict-markers \
+		-o addopts="" -m live_managed plugins/mz-relay/tests/live
