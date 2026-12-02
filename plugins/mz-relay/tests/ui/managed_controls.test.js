@@ -180,6 +180,37 @@ test("keeps an unreadable Start receipt recoverable after a checkpoint", async (
   assert.equal(controls.getState().canRetry, false);
 });
 
+test("retries writes whose receipts lack action-specific confirmation", async (t) => {
+  const cases = [
+    ["team_save", (controls) => controls.saveTeam([reviewer]), {
+      project: "atlas", expected_revision: 7, workers: [reviewer],
+    }, { revision: 8 }],
+    ["start", (controls) => controls.start(), {
+      project: "atlas", expected_revision: 7,
+    }, { jobs: ["job-atlas"] }],
+    ["save", (controls) => controls.saveCheckpoint(), { project: "atlas" }, {
+      checkpoint_id: "checkpoint-a",
+    }],
+  ];
+  for (const [name, submit, fields, confirmation] of cases) {
+    await t.test(name, async () => {
+      const { controls, request, loadCatalog } = await rig();
+      await loadCatalog();
+      const body = { ...fields, operation_id: "operation-1" };
+      const incomplete = { project_id: "atlas", revision: 7 };
+      const first = submit(controls);
+      (await request(name, body)).resolve(incomplete);
+      await first;
+      assert.equal(controls.getState().result, null);
+      assert.equal(controls.getState().canRetry, true);
+      const retry = submit(controls);
+      (await request(name, body)).resolve({ ...incomplete, ...confirmation });
+      await retry;
+      assert.equal(controls.getState().canRetry, false);
+    });
+  }
+});
+
 test("refuses to start a newer team on behalf of a stale editor", async () => {
   const { controls, noRequest, request, show } = await rig();
   show("atlas", 8);

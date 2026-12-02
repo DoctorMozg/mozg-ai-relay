@@ -14,6 +14,28 @@ function archiveBytes(content) {
   return Uint8Array.from(atob(content), (character) => character.charCodeAt(0));
 }
 
+const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
+
+function validReceipt(name, body, result) {
+  const target = body.project ?? body.slug;
+  if (!nonempty(result?.project_id) || !Number.isSafeInteger(result.revision)
+    || result.revision < 0 || (target && result.project_id !== target)) return false;
+  switch (name) {
+    case "create": return result.revision === 0;
+    case "team_save": return result.revision === body.expected_revision + 1;
+    case "start":
+      return result.revision === body.expected_revision
+        && Array.isArray(result.jobs) && result.jobs.every(nonempty);
+    case "save": return nonempty(result.checkpoint_id);
+    case "export": return nonempty(result.export_id);
+    case "restore":
+      return Array.isArray(result.restored_refs) && Array.isArray(result.unresolved_refs)
+        && result.unresolved_refs.every((ref) => nonempty(ref?.name));
+    case "restart": return result.revision === body.expected_revision && nonempty(result.job_id);
+    default: return false;
+  }
+}
+
 export function createManagedControls({ api, newId = () => crypto.randomUUID() }) {
   let context = {};
   let generation = 0;
@@ -110,14 +132,11 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     let result;
     try {
       result = operation.exportReceipt ?? await api(actionUrl(name), body);
-      const target = body.project ?? body.slug;
-      if (!result?.project_id || !Number.isInteger(result.revision)
-        || (target && result.project_id !== target)) throw unreadableReceipt();
+      if (!validReceipt(name, body, result)) throw unreadableReceipt();
       if (name === "export") {
-        if (!result.export_id) throw unreadableReceipt();
         operation.exportReceipt = result;
         const download = await api(actionUrl("download"), { export_id: result.export_id });
-        if (!download?.archive) throw unreadableReceipt();
+        if (download?.export_id !== result.export_id || !nonempty(download.archive)) throw unreadableReceipt();
         const { git } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(archiveBytes(download.archive)));
         if (!git || typeof git !== "object" || Array.isArray(git)) throw unreadableReceipt();
         result = { ...result, git, archive: download.archive };
