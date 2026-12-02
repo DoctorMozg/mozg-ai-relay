@@ -77,7 +77,7 @@ export function createManagedDashboard({ api }) {
           snapshot = await readSnapshot(projectId);
         }
       }
-      if (current()) update({ snapshot, status: "ready" });
+      if (current()) update({ snapshot, status: state.error ? "error" : "ready" });
     } catch (error) {
       if (!current()) return;
       if (background && isTransientRead(error)) update({ status: "ready" });
@@ -118,11 +118,15 @@ export function createManagedDashboard({ api }) {
       if (hasProject(missingProjectId)) missingProjectId = null;
       if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
       const recovered = after && state.error?.source === "catalog";
-      update({ projects, projectCursor: cursor, missingProjectId, ...(recovered ? { status: "ready", error: null } : {}) });
-      if (!after && projects.length) {
+      const reloadProject = !after || (recovered && !state.snapshot);
+      update({
+        projects, projectCursor: cursor, missingProjectId,
+        ...(recovered && !reloadProject ? { status: "ready", error: null } : {}),
+      });
+      if (reloadProject && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
         await fetchSnapshot(selected.project_id);
-      } else if (!after) {
+      } else if (reloadProject) {
         ++snapshotGeneration;
         update({ projectId: null, snapshot: null, status: "empty", error: null, loadingWorkers: false });
       }

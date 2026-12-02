@@ -510,6 +510,56 @@ test("keeps the selected-project retry when a catalog page succeeds", async () =
   assert.equal(view.getState().snapshot, current);
 });
 
+test("reloads a missing selected snapshot after catalog retry", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).reject(Object.assign(new Error("project unavailable"), { status: 503 }));
+  await start;
+
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).reject(Object.assign(new Error("catalog unavailable"), { status: 502 }));
+  await more;
+  const retry = view.retry();
+  (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+  const pending = await request({ project: "atlas" });
+  assert.equal(view.getState().status, "loading");
+  const current = snapshot("atlas");
+  pending.resolve(current);
+  await retry;
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().snapshot, current);
+});
+
+test("keeps catalog retry after a concurrent selected-project refresh succeeds", async () => {
+  const { view, request, requests } = await controller();
+  const initial = snapshot("atlas", { attempts: [attempt] });
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(initial);
+  await start;
+
+  const refresh = view.refresh();
+  const pending = await request({ project: "atlas" });
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).reject(Object.assign(new Error("catalog unavailable"), { status: 502 }));
+  await more;
+  const current = { ...initial, watch_seq: 21 };
+  pending.resolve(current);
+  await refresh;
+  assert.equal(view.getState().snapshot, current);
+  assert.equal(view.getState().status, "error");
+  await view.refreshActivity();
+  assert.equal(requests.length, 0);
+  assert.equal(view.getState().error.message, "catalog unavailable");
+
+  const retry = view.retry();
+  (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+  await retry;
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().snapshot, current);
+});
+
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
   message_id: messageId, state: "processed", retry_at: null, reason: null, delivery_status, delivered, acknowledged,
