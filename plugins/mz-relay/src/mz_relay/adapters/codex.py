@@ -1,4 +1,4 @@
-"""Codex delivery: `codex queue` by thread id, confirmed by the id line in its rollout."""
+"""Codex delivery via the static TUI queue or an attempt-owned keeper."""
 
 from __future__ import annotations
 
@@ -20,13 +20,17 @@ from mz_relay.adapters.codex_threads import (
 from mz_relay.delivery import DeliveryBinding, DeliveryJob, DeliveryResult, Outcome
 from mz_relay.envelope import Status, header_nonce
 from mz_relay.errors import BindingError
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import DeliveryAcceptance
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError
 from mz_relay.procs import Runner, run_in_group
-from mz_relay.roster import AgentSpec, Harness
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness
 
 log = logging.getLogger(__name__)
 
 QUEUED_RE = re.compile(r"^Queued message (\S+) for thread (\S+)", re.MULTILINE)
 CODEX = "codex"
+_KEEPER = "keeper"
 # Stderr is shown in reasons; a runaway one is cut to its tail.
 _DETAIL_MAX = 200
 # Rows that end by TTL never reach the adapter, so the oldest watches are dropped past this.
@@ -51,7 +55,7 @@ class _Target:
 
 
 class CodexAdapter:
-    """Queues messages into a running Codex TUI thread; the rollout shows when the turn took it."""
+    """Deliver to a roster-bound TUI thread or a trusted managed attempt."""
 
     exhausted_status: Status = Status.UNDELIVERABLE
     via: str = CODEX
@@ -63,6 +67,7 @@ class CodexAdapter:
         base_env: Mapping[str, str],
         run: Runner = run_in_group,
         timeout_s: float = 30.0,
+        keeper_root: Path | None = None,
     ) -> None:
         if not isinstance(pw_home, Path) or not pw_home.is_absolute():
             raise ValueError(f"pw_home must be an absolute Path, got {pw_home!r}")
@@ -77,6 +82,9 @@ class CodexAdapter:
         self._pw_home = pw_home
         self._run = run
         self._timeout_s = timeout_s
+        if keeper_root is not None and (not keeper_root.is_absolute() or ".." in keeper_root.parts):
+            raise ValueError("Codex keeper root must be an absolute local path")
+        self._keeper_root = keeper_root
         self._watched: OrderedDict[tuple[str, str], _Watch] = OrderedDict()
 
     @property
@@ -89,6 +97,10 @@ class CodexAdapter:
         """The roster's binding; a client never chooses where Codex messages go."""
         if spec.harness is not Harness.CODEX:
             raise BindingError(f"{spec.name} is a {spec.harness} agent, not a codex one")
+        if spec.name.startswith(MANAGED_PREFIX):
+            if self._keeper_root is None or binding != {"keeper": True}:
+                raise BindingError("managed Codex delivery requires a keeper binding")
+            return DeliveryBinding(_KEEPER, {"keeper": True})
         if spec.codex_home is None or not spec.codex_thread:
             raise BindingError(f"{spec.name} needs codex_home and codex_thread in the roster")
         data = {
@@ -99,6 +111,8 @@ class CodexAdapter:
         return DeliveryBinding(CODEX, data)
 
     def deliver(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == _KEEPER:
+            return self._keeper_delivery(job)
         env, target = job.message.envelope, _target(job.binding)
         key = (env.source, env.id)
         self._watched.pop(key, None)
@@ -122,6 +136,8 @@ class CodexAdapter:
         return result
 
     def confirm(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == _KEEPER:
+            return self._keeper_delivery(job)
         env, target = job.message.envelope, _target(job.binding)
         try:
             thread = resolve_thread(target.codex_home, target.codex_thread)
@@ -143,6 +159,32 @@ class CodexAdapter:
             return DeliveryResult(Outcome.CONFIRMED)
         self._watch(key, _Watch(rollout, scan.offset))
         return DeliveryResult(Outcome.HANDED_OFF)
+
+    def _keeper_delivery(self, job: DeliveryJob) -> DeliveryResult:
+        env = job.message.envelope
+        if (
+            self._keeper_root is None
+            or job.attempt_id is None
+            or not job.spec.name.startswith(MANAGED_PREFIX)
+            or env.to != job.spec.name
+        ):
+            return DeliveryResult(Outcome.UNREACHABLE, "missing managed Codex attempt binding")
+        try:
+            client = KeeperClient(self._keeper_root, AttemptRef(env.to, job.attempt_id))
+            accepted = client.deliver(env.id, job.text, source=env.source)
+        except (KeeperError, ValueError):
+            # Only the keeper can establish whether the earlier input was submitted.
+            log.debug("Codex keeper receipt unavailable for %s", env.id)
+            return DeliveryResult(Outcome.HANDED_OFF, "keeper receipt unavailable")
+        match accepted:
+            case DeliveryAcceptance.ACCEPTED:
+                return DeliveryResult(Outcome.CONFIRMED)
+            case DeliveryAcceptance.REJECTED:
+                return DeliveryResult(Outcome.DEFERRED, "keeper did not accept input")
+            case DeliveryAcceptance.UNSUPPORTED:
+                return DeliveryResult(Outcome.UNREACHABLE, "keeper input is unsupported")
+            case DeliveryAcceptance.UNKNOWN:
+                return DeliveryResult(Outcome.HANDED_OFF, "keeper input acceptance is unknown")
 
     def _watch(self, key: tuple[str, str], watch: _Watch) -> None:
         # Updating a key keeps its place, so eviction drops the longest-watched rows first.
