@@ -7,7 +7,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mz_relay.clock import Clock
@@ -74,14 +74,16 @@ class _KeeperRoute:
             return self._deliver(job)
         if self._legacy is None:
             return DeliveryResult(Outcome.FALLBACK)
-        return self._legacy.deliver(job)
+        result = self._legacy.deliver(job)
+        return replace(result, via=result.via or self._legacy.via)
 
     def confirm(self, job: DeliveryJob) -> DeliveryResult:
         if job.binding.mode == _KEEPER_BINDING.mode:
             return self._deliver(job)
         if self._legacy is None:
             return DeliveryResult(Outcome.FALLBACK)
-        return self._legacy.confirm(job)
+        result = self._legacy.confirm(job)
+        return replace(result, via=result.via or self._legacy.via)
 
     def _deliver(self, job: DeliveryJob) -> DeliveryResult:
         if job.attempt_id is None or not job.spec.name.startswith(MANAGED_PREFIX):

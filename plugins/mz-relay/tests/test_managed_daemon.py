@@ -29,7 +29,18 @@ from mz_relay.managed.keeper_client import KeeperPhase
 from mz_relay.relayd import EXIT_CONFIG, EXIT_OK, DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
 from mz_relay.service import ProjectDispatch, RelayService
-from relay_rig import PROC_WAIT_S, WAIT_S, FakeClock, InThread, McpProc, socket_accepts, wait_until
+from relay_rig import (
+    BOB_SOCKET,
+    PROC_WAIT_S,
+    WAIT_S,
+    FakeAdapter,
+    FakeClock,
+    InThread,
+    MakeRig,
+    McpProc,
+    socket_accepts,
+    wait_until,
+)
 from test_managed_control import (
     ATTEMPT_ENV,
     CONTROL_TOOLS,
@@ -397,6 +408,66 @@ def test_superseded_mcp_cannot_attest_or_route_for_replacement(
                 assert (
                     cli.call("message", {"id": message_id, "source": source})["status"] == "acked"
                 )
+
+
+def test_ack_before_keeper_reply_keeps_both_delivery_facts(
+    runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = Event(), Event()
+    normal_deliver = OfflineKeeper.deliver
+
+    def delayed(
+        keeper: OfflineKeeper, message_id: str, body: str, *, source: str
+    ) -> DeliveryAcceptance:
+        entered.set()
+        if not release.wait(PROC_WAIT_S):
+            raise TimeoutError("fixture did not release keeper")
+        return normal_deliver(keeper, message_id, body, source=source)
+
+    monkeypatch.setattr(OfflineKeeper, "deliver", delayed)
+    files = runtime.files
+    with runtime.daemon(), files.client() as cli:
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        ticket = post(files)
+        with (
+            files.mcp(files.orchestrator(relay_env)) as planner,
+            files.mcp(
+                relay_env, name=ref.worker_id, **{ATTEMPT_ENV: str(keeper.auth_file)}
+            ) as worker,
+        ):
+            catalog(worker)
+            worker.tool("peers")
+            message_id = str(dispatch(planner, ref.worker_id, ticket)["message_id"])
+            try:
+                assert entered.wait(PROC_WAIT_S)
+                worker.tool("ack", id=message_id)
+                initial = dispatch_status(cli, message_id)
+                assert initial["acknowledged"] is True
+                assert initial["delivered"] is False
+            finally:
+                release.set()
+            assert wait_until(
+                lambda: dispatch_status(cli, message_id)["delivered"] is True, PROC_WAIT_S
+            )
+            final = dispatch_status(cli, message_id)
+            assert final["delivery_status"] == "acked"
+            assert final["acknowledged"] is True
+
+
+def test_legacy_route_keeps_delivery_label_in_managed_mode(make_rig: MakeRig) -> None:
+    from mz_relay.managed.compose import _KeeperRoute
+    from mz_relay.managed.keeper_client import KeeperClient
+
+    def no_keeper(_ref: AttemptRef) -> KeeperClient:
+        raise AssertionError("legacy delivery selected a keeper")
+
+    rig = make_rig(_KeeperRoute(FakeAdapter(via="legacy-native"), no_keeper))
+    rig.register("bob", BOB_SOCKET)
+    message_id = rig.queue()
+
+    assert rig.engine.run_once(Harness.OPENCODE) == 1
+    assert rig.row(message_id).via == "legacy-native"
 
 
 def ticket_designation(files: ManagedFiles, ticket: str) -> tuple[object, object]:

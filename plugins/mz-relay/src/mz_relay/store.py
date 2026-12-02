@@ -506,6 +506,23 @@ class Store:
         with self._transaction():
             return self._apply(source, msg_id, change, now, allowed, expected_attempt)
 
+    def record_acked_delivery(
+        self, source: str, msg_id: str, via: str, now: float, *, attempt_id: str
+    ) -> None:
+        """Keep late native delivery evidence without changing an ACK or its notification."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "UPDATE messages SET via=? WHERE source=? AND id=? AND status=? "
+                "AND delivery_attempt_id=? AND via IS NULL RETURNING recipient",
+                (via, source, msg_id, Status.ACKED.value, attempt_id),
+            ).fetchone()
+            if row is not None:
+                conn.execute(
+                    "INSERT INTO events(at,kind,source,id,recipient,status) "
+                    "VALUES(?,'message',?,?,?,?)",
+                    (now, source, msg_id, row["recipient"], Status.ACKED.value),
+                )
+
     def update_closing_context(
         self,
         source: str,
