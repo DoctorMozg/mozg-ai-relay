@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
@@ -22,10 +23,31 @@ from urllib.parse import parse_qs, urlsplit
 from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
+from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 65_536
+# Base64 plus room for the JSON envelope and operation ID.
+RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
+MANAGED_PATH = "/api/managed"
+MANAGED_ACTIONS = frozenset(
+    {
+        "create",
+        "team_save",
+        "start",
+        "restart",
+        "save",
+        "export",
+        "download",
+        "restore",
+        "notes_add",
+        "notes_list",
+        "notes_delete",
+        "profiles",
+        "repositories",
+    }
+)
 # A comment line this often keeps proxies and the browser from dropping an idle stream.
 KEEPALIVE_S = 15
 STATE_LOG_LIMIT = 100
@@ -46,6 +68,8 @@ CONTENT_TYPES = {
     ".svg": "image/svg+xml",
 }
 ERROR_STATUS = {
+    "bad_token": HTTPStatus.FORBIDDEN,
+    "conflict": HTTPStatus.CONFLICT,
     "not_found": HTTPStatus.NOT_FOUND,
     "not_held": HTTPStatus.CONFLICT,
     "not_allowed": HTTPStatus.FORBIDDEN,
@@ -74,6 +98,7 @@ class UiConfig:
     connect: Callable[[], RelayCalls]
     token: str
     static: Traversable
+    managed: Callable[[str, Mapping[str, object]], dict[str, object]] | None = None
 
     def __post_init__(self) -> None:
         if len(self.token) < 32:
@@ -102,6 +127,7 @@ class UiServer(http.server.ThreadingHTTPServer):
         if not 0 <= port <= 65535:
             raise ValueError(f"port must be in 0..65535, got {port}")
         self.cfg = cfg
+        self.stopping = threading.Event()
         super().__init__(("127.0.0.1", port), _Handler)
         bound = self.server_address[1]
         # Anything else in Host is a DNS-rebinding page or a misdirected request.
@@ -115,6 +141,10 @@ class UiServer(http.server.ThreadingHTTPServer):
 
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/?token={self.cfg.token}"
+
+    def shutdown(self) -> None:
+        self.stopping.set()
+        super().shutdown()
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -136,7 +166,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         try:
             self._check_host()
-            route(target.path, parse_qs(target.query))
+            route(
+                target.path, parse_qs(target.query, keep_blank_values=target.path == MANAGED_PATH)
+            )
         except _Refused as exc:
             log.info("refused %s %s: %s", self.command, target.path, exc.message)
             self._json(exc.status, {"error": {"code": "refused", "message": exc.message}})
@@ -190,6 +222,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self._relay("message", {"source": source, "id": msg_id}))
         elif path == "/api/events":
             self._events()
+        elif path == MANAGED_PATH:
+            self._managed_get(query)
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
 
@@ -200,6 +234,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # Browsers send Origin on every cross-site POST; a page elsewhere cannot fake ours.
         if self.headers.get("Origin") != f"http://{host}":
             raise _Refused(HTTPStatus.FORBIDDEN, "missing or foreign Origin")
+        if path.startswith(f"{MANAGED_PATH}/"):
+            action = path.removeprefix(f"{MANAGED_PATH}/")
+            if action not in MANAGED_ACTIONS:
+                raise _Refused(HTTPStatus.NOT_FOUND, "unknown managed UI action")
+            budget = RESTORE_BODY_BYTES if action == "restore" else MAX_BODY_BYTES
+            self._managed(action, self._read_json(budget))
+            return
         body = self._read_json()
         if path == "/api/send":
             args = {
@@ -227,6 +268,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
 
+    def _managed_get(self, query: dict[str, list[str]]) -> None:
+        if query.keys() - {"project", "limit", "after"} or any(
+            len(values) != 1 or not values[0] for values in query.values()
+        ):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed UI query")
+        args: dict[str, object] = {name: values[0] for name, values in query.items()}
+        if "limit" in query:
+            args["limit"] = _limit(query["limit"][0])
+        self._managed("status" if "project" in args else "list", args)
+
+    def _managed(self, action: str, args: Mapping[str, object]) -> None:
+        call = self.server.cfg.managed
+        if call is None:
+            raise _Refused(HTTPStatus.NOT_FOUND, "managed UI is unavailable")
+        if "operator_credential" in args:
+            raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed UI arguments")
+        self._json(HTTPStatus.OK, call(action, args))
+
     def _sign_in(self, offered: str) -> None:
         if not hmac.compare_digest(offered.encode(), self.server.cfg.token.encode()):
             raise _Refused(HTTPStatus.UNAUTHORIZED, "wrong token")
@@ -245,18 +304,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict[str, object]:
+    def _read_json(self, budget: int = MAX_BODY_BYTES) -> dict[str, object]:
         if self.headers.get_content_type() != "application/json":
             raise _Refused(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "body must be application/json")
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise _Refused(HTTPStatus.BAD_REQUEST, "bad Content-Length") from exc
-        if not 0 <= length <= MAX_BODY_BYTES:
-            raise _Refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"body over {MAX_BODY_BYTES} bytes")
+        if not 0 <= length <= budget:
+            raise _Refused(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"body over {budget} bytes")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise _Refused(HTTPStatus.BAD_REQUEST, "incomplete JSON body")
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except (ValueError, UnicodeDecodeError) as exc:
+            body = json.loads(raw or b"{}")
+        except (ValueError, RecursionError) as exc:
             raise _Refused(HTTPStatus.BAD_REQUEST, "body is not JSON") from exc
         if not isinstance(body, dict):
             raise _Refused(HTTPStatus.BAD_REQUEST, "body must be a JSON object")
@@ -286,6 +348,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             self._stream(since)
         except RelayError as exc:
+            if self.server.stopping.is_set():
+                return
             # The headers are out, so the failure goes down the stream and the browser retries.
             log.warning("event stream ended: %s", exc.code)
             self._event("relay-error", _error_body(exc), since or 0)
@@ -297,7 +361,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 since = int(str(relay.call("watch", {})["last_seq"]))
             # Only now is relayd known to answer; the page shows "live" on this event.
             self._event("hello", {"last_seq": since}, since)
-            while True:
+            while not self.server.stopping.is_set():
                 page = relay.call(
                     "watch", {"since": since, "timeout_s": KEEPALIVE_S}, timeout_s=KEEPALIVE_S + 5
                 )
@@ -353,9 +417,12 @@ def _one(query: Mapping[str, list[str]], name: str) -> str | None:
 def _limit(raw: str | None) -> int:
     if raw is None:
         return STATE_LOG_LIMIT
-    if not raw.isdigit():
-        raise _Refused(HTTPStatus.BAD_REQUEST, f"limit must be a whole number, got {raw!r}")
-    return int(raw)
+    try:
+        if raw.isdecimal():
+            return int(raw)
+    except ValueError:
+        raise _Refused(HTTPStatus.BAD_REQUEST, "limit is too large") from None
+    raise _Refused(HTTPStatus.BAD_REQUEST, "limit must be a whole number")
 
 
 def _error_body(exc: RelayError) -> dict[str, object]:
