@@ -9,7 +9,7 @@ import sys
 from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict, cast, get_type_hints
 
 import pytest
 
@@ -48,6 +48,28 @@ class ProviderEvidence(TypedDict):
     reconnected_attempt_id: str
     reconnected_native_session_id: str
     mcp_called_after_restart: bool
+    post_restart_mcp_worker_id: str
+    post_restart_mcp_attempt_id: str
+
+
+class ReportReadback(TypedDict):
+    report_id: str
+    ticket_id: str
+    actor: str
+    text: str
+
+
+class ReviewAuthority(TypedDict):
+    worker_id: str
+    role: str
+    actions: list[str]
+
+
+class VerdictReadback(TypedDict):
+    report_id: str
+    ticket_id: str
+    actor: str
+    decision: str
 
 
 class SharedEvidence(TypedDict):
@@ -64,10 +86,15 @@ class SharedEvidence(TypedDict):
     report_id: str
     report_ticket_id: str
     report_author: str
+    report_text: str
+    report_readback: ReportReadback
     reviewer: str
     reviewed_report_id: str
     verdict: str
     review_grant_distinct: bool
+    author_authority: ReviewAuthority
+    reviewer_authority: ReviewAuthority
+    verdict_readback: VerdictReadback
     notes_round_trip: bool
     access_denied: bool
     escalation_denied: bool
@@ -132,6 +159,8 @@ def provider_evidence(harness: str) -> ProviderEvidence:
         "reconnected_attempt_id": attempt,
         "reconnected_native_session_id": session,
         "mcp_called_after_restart": True,
+        "post_restart_mcp_worker_id": worker,
+        "post_restart_mcp_attempt_id": attempt,
     }
 
 
@@ -153,10 +182,33 @@ def evidence() -> ReleaseEvidence:
             "report_id": "durable-report",
             "report_ticket_id": "designated-ticket",
             "report_author": "worker-claude",
+            "report_text": "[durable-report] completed the fixture task",
+            "report_readback": {
+                "report_id": "durable-report",
+                "ticket_id": "designated-ticket",
+                "actor": "worker-claude",
+                "text": "[durable-report] completed the fixture task",
+            },
             "reviewer": "worker-codex",
             "reviewed_report_id": "durable-report",
             "verdict": "approve",
             "review_grant_distinct": True,
+            "author_authority": {
+                "worker_id": "worker-claude",
+                "role": "implementer",
+                "actions": ["claim", "update"],
+            },
+            "reviewer_authority": {
+                "worker_id": "worker-codex",
+                "role": "reviewer",
+                "actions": ["review"],
+            },
+            "verdict_readback": {
+                "report_id": "durable-report",
+                "ticket_id": "designated-ticket",
+                "actor": "worker-codex",
+                "decision": "approve",
+            },
             "notes_round_trip": True,
             "access_denied": True,
             "escalation_denied": True,
@@ -186,9 +238,21 @@ def test_each_provider_must_supply_one_row(
     replace_with_duplicate: bool,
 ) -> None:
     providers = [row for row in evidence["providers"] if row["harness"] != harness]
+    diagnostic = harness
     if replace_with_duplicate:
-        providers.append(providers[0].copy())
-    with pytest.raises(ValueError, match=harness):
+        duplicate = providers[0]
+        providers.append(duplicate.copy())
+        diagnostic = f"{harness}|{duplicate['harness']}"
+    with pytest.raises(ValueError, match=diagnostic):
+        validate_release_evidence({**evidence, "providers": providers})
+
+
+@pytest.mark.parametrize("extra_harness", ["claude", "unknown-harness"])
+def test_complete_evidence_rejects_an_extra_provider(
+    evidence: ReleaseEvidence, extra_harness: str
+) -> None:
+    providers = [*evidence["providers"], provider_evidence(extra_harness)]
+    with pytest.raises(ValueError, match=extra_harness):
         validate_release_evidence({**evidence, "providers": providers})
 
 
@@ -198,6 +262,7 @@ def test_one_worker_cannot_supply_two_provider_identities(evidence: ReleaseEvide
     codex["worker_id"] = worker
     codex["mcp_worker_id"] = worker
     codex["reconnected_worker_id"] = worker
+    codex["post_restart_mcp_worker_id"] = worker
     for event in codex["delivery_trace"][1:]:
         event["actor"] = worker
     with pytest.raises(ValueError, match=r"claude|codex"):
@@ -225,6 +290,8 @@ def test_one_worker_cannot_supply_two_provider_identities(evidence: ReleaseEvide
         ("reconnected_attempt_id", "replacement-attempt"),
         ("reconnected_native_session_id", "replacement-session"),
         ("mcp_called_after_restart", False),
+        ("post_restart_mcp_worker_id", "different-worker"),
+        ("post_restart_mcp_attempt_id", "old-attempt"),
     ],
 )
 def test_provider_rows_fail_independently(
@@ -233,36 +300,120 @@ def test_provider_rows_fail_independently(
     field: str,
     invalid_value: object,
 ) -> None:
-    providers = [
-        dict(row) | {field: invalid_value} if row["harness"] == harness else row
-        for row in evidence["providers"]
-    ]
-    with pytest.raises(ValueError, match=harness):
+    row = provider_row(evidence, harness)
+    reject_provider_row(evidence, row, dict(row) | {field: invalid_value})
+
+
+def provider_row(evidence: ReleaseEvidence, harness: str) -> ProviderEvidence:
+    return next(row for row in evidence["providers"] if row["harness"] == harness)
+
+
+def reject_provider_row(
+    evidence: ReleaseEvidence, row: ProviderEvidence, replacement: object
+) -> None:
+    providers = [replacement if item is row else item for item in evidence["providers"]]
+    with pytest.raises(ValueError, match=row["harness"]):
         validate_release_evidence({**evidence, "providers": providers})
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(("field", "annotation"), get_type_hints(ProviderEvidence).items())
+@pytest.mark.parametrize("defect", ["missing", "wrong-type"])
+def test_required_provider_observations_reject_missing_and_wrong_types(
+    evidence: ReleaseEvidence, harness: str, field: str, annotation: object, defect: str
+) -> None:
+    row = provider_row(evidence, harness)
+    malformed: dict[str, object] = dict(row)
+    if defect == "missing":
+        del malformed[field]
+    else:
+        malformed[field] = 1 if annotation is bool or annotation is str else {"status": "acked"}
+    # The harness label is unavailable as a diagnostic when that field is the defect.
+    if field == "harness":
+        providers = [malformed if item is row else item for item in evidence["providers"]]
+        with pytest.raises(ValueError, match="harness"):
+            validate_release_evidence({**evidence, "providers": providers})
+    else:
+        reject_provider_row(evidence, row, malformed)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
 @pytest.mark.parametrize(
-    "defect", ["missing_ack", "wrong_actor", "wrong_message", "stale", "order"]
+    "field_pair",
+    [
+        ("configured_provider", "resolved_provider"),
+        ("configured_model", "resolved_model"),
+        ("native_session_id", "reconnected_native_session_id"),
+    ],
+)
+def test_matching_blank_provider_identities_are_rejected(
+    evidence: ReleaseEvidence, harness: str, field_pair: tuple[str, str]
+) -> None:
+    row = provider_row(evidence, harness)
+    reject_provider_row(evidence, row, dict(row) | dict.fromkeys(field_pair, ""))
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("identity", ["attempt_id", "worker_id"])
+def test_coherently_blank_delivery_and_mcp_identities_are_rejected(
+    evidence: ReleaseEvidence, harness: str, identity: str
+) -> None:
+    row = provider_row(evidence, harness)
+    blank: dict[str, object] = dict.fromkeys(
+        (identity, f"reconnected_{identity}", f"post_restart_mcp_{identity}"), ""
+    )
+    if identity == "worker_id":
+        blank["mcp_worker_id"] = ""
+        for event in row["delivery_trace"][1:]:
+            event["actor"] = ""
+    else:
+        for event in row["delivery_trace"]:
+            event["attempt_id"] = ""
+    reject_provider_row(evidence, row, dict(row) | blank)
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize(
+    "defect", ["missing_ack", "wrong_actor", "wrong_message", "stale", "stale_ack", "order"]
 )
 def test_native_delivery_requires_a_separate_attempt_bound_ack(
     evidence: ReleaseEvidence, harness: str, defect: str
 ) -> None:
-    row = next(item for item in evidence["providers"] if item["harness"] == harness)
+    row = provider_row(evidence, harness)
     queued, delivered, acked = row["delivery_trace"]
     variants = {
         "missing_ack": [queued, delivered],
         "wrong_actor": [queued, delivered, {**acked, "actor": "orchestrator"}],
         "wrong_message": [queued, delivered, {**acked, "message_id": "other-message"}],
         "stale": [queued, {**delivered, "attempt_id": "old-attempt"}, acked],
+        "stale_ack": [queued, delivered, {**acked, "attempt_id": "old-attempt"}],
         "order": [queued, acked, delivered],
     }
-    providers = [
-        {**row, "delivery_trace": variants[defect]} if item is row else item
-        for item in evidence["providers"]
-    ]
-    with pytest.raises(ValueError, match=harness):
-        validate_release_evidence({**evidence, "providers": providers})
+    reject_provider_row(evidence, row, {**row, "delivery_trace": variants[defect]})
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+@pytest.mark.parametrize("field", sorted(MessageEvent.__required_keys__))
+@pytest.mark.parametrize("defect", ["missing", "wrong-type"])
+def test_ack_observation_requires_typed_fields(
+    evidence: ReleaseEvidence, harness: str, field: str, defect: str
+) -> None:
+    row = provider_row(evidence, harness)
+    queued, delivered, acked = row["delivery_trace"]
+    malformed: dict[str, object] = dict(acked)
+    if defect == "missing":
+        del malformed[field]
+    else:
+        malformed[field] = 1
+    reject_provider_row(evidence, row, {**row, "delivery_trace": [queued, delivered, malformed]})
+
+
+@pytest.mark.parametrize("harness", HARNESSES)
+def test_blank_message_ids_do_not_prove_ack(evidence: ReleaseEvidence, harness: str) -> None:
+    row = provider_row(evidence, harness)
+    for event in row["delivery_trace"]:
+        event["message_id"] = ""
+    reject_provider_row(evidence, row, row)
 
 
 @pytest.mark.parametrize(
@@ -280,6 +431,7 @@ def test_native_delivery_requires_a_separate_attempt_bound_ack(
         ("report_id", ""),
         ("report_ticket_id", "different-ticket"),
         ("report_author", "worker-pi"),
+        ("report_text", ""),
         ("reviewer", "worker-claude"),
         ("reviewed_report_id", "different-report"),
         ("verdict", ""),
@@ -306,6 +458,53 @@ def test_shared_scenario_requires_all_its_evidence(
     shared = dict(evidence["shared"]) | {field: invalid_value}
     with pytest.raises(ValueError, match=field):
         validate_release_evidence({**evidence, "shared": shared})
+
+
+@pytest.mark.parametrize(
+    ("observation", "field", "value"),
+    [
+        ("report_readback", None, None),
+        ("report_readback", "report_id", "unrelated-report"),
+        ("report_readback", "ticket_id", "unassigned-ticket"),
+        ("report_readback", "actor", "worker-codex"),
+        ("report_readback", "text", "[durable-report] different content"),
+        ("author_authority", None, None),
+        ("author_authority", "worker_id", "worker-pi"),
+        ("author_authority", "actions", ["review"]),
+        ("reviewer_authority", None, None),
+        ("reviewer_authority", "worker_id", "worker-pi"),
+        ("reviewer_authority", "role", "implementer"),
+        ("reviewer_authority", "role", ""),
+        ("reviewer_authority", "actions", ["claim", "update"]),
+        ("reviewer_authority", "actions", "review"),
+        ("verdict_readback", None, None),
+        ("verdict_readback", "report_id", "unrelated-report"),
+        ("verdict_readback", "ticket_id", "unassigned-ticket"),
+        ("verdict_readback", "actor", "worker-claude"),
+        ("verdict_readback", "decision", "reject"),
+    ],
+)
+def test_durable_readback_and_review_provenance_match_the_shared_scenario(
+    evidence: ReleaseEvidence, observation: str, field: str | None, value: object
+) -> None:
+    shared: dict[str, object] = dict(evidence["shared"])
+    if field is None:
+        del shared[observation]
+    else:
+        record = shared[observation]
+        assert isinstance(record, dict)
+        shared[observation] = dict(record) | {field: value}
+    with pytest.raises(ValueError, match=f"{observation}|{field}" if field else observation):
+        validate_release_evidence({**evidence, "shared": shared})
+
+
+def test_reviewer_must_have_a_different_grant_even_when_both_can_review(
+    evidence: ReleaseEvidence,
+) -> None:
+    evidence["shared"]["author_authority"]["actions"] = ["claim", "update", "review"]
+    evidence["shared"]["reviewer_authority"]["actions"] = ["review", "update", "claim"]
+    with pytest.raises(ValueError, match=r"grant|authority|actions"):
+        validate_release_evidence(evidence)
 
 
 def pytest_project(root: Path, source: str) -> Path:
@@ -371,6 +570,46 @@ def test_live_make_target_requires_executed_passing_cases(
     assert (result.returncode == 0) == passes, output
     expected = {"failing": "failed", "skip": "skipped", "zero": "no tests ran"}.get(case, case)
     assert ("1 passed" if passes else expected) in output.lower(), output
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome"),
+    [
+        ("def test_provider(): pytest.skip('fixture skip')\n", "skipped"),
+        ("@pytest.mark.xfail\ndef test_provider(): assert False\n", "xfailed"),
+        ("@pytest.mark.xfail\ndef test_provider(): pass\n", "xpass"),
+    ],
+    ids=["runtime-skip", "xfail", "xpass"],
+)
+def test_live_target_rejects_non_passing_outcomes_among_passes(
+    tmp_path: Path, body: str, outcome: str
+) -> None:
+    pytest_project(
+        tmp_path,
+        "import pytest\npytestmark = pytest.mark.live_managed\n"
+        f"def test_passing_provider(): pass\n{body}",
+    )
+    result = run_offline(tmp_path, "make", "live-managed")
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "1 passed" in output, output
+    assert outcome in output.lower(), output
+
+
+def test_live_target_deselects_an_unrelated_live_marker(tmp_path: Path) -> None:
+    pytest_project(
+        tmp_path,
+        "import pytest\n"
+        "@pytest.mark.live_managed\n"
+        "def test_managed_provider(): pass\n"
+        "@pytest.mark.live_codex\n"
+        "def test_unrelated_provider(): raise AssertionError('unrelated live marker ran')\n",
+    )
+    result = run_offline(tmp_path, "make", "live-managed")
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "1 passed" in output, output
+    assert "1 deselected" in output, output
 
 
 def test_live_target_rejects_collection_skip_even_with_a_passing_case(tmp_path: Path) -> None:
