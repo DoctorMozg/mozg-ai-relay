@@ -315,6 +315,28 @@ const attempt = {
   workspace_path: "/fixture/atlas", job_id: "job-a", job: "succeeded", stage: "handed_off",
   reason: null, probe: "unsupported", ready: false, presence: "offline", activity: [{ kind: "item/completed", tool: "fixture-read" }],
 };
+
+test("does not start another activity poll after a foreground refresh overtakes one", async () => {
+  const initial = snapshot("atlas", { workers: [worker(attempt.worker_id)], attempts: [attempt] });
+  const { view, request, requests } = await started(initial);
+  const poll = view.refreshActivity();
+  const held = await request({ project: "atlas" });
+  const foreground = view.refresh();
+  const current = { ...initial, watch_seq: 21 };
+  (await request({ project: "atlas" })).resolve(current);
+  await foreground;
+  const duplicate = view.refreshActivity();
+  await setImmediate();
+  assert.equal(requests.length, 0, "a superseded poll still counts as in flight");
+  held.resolve(initial);
+  await Promise.all([poll, duplicate]);
+  assert.equal(view.getState().snapshot.watch_seq, 21);
+
+  const next = view.refreshActivity();
+  (await request({ project: "atlas" })).resolve(current);
+  await next;
+});
+
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
   message_id: messageId, state: "processed", retry_at: null, reason: null, delivery_status, delivered, acknowledged,
