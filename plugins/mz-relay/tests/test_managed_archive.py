@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -41,6 +42,13 @@ UNTRACKED = "untracked.txt"
 ACTIONS = '"create", "team_save", "start", "status", "dispatch"'
 ARGS = {"project": PROJECT, "operation_id": "save-project"}
 TOOLS = {"project_save", "project_export"}
+GIT_ENV = {
+    **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
+}
 
 
 def git(repo: Path, *args: str, stdin: str | None = None) -> str:
@@ -55,6 +63,7 @@ def git(repo: Path, *args: str, stdin: str | None = None) -> str:
             "user.email=fixture@example.test",
             *args,
         ],
+        env=GIT_ENV,
         input=stdin,
         check=True,
         capture_output=True,
@@ -113,6 +122,82 @@ def read_archive(content: str) -> dict[str, object]:
 
 def seal(data: object) -> str:
     return base64.b64encode(json.dumps(data).encode()).decode("ascii")
+
+
+def operator_call(
+    client: RelayClient, action: str, proof: str | None, **args: object
+) -> dict[str, object]:
+    payload: dict[str, object] = {"action": action, "args": args}
+    if proof is not None:
+        payload["operator_credential"] = proof
+    return client.call("managed_human", payload)
+
+
+def archive_root(files: ManagedFiles) -> Path:
+    return files.paths.state_dir / "archives"
+
+
+def checkpoint_state(files: ManagedFiles, receipt: dict[str, object]) -> dict[str, object]:
+    checkpoint = wire_text(receipt["checkpoint_id"])
+    assert all(char.isascii() and (char.isalnum() or char == "-") for char in checkpoint)
+    path = archive_root(files) / "checkpoints" / f"{checkpoint}.json"
+    return wire_object(json.loads(path.read_bytes()))
+
+
+def git_refs(repo: Path, namespace: str) -> dict[str, str]:
+    return dict(
+        line.split(" ", 1)
+        for line in git(
+            repo, "for-each-ref", "--format=%(refname) %(objectname)", namespace
+        ).splitlines()
+    )
+
+
+def sql_rows(files: ManagedFiles, store: str, statement: str) -> list[tuple[object, ...]]:
+    path = files.paths.state_dir / "ext" / f"{store}.db"
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        return [tuple(row) for row in db.execute(statement)]
+
+
+def board_and_notes_state(files: ManagedFiles) -> dict[str, list[tuple[object, ...]]]:
+    return {
+        **{
+            table: sql_rows(files, "board", f"SELECT * FROM {table} ORDER BY rowid")
+            for table in (
+                "projects",
+                "managed_projects",
+                "managed_workers",
+                "grants",
+                "tasks",
+                "task_deps",
+                "task_events",
+                "managed_attempts",
+                "managed_launch_jobs",
+            )
+        },
+        "notes": sql_rows(files, "notes", "SELECT * FROM notes ORDER BY id"),
+    }
+
+
+def archive_files(files: ManagedFiles) -> dict[Path, bytes]:
+    root = archive_root(files)
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def legacy(client: RelayClient, ext: str, action: str, **args: object) -> dict[str, object]:
+    return client.call(
+        "ext_human",
+        {"ext": ext, "action": action, "args": args, "operator_credential": OPERATOR},
+    )
+
+
+def register(client: RelayClient, files: ManagedFiles, name: str) -> str:
+    return wire_text(
+        client.call(
+            "register",
+            {"name": name, "harness": "opencode", "pid": os.getpid(), "cwd": str(files.repo)},
+        )["token"]
+    )
 
 
 @dataclass(frozen=True)
@@ -292,25 +377,52 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
                 assert outsider.tool_result(action, **ARGS)["isError"] is True
         with files.mcp(files.orchestrator(relay_env)) as mcp:
             assert catalog(mcp) >= TOOLS
-            saved = call(mcp, "project_save", **ARGS)
-            checkpoint = wire_text(saved["checkpoint_id"])
-            assert saved["project_id"] == PROJECT
-            human(client, "notes_add", project=PROJECT, title="Later", body="New content")
-            assert call(mcp, "project_save", **ARGS)["checkpoint_id"] == checkpoint
-            assert (
-                call(mcp, "project_save", **{**ARGS, "operation_id": "next-save"})["checkpoint_id"]
-                != checkpoint
-            )
+            assert call(mcp, "project_save", **ARGS)["project_id"] == PROJECT
             for action in sorted(TOOLS):
                 assert mcp.tool_result(action, **{**ARGS, "project": "blocked"})["isError"] is True
             exported = call(mcp, "project_export", project=PROJECT, operation_id="publish-project")
             artifact = export_id(exported)
             assert "archive" not in exported
             assert read_archive(download(client, artifact))["version"] == 1
+            action_args = (
+                ("save", ARGS),
+                ("export", {**ARGS, "operation_id": "operator-export"}),
+                ("download", {"export_id": artifact}),
+            )
+            for action, args in action_args:
+                for proof in (None, ORCHESTRATOR):
+                    with pytest.raises(RelayError, match="operator"):
+                        operator_call(client, action, proof, **args)
             files.edit_config(f'{ACTIONS}, "save", "export"', ACTIONS)
             assert not (catalog(mcp) & TOOLS)
-            assert mcp.tool_result("project_save", **ARGS)["isError"] is True
-        assert human(client, "save", **ARGS)["checkpoint_id"]
+            for name in sorted(TOOLS):
+                denied = mcp.tool_result(name, **{**ARGS, "operation_id": f"denied-{name}"})
+                assert denied["isError"] is True
+
+
+def test_checkpoint_persists_each_saved_board_and_notes_view(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        first_ticket = post(files)
+        human(client, "notes_add", project=PROJECT, title="First", body="Before save")
+        first = human(client, "save", **ARGS)
+        second_ticket = post(files, grant=False)
+        human(client, "notes_add", project=PROJECT, title="Second", body="After first save")
+        second_args = {**ARGS, "operation_id": "later-save"}
+        second = human(client, "save", **second_args)
+        assert first["checkpoint_id"] != second["checkpoint_id"]
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        old_view = checkpoint_state(files, first)
+        new_view = checkpoint_state(files, second)
+        assert [row["id"] for row in rows(old_view, "tickets")] == [first_ticket]
+        assert {row["id"] for row in rows(new_view, "tickets")} == {first_ticket, second_ticket}
+        assert [row["title"] for row in rows(old_view, "notes")] == ["First"]
+        assert {row["title"] for row in rows(new_view, "notes")} == {"First", "Second"}
+        assert human(client, "save", **ARGS) == first
+        assert human(client, "save", **second_args) == second
+        assert checkpoint_state(files, first) == old_view
+        assert checkpoint_state(files, second) == new_view
 
 
 def test_restore_preserves_records_refs_and_checkout(
@@ -326,6 +438,9 @@ def test_restore_preserves_records_refs_and_checkout(
     (files.repo / TRACKED).write_text("destination dirty")
     (files.repo / UNTRACKED).write_text("destination untracked")
     before = git(files.repo, "status", "--porcelain=v1")
+    staged = git(files.repo, "rev-parse", f":{TRACKED}")
+    symbolic_head = git(files.repo, "symbolic-ref", "HEAD")
+    branches = git_refs(files.repo, "refs/heads/")
     with destination.daemon(), files.client() as client:
         restored = restore(client, content)
         assert restored["project_id"] == PROJECT
@@ -348,15 +463,24 @@ def test_restore_preserves_records_refs_and_checkout(
         assert git(files.repo, "rev-parse", restored_ref) == snapshot.head
         # This uses the restored Board grant through the same authenticated posting path.
         assert post(files, grant=False) != snapshot.ticket
+        assert sql_rows(files, "board", "SELECT assignee, lease_until, attempt_id FROM tasks") == [
+            (None, None, None),
+            (None, None, None),
+        ]
+        assert sql_rows(files, "board", "SELECT * FROM managed_launch_jobs") == []
     assert not destination.keepers
     assert git(files.repo, "rev-parse", "HEAD") == snapshot.head
     assert git(files.repo, "status", "--porcelain=v1") == before
+    assert git(files.repo, "rev-parse", f":{TRACKED}") == staged
+    assert git(files.repo, "symbolic-ref", "HEAD") == symbolic_head
+    assert git_refs(files.repo, "refs/heads/") == branches
     assert (files.repo / TRACKED).read_text() == "destination dirty"
     assert (files.repo / UNTRACKED).read_text() == "destination untracked"
     assert (
         subprocess.run(
             ["git", "-C", str(files.repo), "cat-file", "-e", snapshot.missing_commit],
             check=False,
+            env=GIT_ENV,
         ).returncode
         != 0
     )
@@ -373,9 +497,18 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
     assert git_state["head"] == source_state.head
     assert git_state["dirty"] is True
     assert git_state["untracked"] is True
+    head_name = git(managed_files.repo, "symbolic-ref", "HEAD")
+    assert {row["name"]: row["commit"] for row in rows(git_state, "refs")} == {
+        head_name: source_state.head,
+        "refs/heads/unavailable": source_state.missing_commit,
+    }
+    (session,) = rows(data, "sessions")
+    assert (session["worker_id"], session["attempt_id"], session["native_session_id"]) == (
+        source_state.worker,
+        "fixture-attempt",
+        NATIVE_ID,
+    )
     raw = base64.b64decode(content).decode()
-    assert NATIVE_ID in raw
-    assert "fixture-attempt" in raw
     assert REPORT in raw
     for secret in (
         OPERATOR,
@@ -452,7 +585,6 @@ def test_restore_recovers_each_durable_boundary(
     ("problem", "code"),
     [
         ("bad_format", "invalid_args"),
-        ("too_large", "invalid_args"),
         ("unknown_version", "invalid_args"),
         ("unknown_resource", "invalid_args"),
         ("invalid_ref", "invalid_args"),
@@ -481,16 +613,28 @@ def test_restore_rejects_invalid_archive_before_publishing(
         expected: list[object] = []
         if problem == "bad_format":
             content = "%%%not-base64"
-        elif problem == "too_large":
-            content = base64.b64encode(b"x" * (ARCHIVE_LIMIT + 1)).decode()
         elif problem in {"unknown_version", "unknown_resource", "revoked_principal", "invalid_ref"}:
             data = read_archive(content)
             if problem == "revoked_principal":
-                (grant,) = [row for row in rows(data, "grants") if row["agent"] == "alice"]
-                grant["agent"] = "revoked-user"
-                data["grants"] = [
-                    grant if row["agent"] == "alice" else row for row in rows(data, "grants")
-                ]
+                create_project(client, "control")
+                legacy(
+                    client, "board", "set_access", project="control", agent="carol", access="read"
+                )
+                with files.client("mcp") as reader:
+                    token = register(reader, files, "carol")
+                    reader.call(
+                        "ext_call",
+                        {"token": token, "tool": "board_list", "args": {"project": "control"}},
+                    )
+                data["grants"] = [*rows(data, "grants"), {"agent": "carol", "access": "read"}]
+                roster = files.paths.roster.read_text()
+                assert "[agents.carol]" in roster
+                files.paths.roster.write_text(
+                    roster.partition("[agents.carol]")[0]
+                    + "[extensions]\n"
+                    + roster.partition("[extensions]\n")[2]
+                )
+                expected = ["control"]
             elif problem == "unknown_resource":
                 data["files"] = [{"path": "../../operator.key"}]
             elif problem == "invalid_ref":
@@ -508,6 +652,9 @@ def test_restore_rejects_invalid_archive_before_publishing(
             note = human(client, "notes_add", project="blocked", title="Local", body="Local body")
             assert note["id"] == snapshot.note
             expected = ["blocked"]
+        stores_before = board_and_notes_state(files)
+        archive_before = archive_files(files)
+        refs_before = git_refs(files.repo, "refs/")
         with pytest.raises(RelayError) as rejected:
             restore(client, content)
         assert rejected.value.code == code
@@ -516,7 +663,40 @@ def test_restore_rejects_invalid_archive_before_publishing(
         if problem == "note_collision":
             (original,) = rows(human(client, "notes_list", project="blocked"), "notes")
             assert original["body"] == "Local body"
+        assert board_and_notes_state(files) == stores_before
+        assert git_refs(files.repo, "refs/") == refs_before
+        assert archive_files(files) == archive_before
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        assert board_and_notes_state(files) == stores_before
+        assert git_refs(files.repo, "refs/") == refs_before
+        assert archive_files(files) == archive_before
+        assert [row["project_id"] for row in rows(human(client, "list"), "projects")] == expected
     assert not destination.keepers
+
+
+def test_restore_checks_decoded_size_of_valid_json(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+) -> None:
+    snapshot, content = portable
+    raw = base64.b64decode(content)
+    at_limit = raw.ljust(ARCHIVE_LIMIT, b" ")
+    over_limit = at_limit + b" "
+    assert len(at_limit) == ARCHIVE_LIMIT
+    assert json.loads(over_limit) == json.loads(raw)
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        before = board_and_notes_state(files), archive_files(files), git_refs(files.repo, "refs/")
+        with pytest.raises(RelayError, match=r"size|limit|large") as refused:
+            restore(client, base64.b64encode(over_limit).decode(), "excessive-archive")
+        assert refused.value.code == "invalid_args"
+        assert (
+            board_and_notes_state(files),
+            archive_files(files),
+            git_refs(files.repo, "refs/"),
+        ) == before
+        restore(client, base64.b64encode(at_limit).decode(), "at-limit-archive")
+        assert_restored(client, snapshot)
 
 
 def test_archive_transfer_requires_operator_and_rejects_paths(
