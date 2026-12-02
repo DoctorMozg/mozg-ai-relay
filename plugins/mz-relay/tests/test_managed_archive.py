@@ -13,7 +13,8 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from threading import Event
@@ -34,6 +35,7 @@ from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_ac
 from test_managed_control import (
     OPERATOR,
     ORCHESTRATOR,
+    TICKET,
     ManagedFiles,
     call,
     catalog,
@@ -605,16 +607,46 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         assert secret not in raw
 
 
-def observe_dispatch(patch: pytest.MonkeyPatch, arrivals: dict[str, Event]) -> None:
+@dataclass
+class ObservedRequest:
+    outcome: str | None = None
+    decided: Event = field(default_factory=Event)
+
+    def mark(self, outcome: str) -> None:
+        if self.outcome is None:
+            self.outcome = outcome
+            self.decided.set()
+
+    def wait(self) -> str:
+        assert self.decided.wait(PROC_WAIT_S)
+        assert self.outcome is not None
+        return self.outcome
+
+
+def observe_dispatch(
+    patch: pytest.MonkeyPatch,
+    observed: dict[str, ObservedRequest],
+) -> None:
     original = RelayService.dispatch
+    current: ContextVar[ObservedRequest | None] = ContextVar("observed_request", default=None)
+
+    def waiting(_runtime: ManagedRuntime) -> None:
+        if (request := current.get()) is not None:
+            request.mark("waiting")
 
     def watch(service: RelayService, conn: ConnState, request: Request) -> dict[str, object]:
         action = str(request.args.get("action", request.args.get("tool", "")))
-        if action in arrivals:
-            arrivals[action].set()
-        return original(service, conn, request)
+        selected = observed.get(action)
+        marker = current.set(selected)
+        try:
+            return original(service, conn, request)
+        finally:
+            if selected is not None:
+                selected.mark("returned")
+            current.reset(marker)
 
     patch.setattr(RelayService, "dispatch", watch)
+    patch.setattr(ManagedRuntime, "_archive_fence_wait", waiting, raising=False)
 
 
 def test_export_holds_project_writes_through_snapshot_capture(
@@ -622,40 +654,58 @@ def test_export_holds_project_writes_through_snapshot_capture(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     files = managed_files
-    paused, release, write_called, write_finished = Event(), Event(), Event(), Event()
+    paused, release = Event(), Event()
 
     def pause(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
         if (stage, boundary) == ("snapshot_board", "after"):
             paused.set()
             assert release.wait(PROC_WAIT_S)
 
-    def mutate() -> str:
-        ticket = post(files, grant=False)
-        with files.client() as writer:
-            human(writer, "notes_add", project=PROJECT, title="Later", body="After snapshot")
-        write_finished.set()
-        return ticket
-
-    with OfflineRuntime(files).daemon(), files.client() as client:
+    with (
+        OfflineRuntime(files).daemon(),
+        files.client() as client,
+        files.client() as notes_client,
+        files.client("mcp") as board_client,
+    ):
         create_project(client)
         first = post(files)
         human(client, "notes_add", project=PROJECT, title="First", body="Before snapshot")
+        token = register(board_client, files, "alice")
         monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
-        observe_dispatch(monkeypatch, {"board_post": write_called})
+        observed = {action: ObservedRequest() for action in ("board_post", "notes_add")}
+        observe_dispatch(monkeypatch, observed)
         exporter = InThread(lambda: human(client, "export", **ARGS))
         try:
             assert wait_until(lambda: paused.is_set() or exporter.done(), PROC_WAIT_S)
             if exporter.done():
                 pytest.fail(f"export returned before the snapshot boundary: {exporter.result()}")
-            writer = InThread(mutate)
-            assert write_called.wait(PROC_WAIT_S)
-            assert not write_finished.wait(0.25)
+            board_writer = InThread(
+                lambda: board_client.call(
+                    "ext_call",
+                    {
+                        "token": token,
+                        "tool": "board_post",
+                        "args": {"project": PROJECT, **TICKET},
+                    },
+                )
+            )
+            notes_writer = InThread(
+                lambda: human(
+                    notes_client,
+                    "notes_add",
+                    project=PROJECT,
+                    title="Later",
+                    body="After snapshot",
+                )
+            )
+            assert all(request.wait() == "waiting" for request in observed.values())
             assert sql_rows(files, "board", "SELECT id FROM tasks") == [(first,)]
             assert sql_rows(files, "notes", "SELECT title FROM notes") == [("First",)]
         finally:
             release.set()
         artifact = export_id(exporter.result())
-        second = writer.result()
+        second = board_writer.result()["id"]
+        later_note = notes_writer.result()["id"]
         snapshot = read_archive(download(client, artifact))
         assert [row["id"] for row in rows(snapshot, "tickets")] == [first]
         assert [row["title"] for row in rows(snapshot, "notes")] == ["First"]
@@ -663,6 +713,7 @@ def test_export_holds_project_writes_through_snapshot_capture(
         assert {row["id"] for row in rows(current, "tickets")} == {first, second}
         notes = human(client, "notes_list", project=PROJECT)
         assert {row["title"] for row in rows(notes, "notes")} == {"First", "Later"}
+        assert later_note in {row["id"] for row in rows(notes, "notes")}
 
 
 def published_exports(files: ManagedFiles) -> dict[str, bytes]:
@@ -718,6 +769,76 @@ def test_export_publication_fault_preserves_complete_artifacts(
         assert [row["title"] for row in rows(artifact, "notes")] == ["Later"]
         assert download(client, old_id) == old_content
         assert set(published_exports(files)) == {old_id, identifier}
+
+
+type FilePath = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+PUBLICATION_ORDER = ("file_sync", "replace", "directory_sync")
+
+
+@pytest.mark.parametrize("fault", [None, *PUBLICATION_ORDER])
+def test_export_replaces_only_after_file_sync_and_receipts_follow_directory_sync(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str | None,
+) -> None:
+    files = managed_files
+    exports = archive_root(files) / "exports"
+    calls: list[str] = []
+    fsync, replace = os.fsync, os.replace
+
+    def observe(step: str) -> None:
+        calls.append(step)
+        if fault == step:
+            raise OSError(f"fixture {step} failure")
+
+    def sync_file(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        if path == exports:
+            observe("directory_sync")
+        elif path.parent == exports:
+            observe("file_sync")
+        fsync(fd)
+
+    def replace_file(
+        src: FilePath,
+        dst: FilePath,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        path = Path(os.fsdecode(dst))
+        if dst_dir_fd is not None and not path.is_absolute():
+            path = Path(os.readlink(f"/proc/self/fd/{dst_dir_fd}")) / path
+        if path.parent == exports and path.suffix == ".json":
+            observe("replace")
+        replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        original = export_id(human(client, "export", **ARGS))
+        original_bytes = download(client, original)
+        human(client, "notes_add", project=PROJECT, title="Later", body="Durable bytes")
+        args = {**ARGS, "operation_id": "sync-export"}
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", sync_file)
+            patch.setattr(os, "replace", replace_file)
+            if fault is None:
+                receipt = human(client, "export", **args)
+                assert tuple(calls) == PUBLICATION_ORDER
+            else:
+                with pytest.raises(RelayError):
+                    human(client, "export", **args)
+                assert tuple(calls) == PUBLICATION_ORDER[: PUBLICATION_ORDER.index(fault) + 1]
+                calls.clear()
+                with pytest.raises(RelayError):
+                    human(client, "export", **args)
+                assert fault in calls
+        assert download(client, original) == original_bytes
+        recovered = human(client, "export", **args)
+        if fault is None:
+            assert recovered == receipt
+        archived = read_archive(download(client, export_id(recovered)))
+        assert [note["title"] for note in rows(archived, "notes")] == ["Later"]
 
 
 def crash_daemon(home: str, stage: str, when: str) -> int:
@@ -922,8 +1043,6 @@ def project_readers(stack: ExitStack, files: ManagedFiles) -> dict[str, Reader]:
 
 
 def assert_no_staged_read(name: str, response: InThread[dict[str, object]]) -> None:
-    if not response.done():
-        return
     try:
         result = response.result()
     except RelayError as error:
@@ -938,6 +1057,22 @@ def assert_no_staged_read(name: str, response: InThread[dict[str, object]]) -> N
             assert result["notes"] == []
         else:
             pytest.fail(f"{name} exposed a staged project")
+
+
+def assert_published_reads(
+    results: dict[str, dict[str, object]],
+    snapshot: Snapshot,
+) -> None:
+    assert [row["id"] for row in rows(results["status"], "tickets")] == [snapshot.ticket]
+    overview = results["overview"]
+    assert [row["name"] for row in rows(overview, "projects")] == [PROJECT]
+    assert [row["id"] for row in rows(overview, "tasks")] == [snapshot.ticket]
+    for name in ("list", "notes_list"):
+        notes = results[name]
+        assert notes["projects"] == [PROJECT]
+        assert [row["id"] for row in rows(notes, "notes")] == [snapshot.note]
+    assert snapshot.ticket in wire_text(results["board_list"]["text"])
+    assert "Preserve this" in wire_text(results["notes_search"]["text"])
 
 
 def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
@@ -956,8 +1091,8 @@ def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
 
     with destination.daemon(), files.client() as client, ExitStack() as stack:
         readers = project_readers(stack, files)
-        arrivals = {name: Event() for name in readers}
-        observe_dispatch(monkeypatch, arrivals)
+        observed = {name: ObservedRequest() for name in readers}
+        observe_dispatch(monkeypatch, observed)
         monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
         writer = InThread(lambda: restore(client, content))
         try:
@@ -967,31 +1102,20 @@ def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
             assert sql_rows(files, "board", "SELECT project FROM managed_projects") == [(PROJECT,)]
             assert sql_rows(files, "notes", "SELECT id FROM notes") == []
             pending = {name: InThread(reader.read) for name, reader in readers.items()}
-            for arrival in arrivals.values():
-                assert arrival.wait(PROC_WAIT_S)
-            wait_until(lambda: all(response.done() for response in pending.values()), 0.25)
-            for name, response in pending.items():
-                assert_no_staged_read(name, response)
+            outcomes = {name: request.wait() for name, request in observed.items()}
+            for name, outcome in outcomes.items():
+                if outcome == "returned":
+                    assert_no_staged_read(name, pending[name])
+                else:
+                    assert outcome == "waiting"
         finally:
             release.set()
         assert writer.result()["project_id"] == PROJECT
-        for response in pending.values():
-            try:
-                response.result()
-            except RelayError as error:
-                if error.code not in {"restore_pending", "not_found"}:
-                    raise
-        status = readers["status"].read()
-        assert [row["id"] for row in rows(status, "tickets")] == [snapshot.ticket]
-        overview = readers["overview"].read()
-        assert [row["name"] for row in rows(overview, "projects")] == [PROJECT]
-        assert [row["id"] for row in rows(overview, "tasks")] == [snapshot.ticket]
-        for name in ("list", "notes_list"):
-            notes = readers[name].read()
-            assert notes["projects"] == [PROJECT]
-            assert [row["id"] for row in rows(notes, "notes")] == [snapshot.note]
-        assert snapshot.ticket in wire_text(readers["board_list"].read()["text"])
-        assert "Preserve this" in wire_text(readers["notes_search"].read()["text"])
+        published = {
+            name: pending[name].result() if outcome == "waiting" else readers[name].read()
+            for name, outcome in outcomes.items()
+        }
+        assert_published_reads(published, snapshot)
     assert not destination.keepers
 
 
