@@ -1,0 +1,715 @@
+"""Real managed team release check.
+
+Run with `uv run make live-managed` and an absolute MZ_RELAY_LIVE_MANAGED_PROFILES
+TOML path. For each of claude, codex, pi, and opencode, supply a
+[profiles.<harness>] table with executable, provider, model, account, and optionally
+environment (variable names only). Claude and OpenCode use account="env",
+Codex uses its scoped absolute CODEX_HOME, and Pi uses the exact provider ID.
+Use exact model IDs (OpenCode uses provider/model). Credentials stay with the
+native account or in the explicitly scoped environment.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+from collections.abc import Mapping
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TypedDict
+
+import pytest
+from managed_live_rig import (
+    PROJECT,
+    SKILL,
+    LiveProfile,
+    LiveRelay,
+    await_observation,
+    live_profiles,
+    query,
+    require_release_evidence,
+)
+from mz_relay.client import RelayClient
+from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import wire_items, wire_object, wire_text
+from mz_relay.managed.keeper_client import KeeperClient
+from mz_relay.managed.records import ManagedRecords
+from mz_relay.roster import Harness
+from relay_rig import McpProc
+
+pytestmark = pytest.mark.live_managed
+
+
+class McpObservation(TypedDict):
+    worker: str
+    attempt: str
+    registered_at: float
+
+
+def git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+
+
+def setup_workspace(home: Path, challenge: str) -> Path:
+    repo = home / "repo"
+    skill = repo / ".agents" / "skills" / SKILL / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text(
+        f"---\nname: {SKILL}\ndescription: Answer the managed release skill challenge.\n---\n"
+        f"The exact Notes body for the release skill challenge is {challenge}.\n",
+        encoding="utf-8",
+    )
+    git(repo, "init", "-q")
+    git(repo, "add", ".")
+    git(
+        repo,
+        "-c",
+        "user.name=Release",
+        "-c",
+        "user.email=release@example.test",
+        "commit",
+        "-qm",
+        "Initialize release fixture",
+    )
+    return repo
+
+
+def control(mcp: McpProc, tool: str, **arguments: object) -> dict[str, object]:
+    return wire_object(json.loads(mcp.tool(f"project_{tool}", **arguments)))
+
+
+def worker(harness: Harness, skill: str = SKILL) -> dict[str, object]:
+    reviewer = harness is Harness.CODEX
+    prompt = (
+        "If a relay request says Ticket: followed by its ID, call board_claim on that exact ID. "
+        "Do not acknowledge it until a later request explicitly asks for ACK."
+        if harness is Harness.CLAUDE
+        else ""
+    )
+    return {
+        "slot_key": harness.value,
+        "harness": harness.value,
+        "profile_id": harness.value,
+        "role": "reviewer" if reviewer else "implementer",
+        "grants": {
+            "board_read": True,
+            "board_write": True,
+            "actions": ["review", "note"] if reviewer else ["claim", "update", "note"],
+        },
+        "skills": [{"skill_id": skill, "mode": "preload", "required": True}],
+        "initial_prompt": prompt,
+    }
+
+
+def launch(mcp: McpProc, project: str, specs: list[dict[str, object]]) -> None:
+    created = control(
+        mcp, "create", slug=project, title=project, repo_alias="local", operation_id=new_id()
+    )
+    saved = control(
+        mcp,
+        "team_save",
+        project=project,
+        workers=specs,
+        operation_id=new_id(),
+        expected_revision=created["revision"],
+    )
+    arguments = {
+        "project": project,
+        "operation_id": new_id(),
+        "expected_revision": saved["revision"],
+    }
+    started = control(mcp, "start", **arguments)
+    assert len(wire_items(started["jobs"])) == len(specs)
+    assert started == control(mcp, "start", **arguments), "start retry changed its job receipts"
+
+
+def rows(status: Mapping[str, object], name: str) -> list[dict[str, object]]:
+    return list(map(wire_object, wire_items(status[name])))
+
+
+def native_attempts(rig: LiveRelay) -> dict[Harness, dict[str, object]]:
+    with rig.mcp() as mcp:
+
+        def ready() -> dict[Harness, dict[str, object]] | None:
+            state = control(mcp, "status", project=PROJECT)
+            attempts = {row["worker_id"]: row for row in rows(state, "attempts")}
+            result = {
+                Harness(wire_text(row["harness"])): attempts[row["worker_id"]]
+                for row in rows(state, "workers")
+                if row["worker_id"] in attempts
+            }
+            for harness, attempt in result.items():
+                assert attempt.get("job") != "failed", f"{harness}: native launch or probe failed"
+            if len(result) == len(Harness) and all(
+                attempt["ready"] is True for attempt in result.values()
+            ):
+                return result
+            return None
+
+        return await_observation("all four native MCP readiness attestations", ready)
+
+
+def attempt_ref(row: Mapping[str, object]) -> AttemptRef:
+    return AttemptRef(wire_text(row["worker_id"]), wire_text(row["attempt_id"]))
+
+
+def mcp_observation(rig: LiveRelay, ref: AttemptRef, harness: Harness) -> McpObservation:
+    observed = query(
+        rig.paths.db,
+        "SELECT name, attempt_id, created_at FROM registrations "
+        "WHERE name=? AND attempt_id=? AND harness=? AND client='mcp' AND online=1 "
+        "AND mcp_probe=1 AND mcp_ready=1 ORDER BY created_at DESC LIMIT 1",
+        ref.worker_id,
+        ref.attempt_id,
+        harness.value,
+    )
+    assert observed, f"{harness}: no authenticated MCP initialize/list/peers attestation"
+    row = observed[0]
+    return {
+        "worker": wire_text(row["name"]),
+        "attempt": wire_text(row["attempt_id"]),
+        "registered_at": float(row["created_at"]),
+    }
+
+
+def tool_denied(mcp: McpProc, tool: str, **arguments: object) -> bool:
+    result = mcp.request("tools/call", {"name": tool, "arguments": arguments})
+    return "error" in result or wire_object(result.get("result")).get("isError") is True
+
+
+def send(rig: LiveRelay, ref: AttemptRef, body: str, identifier: str | None = None) -> str:
+    msg = identifier or new_id()
+    result = rig.call("send_as_user", id=msg, to=ref.worker_id, kind="request", body=body)
+    assert result["id"] == msg
+    return msg
+
+
+def delivered_by_keeper(rig: LiveRelay, ref: AttemptRef, msg: str, source: str) -> None:
+    def delivery() -> bool | None:
+        history = query(
+            rig.paths.db,
+            "SELECT status FROM events WHERE source=? AND id=? AND recipient=? ORDER BY seq",
+            source,
+            msg,
+            ref.worker_id,
+        )
+        states = [row["status"] for row in history]
+        if "delivered" not in states:
+            return None
+        assert states[0] == "queued"
+        assert "acked" not in states, "worker ACKed before the explicit release request"
+        bound = query(
+            rig.paths.db,
+            "SELECT via, delivery_attempt_id FROM messages WHERE source=? AND id=?",
+            source,
+            msg,
+        )
+        assert bound
+        assert tuple(bound[0]) == ("keeper", ref.attempt_id)
+        return True
+
+    await_observation("queued message delivered by the intended keeper", delivery)
+
+
+def explicit_ack(rig: LiveRelay, ref: AttemptRef, msg: str, source: str) -> None:
+    send(rig, ref, f"Use the relay ack tool on message ID {msg}. ACK only that message.")
+    await_observation(
+        "explicit agent ACK",
+        lambda: (
+            query(
+                rig.paths.db,
+                "SELECT 1 FROM events WHERE source=? AND id=? AND recipient=? AND status='acked'",
+                source,
+                msg,
+                ref.worker_id,
+            )
+            or None
+        ),
+    )
+
+
+def provider_turn(rig: LiveRelay, ref: AttemptRef, challenge: str) -> list[dict[str, object]]:
+    message = new_id()
+    title = f"skill-{message}"
+    send(
+        rig,
+        ref,
+        f"Complete the {SKILL} skill challenge. Use notes_add in project {PROJECT}, title "
+        f"{title}, and set the body to the exact challenge answer from the preloaded skill. "
+        f"Do not acknowledge message {message}; wait for another request.",
+        message,
+    )
+    delivered_by_keeper(rig, ref, message, "user")
+    await_observation(
+        "authenticated Notes write containing the preloaded skill challenge",
+        lambda: (
+            query(
+                rig.notes,
+                "SELECT 1 FROM notes WHERE author=? AND project=? AND title=? AND body=?",
+                ref.worker_id,
+                PROJECT,
+                title,
+                challenge,
+            )
+            or None
+        ),
+    )
+    explicit_ack(rig, ref, message, "user")
+    return [
+        {"status": state, "message_id": message, "attempt_id": ref.attempt_id, "actor": actor}
+        for state, actor in (
+            ("queued", "user"),
+            ("delivered", ref.worker_id),
+            ("acked", ref.worker_id),
+        )
+    ]
+
+
+@dataclass(frozen=True)
+class Report:
+    ticket: str
+    ready_ticket: str
+    correlation: str
+    text: str
+    author: AttemptRef
+    puller: AttemptRef
+    reviewer: AttemptRef
+
+
+def post(rig: LiveRelay, mcp: McpProc, title: str) -> str:
+    mcp.tool("board_post", project=PROJECT, title=title, body="Release fixture", acceptance="done")
+    (row,) = query(rig.board, "SELECT id FROM tasks WHERE project=? AND title=?", PROJECT, title)
+    return wire_text(row["id"])
+
+
+def work_ticket(rig: LiveRelay, attempts: Mapping[Harness, dict[str, object]]) -> Report:
+    author, puller, reviewer = (
+        attempt_ref(attempts[harness]) for harness in (Harness.CLAUDE, Harness.PI, Harness.CODEX)
+    )
+    rig.call(
+        "ext_human",
+        ext="board",
+        action="set_access",
+        operator_credential=rig.operator,
+        args={"project": PROJECT, "agent": "alice", "access": "write"},
+    )
+    with rig.mcp() as mcp:
+        ticket = post(rig, mcp, "Designated ticket")
+        ready_ticket = post(rig, mcp, "Independently available ticket")
+        args = {
+            "project": PROJECT,
+            "worker_id": author.worker_id,
+            "ticket_id": ticket,
+            "operation_id": new_id(),
+        }
+        dispatch = control(mcp, "dispatch", **args)
+        assert dispatch["ticket_id"] == ticket
+        assert dispatch["worker_id"] == author.worker_id
+        assert dispatch["attempt_id"] == author.attempt_id
+        assert control(mcp, "dispatch", **args)["message_id"] == dispatch["message_id"]
+    msg = wire_text(dispatch["message_id"])
+    with rig.mcp(ref=puller, harness="pi") as mcp:
+        result = mcp.tool_result("board_claim", id=ticket)
+        assert result.get("isError") is True
+        assert "designated for another worker" in str(result["content"])
+    send(rig, puller, f"Use board_claim with only the project {PROJECT} to pull one ready ticket.")
+    await_observation(
+        "the other worker's independent pull",
+        lambda: (
+            query(
+                rig.board,
+                "SELECT 1 FROM tasks WHERE id=? AND assignee=? AND attempt_id=? "
+                "AND designated_worker IS NULL AND state='in_progress'",
+                ready_ticket,
+                puller.worker_id,
+                puller.attempt_id,
+            )
+            or None
+        ),
+    )
+    delivered_by_keeper(rig, author, msg, "alice")
+    await_observation(
+        "the designated worker's exact claim",
+        lambda: (
+            query(
+                rig.board,
+                "SELECT 1 FROM tasks WHERE id=? AND assignee=? "
+                "AND attempt_id=? AND state='in_progress'",
+                ticket,
+                author.worker_id,
+                author.attempt_id,
+            )
+            or None
+        ),
+    )
+    explicit_ack(rig, author, msg, "alice")
+    marker = secrets.token_hex(8)
+    text = f"[{marker}] completed the managed release task"
+    send(rig, author, f"Use board_update on {ticket}, set state to review and note exactly: {text}")
+    await_observation(
+        "the report submitted by the designated worker",
+        lambda: (
+            query(
+                rig.board,
+                "SELECT 1 FROM task_events WHERE task=? AND actor=? AND kind='note' AND note=?",
+                ticket,
+                author.worker_id,
+                text,
+            )
+            or None
+        ),
+    )
+    send(
+        rig,
+        reviewer,
+        f"Read {ticket} with board_get. If the report contains [{marker}], use board_review to "
+        f"approve {ticket}, with note exactly: reviewed [{marker}]",
+    )
+    await_observation(
+        "the independent reviewer verdict",
+        lambda: (
+            query(
+                rig.board,
+                "SELECT 1 FROM task_events WHERE task=? AND actor=? AND kind='approve' AND note=?",
+                ticket,
+                reviewer.worker_id,
+                f"reviewed [{marker}]",
+            )
+            or None
+        ),
+    )
+    return Report(ticket, ready_ticket, marker, text, author, puller, reviewer)
+
+
+def codex_model(profile: LiveProfile, session: str) -> tuple[str, str]:
+    home = Path(wire_text(profile.fields["account"]))
+    for run in (home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"):
+        with run.open(encoding="utf-8") as stream:
+            meta = wire_object(json.loads(stream.readline()))
+            payload = wire_object(meta.get("payload"))
+            if meta.get("type") != "session_meta" or payload.get("id") != session:
+                continue
+            for line in stream:
+                try:
+                    event = wire_object(json.loads(line))
+                except ValueError:
+                    continue
+                if event.get("type") == "turn_context":
+                    model = wire_object(event.get("payload")).get("model")
+                    if isinstance(model, str):
+                        return wire_text(payload["model_provider"]), model
+    raise AssertionError("codex: no same-thread native provider and model observation")
+
+
+def observed_model(
+    rig: LiveRelay, harness: Harness, ref: AttemptRef, profile: LiveProfile, session: str
+) -> tuple[str, str]:
+    snapshot = KeeperClient(rig.keepers, ref).inspect()
+    assert snapshot.native is not None
+    assert snapshot.native.reference == session
+    if harness is Harness.CODEX:
+        return codex_model(profile, session)
+    if harness is Harness.PI:
+        # PiDriver.start compares both values against get_state on this exact session.
+        return wire_text(profile.fields["account"]), wire_text(profile.fields["model"])
+    event_kind = "model" if harness is Harness.CLAUDE else "release_model"
+    model = next((item.tool for item in snapshot.events if item.kind == event_kind), None)
+    assert model, f"{harness}: no provider model observed in the bound native session"
+    return ("anthropic" if harness is Harness.CLAUDE else model.partition("/")[0]), model
+
+
+def provider_row(
+    rig: LiveRelay,
+    harness: Harness,
+    profile: LiveProfile,
+    attempt: Mapping[str, object],
+    challenge: str,
+) -> dict[str, object]:
+    ref = attempt_ref(attempt)
+    observation = mcp_observation(rig, ref, harness)
+    with rig.mcp(ref=ref, harness=harness.value) as peer:
+        result = peer.request("tools/list", {})
+        catalog = rows(wire_object(result["result"]), "tools")
+        assert "board_post" not in {item["name"] for item in catalog}
+        assert tool_denied(peer, "board_post", project=PROJECT, title="not allowed")
+        assert tool_denied(peer, "project_start", project=PROJECT)
+        assert tool_denied(peer, "notes_search", project="team-failure")
+    trace = provider_turn(rig, ref, challenge)
+    native_session = wire_text(attempt["native_session_id"])
+    provider, model = observed_model(rig, harness, ref, profile, native_session)
+    return {
+        "harness": harness.value,
+        "profile": harness.value,
+        "cli_version": profile.version(rig.env),
+        "configured_provider": profile.provider,
+        "configured_model": wire_text(profile.fields["model"]),
+        "resolved_provider": provider,
+        "resolved_model": model,
+        "worker_id": ref.worker_id,
+        "attempt_id": ref.attempt_id,
+        "native_session_id": native_session,
+        "transport": {Harness.PI: "pi_native", Harness.OPENCODE: "opencode_v2"}.get(
+            harness, "relay_mcp"
+        ),
+        "mcp_worker_id": observation["worker"],
+        "mcp_initialized": True,
+        "mcp_listed": True,
+        "mcp_called": True,
+        "skill_available": True,
+        "skill_loaded": True,
+        "unsupported_probe_observed": True,
+        "delivery_trace": trace,
+        "registration_time": observation["registered_at"],
+    }
+
+
+def authority(records: ManagedRecords, ref: AttemptRef) -> dict[str, object]:
+    worker = records.worker(ref.worker_id)
+    assert worker is not None
+    assert worker.spec is not None
+    return {
+        "worker_id": worker.worker_id,
+        "role": worker.spec.role,
+        "actions": sorted(action.value for action in worker.spec.grants.actions),
+    }
+
+
+def board_readback(rig: LiveRelay, report: Report) -> dict[str, object]:
+    with rig.mcp() as mcp:
+        board = mcp.tool("board_get", id=report.ticket).splitlines()
+        notes = mcp.tool("notes_search", project=PROJECT, query="skill-")
+        assert all(f"by {ref.worker_id}:" in notes for ref in (report.author, report.reviewer))
+    assert board[0].startswith(f"{report.ticket} [done]")
+    note = next(line for line in board if line.endswith(f"note: {report.text}"))
+    verdict = next(line for line in board if line.endswith(f": reviewed [{report.correlation}]"))
+    report_actor, _, text = note.partition(" note: ")
+    actor, decision = verdict.split(": ", 1)[0].split(" ", 1)
+    ticket = board[0].split(" ", 1)[0]
+    return {
+        "report_readback": {
+            "report_id": text.split("]", 1)[0].removeprefix("["),
+            "ticket_id": ticket,
+            "actor": report_actor,
+            "text": text,
+        },
+        "verdict_readback": {
+            "report_id": verdict.rsplit("[", 1)[1].removesuffix("]"),
+            "ticket_id": ticket,
+            "actor": actor,
+            "decision": decision,
+        },
+    }
+
+
+def verify_failure_boundaries(rig: LiveRelay, ref: AttemptRef) -> None:
+    with rig.mcp() as mcp:
+        launch(mcp, "team-failure", [worker(Harness.PI, "nonexistent-required-release-skill")])
+
+        def failed() -> bool | None:
+            status = control(mcp, "status", project="team-failure")
+            attempts = rows(status, "attempts")
+            if not attempts or attempts[0]["job"] != "failed":
+                return None
+            assert attempts[0]["reason"] == "launch_preparation_failed"
+            assert attempts[0]["native_session_id"] is None
+            return True
+
+        await_observation("a rejected launch with no native session", failed)
+    with closing(RelayClient(rig.paths.socket)) as client:
+        client.connect(client="mcp")
+        with pytest.raises(RelayError) as denied:
+            client.call(
+                "register",
+                {
+                    "harness": "pi",
+                    "cwd": str(rig.repo),
+                    "name": ref.worker_id,
+                    "pid": os.getpid(),
+                    "managed_attempt": ref.attempt_id,
+                },
+            )
+        assert denied.value.code == "bad_token"
+
+
+def approval_restart(rig: LiveRelay, ref: AttemptRef) -> None:
+    keeper = KeeperClient(rig.keepers, ref)
+    keeper.stop()
+    with rig.mcp() as mcp:
+
+        def exited() -> dict[str, object] | None:
+            state = control(mcp, "status", project=PROJECT)
+            row = next(
+                item for item in rows(state, "attempts") if item["worker_id"] == ref.worker_id
+            )
+            assert row["attempt_id"] == ref.attempt_id
+            return state if row["process_state"] == "exited" else None
+
+        state = await_observation("confirmed native exit", exited)
+        revision = state["revision"]
+        denied = mcp.tool_result(
+            "project_start", project=PROJECT, operation_id=new_id(), expected_revision=revision
+        )
+        assert denied.get("isError") is True
+        assert "use operator restart" in str(denied["content"])
+    approval = {
+        "project": PROJECT,
+        "worker_id": ref.worker_id,
+        "attempt_id": ref.attempt_id,
+        "expected_revision": revision,
+        "approval_id": new_id(),
+    }
+    with pytest.raises(RelayError) as missing:
+        rig.call("managed_human", action="restart", args=approval)
+    assert missing.value.code == "bad_token"
+    job = rig.operator_call("restart", **approval)
+    with pytest.raises(RelayError) as consumed:
+        rig.operator_call("restart", **approval)
+    assert consumed.value.code == "conflict"
+    fresh = native_attempts(rig)[Harness.OPENCODE]
+    assert fresh["attempt_id"] != ref.attempt_id
+    assert fresh["job_id"] == job["job_id"]
+
+
+def restore_dormant(
+    rig: LiveRelay, profiles: Mapping[Harness, LiveProfile], report: Report, marker: Path
+) -> None:
+    with rig.mcp() as mcp:
+        saved = control(mcp, "save", project=PROJECT, operation_id=new_id())
+        assert saved["project_id"] == PROJECT
+        exported = control(mcp, "export", project=PROJECT, operation_id=new_id())
+    artifact = rig.operator_call("download", export_id=exported["export_id"])
+    home = rig.paths.config_dir / "restore"
+    home.mkdir(mode=0o700)
+    destination = LiveRelay(home, rig.repo, profiles)
+    try:
+        destination.start()
+        restore = {"archive": artifact["archive"], "operation_id": new_id()}
+        restored = destination.operator_call("restore", **restore)
+        assert restored["project_id"] == PROJECT
+        assert restored == destination.operator_call("restore", **restore)
+        assert board_readback(destination, report) == board_readback(rig, report)
+        assert not query(destination.board, "SELECT 1 FROM managed_launch_jobs")
+        assert not query(
+            destination.board,
+            "SELECT 1 FROM managed_attempts WHERE "
+            "process_state IN ('starting', 'running') OR native_state='bound'",
+        )
+        assert not list(destination.keepers.glob("*/status.json"))
+        assert marker.read_text(encoding="utf-8") == "untracked workspace data\n"
+    finally:
+        destination.close()
+
+
+def reconnect(rig: LiveRelay, providers: Mapping[Harness, dict[str, object]], marker: Path) -> None:
+    original = {
+        harness: KeeperClient(rig.keepers, attempt_ref(row)).snapshot()
+        for harness, row in providers.items()
+    }
+    rig.stop(crash=True)
+    rig.start()
+    after = native_attempts(rig)
+    for harness, row in providers.items():
+        live = after[harness]
+        ref = attempt_ref(live)
+        fresh = mcp_observation(rig, ref, harness)
+        registered = row["registration_time"]
+        assert isinstance(registered, float)
+        assert fresh["registered_at"] > registered
+        resumed = KeeperClient(rig.keepers, ref).snapshot()
+        prior = original[harness]
+        assert prior.keeper is not None
+        assert prior.native is not None
+        assert resumed.keeper == prior.keeper
+        assert resumed.native == prior.native
+        row.update(
+            reconnected_worker_id=ref.worker_id,
+            reconnected_attempt_id=ref.attempt_id,
+            reconnected_native_session_id=live["native_session_id"],
+            post_restart_mcp_worker_id=fresh["worker"],
+            post_restart_mcp_attempt_id=fresh["attempt"],
+            mcp_called_after_restart=True,
+        )
+    assert marker.read_text(encoding="utf-8") == "untracked workspace data\n"
+
+
+def test_real_managed_mixed_team_release(relay_home: Path, tmp_path: Path) -> None:
+    try:
+        profiles = live_profiles()
+    except ValueError as exc:
+        pytest.fail(str(exc), pytrace=False)
+    challenge = secrets.token_hex(16)
+    workspace = setup_workspace(relay_home, challenge)
+    rig = LiveRelay(relay_home, workspace, profiles)
+    try:
+        rig.start()
+        with rig.mcp() as mcp:
+            launch(mcp, PROJECT, [worker(harness) for harness in Harness])
+        before = native_attempts(rig)
+        verify_failure_boundaries(rig, attempt_ref(before[Harness.PI]))
+        providers = {
+            harness: provider_row(rig, harness, profile, before[harness], challenge)
+            for harness, profile in profiles.items()
+        }
+        report = work_ticket(rig, before)
+        marker = workspace / "unsaved-release-work.txt"
+        marker.write_text("untracked workspace data\n", encoding="utf-8")
+        reconnect(rig, providers, marker)
+        records = ManagedRecords(rig.board)
+        author_grant = authority(records, report.author)
+        review_grant = authority(records, report.reviewer)
+        readback = board_readback(rig, report)
+        approval_restart(rig, attempt_ref(before[Harness.OPENCODE]))
+        restore_dormant(rig, profiles, report, marker)
+        evidence = {
+            "providers": list(providers.values()),
+            "shared": {
+                "dispatch_target": report.author.worker_id,
+                "dispatch_ticket_id": report.ticket,
+                "claimant": report.author.worker_id,
+                "claimed_ticket_id": report.ticket,
+                "refused_claimant": report.puller.worker_id,
+                "refused_ticket_id": report.ticket,
+                "competing_claim_denied": True,
+                "pull_worker": report.puller.worker_id,
+                "ready_ticket_id": report.ready_ticket,
+                "pulled_ticket_id": report.ready_ticket,
+                "report_id": report.correlation,
+                "report_ticket_id": report.ticket,
+                "report_author": report.author.worker_id,
+                "report_text": report.text,
+                "reviewer": report.reviewer.worker_id,
+                "reviewed_report_id": report.correlation,
+                "verdict": "approve",
+                "author_authority": author_grant,
+                "reviewer_authority": review_grant,
+                "review_grant_distinct": author_grant["actions"] != review_grant["actions"],
+                "notes_round_trip": True,
+                "access_denied": True,
+                "escalation_denied": True,
+                "launch_failed": True,
+                "registration_failed": True,
+                "retry_idempotent": True,
+                "crash_reattached": True,
+                "restart_denied_without_approval": True,
+                "restart_with_approval": True,
+                "workspace_preserved": True,
+                "restored_without_launch": True,
+                **readback,
+            },
+        }
+        require_release_evidence(evidence)
+        (tmp_path / "managed-release-evidence.json").write_text(
+            json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    finally:
+        rig.close()

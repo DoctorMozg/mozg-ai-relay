@@ -1,0 +1,528 @@
+"""Validation and pytest outcome enforcement for the opt-in managed release suite."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
+
+import pytest
+from mz_relay.adapters import AdapterContext, build_adapters
+from mz_relay.cli import main
+from mz_relay.client import RelayClient
+from mz_relay.clock import SystemClock
+from mz_relay.launcher import daemon_env
+from mz_relay.managed.compose import keeper_drivers
+from mz_relay.managed.config import load_managed_config
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import (
+    DriverEvent,
+    DriverInspection,
+    NativeSession,
+    safe_identifier,
+    wire_items,
+    wire_object,
+    wire_text,
+)
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.opencode_driver import OpenCodeDriver
+from mz_relay.paths import Paths, user_home
+from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
+from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.roster import Harness
+from relay_rig import SRC, McpProc, paths_in, pull_roster, socket_accepts, wait_until
+
+log = logging.getLogger(__name__)
+TRANSPORTS = {
+    "claude": ("relay_mcp",),
+    "codex": ("relay_mcp",),
+    "pi": ("pi_native", "pi_bridge"),
+    "opencode": ("opencode_v2",),
+}
+PROVIDER_FLAGS = (
+    "mcp_initialized",
+    "mcp_listed",
+    "mcp_called",
+    "skill_available",
+    "skill_loaded",
+    "unsupported_probe_observed",
+    "mcp_called_after_restart",
+)
+SHARED_FLAGS = (
+    "competing_claim_denied",
+    "review_grant_distinct",
+    "notes_round_trip",
+    "access_denied",
+    "escalation_denied",
+    "launch_failed",
+    "registration_failed",
+    "retry_idempotent",
+    "crash_reattached",
+    "restart_denied_without_approval",
+    "restart_with_approval",
+    "workspace_preserved",
+    "restored_without_launch",
+)
+
+
+class Evidence:
+    def __init__(self, raw: object, path: str) -> None:
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path}: expected evidence object")
+        self.data: Mapping[str, object] = raw
+        self.path = path
+
+    def text(self, field: str) -> str:
+        value = self.data.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{self.path}.{field}: expected nonempty text")
+        return value
+
+    def items(self, field: str) -> list[object]:
+        value = self.data.get(field)
+        if not isinstance(value, list):
+            raise ValueError(f"{self.path}.{field}: expected evidence list")
+        return value
+
+    def child(self, field: str) -> Evidence:
+        return Evidence(self.data.get(field), f"{self.path}.{field}")
+
+    def require(self, fields: str, observed: bool) -> None:
+        if not observed:
+            raise ValueError(f"{self.path}.{fields}: evidence is absent or inconsistent")
+
+    def flags(self, fields: tuple[str, ...]) -> None:
+        for field in fields:
+            self.require(field, self.data.get(field) is True)
+
+    def same(self, *fields: str) -> str:
+        value = self.text(fields[0])
+        for field in fields[1:]:
+            self.require("/".join(fields), self.text(field) == value)
+        return value
+
+
+def _provider(row: Evidence) -> str:
+    harness = row.text("harness")
+    for field in ("profile", "cli_version"):
+        row.text(field)
+    row.same("configured_provider", "resolved_provider")
+    row.same("configured_model", "resolved_model")
+    row.require("transport", row.text("transport") in TRANSPORTS[harness])
+    row.flags(PROVIDER_FLAGS)
+    worker = row.same(
+        "worker_id", "mcp_worker_id", "reconnected_worker_id", "post_restart_mcp_worker_id"
+    )
+    attempt = row.same("attempt_id", "reconnected_attempt_id", "post_restart_mcp_attempt_id")
+    row.same("native_session_id", "reconnected_native_session_id")
+    trace = row.items("delivery_trace")
+    row.require("delivery_trace", len(trace) == 3)
+    events = [Evidence(event, f"{row.path}.delivery_trace") for event in trace]
+    message = events[0].text("message_id")
+    for event, status in zip(events, ("queued", "delivered", "acked"), strict=True):
+        event.require("status", event.text("status") == status)
+        event.require("message_id", event.text("message_id") == message)
+        event.require("attempt_id", event.text("attempt_id") == attempt)
+        actor = event.text("actor")
+        event.require("actor", actor != worker if status == "queued" else actor == worker)
+    return worker
+
+
+def _review(shared: Evidence, ticket: str, author: str, workers: set[str]) -> None:
+    reviewer = shared.text("reviewer")
+    shared.require("reviewer/report_author", reviewer in workers and reviewer != author)
+    report = shared.same("report_id", "reviewed_report_id")
+    decision = shared.text("verdict")
+    shared.require("verdict", decision in ("approve", "reject"))
+    readback = shared.child("report_readback")
+    readback.require("report_id", readback.text("report_id") == report)
+    readback.require("ticket_id", readback.text("ticket_id") == ticket)
+    readback.require("actor", readback.text("actor") == author)
+    readback.require("text", readback.text("text") == shared.text("report_text"))
+    verdict = shared.child("verdict_readback")
+    for key, expected in (
+        ("report_id", report),
+        ("ticket_id", ticket),
+        ("actor", reviewer),
+        ("decision", decision),
+    ):
+        verdict.require(key, verdict.text(key) == expected)
+    author_grant = shared.child("author_authority")
+    reviewer_grant = shared.child("reviewer_authority")
+    author_grant.require("worker_id", author_grant.text("worker_id") == author)
+    reviewer_grant.require("worker_id", reviewer_grant.text("worker_id") == reviewer)
+    reviewer_grant.require("role", reviewer_grant.text("role") != author_grant.text("role"))
+    author_actions = _actions(author_grant)
+    review_actions = _actions(reviewer_grant)
+    author_grant.require("actions", {"claim", "update"} <= author_actions)
+    reviewer_grant.require(
+        "actions", "review" in review_actions and review_actions != author_actions
+    )
+
+
+def _actions(authority: Evidence) -> set[str]:
+    actions: set[str] = set()
+    for action in authority.items("actions"):
+        if not isinstance(action, str) or action not in {"claim", "update", "review", "note"}:
+            raise ValueError(f"{authority.path}.actions: invalid action")
+        actions.add(action)
+    return actions
+
+
+def require_release_evidence(raw: object) -> None:
+    evidence = Evidence(raw, "release")
+    workers: set[str] = set()
+    harnesses: set[str] = set()
+    for item in evidence.items("providers"):
+        harness = Evidence(item, "provider harness").text("harness")
+        if harness not in TRANSPORTS:
+            raise ValueError(f"unsupported harness {harness}")
+        if harness in harnesses:
+            raise ValueError(f"duplicate harness {harness}")
+        row = Evidence(item, harness)
+        worker = _provider(row)
+        row.require("worker_id", worker not in workers)
+        workers.add(worker)
+        harnesses.add(harness)
+    missing = TRANSPORTS.keys() - harnesses
+    if missing:
+        raise ValueError(f"missing harnesses: {', '.join(sorted(missing))}")
+
+    shared = evidence.child("shared")
+    shared.flags(SHARED_FLAGS)
+    author = shared.same("dispatch_target", "claimant", "report_author")
+    shared.require("dispatch_target/claimant/report_author", author in workers)
+    ticket = shared.same(
+        "dispatch_ticket_id", "claimed_ticket_id", "refused_ticket_id", "report_ticket_id"
+    )
+    puller = shared.same("refused_claimant", "pull_worker")
+    shared.require("refused_claimant/pull_worker", puller in workers and puller != author)
+    pulled = shared.same("ready_ticket_id", "pulled_ticket_id")
+    shared.require("ready_ticket_id/pulled_ticket_id", pulled != ticket)
+    _review(shared, ticket, author, workers)
+    log.info("Managed release evidence verified for all four harnesses")
+
+
+class _StrictOutcomes:
+    def __init__(self) -> None:
+        self.invalid = False
+        self.passes = 0
+
+    def pytest_collectreport(self, report: pytest.CollectReport) -> None:
+        self.invalid |= report.skipped
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        self.invalid |= report.skipped or hasattr(report, "wasxfail")
+        if report.when == "call" and report.passed:
+            self.passes += 1
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if session.exitstatus == pytest.ExitCode.OK and (self.invalid or self.passes == 0):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.pluginmanager.register(_StrictOutcomes())
+
+
+PROJECT = "team"
+SKILL = "relay-release"
+LIVE_PROFILES_ENV = "MZ_RELAY_LIVE_MANAGED_PROFILES"
+WAIT = 150.0
+
+
+@dataclass(frozen=True)
+class LiveProfile:
+    provider: str
+    fields: dict[str, object]
+
+    def version(self, env: Mapping[str, str]) -> str:
+        try:
+            result = subprocess.run(
+                [wire_text(self.fields["executable"]), "--version"],
+                env=daemon_env(env, user_home()),
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("configured CLI version is unavailable") from None
+        output = result.stdout.strip()
+        if not re.fullmatch(r"[A-Za-z0-9 .()+_-]{1,80}", output) or not re.search(
+            r"\d+\.\d+\.\d+", output
+        ):
+            raise ValueError("configured CLI did not report a recognizable version")
+        return output
+
+
+def live_profiles() -> dict[Harness, LiveProfile]:
+    """Read only settings explicitly named for this release run."""
+    if not (name := os.getenv(LIVE_PROFILES_ENV)):
+        raise ValueError(f"{LIVE_PROFILES_ENV} is required for Claude Code, Codex, Pi and OpenCode")
+    try:
+        path = Path(name)
+        if not path.is_absolute() or not path.is_file() or path.stat().st_size > 65536:
+            raise ValueError("expected a small absolute TOML profile file")
+        document = tomllib.loads(path.read_text(encoding="utf-8"))
+        tables = wire_object(document.get("profiles"))
+    except (OSError, UnicodeError, ValueError):
+        raise ValueError("could not read the managed release profile file") from None
+    profiles: dict[Harness, LiveProfile] = {}
+    for harness in Harness:
+        try:
+            entry = wire_object(tables[harness.value])
+            provider = wire_text(entry.pop("provider"))
+            if not safe_identifier(provider, 80):
+                raise ValueError("invalid provider identifier")
+            for key in ("executable", "account", "model"):
+                wire_text(entry[key])
+            environment = entry.get("environment", [])
+            if not isinstance(environment, list) or any(
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)
+                or key.startswith(("MZ_RELAY", "PYTHON", "LD_", "XDG_"))
+                or key in {"HOME", "PATH"}
+                or not os.environ.get(key)
+                for key in environment
+            ):
+                raise ValueError("unavailable or invalid scoped environment")
+            if entry.keys() - {"executable", "account", "model", "environment"}:
+                raise ValueError("unexpected profile setting")
+            profiles[harness] = LiveProfile(provider, entry)
+        except (KeyError, ValueError):
+            raise ValueError(f"{harness.value}: authorized release profile is incomplete") from None
+    return profiles
+
+
+def query(path: Path, sql: str, *args: object) -> list[sqlite3.Row]:
+    """Observe durable relay records without writes or reading credential columns."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        return db.execute(sql, args).fetchall()
+
+
+def await_observation[T](description: str, read: Callable[[], T | None]) -> T:
+    observed: T | None = None
+
+    def check() -> bool:
+        nonlocal observed
+        observed = read()
+        return observed is not None
+
+    if not wait_until(check, WAIT, 0.25) or observed is None:
+        raise AssertionError(f"managed release did not observe {description}")
+    return observed
+
+
+class LiveRelay:
+    def __init__(self, home: Path, repo: Path, profiles: Mapping[Harness, LiveProfile]) -> None:
+        self.paths = paths_in(home)
+        self.paths.ensure_dirs()
+        self.repo = repo
+        self.operator = secrets.token_hex(32)
+        self.child: subprocess.Popen[bytes] | None = None
+        self.env = daemon_env(os.environ, user_home())
+        self.env.update(
+            MZ_RELAY_HOME=str(home), MZ_RELAY_PYTHON=sys.executable, PYTHONPATH=str(SRC)
+        )
+        for profile in profiles.values():
+            for name in map(wire_text, wire_items(profile.fields.get("environment", []))):
+                self.env[name] = os.environ[name]
+        self.config = self.paths.config_dir / "managed.toml"
+        self.board = self.paths.state_dir / "ext" / "board.db"
+        self.notes = self.paths.state_dir / "ext" / "notes.db"
+        self.keepers = self.paths.state_dir / "keepers"
+        self._configure(profiles)
+
+    def _configure(self, profiles: Mapping[Harness, LiveProfile]) -> None:
+        roots = sorted(
+            {
+                str(Path(wire_text(p.fields["executable"])).resolve().parent)
+                for p in profiles.values()
+            }
+        )
+        text = f"""
+operator_capability = "operator.key"
+executable_roots = {json.dumps(roots)}
+skill_roots = [{json.dumps(str(self.repo / ".agents" / "skills"))}]
+[repositories]
+local = {json.dumps(str(self.repo))}
+[orchestrators.alice]
+capability = "alice.key"
+projects = ["team", "team-failure"]
+profiles = {json.dumps(list(profiles))}
+repositories = ["local"]
+actions = ["create", "team_save", "start", "status", "dispatch", "save", "export"]
+"""
+        for harness, profile in profiles.items():
+            scope = "read_only" if harness is Harness.CODEX else "workspace"
+            fields = {
+                **profile.fields,
+                "harness": harness.value,
+                "tools": "read_only" if harness is Harness.CODEX else "full",
+                "scope": scope,
+                "label": "personal",
+            }
+            text += f"\n[profiles.{harness.value}]\n"
+            text += "".join(f"{key} = {json.dumps(value)}\n" for key, value in fields.items())
+        self.config.write_text(text, encoding="utf-8")
+        self.config.chmod(0o600)
+        for name, proof in (("alice.key", secrets.token_hex(32)), ("operator.key", self.operator)):
+            path = self.paths.config_dir / name
+            path.write_text(f"{proof}\n", encoding="utf-8")
+            path.chmod(0o600)
+        self.paths.roster.write_text(
+            pull_roster(self.paths.config_dir) + '\n[extensions]\nenabled = ["board", "notes"]\n',
+            encoding="utf-8",
+        )
+        config = load_managed_config(self.paths)
+        assert config is not None
+        assert all(
+            p.executable.is_file() and os.access(p.executable, os.X_OK)
+            for p in config.profiles.values()
+        ), "a configured provider CLI is unavailable"
+
+    def start(self) -> None:
+        assert self.child is None
+        self.child = subprocess.Popen(
+            [sys.executable, "-B", __file__, "release-daemon"],
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        assert wait_until(lambda: socket_accepts(self.paths.socket), 15.0), (
+            "managed release daemon did not start"
+        )
+
+    def stop(self, *, crash: bool = False) -> None:
+        child, self.child = self.child, None
+        if child is None:
+            return
+        if crash:
+            child.kill()
+        else:
+            child.terminate()
+        try:
+            child.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=5)
+            raise
+
+    def close(self) -> None:
+        self.stop()
+        for path in self.keepers.glob("*/status.json"):
+            state = KeeperClient.read_status(path)
+            if state.keeper is not None and state.keeper.is_current():
+                with suppress(KeeperError):
+                    KeeperClient(self.keepers, state.attempt).stop()
+
+    @contextmanager
+    def mcp(
+        self, *, name: str = "alice", ref: AttemptRef | None = None, harness: str = "opencode"
+    ) -> Iterator[McpProc]:
+        env = daemon_env(self.env, user_home())
+        if ref is None and name == "alice":
+            env[ORCHESTRATOR_AUTH_FILE] = str(self.paths.config_dir / "alice.key")
+        if ref is not None:
+            env[MANAGED_AUTH_FILE] = str(KeeperClient(self.keepers, ref).auth_file)
+        peer = McpProc(
+            ref.worker_id if ref else name,
+            env,
+            cwd=self.repo,
+            log=self.paths.config_dir / "release-mcp.log",
+            harness=harness,
+        )
+        try:
+            peer.initialize()
+            assert "result" in peer.request("tools/list", {}), "release MCP discovery failed"
+            yield peer
+        finally:
+            peer.close()
+
+    def operator_call(self, action: str, **args: object) -> dict[str, object]:
+        return self.call(
+            "managed_human", action=action, operator_credential=self.operator, args=args
+        )
+
+    def call(self, operation: str, **args: object) -> dict[str, object]:
+        with closing(RelayClient(self.paths.socket, timeout_s=120)) as client:
+            client.connect(client="cli")
+            return client.call(operation, args)
+
+
+class _ObservedOpenCode(OpenCodeDriver):
+    """Record only model IDs from the V2 assistant messages the driver already reads."""
+
+    _observed_model: str | None = None
+
+    def _api(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+        deadline: float | None = None,
+    ) -> object:
+        result = super()._api(method, path, body=body, deadline=deadline)
+        if method == "GET" and "/message?type=assistant" in path and isinstance(result, list):
+            for item in result:
+                if not isinstance(item, dict):
+                    continue
+                info = item.get("info", item)
+                if not isinstance(info, dict):
+                    continue
+                model = info.get("model")
+                provider, name = (
+                    (model.get("providerID"), model.get("id", model.get("modelID")))
+                    if isinstance(model, dict)
+                    else (info.get("providerID"), info.get("modelID"))
+                )
+                if isinstance(provider, str) and isinstance(name, str):
+                    observed = f"{provider}/{name}"
+                    if safe_identifier(observed, 160):
+                        self._observed_model = observed
+                        break
+        return result
+
+    def inspect(self, reference: NativeSession) -> DriverInspection:
+        result = super().inspect(reference)
+        if self._observed_model is None:
+            return result
+        return replace(
+            result,
+            events=(*result.events[-31:], DriverEvent("release_model", self._observed_model)),
+        )
+
+
+def _release_command(*args: str) -> list[str]:
+    # KeeperClient deliberately strips PYTHONPATH before starting the detached process.
+    imports = [str(SRC), str(Path(__file__).parent)]
+    bootstrap = (
+        f"import runpy, sys; sys.path[:0] = {imports!r}; "
+        f"runpy.run_path({__file__!r}, run_name='__main__')"
+    )
+    return [sys.executable, "-B", "-c", bootstrap, *args]
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["release-daemon"]:
+        paths = Paths.from_env(os.environ, uid=os.getuid(), pw_home=user_home())
+        clock = SystemClock()
+        factory = partial(KeeperClient, command=_release_command)
+        adapters = build_adapters(AdapterContext(paths, clock, paths.pw_home, os.environ))
+        daemon = RelayDaemon(DaemonConfig(paths, clock, keeper_factory=factory), adapters)
+        raise SystemExit(daemon.serve_forever())
+    raise SystemExit(main(keeper_drivers={**keeper_drivers(), Harness.OPENCODE: _ObservedOpenCode}))
