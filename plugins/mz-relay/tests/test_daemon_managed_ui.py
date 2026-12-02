@@ -863,6 +863,63 @@ def test_archive_download_and_restore_across_two_daemons(
         assert target.ok(f"{MANAGED}?project=team")["attempts"] == []
 
 
+def test_operator_can_resave_a_large_restored_team(
+    signed_in_ui: DaemonUi,
+    managed_files: ManagedFiles,
+    managed_home: Home,
+    destination: OfflineRuntime,
+    relay_env: dict[str, str],
+    operator_tty: int,
+) -> None:
+    source = signed_in_ui.browser
+    source.ok(f"{MANAGED}/create", CREATE)
+    (worker,) = worker_specs((Harness.CODEX,))
+    prompt = "é" * (MAX_BODY_BYTES // 2)
+    worker["initial_prompt"] = prompt
+    with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
+        assert "project_team_save" in catalog(mcp)
+        call(
+            mcp,
+            "project_team_save",
+            project="team",
+            expected_revision=0,
+            workers=[worker],
+            operation_id="seed-large-team",
+        )
+    exported = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export-large"})
+    archive = source.ok(f"{MANAGED}/download", {"export_id": exported["export_id"]})["archive"]
+
+    with launch_ui(home_for(destination.files, relay_env), operator_tty) as restore:
+        restore.sign_in()
+        target = restore.browser
+        target.ok(f"{MANAGED}/restore", {"archive": archive, "operation_id": "restore-large"})
+        definitions = f"{MANAGED}?project=team&definitions=1"
+        team = target.ok(definitions)
+        (card,) = rows(team, "workers")
+        definition = wire_object(card["definition"])
+        assert definition["initial_prompt"] == prompt
+        edited = {**definition, "role": "Review the restored team"}
+        save = {
+            "project": "team",
+            "expected_revision": team["revision"],
+            "workers": [edited],
+            "operation_id": "resave-large",
+        }
+        path = f"{MANAGED}/team_save"
+        assert len(json.dumps(save, ensure_ascii=False).encode()) > MAX_BODY_BYTES
+        target.expect(401, path, save, headers={"Cookie": ""})
+        target.expect(403, path, save, headers={"Origin": "http://other.example"})
+        oversized = {**edited, "initial_prompt": "x" * (ARCHIVE_LIMIT + 1024)}
+        target.expect(413, path, {**save, "workers": [oversized]})
+        target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": prompt})
+        receipt = target.ok(path, save)
+        assert target.ok(path, save) == receipt
+        current = target.ok(definitions)
+        assert current["revision"] == receipt["revision"]
+        (saved,) = rows(current, "workers")
+        assert saved["definition"] == edited
+
+
 @pytest.mark.parametrize("action", ["restore", "save", "export"])
 def test_archive_bridge_uses_a_separate_response_budget_and_keeps_retry_identity(
     action: str, managed_files: ManagedFiles, monkeypatch: pytest.MonkeyPatch
