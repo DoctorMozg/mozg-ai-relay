@@ -680,8 +680,10 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     create_project(ui, project, "Editor project")
     ui.fill("Project", project, within=".managed")
     editor_create(ui, files, project)
+    ui.text("Team saved at revision 1", within=".managed")
 
     seeded = editor_workers()
+    seeded["reviewer"]["guides"] = ["review-guide.md", "review-guide.md"]
     ui.action(
         "team_save",
         project=project,
@@ -690,6 +692,8 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
         workers=list(seeded.values()),
     )
     assert worker_definitions(ui, project, revision=2) == seeded
+    ui.button_disabled(START)
+    ui.text(r"saved team changed", within=EDITOR)
     assert all("definition" not in row for row in rows(ui.status(project), "workers"))
     ui.click("^relay$", within="nav[aria-label=Views]")
     ui.click("^dashboard$", within="nav[aria-label=Views]")

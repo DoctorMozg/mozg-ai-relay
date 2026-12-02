@@ -18,7 +18,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
   let generation = 0;
   let teamRead = 0;
   let savedRevision = null;
-  let replay = null;
+  const writes = new Map();
   let state = { pending: false, error: null, result: null, action: null, approval: null };
   const listeners = new Set();
 
@@ -32,12 +32,13 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     context = next;
     if (changed) {
       generation += 1;
-      replay = null;
       savedRevision = null;
+      const write = writes.get(next.projectId);
       const restoredHere = state.action === "restore" && state.result?.project_id === next.projectId;
       update({
-        pending: false, error: null, approval: null,
-        action: restoredHere ? "restore" : null, result: restoredHere ? state.result : null,
+        pending: false, error: write?.error ?? null, approval: null,
+        action: restoredHere ? "restore" : write?.error ? write.operation.name : null,
+        result: restoredHere ? state.result : null,
       });
     }
     const revision = next.snapshot?.revision;
@@ -85,34 +86,46 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
   }
 
   function validate(message) {
-    replay = null;
     update({ error: new Error(message), action: null, result: null });
   }
 
   async function execute(operation) {
     if (state.pending) return null;
-    const { name, body, epoch } = operation;
-    if (epoch !== generation) return null;
-    replay = null;
+    const { name, body } = operation;
+    const epoch = generation;
+    const scope = project();
+    const write = { operation, error: null };
+    if (name !== "restart") writes.set(scope, write);
     update({ pending: true, action: name, error: null, result: null });
     let result;
     try {
       result = await api(actionUrl(name), body);
-      if (epoch !== generation) return null;
       if (name === "export") {
         const download = await api(actionUrl("download"), { export_id: result.export_id });
-        if (epoch !== generation) return null;
         const { git } = JSON.parse(new TextDecoder().decode(archiveBytes(download.archive)));
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {
-      if (epoch !== generation) return null;
-      if (name !== "restart" && uncertain(error)) replay = operation;
       const problem = name === "team_save" && conflict(error) ? changedRevision() : error;
+      if (writes.get(scope) === write) {
+        if (uncertain(error)) write.error = problem;
+        else writes.delete(scope);
+      }
+      if (epoch !== generation) {
+        if (scope === project() && state.action === null && writes.get(scope) === write
+          && write.error) update({ action: name, error: problem });
+        return null;
+      }
       update({ pending: false, error: problem });
       if (conflict(error) && context.projectId) await context.refresh?.();
       return null;
     }
+    if (writes.get(scope) === write) {
+      if (name === "export" && epoch !== generation) {
+        write.error = new Error("Archive ready. Retry export to download it.");
+      } else writes.delete(scope);
+    }
+    if (epoch !== generation) return null;
     if (name === "team_save") savedRevision = Math.max(savedRevision ?? 0, result.revision);
     update({ pending: false, result, approval: null });
     if (name === "create" || name === "restore") {
@@ -126,11 +139,12 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
 
   const send = (name, body) => {
     if (state.pending) return null;
+    const replay = writes.get(project())?.operation;
     if (replay?.name === name) {
       const candidate = { ...body, operation_id: replay.body.operation_id };
       if (JSON.stringify(candidate) === JSON.stringify(replay.body)) return execute(replay);
     }
-    return execute({ name, body: { ...body, operation_id: newId() }, epoch: generation });
+    return execute({ name, body: { ...body, operation_id: newId() } });
   };
   const project = () => context.projectId;
 
@@ -142,18 +156,22 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
 
   return {
     setContext, loadCatalog, loadTeam,
-    getState: () => ({ ...state, canRetry: replay !== null }),
+    getState: () => ({
+      ...state, canRetry: Boolean(state.error && state.error === writes.get(project())?.error),
+    }),
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     clear() {
       if (!state.pending) {
-        replay = null;
         update({ error: null, result: null, action: null });
       }
     },
-    retry: () => replay && execute(replay),
+    retry() {
+      const write = writes.get(project());
+      return write?.error ? execute(write.operation) : null;
+    },
     create({ slug, title, repo_alias }) {
       if (state.pending) return null;
       if (!state.catalog?.repositories.some(({ alias }) => alias === repo_alias)) {
@@ -175,9 +193,9 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       }
       return send("team_save", { project: project(), expected_revision: revision, workers });
     },
-    start() {
-      if (!project() || savedRevision == null) return null;
-      return send("start", { project: project(), expected_revision: savedRevision });
+    start(revision = savedRevision) {
+      if (!project() || revision == null || revision < savedRevision) return null;
+      return send("start", { project: project(), expected_revision: revision });
     },
     saveCheckpoint: () => project() && send("save", { project: project() }),
     exportArchive: () => project() && send("export", { project: project() }),
@@ -196,7 +214,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     confirmRestart() {
       if (!state.approval || !currentApproval(state.approval) || state.pending) return null;
       return execute({
-        name: "restart", body: { ...state.approval, approval_id: newId() }, epoch: generation,
+        name: "restart", body: { ...state.approval, approval_id: newId() },
       });
     },
   };
@@ -214,8 +232,10 @@ function editWorker(definition) {
 }
 
 function workerPayload({ editKey, guideText, peerText, ...definition }) {
+  const guides = guideText === definition.guides.join("\n")
+    ? definition.guides : guideText.split("\n").map((line) => line.trim()).filter(Boolean);
   return {
-    ...definition, guides: splitList(guideText),
+    ...definition, guides,
     grants: { ...definition.grants, send_peers: splitList(peerText) },
   };
 }
@@ -409,7 +429,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
   useLayoutEffect(() => {
     const { action, result } = state;
     if (action === "team_save" && result?.project_id === projectId) {
-      setEditor((previous) => previous && { ...previous, revision: result.revision, dirty: false });
+      setEditor((previous) => previous && previous.revision < result.revision
+        ? { ...previous, revision: result.revision, dirty: false } : previous);
     }
   }, [projectId, state.action, state.result]);
 
@@ -469,13 +490,15 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
   }
 
   const teamConflict = state.action === "team_save" && conflict(state.error);
+  const editorOutdated = editor && snapshot?.revision > editor.revision;
+  const teamBlocked = teamConflict || editorOutdated;
   const restartError = state.approval && state.action === "restart" ? state.error : null;
   const error = loadError ?? (restartError ? null : state.error);
   const retryLabel = state.action === "team_save" ? "Retry save"
     : state.action === "start" ? "Retry start" : "Retry";
   const hasWorkers = Boolean(editor?.workers.length || snapshot?.workers.length);
   const startDisabled = !snapshot || !hasWorkers || state.pending || editor?.dirty
-    || (panel === "team" && (!editor || teamConflict));
+    || (panel === "team" && (!editor || teamBlocked));
 
   return html`
     <div class="managed-actions" aria-label="Project actions">
@@ -483,7 +506,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
         <button type="button" disabled=${loading || state.pending} onClick=${() => open("create")}>New project</button>
         ${projectId && html`
           <button type="button" disabled=${state.pending} onClick=${() => open("team")}>Edit team</button>
-          <button type="button" disabled=${startDisabled} onClick=${controls.start}>Start team</button>
+          <button type="button" disabled=${startDisabled}
+            onClick=${() => controls.start(panel === "team" ? editor?.revision : undefined)}>Start team</button>
           <button type="button" disabled=${state.pending} onClick=${() => open(panel === "notes" ? null : "notes")}>Notes</button>`}
       </div>
       <div class="managed-action-row managed-archive">
@@ -505,15 +529,17 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
           <div class="managed-section-heading"><h2>Team setup</h2>
             <button type="button" disabled=${state.pending} onClick=${() => open(null)}>Close</button></div>
           ${!editor && !loadError && html`<p role="status">Loading saved team…</p>`}
-          ${(loadError || teamConflict) && html`<button type="button" onClick=${() => open("team")}>Reload saved team</button>`}
+          ${editorOutdated && !teamConflict && html`<p role="status">The saved team changed. Reload it before continuing.</p>`}
+          ${(loadError || teamBlocked) && html`<button type="button" disabled=${state.pending}
+            onClick=${() => open("team")}>Reload saved team</button>`}
           ${editor?.workers.map((worker, index) => html`<${WorkerEditor} key=${worker.editKey} worker=${worker}
-            profiles=${state.catalog.profiles} disabled=${state.pending || teamConflict}
+            profiles=${state.catalog.profiles} disabled=${state.pending || teamBlocked}
             onChange=${(next) => editWorkers(editor.workers.map((current, i) => i === index ? next : current))}
             onRemove=${() => editWorkers(editor.workers.filter((_, i) => i !== index))} />`)}
           <div class="managed-action-row">
-            <button type="button" disabled=${!editor || state.pending || teamConflict}
+            <button type="button" disabled=${!editor || state.pending || teamBlocked}
               onClick=${() => editWorkers([...editor.workers, editWorker(BLANK_WORKER)])}>Add worker</button>
-            <button type="submit" disabled=${!editor?.dirty || state.pending || teamConflict}>Save team</button>
+            <button type="submit" disabled=${!editor?.dirty || state.pending || teamBlocked}>Save team</button>
           </div>
         </form>`}
       ${panel === "notes" && projectId && html`<${Notes} key=${projectId} api=${api} projectId=${projectId} />`}
