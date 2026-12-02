@@ -23,13 +23,15 @@ import pytest
 from mz_relay import relayd
 from mz_relay.client import RelayClient
 from mz_relay.clock import SystemClock
+from mz_relay.envelope import Envelope, Kind, Status
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_object
 from mz_relay.managed.records import ManagedRecords
-from mz_relay.roster import USER_NAME, Harness
+from mz_relay.roster import USER_NAME, Harness, Label
+from mz_relay.store import StatusChange, Store
 from mz_relay.ui_server import MAX_BODY_BYTES
 from relay_rig import BIN, PROC_WAIT_S, running_daemon, wait_until
 from test_managed_archive import destination as destination
@@ -518,6 +520,78 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     (project,) = rows(browser.ok(MANAGED), "projects")
     assert (project["project_id"], project["revision"]) == ("team", created["revision"])
     browser.expect(404, f"{MANAGED}/unlisted", {})
+
+
+def test_missing_managed_configuration_is_distinct_from_invalid_credentials(
+    signed_in_ui: DaemonUi, managed_files: ManagedFiles
+) -> None:
+    browser = signed_in_ui.browser
+    config_dir = managed_files.paths.config_dir
+    (config_dir / "operator.key").write_text("invalid proof\n")
+    browser.expect(403, MANAGED)
+    (config_dir / "managed.toml").unlink()
+    browser.expect(401, MANAGED, headers={"Cookie": ""})
+    response = browser.expect(404, MANAGED)
+    assert wire_object(response["error"])["code"] == "not_found"
+
+
+def test_dashboard_keeps_dispatch_sender_and_inbox_receipt_after_ack(
+    signed_in_ui: DaemonUi, managed_files: ManagedFiles
+) -> None:
+    browser = signed_in_ui.browser
+    browser.ok(f"{MANAGED}/create", CREATE)
+    message_id = new_id()
+    board = ManagedRecords(managed_files.paths.state_dir / "ext" / "board.db")
+    body = "Ticket: team-1"
+    now = time.time()
+    with board.connect() as db:
+        db.execute(
+            "INSERT INTO managed_dispatch_outbox "
+            "(message_id, principal, operation_id, project, ticket_id, worker_id, attempt_id, "
+            "designation_version, repo_alias, profile_id, body, retry_at) "
+            "VALUES (?, ?, ?, 'team', 'team-1', 'bob', ?, 1, 'local', 'fixture', ?, ?)",
+            (message_id, USER_NAME, CREATE["operation_id"], new_id(), body, now + 300),
+        )
+    path = f"{MANAGED}?project=team"
+    browser.expect(401, path, headers={"Cookie": ""})
+    (pending,) = rows(browser.ok(path), "dispatches")
+    assert pending["source"] == USER_NAME
+    assert pending["pull_received"] is None
+    assert pending["acknowledged"] is False
+
+    with closing(Store(managed_files.paths.db)) as store:
+        store.insert_message(
+            Envelope(
+                id=message_id,
+                source=USER_NAME,
+                to="bob",
+                kind=Kind.REQUEST,
+                context_id=message_id,
+                in_reply_to=None,
+                hop=0,
+                time="2026-12-02T00:00:00.000Z",
+                ttl_s=300,
+                label=Label.LOCAL,
+                ack_required=True,
+                body=body,
+            ),
+            Status.QUEUED,
+            now,
+            next_attempt_at=None,
+        )
+        (pulled,) = store.pull_for("bob", 1, now)
+        assert pulled.envelope.id == message_id
+        (delivered,) = rows(browser.ok(path), "dispatches")
+        assert delivered["pull_received"] is True
+        assert delivered["acknowledged"] is False
+        assert store.update(
+            USER_NAME, message_id, StatusChange(Status.ACKED), now, expected=Status.DELIVERED
+        )
+
+    (acknowledged,) = rows(browser.ok(path), "dispatches")
+    assert acknowledged["source"] == USER_NAME
+    assert acknowledged["pull_received"] is True
+    assert acknowledged["acknowledged"] is True
 
 
 def test_revisioned_snapshot_pagination_and_stream_rehydration(

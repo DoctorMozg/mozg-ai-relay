@@ -282,10 +282,10 @@ class ProjectControl:
             return None
         return stored
 
-    def _dispatch_card(self, row: sqlite3.Row) -> dict[str, object]:
+    def _dispatch_card(self, row: sqlite3.Row, *, operator: bool = False) -> dict[str, object]:
         stored = self._committed_dispatch(row)
         status = None if stored is None else stored.status
-        return {
+        card: dict[str, object] = {
             "project_id": row["project"],
             "ticket_id": row["ticket_id"],
             "worker_id": row["worker_id"],
@@ -298,6 +298,11 @@ class ProjectControl:
             "delivered": bool(stored and (status is Status.DELIVERED or stored.via is not None)),
             "acknowledged": status is Status.ACKED,
         }
+        if operator:
+            via = None if stored is None else stored.via
+            card["source"] = row["principal"]
+            card["pull_received"] = None if via is None else via == "inbox"
+        return card
 
     def _dispatch_refusal(self, db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
         project, worker = row["project"], row["worker_id"]
@@ -417,7 +422,7 @@ class ProjectControl:
             (reason, now + min(2 ** min(row["retries"], 6), 60), row["message_id"]),
         )
 
-    def status(self, slug: str, args: _Args) -> dict[str, object]:
+    def status(self, slug: str, args: _Args, *, operator: bool = False) -> dict[str, object]:
         project = self._project(slug)
         limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
         after = args.optional_text("after")
@@ -465,7 +470,7 @@ class ProjectControl:
             "revision": project.revision,
             "tickets": [dict(row) for row in tickets],
             "reports": [dict(row) for row in reports],
-            "dispatches": [self._dispatch_card(row) for row in dispatches],
+            "dispatches": [self._dispatch_card(row, operator=operator) for row in dispatches],
             "watch_seq": self.deps.store.events_after(None, 1).last_seq,
         }
         count = min(limit, len(workers))
@@ -581,6 +586,8 @@ class ProjectControl:
         if control not in _FIELDS or control is ControlAction.DISPATCH:
             raise RelayError("invalid_args", "unknown managed operator action")
         selection = self.select(control, arguments)
+        if control is ControlAction.STATUS:
+            return self.status(selection.project, args, operator=True)
         scope = MutationScope("user", lambda selected: selected == selection)
         return self.dispatch(ManagedControlCall(selection, arguments, scope))
 
