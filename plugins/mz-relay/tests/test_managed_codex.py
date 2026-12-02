@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import pytest
 from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.managed.config import HarnessProfile, ProfileScope
-from mz_relay.managed.contracts import AttemptRef, ProjectSpec, SkillMode
+from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, SkillMode, WorkerAction
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DeliveryRequest,
@@ -140,6 +141,9 @@ class _FakeAppServer:
                     if name in names
                 }
             )
+            disabled = self.server.get("disabled_tools", [])
+            for name in wire_items(disabled):
+                self.tools.pop(wire_text(name), None)
             self.record("mcp/initialized+discovered")
             self.record("mcp/catalog:" + ",".join(sorted(self.tools)))
             return wire_object(initialized["capabilities"])
@@ -263,6 +267,17 @@ class _FakeAppServer:
                 return
             self.discover()
             assert self.peers().get("isError") is False
+        elif self.scenario == "lose-initial-reply":
+            assert FIRST_PROMPT in prompt
+            self.record("initial-turn-reply-lost")
+            return
+        elif self.scenario == "reject-initial":
+            assert FIRST_PROMPT in prompt
+            if self.turns == 1:
+                self.record("initial-turn-rejected")
+                print(json.dumps({"id": rid, "error": {"code": -32602}}), flush=True)
+                return
+            self.record("initial-turn-accepted")
         elif self.scenario == "read-only":
             assert FIRST_PROMPT in prompt
             workspace = Path.cwd()
@@ -519,11 +534,20 @@ def activated_keeper(
     relay_env: dict[str, str],
 ) -> Iterator[tuple[KeeperClient, LaunchRequest]]:
     rig, identity = managed_rig
+    mode = getattr(request, "param", None)
+    worker_spec = replace(WORKER, harness=Harness.CODEX)
+    if mode == "read-only-reviewer":
+        worker_spec = replace(
+            worker_spec,
+            grants=GrantSet(
+                board_read=True, board_write=True, actions=frozenset({WorkerAction.REVIEW})
+            ),
+        )
     identity.records.create_project(
         ProjectSpec("codex", "Codex", "repo"),
         scope=SCOPE,
         operation_id="create-codex",
-        workers=(replace(WORKER, harness=Harness.CODEX),),
+        workers=(worker_spec,),
     )
     worker = identity.records.team("codex")[0].worker_id
     attempt = AttemptRef.fresh(worker)
@@ -537,7 +561,7 @@ def activated_keeper(
         },
     )
     launch = replace(request_for, attempt=attempt, auth_file=None)
-    if getattr(request, "param", None) == "read-only":
+    if mode in {"read-only", "read-only-reviewer"}:
         (Path(launch.profile.account) / "scenario").write_text("read-only")
         guide = rig.home / "guide.md"
         guide.write_text("Follow the reviewed workspace guide.")
@@ -555,6 +579,9 @@ def activated_keeper(
             ),
             initial_prompt=FIRST_PROMPT,
         )
+    if mode in {"reject-initial", "lose-initial-reply"}:
+        (Path(launch.profile.account) / "scenario").write_text(mode)
+        launch = replace(launch, initial_prompt=FIRST_PROMPT)
     auth = client.prepare(launch)
     with identity.records.connect() as db:
         db.execute(
@@ -728,6 +755,20 @@ def test_missing_required_preload_fails_before_spawn(
     assert not (Path(request_for.profile.account) / "observed").exists()
 
 
+def test_required_preload_rejects_a_replaced_skill_file(
+    codex_driver: HarnessDriver, request_for: LaunchRequest, tmp_path: Path
+) -> None:
+    source = tmp_path / "original.md"
+    source.write_text("approved content")
+    path = tmp_path / "skill.md"
+    path.symlink_to(source)
+    skill = ResolvedSkill("skill", path, source.read_text(), SkillMode.PRELOAD, True)
+    request = replace(request_for, resources=ResolvedResources(skills=(skill,)))
+    with pytest.raises(RelayError, match="missing or changed"):
+        codex_driver.start(request)
+    assert not (Path(request.profile.account) / "observed").exists()
+
+
 def test_undiscovered_required_preload_fails_before_thread(
     codex_driver: HarnessDriver,
     request_for: LaunchRequest,
@@ -774,8 +815,13 @@ def test_failed_probe_is_explicit_and_preserves_thread(
         assert client.stop().phase is KeeperPhase.STOPPED
 
 
-@pytest.mark.parametrize("activated_keeper", ["read-only"], indirect=True)
+@pytest.mark.parametrize(
+    ("activated_keeper", "can_review"),
+    [("read-only", False), ("read-only-reviewer", True)],
+    indirect=["activated_keeper"],
+)
 def test_scoped_read_only_filters_tools_and_delivers_typed_skill(
+    can_review: bool,
     codex_driver: HarnessDriver,
     activated_keeper: tuple[KeeperClient, LaunchRequest],
     managed_rig: tuple[ServiceRig, ManagedIdentity],
@@ -792,10 +838,97 @@ def test_scoped_read_only_filters_tools_and_delivers_typed_skill(
         raw = next(line for line in lines if line.startswith("mcp/raw-catalog:"))
         advertised = set(raw.removeprefix("mcp/raw-catalog:").split(","))
         assert {"send", "ack"} <= advertised
-        assert {"peers", "inbox"} <= names
-        assert {"send", "ack"}.isdisjoint(names)
+        assert {"peers", "inbox", "ack", "board_get", "board_list"} <= names
+        assert "send" not in names
+        assert ("board_review" in names) is can_review
+        assert "board_update" not in names
         assert lines.index("skills/list") < lines.index("thread/start")
         assert lines.index("mcp/peers") < lines.index("initial-prompt+resolved-skill")
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize("activated_keeper", ["reject-initial"], indirect=True)
+def test_definite_initial_rejection_delays_readiness_and_retries(
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: "initial-turn-rejected" in _observed(request), WAIT)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.FAILED, WAIT)
+        assert client.probe() is ProbeState.PENDING
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        assert _observed(request).splitlines().count("initial-turn-accepted") == 1
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize("activated_keeper", ["lose-initial-reply"], indirect=True)
+def test_unconfirmed_initial_turn_stays_fenced(
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.TIMED_OUT, WAIT)
+        assert client.probe() is ProbeState.PENDING
+        assert wait_until(lambda: client.inspect().probe is ProbeState.FAILED, WAIT)
+        assert _observed(request).splitlines().count("initial-turn-reply-lost") == 1
+        assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_app_server_write_timeout_preserves_only_intact_channel(
+    request_for: LaunchRequest, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    from mz_relay.managed.codex_driver import _AppServer, _Unsent
+
+    app = _AppServer(request_for, {**os.environ, "CODEX_HOME": request_for.profile.account})
+    try:
+        calls = iter([True, False] if partial else [False])
+
+        def writable(
+            _read: list[int], write: list[int], _error: list[int], _timeout: float
+        ) -> tuple[list[int], list[int], list[int]]:
+            return [], write if next(calls) else [], []
+
+        with monkeypatch.context() as patch:
+            patch.setattr(select, "select", writable)
+            patch.setattr(os, "write", lambda _fd, _data: 1)
+            with pytest.raises(TimeoutError) as failure:
+                app.call("fixture-test", {}, time.monotonic() + 1)
+
+        assert isinstance(failure.value, _Unsent) is (not partial)
+        if partial:
+            assert not app.inspect().running
+        else:
+            assert app.inspect().running
+    finally:
+        app.close()
+
+
+def test_refresh_reconnects_after_a_verified_mcp_child_exits(
+    activated_keeper: tuple[KeeperClient, LaunchRequest],
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, _ = managed_rig
+    client, request = activated_keeper
+    with service_wire(rig):
+        _start_keeper(client)
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        native = client.inspect().native
+        record = client.auth_file.with_name("codex-mcp-process.json")
+        child = ProcessIdentity(**json.loads(record.read_text()))
+        assert child.is_current()
+        os.kill(child.pid, signal.SIGTERM)
+        assert wait_until(lambda: not child.is_current(), WAIT)
+        assert client.probe() is ProbeState.PENDING
+        assert wait_until(lambda: client.inspect().probe is ProbeState.SUCCEEDED, WAIT)
+        assert client.inspect().native == native
+        assert _observed(request).splitlines().count("mcp/initialized+discovered") == 2
         assert client.stop().phase is KeeperPhase.STOPPED
 
 
