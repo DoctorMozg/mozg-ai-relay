@@ -44,10 +44,10 @@
   justify-content: space-between;
 }
 
-.managed-report-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 8px;
+.managed-reports {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
 }
 
 .managed summary {
@@ -72,12 +72,14 @@
   background: var(--bg);
 }
 
-.managed-detail h3 {
+.managed-detail h3,
+.managed-reports h3 {
   font-size: 14px;
   margin: 8px 0 4px;
 }
 
-.managed-detail h3:first-child {
+.managed-detail h3:first-child,
+.managed-reports h3:first-child {
   margin-top: 0;
 }
 
