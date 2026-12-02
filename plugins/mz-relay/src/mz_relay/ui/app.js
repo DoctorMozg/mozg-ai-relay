@@ -330,8 +330,8 @@ function App() {
     setTab("board");
   };
   const showTab = (name) => {
-    if (name === "board" && tab !== "board") openBoard(dashboard.getState().projectId);
-    else setTab(name);
+    if (name === "board" && tab !== "board") setBoardTarget(null);
+    setTab(name);
   };
   return html`
     <header class="app-header">
@@ -346,7 +346,7 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} log=${model.log} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
+        <${ManagedView} controller=${dashboard} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
       </main>`}
     ${tab === "board" && html`
       <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}

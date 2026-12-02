@@ -535,7 +535,7 @@ def _peer_uid(sock: socket.socket) -> int:
 def _operator_proof(paths: Paths) -> str:
     config = _read_private(paths.config_dir / "managed.toml", "managed.toml", _MAX_CONFIG)
     if config is None:
-        raise AuthError("managed operator capability required")
+        raise RelayError("not_found", "managed UI is unavailable")
     try:
         name: object = tomllib.loads(config.decode("utf-8")).get("operator_capability")
     except (ValueError, RecursionError):
