@@ -6,19 +6,26 @@ import base64
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
-from contextlib import closing
+import sys
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
+from typing import Never
 
 import pytest
 from mz_relay.client import RelayClient
-from mz_relay.errors import RelayError
+from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.managed.compose import ManagedRuntime
+from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_object, wire_text
+from mz_relay.relayd import DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
-from relay_rig import paths_in, socket_accepts
+from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_accepts, wait_until
 from test_managed_control import (
     OPERATOR,
     ORCHESTRATOR,
@@ -39,6 +46,10 @@ REPORT = "Durable fixture report"
 NATIVE_ID = "native-fixture-123"
 TRACKED = "working.txt"
 UNTRACKED = "untracked.txt"
+RESTORE_OP = "restore-project"
+RESTORE_STAGES = ("journal", "board", "notes", "refs", "publish")
+PENDING = Path("restore-pending.json")
+RESTORE_RECEIPT = Path("restores") / f"{RESTORE_OP}.json"
 ACTIONS = '"create", "team_save", "start", "status", "dispatch"'
 ARGS = {"project": PROJECT, "operation_id": "save-project"}
 TOOLS = {"project_save", "project_export"}
@@ -329,9 +340,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
     return state, seal(archive)
 
 
-def restore(
-    client: RelayClient, content: str, operation: str = "restore-project"
-) -> dict[str, object]:
+def restore(client: RelayClient, content: str, operation: str = RESTORE_OP) -> dict[str, object]:
     return human(client, "restore", archive=content, operation_id=operation)
 
 
@@ -526,59 +535,133 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         assert secret not in raw
 
 
-@pytest.mark.parametrize("stage", ["journal", "board", "notes", "refs", "publish"])
+def crash_daemon(home: str, stage: str, when: str) -> int:
+    """Subprocess entry point. Stop at the boundary so the parent can kill the daemon."""
+    paths = paths_in(Path(home))
+
+    def pause(_runtime: ManagedRuntime, name: str, boundary: str) -> None:
+        if (name, boundary) == (stage, when):
+            (paths.runtime_dir / "archive-paused").touch()
+            os.kill(os.getpid(), signal.SIGSTOP)
+
+    def no_keeper(_root: Path, _ref: AttemptRef) -> Never:
+        (paths.runtime_dir / "archive-keeper-called").touch()
+        raise AssertionError("restore must not request a keeper")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        return RelayDaemon(
+            DaemonConfig(paths, FakeClock(), keeper_factory=no_keeper), {}
+        ).serve_forever()
+
+
+@contextmanager
+def crashing_daemon(
+    files: ManagedFiles, stage: str, when: str
+) -> Iterator[subprocess.Popen[bytes]]:
+    paths = files.paths
+    paths.roster.write_text(files.roster)
+    env = {**GIT_ENV, "PYTHONPATH": os.pathsep.join((str(SRC), str(Path(__file__).parent)))}
+    with (
+        (paths.runtime_dir / "archive-child.log").open("w+b") as log,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from test_managed_archive import crash_daemon; "
+                "sys.exit(crash_daemon(*sys.argv[1:]))",
+                str(paths.pw_home),
+                stage,
+                when,
+            ],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        ) as process,
+    ):
+        try:
+            assert wait_until(
+                lambda: process.poll() is not None or socket_accepts(paths.socket), PROC_WAIT_S
+            )
+            if process.poll() is not None:
+                log.seek(0)
+                pytest.fail(log.read().decode(errors="replace"))
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+
+
+def assert_archive_progress(
+    files: ManagedFiles,
+    snapshot: Snapshot,
+    content: str,
+    completed: int,
+) -> None:
+    state = board_and_notes_state(files)
+    artifacts = archive_files(files)
+    assert bool(state["managed_projects"]) == (completed >= 2)
+    assert bool(state["managed_workers"]) == (completed >= 2)
+    assert bool(state["grants"]) == (completed >= 2)
+    assert bool(state["tasks"]) == (completed >= 2)
+    assert bool(state["task_events"]) == (completed >= 2)
+    assert bool(state["notes"]) == (completed >= 3)
+    refs = git_refs(files.repo, "refs/mz-relay/")
+    assert list(refs.values()) == ([snapshot.head] if completed >= 4 else [])
+    assert (PENDING in artifacts) == (0 < completed < len(RESTORE_STAGES))
+    assert (RESTORE_RECEIPT in artifacts) == (completed == len(RESTORE_STAGES))
+    if PENDING in artifacts:
+        pending = wire_object(json.loads(artifacts[PENDING]))
+        assert pending["operation_id"] == RESTORE_OP
+        assert pending["archive_sha256"] == sha256(base64.b64decode(content)).hexdigest()
+        assert pending["next_stage"] == RESTORE_STAGES[completed]
+
+
+@pytest.mark.parametrize("stage", RESTORE_STAGES)
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_restore_recovers_each_durable_boundary(
     portable: tuple[Snapshot, str],
     destination: OfflineRuntime,
-    monkeypatch: pytest.MonkeyPatch,
     stage: str,
     when: str,
 ) -> None:
     snapshot, content = portable
     files = destination.files
-    failure: list[tuple[str, str]] = []
+    marker = files.paths.runtime_dir / "archive-paused"
+    completed = RESTORE_STAGES.index(stage) + (when == "after")
+    with crashing_daemon(files, stage, when) as process, files.client() as client:
+        attempt = InThread(lambda: restore(client, content))
+        assert wait_until(lambda: marker.exists() or attempt.done(), PROC_WAIT_S)
+        if attempt.done():
+            pytest.fail(
+                f"restore returned before the {stage}/{when} interruption: {attempt.result()}"
+            )
+        assert_archive_progress(files, snapshot, content, completed)
+        process.kill()
+        assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+        with pytest.raises(DaemonUnavailable):
+            attempt.result()
+    assert not (files.paths.runtime_dir / "archive-keeper-called").exists()
 
-    def interrupt(_runtime: ManagedRuntime, name: str, boundary: str) -> None:
-        if (name, boundary) == (stage, when):
-            failure.append((name, boundary))
-            raise OSError("injected archive interruption")
-
-    with destination.daemon(), files.client() as client:
-        with monkeypatch.context() as patch:
-            patch.setattr(ManagedRuntime, "_archive_stage", interrupt, raising=False)
-            with pytest.raises(RelayError):
-                restore(client, content)
-            assert failure
-            if (stage, when) != ("publish", "after"):
-                # During interruption, a reader may fail closed or see the old view.
-                try:
-                    projects = rows(human(client, "list"), "projects")
-                except RelayError as error:
-                    if error.code not in {"internal", "restore_pending"}:
-                        raise
-                else:
-                    assert projects == []
-                try:
-                    notes = human(client, "notes_list", project=PROJECT)
-                except RelayError as error:
-                    if error.code not in {"internal", "restore_pending"}:
-                        raise
-                else:
-                    assert notes["notes"] == []
-            else:
-                assert_restored(client, snapshot)
-        assert socket_accepts(files.paths.socket)
-    with destination.daemon(), files.client() as client:
-        if (stage, when) == ("journal", "before"):
+    fresh = OfflineRuntime(files)
+    with fresh.daemon(), files.client() as client:
+        if completed == 0:
             assert rows(human(client, "list"), "projects") == []
-            restore(client, content)
+            assert_archive_progress(files, snapshot, content, 0)
+            receipt = restore(client, content)
         else:
+            assert_archive_progress(files, snapshot, content, len(RESTORE_STAGES))
             assert_restored(client, snapshot)
-        receipt = restore(client, content)
+            receipt = wire_object(
+                wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+            )
+        refs_before_retry = git_refs(files.repo, "refs/mz-relay/")
         assert restore(client, content) == receipt
+        assert git_refs(files.repo, "refs/mz-relay/") == refs_before_retry
+        assert list(refs_before_retry.values()) == [snapshot.head]
         assert_restored(client, snapshot)
-    assert not destination.keepers
+    assert not fresh.keepers
 
 
 @pytest.mark.parametrize(
