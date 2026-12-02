@@ -28,7 +28,7 @@ from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
 from mz_relay.managed.driver import wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.protocol import Request
-from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.relayd import EXIT_CONFIG, DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
 from mz_relay.service import ConnState, RelayService
 from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_accepts, wait_until
@@ -1537,3 +1537,145 @@ def test_restore_syncs_ref_and_directories_before_advancing(
         monkeypatch.setattr(ManagedRuntime, "_archive_stage", effect)
         restore(client, content)
         assert reached_effect.is_set()
+
+
+def interrupt_restore(files: ManagedFiles, content: str, stage: str, when: str) -> None:
+    marker = files.paths.runtime_dir / "archive-paused"
+    with crashing_daemon(files, stage, when) as process, files.client() as client:
+        request = InThread(lambda: restore(client, content))
+        assert wait_until(lambda: marker.exists() or request.done(), PROC_WAIT_S)
+        assert marker.exists()
+        assert PENDING in archive_files(files)
+        process.kill()
+        assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+        with pytest.raises(DaemonUnavailable):
+            request.result()
+
+
+def test_restore_ref_plan_stays_local_and_stable_after_missing_object_arrives(
+    managed_files: ManagedFiles,
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    tree = git(files.repo, "rev-parse", "HEAD^{tree}")
+    missing = git(managed_files.repo, "commit-tree", tree, "-p", snapshot.head, stdin="later\n")
+    git(managed_files.repo, "update-ref", "refs/heads/source-object", missing)
+    git(files.repo, "config", "remote.fixture.url", str(managed_files.repo))
+    git(files.repo, "config", "remote.fixture.promisor", "true")
+    data = read_archive(content)
+    manifest = wire_object(data["git"])
+    manifest["refs"] = [
+        *rows(manifest, "refs"),
+        {"name": "refs/heads/source-object", "commit": missing},
+    ]
+    data["git"] = manifest
+    content = seal(data)
+    interrupt_restore(files, content, "refs", "effect")
+    assert list(git_refs(files.repo, "refs/mz-relay/").values()) == [snapshot.head]
+    assert git(files.repo, "commit-tree", tree, "-p", snapshot.head, stdin="later\n") == missing
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert rows(receipt, "unresolved_refs") == [
+            {"name": "refs/heads/source-object", "commit": missing, "reason": "object_missing"},
+        ]
+        assert list(git_refs(files.repo, "refs/mz-relay/").values()) == [snapshot.head]
+        assert_restored(client, snapshot)
+
+
+def test_restore_recovery_handles_new_namespace_conflict(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "refs", "before")
+    existing = f"refs/mz-relay/restored/{PROJECT}"
+    git(files.repo, "update-ref", existing, snapshot.head)
+    with destination.daemon(), files.client() as client:
+        assert_restored(client, snapshot)
+        receipt = restore(client, content)
+        assert receipt["restored_refs"] == []
+        assert rows(receipt, "unresolved_refs")[0]["reason"] == "ref_conflict"
+        assert PENDING not in archive_files(files)
+    assert git_refs(files.repo, "refs/mz-relay/") == {existing: snapshot.head}
+
+
+def test_restore_blocks_recovery_when_git_repository_at_same_path_is_replaced(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    _, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "notes", "before")
+    (files.repo / ".git").rename(files.repo / ".git-preserved")
+    git(files.repo, "init", "-q")
+    git(files.repo, "commit", "--allow-empty", "-qm", "replacement")
+    daemon = RelayDaemon(DaemonConfig(files.paths, destination.clock), {})
+    runner = InThread(daemon.serve_forever)
+    try:
+        assert wait_until(lambda: runner.done() or socket_accepts(files.paths.socket), PROC_WAIT_S)
+        assert runner.done()
+        assert runner.result() == EXIT_CONFIG
+        assert not socket_accepts(files.paths.socket)
+    finally:
+        if not runner.done():
+            daemon.request_stop()
+            runner.result()
+    assert PENDING in archive_files(files)
+    assert sql_rows(files, "notes", "SELECT id FROM notes") == []
+    assert git_refs(files.repo, "refs/mz-relay/") == {}
+
+
+def test_restore_cleans_completed_intent_despite_repository_remap(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "publish", "effect")
+    expected = wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+    other = files.repo.with_name("alternate-repository")
+    other.mkdir()
+    git(other, "init", "-q")
+    files.edit_config(str(files.repo), str(other))
+    with destination.daemon(), files.client() as client:
+        assert_restored(client, snapshot)
+        assert restore(client, content) == expected
+        assert PENDING not in archive_files(files)
+    assert git_refs(other, "refs/mz-relay/") == {}
+
+
+def test_restore_ref_plan_bound_keeps_large_replies_readable(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    data = read_archive(content)
+    manifest = wire_object(data["git"])
+    data["git"] = manifest
+    missing = {
+        "commit": snapshot.missing_commit,
+    }
+    refs = rows(manifest, "refs") + [
+        {**missing, "name": f"refs/heads/archived-{n:03d}/" + "illustration-" * 25}
+        for n in range(511)
+    ]
+    manifest["refs"] = [*refs, {**missing, "name": "refs/heads/over-limit"}]
+    over_limit = seal(data)
+    assert len(base64.b64decode(over_limit)) < ARCHIVE_LIMIT
+    manifest["refs"] = refs
+    content = seal(data)
+    with destination.daemon(), files.client() as client:
+        with pytest.raises(RelayError, match="reference limit"):
+            restore(client, over_limit)
+        assert archive_files(files) == {}
+        assert rows(legacy(client, "board", "overview"), "projects") == []
+        receipt = restore(client, content)
+        assert len(rows(receipt, "restored_refs")) == 1
+        assert len(rows(receipt, "unresolved_refs")) == 511
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        assert restore(client, content) == receipt
+        assert PENDING not in archive_files(files)

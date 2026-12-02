@@ -795,25 +795,71 @@ def ref_result(archive: ParsedArchive, outcomes: list[RefOutcome]) -> RefResult:
     return result
 
 
-def restore_git(repo: Path, archive: ParsedArchive) -> RefResult:
-    binding = bind_repository(repo)
-    outcomes = plan_git(binding, archive)
-    for offset, ref in enumerate(_desired_refs(archive)):
-        if outcomes[offset] is RefOutcome.PENDING:
-            outcomes[offset] = _apply_ref(binding, archive.project.slug, ref)
-    return ref_result(archive, outcomes)
+def worst_ref_result(archive: ParsedArchive) -> RefResult:
+    # A successful card has the longest possible fields for the same archived ref.
+    return ref_result(archive, [RefOutcome.RESTORED] * len(_desired_refs(archive)))
+
+
+def parse_ref_plan(archive: ParsedArchive, value: object) -> list[RefOutcome]:
+    plan = [RefOutcome(wire_text(item)) for item in wire_items(value)]
+    if len(plan) != len(_desired_refs(archive)) or any(
+        item not in {RefOutcome.PENDING, RefOutcome.MISSING, RefOutcome.CONFLICT} for item in plan
+    ):
+        raise ValueError("invalid archived Git ref plan")
+    return plan
+
+
+@dataclass(frozen=True)
+class GitReplay:
+    binding: RepositoryBinding
+    archive: ParsedArchive
+    identity: RestoreIdentity
+    plan: list[RefOutcome]
+
+    def _outcomes(self, db: sqlite3.Connection) -> list[RefOutcome]:
+        outcomes = self.plan.copy()
+        for row in db.execute(
+            "SELECT ordinal,outcome FROM managed_archive_ref_effects WHERE operation_id=?",
+            (self.identity.operation,),
+        ):
+            offset: int = row["ordinal"]
+            if not 0 <= offset < len(outcomes) or outcomes[offset] is not RefOutcome.PENDING:
+                raise RelayError("restore_pending", "invalid Git restore progress")
+            outcome = RefOutcome(row["outcome"])
+            if outcome in {RefOutcome.PENDING, RefOutcome.MISSING}:
+                raise RelayError("restore_pending", "invalid saved Git restore outcome")
+            outcomes[offset] = outcome
+        return outcomes
+
+    def apply(self, db: sqlite3.Connection) -> None:
+        db.execute("PRAGMA synchronous=FULL")
+        for offset, (ref, outcome) in enumerate(
+            zip(_desired_refs(self.archive), self._outcomes(db), strict=True)
+        ):
+            if outcome is RefOutcome.PENDING:
+                observed = _apply_ref(self.binding, self.archive.project.slug, ref)
+                # Persist the terminal result of each effect before trying the next ref.
+                db.execute(
+                    "INSERT INTO managed_archive_ref_effects VALUES (?,?,?)",
+                    (self.identity.operation, offset, observed),
+                )
+
+    def result(self, db: sqlite3.Connection) -> RefResult:
+        outcomes = self._outcomes(db)
+        if RefOutcome.PENDING in outcomes:
+            raise RelayError("restore_pending", "Git restore has unfinished reference effects")
+        return ref_result(self.archive, outcomes)
 
 
 def validate_local(
     archive: ParsedArchive, config: ManagedConfig, principals: Collection[str]
-) -> Path:
+) -> RepositoryBinding:
     known = set(principals) | {worker.worker_id for worker in archive.workers}
     grants = {wire_text(row["agent"]): row["access"] for row in archive.data["grants"]}
     if grants.keys() - known:
         raise RelayError("not_allowed", "archive grant names a principal unavailable on this host")
     try:
-        repo = config.resolve_repository(archive.project)
-        _common_dir(repo)
+        binding = bind_repository(config.resolve_repository(archive.project))
         for worker in archive.workers:
             spec = worker.spec
             access = grants.get(worker.worker_id, archive.data["project"]["default_access"])
@@ -832,8 +878,7 @@ def validate_local(
             resolve_resources(ResourceRequest(spec, config.guide_roots, config.skill_roots, True))
     except (ManagedConfigError, WorkspaceError, ResourceError, ValueError) as exc:
         raise RelayError("invalid_args", "archive has an invalid local mapping or grant") from exc
-    plan_git(bind_repository(repo), archive)
-    return repo
+    return binding
 
 
 def check_collisions(
@@ -866,6 +911,9 @@ def migrate_archive(board: sqlite3.Connection, notes: sqlite3.Connection) -> Non
     for db in (board, notes):
         db.execute("""CREATE TABLE IF NOT EXISTS managed_archive_applied(
             operation_id TEXT PRIMARY KEY, input_hash TEXT NOT NULL)""")
+    board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_ref_effects(
+        operation_id TEXT NOT NULL REFERENCES managed_archive_applied(operation_id),
+        ordinal INTEGER NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(operation_id, ordinal))""")
     board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_git(
         project TEXT PRIMARY KEY REFERENCES managed_projects(project), document TEXT NOT NULL)""")
     board.execute("""CREATE TABLE IF NOT EXISTS managed_archive_sessions(
