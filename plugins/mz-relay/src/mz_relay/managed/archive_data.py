@@ -253,6 +253,7 @@ _SESSION_FIELDS = {
     "attempt_id": valid_id,
     "native_session_id": _optional(_text(1024)),
     "revision": _integer(),
+    "is_current": _integer(high=1),
 }
 _GIT_FIELDS = {
     "head": _oid,
@@ -307,7 +308,11 @@ def _validate_links(archive: ArchiveData, workers: tuple[ArchiveWorker, ...]) ->
     _unique(archive["grants"], "agent")
     _unique(archive["notes"], "id")
     _unique(archive["sessions"], "attempt_id")
+    _unique([row for row in archive["sessions"] if row["is_current"] == 1], "worker_id")
     _unique(archive["dependencies"], "task", "depends_on")
+    slug = archive["project"]["slug"]
+    if any(ticket["id"] != f"{slug}-{ticket['n']}" for ticket in archive["tickets"]):
+        raise ValueError("ticket ID does not match its project and number")
     ids = {t["id"] for t in archive["tickets"]}
     workers_by_id = {w.worker_id: w for w in workers}
     if any(
@@ -458,7 +463,12 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
     for ticket in tickets:
         if ticket["state"] == "in_progress":
             ticket["state"] = "open"
-    # Keep relationships inside the selected project. Other projects are separate archives.
+    if db.execute(
+        "SELECT 1 FROM task_deps d JOIN tasks t ON t.id=d.task"
+        " JOIN tasks p ON p.id=d.depends_on WHERE t.project=? AND p.project<>t.project LIMIT 1",
+        (project,),
+    ).fetchone():
+        raise RelayError("invalid_args", "project has a Board dependency on another project")
     dependencies = _select(
         db,
         "SELECT d.task,d.depends_on FROM task_deps d JOIN tasks t ON t.id=d.task"
@@ -484,7 +494,7 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
         "sessions": _select(
             db,
             "SELECT a.worker_id,a.attempt_id,coalesce(s.native_session_id,a.native_session_id)"
-            " AS native_session_id,a.revision FROM managed_attempts a"
+            " AS native_session_id,a.revision,a.is_current FROM managed_attempts a"
             " JOIN managed_workers w ON w.worker_id=a.worker_id"
             " LEFT JOIN managed_archive_sessions s ON s.attempt_id=a.attempt_id"
             " WHERE w.project=?"
@@ -698,18 +708,13 @@ def _insert_workers(
 
 
 def _insert_sessions(db: sqlite3.Connection, sessions: list[Row]) -> None:
-    latest: dict[object, tuple[int, str]] = {}
-    for row in sessions:
-        worker = row["worker_id"]
-        pointer = (cast(int, row["revision"]), wire_text(row["attempt_id"]))
-        latest[worker] = max(latest.get(worker, pointer), pointer)
     for row in sessions:
         worker = row["worker_id"]
         attempt = row["attempt_id"]
         db.execute(
             "INSERT INTO managed_attempts(attempt_id,worker_id,revision,is_current,process_state)"
             " VALUES (?,?,?,?,'lost')",
-            (attempt, worker, row["revision"], attempt == latest[worker][1]),
+            (attempt, worker, row["revision"], row["is_current"]),
         )
         db.execute(
             "INSERT INTO managed_archive_sessions VALUES (?,?)", (attempt, row["native_session_id"])

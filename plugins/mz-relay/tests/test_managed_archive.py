@@ -311,7 +311,7 @@ def export_source(files: ManagedFiles) -> tuple[str, str]:
 @pytest.fixture
 def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
     head = git(destination.files.repo, "rev-parse", "HEAD")
-    state = Snapshot("mzr-fixture", "fixture-ticket", 1, head, "f" * len(head))
+    state = Snapshot("mzr-fixture", f"{PROJECT}-1", 1, head, "f" * len(head))
     archive = {
         "version": 1,
         "project": {
@@ -362,6 +362,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
                 "attempt_id": ATTEMPT_ID,
                 "native_session_id": NATIVE_ID,
                 "revision": 1,
+                "is_current": 1,
             }
         ],
         "git": {
@@ -1350,3 +1351,91 @@ def test_archive_transfer_requires_operator_and_rejects_paths(
             assert error.value.code == "invalid_args"
             assert "unknown managed operator action" not in error.value.message
         assert rows(human(client, "list"), "projects") == []
+
+
+def test_archive_refuses_cross_project_board_dependency(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as operator, files.client("mcp") as agent:
+        create_project(operator)
+        create_project(operator, "prerequisites")
+        for project in (PROJECT, "prerequisites"):
+            legacy(operator, "board", "set_access", project=project, agent="alice", access="write")
+        token = register(agent, files, "alice")
+        prereq = agent.call(
+            "ext_call",
+            {
+                "token": token,
+                "tool": "board_post",
+                "args": {"project": "prerequisites", **TICKET},
+            },
+        )
+        ticket = agent.call(
+            "ext_call",
+            {
+                "token": token,
+                "tool": "board_post",
+                "args": {"project": PROJECT, "depends_on": [prereq["id"]], **TICKET},
+            },
+        )
+        before = archive_files(files)
+        blocker = legacy(operator, "board", "task", id=ticket["id"])["deps"]
+        assert blocker == [{"id": prereq["id"], "state": "open"}]
+        for action in ("save", "export"):
+            with pytest.raises(RelayError, match="another project") as refused:
+                human(operator, action, project=PROJECT, operation_id=f"dependent-{action}")
+            assert refused.value.code == "invalid_args"
+        assert archive_files(files) == before
+
+
+def test_restore_rejects_ticket_with_inconsistent_identity(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    _, content = portable
+    data = read_archive(content)
+    tickets = rows(data, "tickets")
+    tickets[0]["id"] = f"{PROJECT}-2"
+    data["tickets"] = tickets
+    reports = rows(data, "reports")
+    reports[0]["task"] = tickets[0]["id"]
+    data["reports"] = reports
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        with pytest.raises(RelayError) as refused:
+            restore(client, seal(data))
+        assert refused.value.code == "invalid_args"
+        assert rows(legacy(client, "board", "overview"), "projects") == []
+        assert archive_files(files) == {}
+
+
+def test_archive_preserves_exact_current_attempt_at_same_revision(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    data = read_archive(content)
+    (current,) = rows(data, "sessions")
+    retired = {
+        **current,
+        "attempt_id": "zz-superseded-attempt",
+        "native_session_id": "old-session",
+        "is_current": 0,
+    }
+    data["sessions"] = [retired, current]
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        restore(client, seal(data))
+        (attempt,) = rows(human(client, "status", project=PROJECT), "attempts")
+        assert attempt["worker_id"] == snapshot.worker
+        assert attempt["attempt_id"] == ATTEMPT_ID
+        assert attempt["process_state"] == "lost"
+        assert attempt["native_session_id"] is None
+        artifact = export_id(
+            human(client, "export", project=PROJECT, operation_id="attempt-export")
+        )
+        sessions = rows(read_archive(download(client, artifact)), "sessions")
+        assert {row["attempt_id"]: row["is_current"] for row in sessions} == {
+            ATTEMPT_ID: 1,
+            "zz-superseded-attempt": 0,
+        }
+    assert not destination.keepers
