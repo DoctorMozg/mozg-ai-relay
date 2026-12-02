@@ -619,6 +619,66 @@ test("keeps catalog retry after a concurrent selected-project refresh succeeds",
   assert.equal(view.getState().snapshot, current);
 });
 
+for (const after of ["atlas", null]) {
+  const operation = after ? "page" : "rebuild";
+  test(`keeps failed catalog ${operation} retry through a later project event`, async () => {
+    const { view, request, requests } = await controller();
+    const initial = snapshot("atlas", { workers: [worker(attempt.worker_id)], attempts: [attempt] });
+    const start = view.start();
+    (await request()).resolve(projects(["atlas"], "atlas"));
+    (await request({ project: "atlas" })).resolve(initial);
+    await start;
+
+    const catalog = after ? view.loadMoreProjects() : view.refreshProjects();
+    (await request({ after })).reject(Object.assign(new Error("catalog unavailable"), { status: 503 }));
+    await catalog;
+    const refresh = view.handleStreamEvent(streamEvent("message", 21, {
+      ...managedChange(21), kind: "message", to: attempt.worker_id,
+    }));
+    const pending = await request({ project: "atlas" });
+    assert.equal(view.getState().error.message, "catalog unavailable");
+    pending.resolve({ ...initial, watch_seq: 21 });
+    await refresh;
+    assert.equal(view.getState().status, "error");
+    await view.refreshActivity();
+    assert.equal(requests.length, 0, "polling must leave visible catalog Retry intact");
+
+    const retry = view.retry();
+    (await request({ after })).resolve(projects(after ? ["harbor"] : ["atlas", "harbor"]));
+    if (!after) (await request({ project: "atlas" })).resolve(initial);
+    await retry;
+    assert.equal(view.getState().status, "ready");
+    assert.equal(view.getState().error, null);
+  });
+}
+
+test("keeps a separate project failure after catalog retry succeeds", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await start;
+
+  const refresh = view.refresh();
+  const pending = await request({ project: "atlas" });
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).reject(Object.assign(new Error("catalog unavailable"), { status: 503 }));
+  await more;
+  pending.reject(Object.assign(new Error("project unavailable"), { status: 503 }));
+  await refresh;
+  assert.equal(view.getState().error.message, "catalog unavailable");
+
+  const catalogRetry = view.retry();
+  (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+  await catalogRetry;
+  assert.equal(view.getState().error.message, "project unavailable");
+  const projectRetry = view.retry();
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await projectRetry;
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().error, null);
+});
+
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
   message_id: messageId, state: "processed", retry_at: null, reason: null, delivery_status, delivered, acknowledged,

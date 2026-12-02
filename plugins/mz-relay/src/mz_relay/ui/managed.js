@@ -25,11 +25,13 @@ function mergeWorkerPage(snapshot, page) {
 
 const isConflict = (error) => error.status === 409 || error.code === "conflict";
 const isTransientRead = (error) => error instanceof TypeError || error.status === 429 || error.status >= 500;
+const readError = (error, retry) => ({ message: error.message, retry });
 
 export function createManagedDashboard({ api }) {
   let state = {
     projects: [], projectCursor: null, projectId: null, snapshot: null,
-    status: "idle", stream: "connecting", error: null, loadingProjects: false, loadingWorkers: false,
+    status: "idle", stream: "connecting", catalogError: null, projectError: null,
+    loadingProjects: false, loadingWorkers: false,
     missingProjectId: null,
   };
   const listeners = new Set();
@@ -40,9 +42,17 @@ export function createManagedDashboard({ api }) {
   let lastEvent = null;
   let activityPolling = false;
 
+  function getState() {
+    const { catalogError, projectError, ...view } = state;
+    const error = catalogError ?? projectError;
+    return { ...view, error, status: error ? "error" : view.status };
+  }
+
   function update(fields) {
     state = { ...state, ...fields };
-    for (const listener of listeners) listener(state);
+    if (!listeners.size) return;
+    const view = getState();
+    for (const listener of listeners) listener(view);
   }
 
   async function readSnapshot(projectId, after) {
@@ -55,9 +65,11 @@ export function createManagedDashboard({ api }) {
     const generation = ++snapshotGeneration;
     pendingSnapshotGeneration = generation;
     const previous = projectId === state.projectId ? state.snapshot : null;
-    update({ projectId, snapshot: previous, loadingWorkers: false, error: null, status: previous ? "refreshing" : "loading" });
-    const current = () =>
-      generation === snapshotGeneration && (!background || state.status === "refreshing");
+    update({
+      projectId, snapshot: previous, loadingWorkers: false, projectError: null,
+      status: previous ? "refreshing" : "loading",
+    });
+    const current = () => generation === snapshotGeneration;
     try {
       let snapshot = await readSnapshot(projectId);
       if (!current()) return;
@@ -79,11 +91,14 @@ export function createManagedDashboard({ api }) {
           snapshot = await readSnapshot(projectId);
         }
       }
-      if (current()) update({ snapshot, status: state.error ? "error" : "ready" });
+      if (current()) update({ snapshot, status: "ready" });
     } catch (error) {
       if (!current()) return;
       if (background && isTransientRead(error)) update({ status: "ready" });
-      else showError("project", error, error.status === 404 || error.code === "not_found" ? reconcile : refresh);
+      else {
+        const retry = error.status === 404 || error.code === "not_found" ? reconcile : refresh;
+        update({ projectError: readError(error, retry), status: previous ? "ready" : "loading" });
+      }
     } finally {
       if (pendingSnapshotGeneration === generation) pendingSnapshotGeneration = null;
     }
@@ -99,7 +114,7 @@ export function createManagedDashboard({ api }) {
     const request = ++catalogRequest;
     const loadedCount = state.projects.length;
     if (after) pendingCatalogPage = true;
-    update({ loadingProjects: true, ...(!after && !state.snapshot ? { status: "loading", error: null } : {}) });
+    update({ loadingProjects: true, ...(!after && !state.snapshot ? { status: "loading" } : {}) });
     try {
       const response = await api(managedUrl(null, after));
       if (request !== catalogRequest) return;
@@ -121,22 +136,19 @@ export function createManagedDashboard({ api }) {
       let { missingProjectId } = state;
       if (hasProject(missingProjectId)) missingProjectId = null;
       if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
-      const recovered = after && state.error?.source === "catalog-page";
+      const recovered = state.catalogError?.after === after;
       const pendingSnapshot = pendingSnapshotGeneration === snapshotGeneration;
       const reloadProject = !after || (recovered && !state.snapshot && !pendingSnapshot);
-      const catalog = { projects, projectCursor: cursor, missingProjectId };
-      if (recovered && !reloadProject) {
-        const status = pendingSnapshot ? (state.snapshot ? "refreshing" : "loading") : "ready";
-        update({ ...catalog, status, error: null });
-      } else {
-        update(catalog);
-      }
+      update({
+        projects, projectCursor: cursor, missingProjectId,
+        ...(!after || recovered ? { catalogError: null } : {}),
+      });
       if (reloadProject && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
         await fetchSnapshot(selected.project_id);
       } else if (reloadProject) {
         ++snapshotGeneration;
-        update({ projectId: null, snapshot: null, status: "empty", error: null, loadingWorkers: false });
+        update({ projectId: null, snapshot: null, status: "empty", projectError: null, loadingWorkers: false });
       }
     } catch (error) {
       if (request === catalogRequest) {
@@ -144,11 +156,12 @@ export function createManagedDashboard({ api }) {
           pendingCatalogPage = false;
           ++snapshotGeneration;
           update({
-            status: "unavailable", error: null, projects: [], projectId: null, projectCursor: null,
+            status: "unavailable", catalogError: null, projectError: null,
+            projects: [], projectId: null, projectCursor: null,
             snapshot: null, loadingWorkers: false, missingProjectId: null,
           });
         }
-        else showError(after ? "catalog-page" : "catalog-rebuild", error, () => loadCatalog(after));
+        else update({ catalogError: { ...readError(error, () => loadCatalog(after)), after } });
       }
     } finally {
       if (request === catalogRequest) update({ loadingProjects: false });
@@ -167,6 +180,7 @@ export function createManagedDashboard({ api }) {
 
   async function refreshActivity() {
     if (activityPolling || state.loadingProjects || state.loadingWorkers || state.status !== "ready") return;
+    if (state.catalogError || state.projectError) return;
     if (!state.snapshot?.attempts.some((attempt) => attempt.process_state === "running")) return;
     // An SSE refresh can supersede a poll before its HTTP request settles.
     activityPolling = true;
@@ -177,25 +191,24 @@ export function createManagedDashboard({ api }) {
     }
   }
 
-  function showError(source, error, retry) {
-    update({ status: "error", error: { source, message: error.message, retry } });
-  }
-
   async function loadMoreWorkers() {
     const { projectId, snapshot } = state;
     if (!snapshot?.next_cursor || state.loadingProjects || state.loadingWorkers || state.status === "refreshing") return;
     const generation = snapshotGeneration;
-    update({ loadingWorkers: true, error: null, status: "ready" });
+    update({ loadingWorkers: true });
     try {
       const page = await readSnapshot(projectId, snapshot.next_cursor);
       // A reset can leave the project, revision and cursor identical while invalidating the page.
       if (generation !== snapshotGeneration || snapshot !== state.snapshot) return;
       if (page.revision !== snapshot.revision) return fetchSnapshot(projectId, { firstPageOnly: true });
-      update({ snapshot: mergeWorkerPage(snapshot, page) });
+      update({
+        snapshot: mergeWorkerPage(snapshot, page),
+        ...(state.projectError?.after === snapshot.next_cursor ? { projectError: null } : {}),
+      });
     } catch (error) {
       if (generation !== snapshotGeneration) return;
       if (isConflict(error)) return fetchSnapshot(projectId, { firstPageOnly: true });
-      showError("workers", error, loadMoreWorkers);
+      update({ projectError: { ...readError(error, loadMoreWorkers), after: snapshot.next_cursor } });
     } finally {
       if (generation === snapshotGeneration) update({ loadingWorkers: false });
     }
@@ -228,7 +241,7 @@ export function createManagedDashboard({ api }) {
 
   return {
     start: () => { if (state.status === "idle") return loadCatalog(); },
-    getState: () => state,
+    getState,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -236,7 +249,7 @@ export function createManagedDashboard({ api }) {
     selectProject,
     refresh,
     refreshActivity,
-    retry: () => (state.error?.retry ?? refresh)(),
+    retry: () => (state.catalogError?.retry ?? state.projectError?.retry ?? refresh)(),
     refreshProjects: reconcile,
     loadMoreProjects: () => {
       if (state.projectCursor && !state.loadingProjects) return loadCatalog(state.projectCursor);
