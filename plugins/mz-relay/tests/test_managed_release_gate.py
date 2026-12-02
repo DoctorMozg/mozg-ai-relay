@@ -12,9 +12,19 @@ from pathlib import Path
 from typing import TypedDict, cast, get_type_hints
 
 import pytest
-from managed_live_rig import LiveRelay, expect_policy_error, require_ack_order
+from managed_live_rig import (
+    LiveRelay,
+    expect_policy_error,
+    probe_unsupported_profile,
+    require_ack_order,
+    require_native_observations,
+)
 from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.keeper_client import ProcessIdentity
+from mz_relay.roster import Harness, Label, ToolMode
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESSES = ("claude", "codex", "pi", "opencode")
@@ -691,7 +701,11 @@ def test_ack_must_follow_delivery_of_its_instruction(ack_seq: int) -> None:
             (ack_seq, "work", "acked", "worker"),
         )
     ]
-    receipt = {"delivery_trace": [*events[:2], events[-1]], "ack_instruction": events[2:4]}
+    receipt = {
+        "delivery_trace": [*events[:2], events[-1]],
+        "ack_instruction": events[2:4],
+        "ack_instruction_for": "work",
+    }
     if ack_seq > 5:
         require_ack_order(receipt)
     else:
@@ -709,6 +723,66 @@ def test_policy_evidence_requires_the_specific_result(actual: str) -> None:
     else:
         with pytest.raises(AssertionError, match="specific not_found"):
             expect_policy_error(read, "not_found", "no project private")
+
+
+@pytest.mark.parametrize("harness", list(Harness))
+def test_native_profile_rejection_is_observed_without_launch(harness: Harness) -> None:
+    profile = HarnessProfile(
+        harness.value,
+        harness,
+        Path("/nonexistent/release-fixture"),
+        "env",
+        "fixture-model",
+        Label.PERSONAL,
+        frozenset(),
+        ToolMode.FULL,
+        ProfileScope.WORKSPACE,
+    )
+    ref = AttemptRef("mzr-offline", new_id())
+    observed = probe_unsupported_profile(profile, ref)
+    assert observed["attempt_id"] == ref.attempt_id
+    assert observed["harness"] == harness.value
+    assert observed["result"] == "profile_rejected"
+
+
+def test_native_preload_evidence_rejects_ambient_or_reused_challenges() -> None:
+    unsupported = {
+        "harness": "pi",
+        "attempt_id": "attempt",
+        "probe": "read_only_scope",
+        "result": "profile_rejected",
+    }
+    skill = {
+        "attempt_id": "attempt",
+        "skill": "relay-release-pi",
+        "availability": "scoped_guidance",
+        "admission": "appended_system_prompt",
+        "challenge_sha256": "a" * 64,
+    }
+    row = {
+        "harness": "pi",
+        "attempt_id": "attempt",
+        "unsupported_profile": unsupported,
+        "skill_observation": skill,
+        "transport": "pi_native",
+        "transport_observation": {"route": "scoped_builtin_stdio", "registered_mcp_pid": 123},
+    }
+    seen: set[str] = set()
+    require_native_observations(row, seen)
+    with pytest.raises(ValueError, match="unique challenge"):
+        require_native_observations(row, seen)
+    with pytest.raises(ValueError, match="native preload"):
+        require_native_observations(
+            {**row, "skill_observation": dict(skill) | {"admission": "ambient"}}, set()
+        )
+    with pytest.raises(ValueError, match=r"unsupported_profile\.attempt_id"):
+        require_native_observations(
+            {**row, "unsupported_profile": {**unsupported, "attempt_id": "old-attempt"}}, set()
+        )
+    with pytest.raises(ValueError, match=r"transport_observation\.route"):
+        require_native_observations(
+            {**row, "transport_observation": {"route": "legacy_socket"}}, set()
+        )
 
 
 def test_cleanup_continues_after_daemon_and_record_errors(
