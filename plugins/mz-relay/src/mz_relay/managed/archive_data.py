@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 from typing import TypedDict, cast
@@ -42,6 +43,7 @@ from mz_relay.managed.workspace import (
 from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness
 
 ARCHIVE_LIMIT = 512 * 1024
+_MAX_REFS = 512
 _VERSION = 1
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
@@ -341,6 +343,7 @@ def _parse_payload(raw: object) -> ParsedArchive:
     git = _row(top["git"], _GIT_FIELDS)
     refs = _rows(git["refs"], {"name": _ref, "commit": _oid})
     _unique(refs, "name")
+    _check_ref_count(len(refs), detached=git["head_ref"] is None)
     if git["head_ref"] is not None and not any(
         ref["name"] == git["head_ref"] and ref["commit"] == git["head"] for ref in refs
     ):
@@ -597,6 +600,7 @@ def capture_git(repo: Path, board: sqlite3.Connection, project: str) -> Row:
         # Original names and commit pointers win over coincident destination branches.
         for ref in _rows(origin["refs"], {"name": _ref, "commit": _oid}):
             refs[wire_text(ref["name"])] = wire_text(ref["commit"])
+    _check_ref_count(len(refs), detached=head_ref is None)
     if head_ref is not None and refs.get(head_ref) != head:
         raise RelayError("conflict", "Git HEAD does not match the portable ref listing")
     result = _offline_git(
@@ -624,6 +628,41 @@ def _desired_refs(archive: ParsedArchive) -> tuple[GitRef, ...]:
     return archive.refs
 
 
+def _check_ref_count(count: int, *, detached: bool) -> None:
+    if count + int(detached) > _MAX_REFS:
+        raise RelayError("invalid_args", "project exceeds the portable Git reference limit")
+
+
+@dataclass(frozen=True)
+class RepositoryBinding:
+    path: Path
+    common: Path
+    device: int
+    inode: int
+
+    def document(self) -> Row:
+        return {
+            "path": str(self.path),
+            "common": str(self.common),
+            "device": self.device,
+            "inode": self.inode,
+        }
+
+
+def bind_repository(repo: Path) -> RepositoryBinding:
+    common = _common_dir(repo)
+    info = common.stat()
+    return RepositoryBinding(repo, common, info.st_dev, info.st_ino)
+
+
+class RefOutcome(StrEnum):
+    PENDING = "pending"
+    RESTORED = "restored"
+    MISSING = "object_missing"
+    CONFLICT = "ref_conflict"
+    UNAVAILABLE = "ref_unavailable"
+
+
 class RefResult(TypedDict):
     restored_refs: list[Row]
     unresolved_refs: list[Row]
@@ -640,32 +679,129 @@ def _ref_value(repo: Path, name: str) -> str | None:
     return _output(result, "could not read portable Git ref") if result.returncode == 0 else None
 
 
-def validate_git(repo: Path, archive: ParsedArchive) -> None:
+def _namespace(repo: Path) -> dict[str, tuple[str, str]]:
+    result = _offline_git(
+        repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)", "refs/mz-relay"
+    )
+    if len(result.stdout) > ARCHIVE_LIMIT:
+        raise _budget_error()
+    refs: dict[str, tuple[str, str]] = {}
+    for line in _output(result, "could not inspect local Git reference namespace").splitlines():
+        name, oid, symbolic = line.split("\t")
+        refs[name] = (oid, symbolic)
+    return refs
+
+
+def _namespace_conflict(name: str, commit: str, local: Mapping[str, tuple[str, str]]) -> bool:
+    if name in local and local[name] != (commit, ""):
+        return True
+    return any(
+        existing.startswith(f"{name}/") or name.startswith(f"{existing}/") for existing in local
+    )
+
+
+def _safe_ref_location(binding: RepositoryBinding, name: str) -> bool:
+    target = binding.common / name
+    # Git's no-deref protects the leaf, while this check protects its parent directories.
+    try:
+        return not target.is_symlink() and target.parent.resolve() == target.parent
+    except (OSError, RuntimeError):
+        return False
+
+
+def plan_git(binding: RepositoryBinding, archive: ParsedArchive) -> list[RefOutcome]:
+    local = _namespace(binding.path)
+    outcomes: list[RefOutcome] = []
+    available: dict[str, bool] = {}
     for ref in _desired_refs(archive):
-        if ref.name != "HEAD" and _offline_git(repo, "check-ref-format", ref.name).returncode != 0:
+        if (
+            ref.name != "HEAD"
+            and _offline_git(binding.path, "check-ref-format", ref.name).returncode != 0
+        ):
             raise RelayError("invalid_args", "archive contains an invalid Git ref")
-        existing = _ref_value(repo, _restore_ref_name(archive.project.slug, ref))
-        if existing is not None and existing != ref.commit:
-            raise RelayError("conflict", "portable Git ref already exists with different content")
+        name = _restore_ref_name(archive.project.slug, ref)
+        if _namespace_conflict(name, ref.commit, local) or not _safe_ref_location(binding, name):
+            outcomes.append(RefOutcome.CONFLICT)
+            continue
+        if ref.commit not in available:
+            kind = _offline_git(binding.path, "cat-file", "-t", ref.commit)
+            available[ref.commit] = kind.returncode == 0 and kind.stdout.strip() == b"commit"
+        outcomes.append(RefOutcome.PENDING if available[ref.commit] else RefOutcome.MISSING)
+    return outcomes
+
+
+def _sync_path(path: Path, *, directory: bool = False) -> None:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_DIRECTORY if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_ref(common: Path, name: str) -> None:
+    target = common / name
+    try:
+        _sync_path(target)
+    except FileNotFoundError:
+        # A concurrent pack-refs may move an otherwise unchanged ref into this file.
+        _sync_path(common / "packed-refs")
+        _sync_path(common, directory=True)
+        return
+    parent = target.parent
+    while parent != common:
+        _sync_path(parent, directory=True)
+        parent = parent.parent
+    _sync_path(common, directory=True)
+
+
+def _apply_ref(binding: RepositoryBinding, project: str, ref: GitRef) -> RefOutcome:
+    name = _restore_ref_name(project, ref)
+    repo = binding.path
+    if not _safe_ref_location(binding, name):
+        return RefOutcome.CONFLICT
+    try:
+        current = _ref_value(repo, name)
+        if current is None:
+            _offline_git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
+            current = _ref_value(repo, name)
+        if current != ref.commit:
+            if current is not None or _namespace_conflict(name, ref.commit, _namespace(repo)):
+                return RefOutcome.CONFLICT
+            return RefOutcome.UNAVAILABLE
+        _sync_ref(binding.common, name)
+        if _ref_value(repo, name) != ref.commit:
+            return RefOutcome.CONFLICT
+    except RelayError as exc:
+        if exc.code == "conflict":
+            return RefOutcome.CONFLICT
+        if not isinstance(exc, WorkspaceError):
+            raise
+        return RefOutcome.UNAVAILABLE
+    except OSError:
+        return RefOutcome.UNAVAILABLE
+    return RefOutcome.RESTORED
+
+
+def ref_result(archive: ParsedArchive, outcomes: list[RefOutcome]) -> RefResult:
+    result: RefResult = {"restored_refs": [], "unresolved_refs": []}
+    for ref, outcome in zip(_desired_refs(archive), outcomes, strict=True):
+        card: Row = {"name": ref.name, "commit": ref.commit}
+        if outcome is RefOutcome.RESTORED:
+            target = _restore_ref_name(archive.project.slug, ref)
+            result["restored_refs"].append({**card, "restored_ref": target})
+        else:
+            result["unresolved_refs"].append({**card, "reason": outcome.value})
+    return result
 
 
 def restore_git(repo: Path, archive: ParsedArchive) -> RefResult:
-    result: RefResult = {"restored_refs": [], "unresolved_refs": []}
-    for ref in _desired_refs(archive):
-        name = _restore_ref_name(archive.project.slug, ref)
-        card: Row = {"name": ref.name, "commit": ref.commit}
-        kind = _offline_git(repo, "cat-file", "-t", ref.commit)
-        if kind.returncode != 0 or kind.stdout.strip() != b"commit":
-            result["unresolved_refs"].append(card)
-            continue
-        if _ref_value(repo, name) is None:
-            _offline_git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
-        if _ref_value(repo, name) != ref.commit:
-            raise RelayError(
-                "conflict", "could not restore portable Git ref without replacing local state"
-            )
-        result["restored_refs"].append({**card, "restored_ref": name})
-    return result
+    binding = bind_repository(repo)
+    outcomes = plan_git(binding, archive)
+    for offset, ref in enumerate(_desired_refs(archive)):
+        if outcomes[offset] is RefOutcome.PENDING:
+            outcomes[offset] = _apply_ref(binding, archive.project.slug, ref)
+    return ref_result(archive, outcomes)
 
 
 def validate_local(
@@ -696,7 +832,7 @@ def validate_local(
             resolve_resources(ResourceRequest(spec, config.guide_roots, config.skill_roots, True))
     except (ManagedConfigError, WorkspaceError, ResourceError, ValueError) as exc:
         raise RelayError("invalid_args", "archive has an invalid local mapping or grant") from exc
-    validate_git(repo, archive)
+    plan_git(bind_repository(repo), archive)
     return repo
 
 

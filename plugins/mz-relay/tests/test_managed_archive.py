@@ -1482,3 +1482,58 @@ def test_archive_carries_detached_head_and_named_refs_across_exports(
         assert all(str(name).startswith("refs/heads/") for name in refs)
     assert git(target.repo, "symbolic-ref", "HEAD") == target_head
     assert git(target.repo, "rev-parse", "HEAD") == base
+
+
+@pytest.mark.parametrize("relative", ["ancestor", "descendant"])
+def test_restore_keeps_existing_git_ref_namespace(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    relative: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    root = f"refs/mz-relay/restored/{PROJECT}"
+    target = f"{root}/{sha256(b'refs/heads/fixture').hexdigest()}"
+    existing = root if relative == "ancestor" else f"{target}/local"
+    git(files.repo, "update-ref", existing, snapshot.head)
+    before = git_refs(files.repo, "refs/")
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert receipt["restored_refs"] == []
+        (entry,) = rows(receipt, "unresolved_refs")
+        assert entry["name"] == "refs/heads/fixture"
+        assert entry["reason"] == "ref_conflict"
+        assert_restored(client, snapshot)
+        assert restore(client, content) == receipt
+    assert git_refs(files.repo, "refs/") == before
+
+
+def test_restore_syncs_ref_and_directories_before_advancing(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, content = portable
+    files = destination.files
+    common = files.repo / ".git"
+    root = common / "refs" / "mz-relay" / "restored" / PROJECT
+    leaf = root / sha256(b"refs/heads/fixture").hexdigest()
+    fsync = os.fsync
+    synced: set[Path] = set()
+    reached_effect = Event()
+
+    def observe(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        fsync(fd)
+        synced.add(path)
+
+    def effect(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("refs", "effect"):
+            assert {leaf, root, common / "refs", common} <= synced
+            reached_effect.set()
+
+    with destination.daemon(), files.client() as client:
+        monkeypatch.setattr(os, "fsync", observe)
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", effect)
+        restore(client, content)
+        assert reached_effect.is_set()
