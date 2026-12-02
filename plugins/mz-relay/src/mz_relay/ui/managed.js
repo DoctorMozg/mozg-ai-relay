@@ -36,6 +36,7 @@ export function createManagedDashboard({ api }) {
     missingProjectId: null,
   };
   const listeners = new Set();
+  const pendingRetries = new Set();
   let catalogRequest = 0;
   let pendingCatalogPage = false;
   let snapshotGeneration = 0;
@@ -50,7 +51,10 @@ export function createManagedDashboard({ api }) {
   function getState() {
     const { catalogRebuildError, catalogPageError, projectError, ...view } = state;
     const error = activeReadError();
-    return { ...view, error, status: error ? "error" : view.status };
+    return {
+      ...view, error, status: error ? "error" : view.status,
+      retrying: pendingRetries.has(error), canLoadMoreWorkers: canLoadMoreWorkers(),
+    };
   }
 
   function update(fields) {
@@ -186,7 +190,7 @@ export function createManagedDashboard({ api }) {
 
   function reconcile() {
     ++snapshotGeneration;
-    update({ loadingWorkers: false });
+    update({ loadingWorkers: false, ...(state.snapshot ? { status: "ready" } : {}) });
     return loadCatalog();
   }
 
@@ -203,9 +207,14 @@ export function createManagedDashboard({ api }) {
     }
   }
 
+  function canLoadMoreWorkers() {
+    return Boolean(state.snapshot?.next_cursor) &&
+      !state.loadingProjects && !state.loadingWorkers && state.status !== "refreshing";
+  }
+
   async function loadMoreWorkers() {
+    if (!canLoadMoreWorkers()) return;
     const { projectId, snapshot } = state;
-    if (!snapshot?.next_cursor || state.loadingProjects || state.loadingWorkers || state.status === "refreshing") return;
     const generation = snapshotGeneration;
     update({ loadingWorkers: true });
     try {
@@ -251,6 +260,19 @@ export function createManagedDashboard({ api }) {
     if (affectsProject) return refresh();
   }
 
+  async function retry() {
+    const error = activeReadError();
+    if (!error || pendingRetries.has(error)) return;
+    pendingRetries.add(error);
+    update({});
+    try {
+      await error.retry();
+    } finally {
+      pendingRetries.delete(error);
+      update({});
+    }
+  }
+
   return {
     start: () => { if (state.status === "idle") return loadCatalog(); },
     getState,
@@ -261,7 +283,7 @@ export function createManagedDashboard({ api }) {
     selectProject,
     refresh,
     refreshActivity,
-    retry: () => (activeReadError()?.retry ?? refresh)(),
+    retry,
     refreshProjects: reconcile,
     loadMoreProjects: () => {
       if (state.projectCursor && !state.loadingProjects) return loadCatalog(state.projectCursor);
@@ -393,7 +415,7 @@ function Team({ data, state, loadMore }) {
           </li>`)}
       </ul>
       ${state.snapshot.next_cursor && html`
-        <button disabled=${state.loadingProjects || state.loadingWorkers || state.status === "refreshing"}
+        <button disabled=${!state.canLoadMoreWorkers}
           onClick=${loadMore}>Load more workers</button>`}
     </section>`;
 }
@@ -490,7 +512,8 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       </div>
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
       ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
-      ${state.error && html`<p role="alert" class="error">${state.error.message} <button onClick=${dashboard.retry}>Retry</button></p>`}
+      ${state.error && html`<p role="alert" class="error">${state.error.message}
+        <button disabled=${state.retrying} onClick=${dashboard.retry}>Retry</button></p>`}
       ${status === "unavailable" && html`<p class="panel">Managed projects are unavailable in this relay session.</p>`}
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
       ${(status === "idle" || status === "loading") && html`<p class="panel muted" role="status">Loading ${projectId ? "project" : "projects"}…</p>`}

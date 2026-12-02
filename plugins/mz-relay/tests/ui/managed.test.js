@@ -510,6 +510,44 @@ test("keeps the selected-project retry when a catalog page succeeds", async () =
   assert.equal(view.getState().snapshot, current);
 });
 
+test("coalesces repeated Retry clicks while a catalog read is pending", async () => {
+  const { view, request, requests } = await controller();
+  const start = view.start();
+  (await request()).reject(Object.assign(new Error("catalog unavailable"), { status: 503 }));
+  await start;
+  const retry = view.retry();
+  const pending = await request();
+  const duplicate = view.retry();
+  await setImmediate();
+  assert.equal(requests.length, 0);
+  assert.equal(view.getState().retrying, true);
+  pending.resolve(projects([]));
+  await Promise.all([retry, duplicate]);
+  assert.equal(view.getState().retrying, false);
+  assert.equal(view.getState().status, "empty");
+});
+
+test("worker pagination remains usable after a failed rebuild cancels a refresh", async () => {
+  const firstWorker = worker("mz-worker-a");
+  const after = "7:mz-worker-a";
+  const initial = snapshot("atlas", { workers: [firstWorker], next_cursor: after });
+  const { view, request } = await started(initial);
+  const refresh = view.refresh();
+  const pending = await request({ project: "atlas" });
+  const rebuild = view.refreshProjects();
+  (await request()).reject(Object.assign(new Error("catalog unavailable"), { status: 503 }));
+  await rebuild;
+  pending.resolve(initial);
+  await refresh;
+
+  const page = view.loadMoreWorkers();
+  const secondWorker = worker("mz-worker-b");
+  (await request({ project: "atlas", after })).resolve(snapshot("atlas", { workers: [secondWorker] }));
+  await page;
+  assert.deepEqual(view.getState().snapshot.workers, [firstWorker, secondWorker]);
+  assert.equal(view.getState().error.message, "catalog unavailable");
+});
+
 test("keeps catalog rebuild retry after an unrelated page succeeds", async () => {
   const { view, request } = await controller();
   const start = view.start();
