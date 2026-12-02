@@ -117,7 +117,7 @@ export function createManagedDashboard({ api }) {
       let { missingProjectId } = state;
       if (hasProject(missingProjectId)) missingProjectId = null;
       if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
-      const recovered = after && state.error?.source === "catalog";
+      const recovered = after && state.error?.source === "catalog-page";
       const reloadProject = !after || (recovered && !state.snapshot);
       update({
         projects, projectCursor: cursor, missingProjectId,
@@ -140,7 +140,7 @@ export function createManagedDashboard({ api }) {
             snapshot: null, loadingWorkers: false, missingProjectId: null,
           });
         }
-        else showError("catalog", error, () => loadCatalog(after));
+        else showError(after ? "catalog-page" : "catalog-rebuild", error, () => loadCatalog(after));
       }
     } finally {
       if (request === catalogRequest) update({ loadingProjects: false });

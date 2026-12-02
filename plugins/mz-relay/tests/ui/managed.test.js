@@ -510,6 +510,33 @@ test("keeps the selected-project retry when a catalog page succeeds", async () =
   assert.equal(view.getState().snapshot, current);
 });
 
+test("keeps catalog rebuild retry after an unrelated page succeeds", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await start;
+
+  const rebuild = view.handleStreamEvent(streamEvent("ext", 21, { ...managedChange(21), ext: "board" }));
+  (await request()).reject(Object.assign(new Error("catalog rebuild unavailable"), { status: 503 }));
+  await rebuild;
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+  await more;
+  assert.equal(view.getState().status, "error");
+  assert.equal(view.getState().error.message, "catalog rebuild unavailable");
+
+  const retry = view.retry();
+  const archived = projects(["atlas", "harbor"]);
+  archived.projects[0].archived = true;
+  (await request()).resolve(archived);
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await retry;
+  assert.equal(view.getState().projects[0].archived, true);
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().error, null);
+});
+
 test("reloads a missing selected snapshot after catalog retry", async () => {
   const { view, request } = await controller();
   const start = view.start();
