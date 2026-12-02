@@ -910,6 +910,39 @@ def test_app_server_write_timeout_preserves_only_intact_channel(
         app.close()
 
 
+@pytest.mark.parametrize("broken", ["bad-output", "partial-input"])
+def test_unusable_app_server_channel_bounds_child_shutdown(
+    request_for: LaunchRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    from mz_relay.managed.codex_driver import _AppServer
+
+    executable = tmp_path / "stubborn-codex"
+    emit = "print('malformed frame', flush=True)\n" if broken == "bad-output" else ""
+    executable.write_text(f"#!{sys.executable}\nimport time\n{emit}time.sleep(60)\n")
+    executable.chmod(0o700)
+    launch = replace(request_for, profile=replace(request_for.profile, executable=executable))
+    app = _AppServer(launch, {"PATH": os.environ["PATH"]})
+    try:
+        if broken == "partial-input":
+            calls = iter([True, False])
+
+            def writable(
+                _read: list[int], write: list[int], _error: list[int], _timeout: float
+            ) -> tuple[list[int], list[int], list[int]]:
+                return [], write if next(calls) else [], []
+
+            with monkeypatch.context() as patch:
+                patch.setattr(select, "select", writable)
+                patch.setattr(os, "write", lambda _fd, _data: 1)
+                with pytest.raises(TimeoutError):
+                    app.call("fixture-test", {}, time.monotonic() + 1)
+
+        assert wait_until(lambda: not app.inspect().running, 2)
+        assert wait_until(lambda: app.process.poll() is not None, 3)
+    finally:
+        app.close()
+
+
 def test_refresh_reconnects_after_a_verified_mcp_child_exits(
     activated_keeper: tuple[KeeperClient, LaunchRequest],
     managed_rig: tuple[ServiceRig, ManagedIdentity],

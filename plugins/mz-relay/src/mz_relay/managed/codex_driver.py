@@ -91,11 +91,13 @@ class _AppServer:
         self._input = self.process.stdin
         os.set_blocking(self._input.fileno(), False)
         self._write_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
         self._input_usable = True
         self._lock = threading.Lock()
         self._next_id = 0
         self._pending: dict[int, Future[Wire]] = {}
         self._closed = False
+        self._shutdown_started = False
         self.thread_id: str | None = None
         self._events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
         threading.Thread(
@@ -147,18 +149,34 @@ class _AppServer:
         self._input.close()
 
     def close(self) -> None:
-        # EOF lets the provider finish its protocol cleanup before a forced stop.
-        with self._write_lock:
-            self._close_input()
-        try:
-            self.process.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            self.process.terminate()
+        with self._stop_lock:
+            # EOF lets the provider finish protocol cleanup before a forced stop.
+            with self._write_lock:
+                self._close_input()
             try:
                 self.process.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=0.5)
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=0.5)
+
+    def _schedule_shutdown(self) -> None:
+        with self._lock:
+            if self._shutdown_started:
+                return
+            self._shutdown_started = True
+        threading.Thread(
+            target=self._shutdown_unusable_channel, name="codex-app-server-stop", daemon=True
+        ).start()
+
+    def _shutdown_unusable_channel(self) -> None:
+        try:
+            self.close()
+        except (OSError, subprocess.SubprocessError):
+            log.warning("could not stop Codex App Server after control channel loss")
 
     def _send(self, frame: Wire, deadline: float) -> None:
         data = encode(frame)
@@ -183,9 +201,11 @@ class _AppServer:
                 raise _Unsent("Codex App Server write deadline exceeded") from None
             # A truncated JSONL frame cannot share a pipe with further requests.
             self._close_input()
+            self._schedule_shutdown()
             raise
         except (OSError, ValueError):
             self._close_input()
+            self._schedule_shutdown()
             raise CodexDriverError("Codex App Server write failed") from None
         finally:
             self._write_lock.release()
@@ -205,6 +225,7 @@ class _AppServer:
                 for future in self._pending.values():
                     if not future.done():
                         future.set_exception(CodexDriverError("Codex App Server response lost"))
+            self._schedule_shutdown()
 
     def _dispatch(self, frame: Wire) -> None:
         rid = frame.get("id")
