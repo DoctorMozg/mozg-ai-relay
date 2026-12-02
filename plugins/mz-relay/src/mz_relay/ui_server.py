@@ -271,11 +271,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
 
     def _managed_get(self, query: dict[str, list[str]]) -> None:
-        if query.keys() - {"project", "limit", "after"} or any(
+        if query.keys() - {"project", "limit", "after", "definitions"} or any(
             len(values) != 1 or not values[0] for values in query.values()
         ):
             raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed UI query")
         args: dict[str, object] = {name: values[0] for name, values in query.items()}
+        if "definitions" in args:
+            if "project" not in args or args["definitions"] != "1":
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed definition query")
+            args["definitions"] = True
         if "limit" in query:
             args["limit"] = _limit(query["limit"][0])
         self._managed("status" if "project" in args else "list", args)

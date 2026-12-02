@@ -37,7 +37,7 @@ from relay_rig import BIN, PROC_WAIT_S, running_daemon, wait_until
 from test_managed_archive import destination as destination
 from test_managed_archive import isolated_fixture_git as isolated_fixture_git
 from test_managed_archive import sql_rows
-from test_managed_control import OPERATOR, ManagedFiles, human, rows, worker_specs
+from test_managed_control import OPERATOR, ManagedFiles, call, catalog, human, rows, worker_specs
 from test_managed_control import managed_files as managed_files
 from test_managed_daemon import OfflineRuntime
 from test_relayd_lifecycle import Home, lock_is_free, run_cli
@@ -592,6 +592,74 @@ def test_dashboard_keeps_dispatch_sender_and_inbox_receipt_after_ack(
     assert acknowledged["source"] == USER_NAME
     assert acknowledged["pull_received"] is True
     assert acknowledged["acknowledged"] is True
+
+
+def test_saved_team_definitions_are_operator_only_and_revision_paged(
+    signed_in_ui: DaemonUi, managed_files: ManagedFiles, managed_home: Home
+) -> None:
+    browser = signed_in_ui.browser
+    browser.ok(f"{MANAGED}/create", CREATE)
+    workers = worker_specs((Harness.CODEX, Harness.OPENCODE))
+    for index, worker in enumerate(workers):
+        worker.update(
+            workspace={
+                "mode": "worktree" if index else "current",
+                "base_ref": "HEAD" if index else None,
+            },
+            initial_prompt=f"Start with fixture {index}",
+            guides=[f"guide-{index}"],
+            skills=[{"skill_id": f"skill-{index}", "mode": "request", "required": False}],
+        )
+        grants = wire_object(worker["grants"])
+        actions = grants["actions"]
+        assert isinstance(actions, list)
+        grants["actions"] = sorted(str(action) for action in actions)
+        grants["send_peers"] = ["bob"] if index else []
+    saved = browser.ok(
+        f"{MANAGED}/team_save",
+        {
+            "project": "team",
+            "expected_revision": 0,
+            "operation_id": "saved-team",
+            "workers": workers,
+        },
+    )
+    path = f"{MANAGED}?project=team&definitions=1&limit=1"
+    browser.expect(401, path, headers={"Cookie": ""})
+    browser.expect(400, f"{MANAGED}?definitions=1")
+    browser.expect(400, f"{MANAGED}?project=team&definitions=0")
+    first = browser.ok(path)
+    cursor = first["next_cursor"]
+    assert isinstance(cursor, str)
+    second = browser.ok(f"{path}&after={cursor}")
+    assert first["revision"] == second["revision"] == saved["revision"]
+    assert second["next_cursor"] is None
+    cards = rows(first, "workers") + rows(second, "workers")
+    actual = [wire_object(row["definition"]) for row in cards]
+    assert sorted(actual, key=lambda row: str(row["slot_key"])) == workers
+    dashboard = browser.ok(f"{MANAGED}?project=team")
+    assert all("definition" not in row for row in rows(dashboard, "workers"))
+    with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
+        assert "project_status" in catalog(mcp)
+        status = call(mcp, "project_status", project="team")
+        assert len(rows(status, "workers")) == 2
+        assert all("definition" not in row for row in rows(status, "workers"))
+        assert mcp.tool_result("project_status", project="team", definitions=True)["isError"]
+
+    edited = [dict(worker) for worker in actual]
+    edited[0]["role"] = "updated role"
+    browser.ok(
+        f"{MANAGED}/team_save",
+        {
+            "project": "team",
+            "expected_revision": saved["revision"],
+            "operation_id": "edited-team",
+            "workers": edited,
+        },
+    )
+    browser.expect(409, f"{path}&after={cursor}")
+    current = browser.ok(f"{MANAGED}?project=team&definitions=1")
+    assert [wire_object(row["definition"]) for row in rows(current, "workers")] == edited
 
 
 def test_revisioned_snapshot_pagination_and_stream_rehydration(

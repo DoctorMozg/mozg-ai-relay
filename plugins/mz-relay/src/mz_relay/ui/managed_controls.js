@@ -1,0 +1,516 @@
+import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
+import { Notes } from "./notes.js";
+
+const actionUrl = (action) => `/api/managed/${action}`;
+const canReplace = (attempt) => ["lost", "exited"].includes(attempt?.process_state);
+const conflict = (error) => error?.status === 409 || error?.code === "conflict";
+const uncertain = (error) => error instanceof TypeError || error?.status >= 500;
+const changedRevision = () => Object.assign(
+  new Error("The saved team revision changed. Reload the saved team."), { code: "conflict" },
+);
+
+function archiveBytes(content) {
+  return Uint8Array.from(atob(content), (character) => character.charCodeAt(0));
+}
+
+export function createManagedControls({ api, newId = () => crypto.randomUUID() }) {
+  let context = {};
+  let generation = 0;
+  let teamRead = 0;
+  let savedRevision = null;
+  let replay = null;
+  let state = { pending: false, error: null, result: null, action: null, approval: null };
+  const listeners = new Set();
+
+  function update(fields) {
+    state = { ...state, ...fields };
+    for (const listener of listeners) listener(state);
+  }
+
+  function setContext(next) {
+    const changed = context.projectId !== next.projectId;
+    context = next;
+    if (changed) {
+      generation += 1;
+      replay = null;
+      savedRevision = null;
+      const restoredHere = state.action === "restore" && state.result?.project_id === next.projectId;
+      update({
+        pending: false, error: null, approval: null,
+        action: restoredHere ? "restore" : null, result: restoredHere ? state.result : null,
+      });
+    }
+    const revision = next.snapshot?.revision;
+    if (Number.isInteger(revision)) savedRevision = Math.max(savedRevision ?? revision, revision);
+    if (state.approval && !currentApproval(state.approval)) update({ approval: null });
+  }
+
+  async function loadCatalog() {
+    const [repos, profiles] = await Promise.all([
+      api(actionUrl("repositories"), {}), api(actionUrl("profiles"), {}),
+    ]);
+    const catalog = { repositories: repos.repositories, profiles: profiles.profiles };
+    update({ catalog });
+    return catalog;
+  }
+
+  async function loadTeam(projectId) {
+    const request = ++teamRead;
+    const epoch = generation;
+    const workers = [];
+    const cursors = new Set();
+    const slots = new Set();
+    let revision;
+    let after;
+    do {
+      const query = new URLSearchParams({ project: projectId, definitions: "1" });
+      if (after) query.set("after", after);
+      const page = await api(`/api/managed?${query}`);
+      if (epoch !== generation || request !== teamRead || context.projectId !== projectId) return null;
+      revision ??= page.revision;
+      if (page.project_id !== projectId || !Number.isInteger(revision)
+        || page.revision !== revision || revision < (savedRevision ?? revision)) throw changedRevision();
+      for (const { definition } of page.workers) {
+        if (!definition?.slot_key || slots.has(definition.slot_key)) {
+          throw new Error("The relay returned an incomplete team. Reload the saved team.");
+        }
+        slots.add(definition.slot_key);
+        workers.push(definition);
+      }
+      after = page.next_cursor;
+      if (cursors.has(after)) throw new Error("The relay returned a repeated team page.");
+      if (after) cursors.add(after);
+    } while (after);
+    return { revision, workers };
+  }
+
+  function validate(message) {
+    replay = null;
+    update({ error: new Error(message), action: null, result: null });
+  }
+
+  async function execute(operation) {
+    if (state.pending) return null;
+    const { name, body, epoch } = operation;
+    if (epoch !== generation) return null;
+    replay = null;
+    update({ pending: true, action: name, error: null, result: null });
+    let result;
+    try {
+      result = await api(actionUrl(name), body);
+      if (epoch !== generation) return null;
+      if (name === "export") {
+        const download = await api(actionUrl("download"), { export_id: result.export_id });
+        if (epoch !== generation) return null;
+        const { git } = JSON.parse(new TextDecoder().decode(archiveBytes(download.archive)));
+        result = { ...result, git, archive: download.archive };
+      }
+    } catch (error) {
+      if (epoch !== generation) return null;
+      if (name !== "restart" && uncertain(error)) replay = operation;
+      const problem = name === "team_save" && conflict(error) ? changedRevision() : error;
+      update({ pending: false, error: problem });
+      if (conflict(error) && context.projectId) await context.refresh?.();
+      return null;
+    }
+    if (name === "team_save") savedRevision = Math.max(savedRevision ?? 0, result.revision);
+    update({ pending: false, result, approval: null });
+    if (name === "create" || name === "restore") {
+      await context.refreshProjects?.();
+      if (epoch === generation) await context.selectProject?.(result.project_id);
+    } else if (name === "team_save" || name === "start" || name === "restart") {
+      await context.refresh?.();
+    }
+    return epoch === generation || name === "create" || name === "restore" ? result : null;
+  }
+
+  const send = (name, body) => {
+    if (state.pending) return null;
+    return execute({ name, body: { ...body, operation_id: newId() }, epoch: generation });
+  };
+  const project = () => context.projectId;
+
+  function currentApproval(approval) {
+    return project() === approval.project && context.snapshot?.revision === approval.expected_revision
+      && context.snapshot.attempts.some((attempt) => attempt.worker_id === approval.worker_id
+        && attempt.attempt_id === approval.attempt_id && canReplace(attempt));
+  }
+
+  return {
+    setContext, loadCatalog, loadTeam,
+    getState: () => ({ ...state, canRetry: replay !== null }),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    clear() {
+      if (!state.pending) {
+        replay = null;
+        update({ error: null, result: null, action: null });
+      }
+    },
+    retry: () => replay && execute(replay),
+    create({ slug, title, repo_alias }) {
+      if (state.pending) return null;
+      if (!state.catalog?.repositories.some(({ alias }) => alias === repo_alias)) {
+        return validate("Choose an authorized repository.");
+      }
+      return send("create", { slug, title, repo_alias });
+    },
+    saveTeam(workers, revision = savedRevision) {
+      if (!project() || revision == null || state.pending) return null;
+      const slots = new Set();
+      for (const worker of workers) {
+        if (!state.catalog?.profiles.some(({ id, harness }) =>
+          id === worker.profile_id && harness === worker.harness)) {
+          return validate("Choose an authorized profile for each worker’s harness.");
+        }
+        if (!/^[a-z][a-z0-9-]{0,31}$/.test(worker.slot_key) || !worker.role.trim()
+          || slots.has(worker.slot_key)) return validate("Use a unique slot and role for every worker.");
+        slots.add(worker.slot_key);
+      }
+      return send("team_save", { project: project(), expected_revision: revision, workers });
+    },
+    start() {
+      if (!project() || savedRevision == null) return null;
+      return send("start", { project: project(), expected_revision: savedRevision });
+    },
+    saveCheckpoint: () => project() && send("save", { project: project() }),
+    exportArchive: () => project() && send("export", { project: project() }),
+    restoreArchive: (archive) => send("restore", { archive }),
+    prepareRestart(worker_id) {
+      if (state.pending) return;
+      const attempt = context.snapshot?.attempts.find((row) => row.worker_id === worker_id);
+      if (canReplace(attempt)) {
+        update({ approval: {
+          project: project(), worker_id, attempt_id: attempt.attempt_id,
+          expected_revision: context.snapshot.revision,
+        } });
+      }
+    },
+    cancelRestart: () => update({ approval: null }),
+    confirmRestart() {
+      if (!state.approval || !currentApproval(state.approval) || state.pending) return null;
+      return execute({
+        name: "restart", body: { ...state.approval, approval_id: newId() }, epoch: generation,
+      });
+    },
+  };
+}
+
+const splitList = (text) => [...new Set(text.split(/[,\n]/).map((item) => item.trim()).filter(Boolean))];
+
+function editWorker(definition) {
+  return {
+    ...definition,
+    editKey: crypto.randomUUID(),
+    guideText: definition.guides.join("\n"),
+    peerText: definition.grants.send_peers.join(", "),
+  };
+}
+
+function workerPayload({ editKey, guideText, peerText, ...definition }) {
+  return {
+    ...definition, guides: splitList(guideText),
+    grants: { ...definition.grants, send_peers: splitList(peerText) },
+  };
+}
+
+function Field({ label, value, onChange, options, multiline = false, required = false }) {
+  const change = (event) => onChange(event.currentTarget.value);
+  return html`<label>${label}${options
+    ? html`<select aria-label=${label} value=${value} onChange=${change} required=${required}>
+        ${options.map(({ value, text }) => html`<option key=${value} value=${value}>${text}</option>`)}
+      </select>`
+    : multiline
+      ? html`<textarea aria-label=${label} value=${value} onInput=${change} rows="2" required=${required} />`
+      : html`<input aria-label=${label} value=${value} onInput=${change} required=${required} />`}
+  </label>`;
+}
+
+const choice = (value, text = value) => ({ value, text });
+
+function Check({ label, checked, onChange }) {
+  return html`<label class="managed-check"><input type="checkbox" aria-label=${label} checked=${checked}
+    onChange=${(event) => onChange(event.currentTarget.checked)} />${label}</label>`;
+}
+
+const WORKER_ACTIONS = ["claim", "update", "review", "note"];
+const BLANK_WORKER = {
+  slot_key: "", harness: "", profile_id: "", role: "",
+  grants: { board_read: false, board_write: false, actions: [], send_peers: [] },
+  workspace: { mode: "current", base_ref: null }, guides: [], skills: [], initial_prompt: "",
+};
+
+function SkillFields({ skill, index, onChange, onRemove }) {
+  const edit = (key) => (value) => onChange({ ...skill, [key]: value });
+  return html`
+    <div class="managed-fields managed-skill">
+      <${Field} label="Skill ID" value=${skill.skill_id} onChange=${edit("skill_id")} required />
+      <${Field} label="Skill mode" value=${skill.mode} onChange=${edit("mode")}
+        options=${[choice("preload", "Preload"), choice("request", "On request")]} />
+      <${Check} label="Required" checked=${skill.required} onChange=${edit("required")} />
+      <button type="button" onClick=${onRemove} aria-label=${`Remove skill ${index + 1}`}>Remove skill</button>
+    </div>`;
+}
+
+function WorkerEditor({ worker, profiles, disabled, onChange, onRemove }) {
+  const edit = (key) => (value) => onChange({ ...worker, [key]: value });
+  const grant = (key) => (value) => edit("grants")({ ...worker.grants, [key]: value });
+  const skill = (index, next) => edit("skills")(next
+    ? worker.skills.map((current, i) => index === i ? next : current)
+    : worker.skills.filter((_, i) => index !== i));
+  const changeHarness = (harness) => onChange({ ...worker, harness, profile_id: "" });
+  const harnesses = [...new Set(profiles.map((profile) => profile.harness))];
+  const aliases = profiles.filter((profile) => profile.harness === worker.harness);
+  return html`
+    <fieldset class="managed-worker-editor" disabled=${disabled}>
+      <legend>${worker.slot_key || "New worker"}</legend>
+      <div class="managed-fields">
+        <${Field} label="Slot" value=${worker.slot_key} onChange=${edit("slot_key")} required />
+        <${Field} label="Harness" value=${worker.harness} onChange=${changeHarness}
+          options=${[choice("", "Choose harness"), ...harnesses.map((value) => choice(value))]} required />
+        <${Field} label="Profile" value=${worker.profile_id} onChange=${edit("profile_id")}
+          options=${[choice("", "Choose profile"), ...aliases.map((profile) => choice(profile.id))]} required />
+        <${Field} label="Role" value=${worker.role} onChange=${edit("role")} required />
+      </div>
+      <div class="managed-checks" role="group" aria-label="Grants">
+        <${Check} label="Board read" checked=${worker.grants.board_read} onChange=${grant("board_read")} />
+        <${Check} label="Board write" checked=${worker.grants.board_write} onChange=${grant("board_write")} />
+        ${WORKER_ACTIONS.map((action) => html`<${Check} key=${action}
+          label=${action[0].toUpperCase() + action.slice(1)} checked=${worker.grants.actions.includes(action)}
+          onChange=${(checked) => grant("actions")(WORKER_ACTIONS.filter((name) =>
+            name === action ? checked : worker.grants.actions.includes(name)))} />`)}
+      </div>
+      <div class="managed-fields">
+        <${Field} label="Send peers" value=${worker.peerText} onChange=${edit("peerText")} />
+        <${Field} label="Workspace mode" value=${worker.workspace.mode}
+          options=${[choice("current", "Current checkout"), choice("worktree", "Dedicated worktree")]}
+          onChange=${(mode) => edit("workspace")({ mode, base_ref: null })} />
+        ${worker.workspace.mode === "worktree" && html`<${Field} label="Base ref"
+          value=${worker.workspace.base_ref ?? ""}
+          onChange=${(base_ref) => edit("workspace")({ ...worker.workspace, base_ref: base_ref || null })} />`}
+      </div>
+      <div class="managed-fields">
+        <${Field} label="Guides" value=${worker.guideText} onChange=${edit("guideText")} multiline />
+        <${Field} label="Initial prompt" value=${worker.initial_prompt} onChange=${edit("initial_prompt")} multiline />
+      </div>
+      ${worker.skills.map((entry, index) => html`<${SkillFields} key=${index} skill=${entry} index=${index}
+        onChange=${(next) => skill(index, next)} onRemove=${() => skill(index)} />`)}
+      <div class="managed-action-row">
+        <button type="button" onClick=${() => edit("skills")([
+          ...worker.skills, { skill_id: "", mode: "preload", required: true },
+        ])}>Add skill</button>
+        <button type="button" onClick=${onRemove}>Remove worker</button>
+      </div>
+    </fieldset>`;
+}
+
+function CreateProject({ controls, state, onCreated }) {
+  const [form, setForm] = useState({ slug: "", title: "", repo_alias: "" });
+  const edit = (field) => (value) => setForm((previous) => ({ ...previous, [field]: value }));
+  async function submit(event) {
+    event.preventDefault();
+    if (await controls.create(form)) onCreated();
+  }
+  return html`<form class="panel managed-action-panel" aria-label="New project" onSubmit=${submit}>
+    <h2>New project</h2>
+    <fieldset disabled=${!state.catalog || state.pending}>
+      <div class="managed-fields">
+        <${Field} label="Project name" value=${form.slug} onChange=${edit("slug")} required />
+        <${Field} label="Project title" value=${form.title} onChange=${edit("title")} required />
+        <${Field} label="Repository" value=${form.repo_alias} onChange=${edit("repo_alias")} required
+          options=${[choice("", "Choose repository"), ...(state.catalog?.repositories ?? []).map(({ alias }) => choice(alias))]} />
+      </div>
+      <button type="submit">Create project</button>
+    </fieldset>
+  </form>`;
+}
+
+function RestartDialog({ approval, controls, pending, error }) {
+  const dialog = useRef(null);
+  useLayoutEffect(() => {
+    const prior = document.activeElement;
+    const element = dialog.current;
+    element.showModal();
+    return () => {
+      element.close();
+      if (prior?.isConnected) prior.focus();
+    };
+  }, []);
+  return html`<dialog class="managed-confirm" ref=${dialog} aria-labelledby="managed-restart-title"
+    onCancel=${(event) => { event.preventDefault(); if (!pending) controls.cancelRestart(); }}>
+    <h2 id="managed-restart-title">Restart worker</h2>
+    <p>Replace attempt <code>${approval.attempt_id}</code> for <strong>${approval.worker_id}</strong> in <strong>${approval.project}</strong> at revision ${approval.expected_revision}?</p>
+    ${error && html`<p class="error" role="alert">${error.message}</p>`}
+    <div class="managed-action-row">
+      <button autofocus disabled=${pending} onClick=${controls.cancelRestart}>Cancel</button>
+      <button class="approve" disabled=${pending} onClick=${controls.confirmRestart}>Confirm restart</button>
+    </div>
+  </dialog>`;
+}
+
+const pendingText = {
+  create: "Creating project…", team_save: "Saving team…", start: "Starting team…",
+  restart: "Restarting worker…", save: "Saving checkpoint…", export: "Exporting archive…",
+  restore: "Restoring archive…",
+};
+
+function ActionResult({ state }) {
+  const { action, result } = state;
+  if (state.pending) return html`<p role="status">${pendingText[action]}</p>`;
+  if (!result) return null;
+  if (action === "save") return html`<p role="status">Checkpoint saved at revision ${result.revision}.</p>`;
+  if (action === "team_save") return html`<p role="status">Team saved at revision ${result.revision}.</p>`;
+  if (action === "start") return html`<p role="status">Start queued at revision ${result.revision}.</p>`;
+  if (action === "restart") return html`<p role="status">Restart queued.</p>`;
+  if (action === "export") return html`<p role="status">Archive ready.
+    ${result.git?.dirty && " Dirty changes were excluded."}
+    ${result.git?.untracked && " Untracked files were excluded."}
+    ${result.git?.truncated && " The workspace status listing was truncated."}</p>`;
+  if (action === "restore") return html`<div role="status">
+    <p>Project restored. Reconcile worker attempts before approving a restart.</p>
+    ${result.unresolved_refs?.length > 0 && html`<p>Unresolved refs:
+      ${result.unresolved_refs.map(({ name }) => name).join(", ")}.</p>`}
+  </div>`;
+  return null;
+}
+
+function downloadArchive(result) {
+  const data = new Blob([archiveBytes(result.archive)], { type: "application/json" });
+  const url = URL.createObjectURL(data);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${result.project_id}-${result.export_id}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const ARCHIVE_LIMIT = 512 * 1024;
+
+export function ManagedActions({ api, controls, state, projectId, snapshot, loading }) {
+  const [panel, setPanel] = useState(null);
+  const [editor, setEditor] = useState(null);
+  const [loadError, setLoadError] = useState(null);
+  const [file, setFile] = useState(null);
+  const read = useRef(0);
+  const selection = useRef(projectId);
+  useLayoutEffect(() => {
+    selection.current = projectId;
+    read.current += 1;
+    setPanel((previous) => previous === "create" ? previous : null);
+    setEditor(null);
+    setLoadError(null);
+  }, [projectId]);
+
+  async function open(kind) {
+    const ticket = ++read.current;
+    controls.clear();
+    setLoadError(null);
+    setPanel(kind);
+    try {
+      if (kind === "team") setEditor(null);
+      if (kind === "team" || kind === "create") await controls.loadCatalog();
+      if (ticket !== read.current) return;
+      if (kind === "team") {
+        const saved = await controls.loadTeam(projectId);
+        if (saved && ticket === read.current) {
+          setEditor({ revision: saved.revision, workers: saved.workers.map(editWorker), dirty: false });
+        }
+      }
+    } catch (error) {
+      if (ticket === read.current) setLoadError(error);
+    }
+  }
+
+  function editWorkers(workers) {
+    controls.clear();
+    setEditor({ ...editor, workers, dirty: true });
+  }
+
+  async function execute(action) {
+    const project = selection.current;
+    const result = await action();
+    if (!result || project !== selection.current) return;
+    if (result.archive) downloadArchive(result);
+    const active = controls.getState().action;
+    if (active === "create") setPanel(null);
+    if (active === "team_save") {
+      setEditor((previous) => previous && { ...previous, dirty: false, revision: result.revision });
+    }
+  }
+
+  function submitTeam(event) {
+    event.preventDefault();
+    execute(() => controls.saveTeam(editor.workers.map(workerPayload), editor.revision));
+  }
+
+  async function restore() {
+    const project = selection.current;
+    setLoadError(null);
+    if (!file || file.size > ARCHIVE_LIMIT) {
+      setLoadError(new Error("Choose a portable archive of at most 512 KiB."));
+      return;
+    }
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (project !== selection.current) return;
+      await controls.restoreArchive(btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join("")));
+    } catch (error) {
+      if (project === selection.current) setLoadError(error);
+    }
+  }
+
+  const teamConflict = state.action === "team_save" && conflict(state.error);
+  const restartError = state.approval && state.action === "restart" ? state.error : null;
+  const error = loadError ?? (restartError ? null : state.error);
+  const retryLabel = state.action === "team_save" ? "Retry save"
+    : state.action === "start" ? "Retry start" : "Retry";
+  const hasWorkers = Boolean(editor?.workers.length || snapshot?.workers.length);
+  const startDisabled = !snapshot || !hasWorkers || state.pending || editor?.dirty
+    || (panel === "team" && (!editor || teamConflict));
+
+  return html`
+    <div class="managed-actions" aria-label="Project actions">
+      <div class="managed-action-row">
+        <button type="button" disabled=${loading || state.pending} onClick=${() => open("create")}>New project</button>
+        ${projectId && html`
+          <button type="button" disabled=${state.pending} onClick=${() => open("team")}>Edit team</button>
+          <button type="button" disabled=${startDisabled} onClick=${controls.start}>Start team</button>
+          <button type="button" disabled=${state.pending} onClick=${() => open(panel === "notes" ? null : "notes")}>Notes</button>`}
+      </div>
+      <div class="managed-action-row managed-archive">
+        <button type="button" disabled=${!projectId || state.pending} onClick=${controls.saveCheckpoint}>Save checkpoint</button>
+        <button type="button" disabled=${!projectId || state.pending} onClick=${() => execute(controls.exportArchive)}>Export archive</button>
+        <input type="file" aria-label="Portable archive" accept=".json,application/json" disabled=${state.pending}
+          onChange=${(event) => setFile(event.currentTarget.files[0] ?? null)} />
+        <button type="button" disabled=${!file || loading || state.pending} onClick=${restore}>Restore archive</button>
+      </div>
+      ${error && html`<p role="alert" class="error">${error.message}
+        ${state.canRetry && html`<button type="button" onClick=${() => execute(controls.retry)}>${retryLabel}</button>`}
+      </p>`}
+      <${ActionResult} state=${state} />
+      ${panel === "create" && html`
+        <${CreateProject} controls=${controls} state=${state} onCreated=${() => setPanel(null)} />
+        ${loadError && html`<button type="button" onClick=${() => open("create")}>Reload repository aliases</button>`}`}
+      ${panel === "team" && html`
+        <form class="panel managed-action-panel" aria-label="Team setup" onSubmit=${submitTeam}>
+          <div class="managed-section-heading"><h2>Team setup</h2>
+            <button type="button" disabled=${state.pending} onClick=${() => open(null)}>Close</button></div>
+          ${!editor && !loadError && html`<p role="status">Loading saved team…</p>`}
+          ${(loadError || teamConflict) && html`<button type="button" onClick=${() => open("team")}>Reload saved team</button>`}
+          ${editor?.workers.map((worker, index) => html`<${WorkerEditor} key=${worker.editKey} worker=${worker}
+            profiles=${state.catalog.profiles} disabled=${state.pending || teamConflict}
+            onChange=${(next) => editWorkers(editor.workers.map((current, i) => i === index ? next : current))}
+            onRemove=${() => editWorkers(editor.workers.filter((_, i) => i !== index))} />`)}
+          <div class="managed-action-row">
+            <button type="button" disabled=${!editor || state.pending || teamConflict}
+              onClick=${() => editWorkers([...editor.workers, editWorker(BLANK_WORKER)])}>Add worker</button>
+            <button type="submit" disabled=${!editor?.dirty || state.pending || teamConflict}>Save team</button>
+          </div>
+        </form>`}
+      ${panel === "notes" && projectId && html`<${Notes} key=${projectId} api=${api} projectId=${projectId} />`}
+      ${state.approval && html`<${RestartDialog} approval=${state.approval} controls=${controls}
+        pending=${state.pending} error=${restartError} />`}
+    </div>`;
+}

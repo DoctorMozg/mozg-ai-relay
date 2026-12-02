@@ -16,7 +16,7 @@ from mz_relay.ext.board_admin import designate_worker
 from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
-from mz_relay.managed.archive_data import decode_worker
+from mz_relay.managed.archive_data import decode_worker, worker_definition
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
@@ -35,7 +35,7 @@ from mz_relay.managed.records import (
     project_record,
 )
 from mz_relay.managed.supervisor import ManagedSupervisor
-from mz_relay.managed.team_data import current_attempt, worker_record
+from mz_relay.managed.team_data import _WORKER_SELECT, _worker, current_attempt, worker_record
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
 from mz_relay.roster import NAME_RE, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
@@ -425,14 +425,7 @@ class ProjectControl:
     def status(self, slug: str, args: _Args, *, operator: bool = False) -> dict[str, object]:
         project = self._project(slug)
         limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
-        after = args.optional_text("after")
-        if after is not None:
-            revision, _, worker = after.partition(":")
-            if not NAME_RE.fullmatch(worker) or not revision.isdecimal():
-                raise RelayError("invalid_args", "invalid worker cursor")
-            if revision != str(project.revision):
-                raise RelayError("conflict", "project revision changed; restart pagination")
-            after = worker
+        after = _worker_page_after(args.optional_text("after"), project.revision)
         with self.records.connect() as db:
             workers = db.execute(
                 "SELECT worker_id,slot_key,profile_id,"
@@ -488,6 +481,49 @@ class ProjectControl:
             if count <= 1:
                 raise RelayError("invalid_request", "managed status exceeds its response budget")
             count //= 2
+
+    def _saved_team_page(self, slug: str, args: _Args) -> dict[str, object]:
+        limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
+        cards: list[dict[str, object]] = []
+        with self.records.connect() as db:
+            # The revision and worker definitions must describe the same committed team.
+            db.execute("BEGIN")
+            project = project_record(db, slug)
+            if project is None:
+                raise RelayError("not_found", "no managed project")
+            after = _worker_page_after(args.optional_text("after"), project.revision)
+            result: dict[str, object] = {
+                "project_id": slug,
+                "revision": project.revision,
+                "workers": cards,
+                "next_cursor": None,
+            }
+            for row in db.execute(
+                f"{_WORKER_SELECT} WHERE w.project=? AND w.profile_id IS NOT NULL "
+                "AND w.worker_id>? "
+                "ORDER BY w.worker_id LIMIT ?",
+                (slug, after or "", limit + 1),
+            ):
+                if len(cards) == limit:
+                    return result
+                worker = _worker(row)
+                if worker.spec is None:
+                    raise RelayError("invalid_request", "saved worker definition is unavailable")
+                previous_cursor = result["next_cursor"]
+                cards.append(
+                    {"worker_id": worker.worker_id, "definition": worker_definition(worker.spec)}
+                )
+                result["next_cursor"] = f"{project.revision}:{worker.worker_id}"
+                if len(encode(Response(0, True, result=result))) > _STATUS_PAGE_BYTES:
+                    cards.pop()
+                    if not cards:
+                        raise RelayError(
+                            "invalid_request", "saved worker definition exceeds its response budget"
+                        )
+                    result["next_cursor"] = previous_cursor
+                    return result
+        result["next_cursor"] = None
+        return result
 
     def _attempt_card(self, row: AttemptStatus) -> dict[str, object]:
         attempt = row.attempt
@@ -585,11 +621,28 @@ class ProjectControl:
             raise RelayError("invalid_args", "unknown managed operator action") from exc
         if control not in _FIELDS or control is ControlAction.DISPATCH:
             raise RelayError("invalid_args", "unknown managed operator action")
+        if control is ControlAction.STATUS and "definitions" in arguments:
+            if arguments["definitions"] is not True:
+                raise RelayError("invalid_args", "invalid saved team definition request")
+            status_args = {key: value for key, value in arguments.items() if key != "definitions"}
+            selection = self.select(control, status_args)
+            return self._saved_team_page(selection.project, _Args(action, status_args))
         selection = self.select(control, arguments)
         if control is ControlAction.STATUS:
             return self.status(selection.project, args, operator=True)
         scope = MutationScope("user", lambda selected: selected == selection)
         return self.dispatch(ManagedControlCall(selection, arguments, scope))
+
+
+def _worker_page_after(cursor: str | None, revision: int) -> str | None:
+    if cursor is None:
+        return None
+    cursor_revision, _, worker = cursor.partition(":")
+    if not NAME_RE.fullmatch(worker) or not cursor_revision.isdecimal():
+        raise RelayError("invalid_args", "invalid worker cursor")
+    if cursor_revision != str(revision):
+        raise RelayError("conflict", "project revision changed; restart pagination")
+    return worker
 
 
 def legacy_managed_target(

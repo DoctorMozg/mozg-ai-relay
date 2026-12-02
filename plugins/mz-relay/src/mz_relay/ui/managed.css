@@ -139,3 +139,125 @@
     margin-left: 0;
   }
 }
+
+.managed-actions,
+.managed-action-panel,
+.managed-worker-editor,
+.managed-note-form {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.managed-actions {
+  margin-bottom: 12px;
+}
+
+.managed-action-row,
+.managed-checks,
+.managed-section-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.managed-section-heading {
+  justify-content: space-between;
+}
+
+.managed-action-panel fieldset:not(.managed-worker-editor) {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.managed-action-panel fieldset > button {
+  margin-top: 8px;
+}
+
+.managed-actions > p,
+.managed-confirm h2,
+.managed-confirm p {
+  margin: 0;
+}
+
+.managed-actions [role="alert"] button {
+  margin-inline-start: 8px;
+}
+
+.managed-archive {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
+.managed-archive input {
+  max-width: 100%;
+}
+
+.managed-worker-editor {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.managed-worker-editor legend {
+  padding-inline: 4px;
+  font-weight: 600;
+}
+
+.managed-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  align-items: end;
+  gap: 8px 12px;
+  min-width: 0;
+}
+
+.managed-fields label,
+.managed-note-form label {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.managed-fields input:not([type="checkbox"]),
+.managed-fields select,
+.managed-fields textarea {
+  width: 100%;
+}
+
+.managed-check,
+.managed-fields .managed-check {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.managed-note-form button {
+  justify-self: start;
+}
+
+.managed-restart {
+  margin-top: 8px;
+}
+
+.managed-confirm {
+  max-width: min(460px, calc(100% - 32px));
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+
+.managed-confirm p {
+  margin-block: 8px 16px;
+}
+
+.managed-confirm::backdrop {
+  background: rgb(18 21 26 / 45%);
+}
