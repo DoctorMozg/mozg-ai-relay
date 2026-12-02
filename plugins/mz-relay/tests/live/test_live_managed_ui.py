@@ -9,6 +9,7 @@ import pty
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -291,7 +292,66 @@ class Session:
         )
 
     def field_value(self, label: str, value: str, *, slot: str) -> None:
-        self.until(f"({self.field(label, EDITOR, slot)})?.value === {json.dumps(value)}")
+        lookup = self.field(label, EDITOR, slot)
+        self.until(self.editor_field_ready(lookup, f"field.value === {json.dumps(value)}"))
+
+    @staticmethod
+    def editor_field_ready(lookup: str, condition: str = "true") -> str:
+        return (
+            f"(() => {{ const field = {lookup}; const rect = field?.getBoundingClientRect(); "
+            "return Boolean(rect && rect.width > 0 && rect.height > 0 && "
+            "field.checkVisibility({opacityProperty: true, "
+            "visibilityProperty: true, contentVisibilityAuto: true}) && "
+            "!field.matches(':disabled, [readonly]') && "
+            "!field.closest('[inert], [aria-hidden=true], [aria-disabled=true]') && "
+            f"({condition})); }})()"
+        )
+
+    def focus_editor_field(self, lookup: str) -> None:
+        self.until(self.editor_field_ready(lookup))
+        self.chrome.evaluate(f"({lookup}).focus()")
+        self.until(f"document.activeElement === ({lookup})")
+
+    def key(self, key: str, code: str, virtual_key: int, *, modifiers: int = 0) -> None:
+        for event in ("rawKeyDown", "keyUp"):
+            self.chrome.call(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": event,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": virtual_key,
+                    "modifiers": modifiers,
+                },
+                self.chrome._session,
+            )
+
+    def fill_editor(self, label: str, value: str, *, slot: str | None = None) -> None:
+        lookup = self.field(label, EDITOR, slot)
+        self.until(
+            self.editor_field_ready(
+                lookup,
+                "field.tagName !== 'SELECT' || Array.from(field.options).some(option => "
+                f"option.value === {json.dumps(value)} && !option.hidden && "
+                "!option.matches(':disabled'))",
+            )
+        )
+        self.focus_editor_field(lookup)
+        if self.chrome.evaluate(f"({lookup}).tagName === 'SELECT'") is True:
+            offset = self.chrome.evaluate(
+                f"Array.from(({lookup}).options)"
+                ".filter(option => !option.hidden && !option.matches(':disabled'))"
+                f".findIndex(option => option.value === {json.dumps(value)})"
+            )
+            assert isinstance(offset, int)
+            assert offset >= 0
+            self.key("Home", "Home", 36)
+            for _ in range(offset):
+                self.key("ArrowDown", "ArrowDown", 40)
+        else:
+            self.key("a", "KeyA", 65, modifiers=2)
+            self.chrome.call("Input.insertText", {"text": value}, self.chrome._session)
+        self.until(self.editor_field_ready(lookup, f"field.value === {json.dumps(value)}"))
 
     def fill(self, label: str, value: str, *, within: str, slot: str | None = None) -> None:
         lookup = self.field(label, within, slot)
@@ -308,11 +368,14 @@ class Session:
 
     def check(self, label: str) -> None:
         lookup = self.field(label, EDITOR)
-        self.until(f"({lookup})?.type === 'checkbox'")
-        self.chrome.evaluate(
-            f"(() => {{ const field = {lookup}; if (!field.checked) field.click(); }})()"
-        )
-        self.until(f"({lookup})?.checked === true")
+        self.until(self.editor_field_ready(lookup, "field.type === 'checkbox'"))
+        self.focus_editor_field(lookup)
+        if self.chrome.evaluate(f"({lookup}).checked") is True:
+            self.key(" ", "Space", 32)
+            self.until(self.editor_field_ready(lookup, "!field.checked"))
+            self.focus_editor_field(lookup)
+        self.key(" ", "Space", 32)
+        self.until(self.editor_field_ready(lookup, "field.checked"))
 
     def upload(self, archive: Path) -> None:
         self.until("Boolean(document.querySelector('input[type=file]'))")
@@ -534,6 +597,11 @@ def editor_workers() -> dict[str, dict[str, object]]:
 
 def configure_editor_workers(files: ManagedFiles) -> None:
     home = files.paths.config_dir
+    worktrees = files.paths.state_dir / "worktrees"
+    worktrees.mkdir(mode=0o700)
+    info = worktrees.stat()
+    assert info.st_uid == os.getuid()
+    assert stat.S_IMODE(info.st_mode) == 0o700
     resources = home / "resources"
     for skill in ("build", "review"):
         folder = resources / skill
@@ -550,23 +618,23 @@ def configure_editor_workers(files: ManagedFiles) -> None:
 
 
 def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
-    ui.click(EDIT, within=".managed")
-    ui.click("^Add worker$", within=EDITOR)
-    ui.fill("Slot", "builder", within=EDITOR)
-    ui.fill("Harness", "opencode", within=EDITOR)
-    ui.fill("Profile", "local-builder", within=EDITOR)
-    ui.fill("Role", "Initial builder", within=EDITOR)
+    ui.click(EDIT, within=".managed", keyboard=True)
+    ui.click("^Add worker$", within=EDITOR, keyboard=True)
+    ui.fill_editor("Slot", "builder")
+    ui.fill_editor("Harness", "opencode")
+    ui.fill_editor("Profile", "local-builder")
+    ui.fill_editor("Role", "Initial builder")
     for grant in ("Board read", "Board write", "Claim", "Update"):
         ui.check(grant)
-    ui.fill("Send peers", "alice", within=EDITOR)
-    ui.fill("Workspace mode", "worktree", within=EDITOR)
-    ui.fill("Base ref", "HEAD", within=EDITOR)
-    ui.fill("Guides", "build-guide.md", within=EDITOR)
-    ui.click("^Add skill$", within=EDITOR)
-    ui.fill("Skill ID", "build", within=EDITOR)
-    ui.fill("Skill mode", "request", within=EDITOR)
+    ui.fill_editor("Send peers", "alice")
+    ui.fill_editor("Workspace mode", "worktree")
+    ui.fill_editor("Base ref", "HEAD")
+    ui.fill_editor("Guides", "build-guide.md")
+    ui.click("^Add skill$", within=EDITOR, keyboard=True)
+    ui.fill_editor("Skill ID", "build")
+    ui.fill_editor("Skill mode", "request")
     ui.check("Required")
-    ui.fill("Initial prompt", "Run the build checks.", within=EDITOR)
+    ui.fill_editor("Initial prompt", "Run the build checks.")
     ui.button_disabled(START)
 
     path = "/api/managed/team_save"
@@ -648,9 +716,14 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ][-1]
     stale_cursor = wire_text(wire_object(stale_page["query"])["after"])
     assert stale_cursor.startswith("2:")
+    cursor_prompt = "Check the latest acceptance criteria before review."
     after_cursor_change = {
         **seeded,
-        "reviewer": {**seeded["reviewer"], "role": "Review the current plan"},
+        "reviewer": {
+            **seeded["reviewer"],
+            "role": "Review the current plan",
+            "initial_prompt": cursor_prompt,
+        },
     }
     ui.action(
         "team_save",
@@ -676,6 +749,7 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.release()
     for slot, definition in after_cursor_change.items():
         ui.field_value("Role", wire_text(definition["role"]), slot=slot)
+    ui.field_value("Initial prompt", cursor_prompt, slot="reviewer")
     pages = [
         row
         for row in ui.requests("/api/managed")
@@ -688,7 +762,7 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     assert wire_object(later["query"])["after"] == wire_object(first["result"])["next_cursor"]
     assert wire_object(first["result"])["revision"] == wire_object(later["result"])["revision"] == 3
 
-    ui.fill("Role", "Build and verify", within=EDITOR, slot="builder")
+    ui.fill_editor("Role", "Build and verify", slot="builder")
     ui.button_disabled(START)
     path = "/api/managed/team_save"
     ui.hold_next(path)
@@ -696,6 +770,10 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.await_held()
     ui.text(r"saving|save in progress", within=".managed")
     ui.button_disabled(SAVE, within=EDITOR)
+    outgoing = wire_object(ui.requests(path)[-1]["body"])
+    assert outgoing["expected_revision"] == 3
+    submitted = {worker["slot_key"]: worker for worker in rows(outgoing, "workers")}
+    assert submitted["reviewer"]["initial_prompt"] == cursor_prompt
     peer = {
         **after_cursor_change,
         "reviewer": {**after_cursor_change["reviewer"], "initial_prompt": "Peer update"},
@@ -716,7 +794,7 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
 
     ui.click(RELOAD, within=".managed")
     ui.field_value("Role", "Build the feature", slot="builder")
-    ui.fill("Role", "Build and verify", within=EDITOR, slot="builder")
+    ui.fill_editor("Role", "Build and verify", slot="builder")
     ui.click(SAVE, within=EDITOR)
     assert wait_until(lambda: ui.status(project)["revision"] == 5, WAIT_S)
     expected = {**peer, "builder": {**peer["builder"], "role": "Build and verify"}}
