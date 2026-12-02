@@ -30,6 +30,7 @@ from managed_live_rig import (
     await_observation,
     live_profiles,
     query,
+    require_ack_order,
 )
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
@@ -220,24 +221,62 @@ def delivered_by_keeper(rig: LiveRelay, ref: AttemptRef, msg: str, source: str) 
     await_observation("queued message delivered by the intended keeper", delivery)
 
 
-def explicit_ack(rig: LiveRelay, ref: AttemptRef, msg: str, source: str) -> None:
-    send(rig, ref, f"Use the relay ack tool on message ID {msg}. ACK only that message.")
-    await_observation(
-        "explicit agent ACK",
-        lambda: (
-            query(
-                rig.paths.db,
-                "SELECT 1 FROM events WHERE source=? AND id=? AND recipient=? AND status='acked'",
-                source,
-                msg,
-                ref.worker_id,
-            )
-            or None
-        ),
+class AckReceipt(TypedDict):
+    delivery_trace: list[dict[str, object]]
+    ack_instruction: list[dict[str, object]]
+
+
+def delivery_events(
+    rig: LiveRelay, ref: AttemptRef, msg: str, source: str
+) -> list[dict[str, object]]:
+    events = query(
+        rig.paths.db,
+        "SELECT e.seq, e.id, e.source, e.recipient, e.status, m.via, m.delivery_attempt_id "
+        "FROM events e JOIN messages m ON (m.source=e.source AND m.id=e.id) "
+        "WHERE e.kind='message' AND e.source=? AND e.id=? AND e.recipient=? "
+        "AND e.status IN ('queued','delivered','acked') ORDER BY e.seq",
+        source,
+        msg,
+        ref.worker_id,
+    )
+    if not events or events[0]["via"] is None:
+        return []
+    assert events[0]["via"] == "keeper"
+    assert events[0]["delivery_attempt_id"] == ref.attempt_id
+    return [
+        {
+            "seq": row["seq"],
+            "status": row["status"],
+            "message_id": row["id"],
+            "attempt_id": row["delivery_attempt_id"],
+            "actor": row["source"] if row["status"] == "queued" else row["recipient"],
+        }
+        for row in events
+    ]
+
+
+def explicit_ack(rig: LiveRelay, ref: AttemptRef, msg: str, source: str) -> AckReceipt:
+    original = rig.call("message", id=msg, source=source)
+    assert original["status"] == "delivered", "original message is not awaiting ACK"
+    instruction = send(
+        rig, ref, f"Use the relay ack tool on message ID {msg}. ACK only that message."
     )
 
+    def acknowledge() -> AckReceipt | None:
+        trace = delivery_events(rig, ref, msg, source)
+        command = delivery_events(rig, ref, instruction, "user")
+        if not any(event["status"] == "acked" for event in trace):
+            return None
+        if not any(event["status"] == "delivered" for event in command):
+            return None
+        receipt: AckReceipt = {"delivery_trace": trace, "ack_instruction": command}
+        require_ack_order(receipt)
+        return receipt
 
-def provider_turn(rig: LiveRelay, ref: AttemptRef, challenge: str) -> list[dict[str, object]]:
+    return await_observation("ACK after keeper delivery of the explicit instruction", acknowledge)
+
+
+def provider_turn(rig: LiveRelay, ref: AttemptRef, challenge: str) -> AckReceipt:
     message = new_id()
     title = f"skill-{message}"
     send(
@@ -263,15 +302,7 @@ def provider_turn(rig: LiveRelay, ref: AttemptRef, challenge: str) -> list[dict[
             or None
         ),
     )
-    explicit_ack(rig, ref, message, "user")
-    return [
-        {"status": state, "message_id": message, "attempt_id": ref.attempt_id, "actor": actor}
-        for state, actor in (
-            ("queued", "user"),
-            ("delivered", ref.worker_id),
-            ("acked", ref.worker_id),
-        )
-    ]
+    return explicit_ack(rig, ref, message, "user")
 
 
 @dataclass(frozen=True)
@@ -283,6 +314,7 @@ class Report:
     author: AttemptRef
     puller: AttemptRef
     reviewer: AttemptRef
+    delivery: AckReceipt
 
 
 def post(rig: LiveRelay, mcp: McpProc, title: str) -> str:
@@ -351,7 +383,7 @@ def work_ticket(rig: LiveRelay, attempts: Mapping[Harness, dict[str, object]]) -
             or None
         ),
     )
-    explicit_ack(rig, author, msg, "alice")
+    dispatch_delivery = explicit_ack(rig, author, msg, "alice")
     marker = secrets.token_hex(8)
     text = f"[{marker}] completed the managed release task"
     send(rig, author, f"Use board_update on {ticket}, set state to review and note exactly: {text}")
@@ -371,8 +403,9 @@ def work_ticket(rig: LiveRelay, attempts: Mapping[Harness, dict[str, object]]) -
     send(
         rig,
         reviewer,
-        f"Read {ticket} with board_get. If the report contains [{marker}], use board_review to "
-        f"approve {ticket}, with note exactly: reviewed [{marker}]",
+        f"Read {ticket} with board_get and find the correlation token in the author's report. "
+        f"If it reports completed work, use board_review to approve {ticket}. Set the note "
+        "to 'reviewed ' followed by the exact bracketed token you read. Stop if it is missing.",
     )
     await_observation(
         "the independent reviewer verdict",
@@ -387,7 +420,7 @@ def work_ticket(rig: LiveRelay, attempts: Mapping[Harness, dict[str, object]]) -
             or None
         ),
     )
-    return Report(ticket, ready_ticket, marker, text, author, puller, reviewer)
+    return Report(ticket, ready_ticket, marker, text, author, puller, reviewer, dispatch_delivery)
 
 
 def codex_model(profile: LiveProfile, session: str) -> tuple[str, str]:
@@ -467,7 +500,7 @@ def provider_row(
         "skill_available": True,
         "skill_loaded": True,
         "unsupported_probe_observed": True,
-        "delivery_trace": trace,
+        **trace,
         "registration_time": observation["registered_at"],
     }
 
@@ -705,6 +738,7 @@ def test_real_managed_mixed_team_release(
                 "restart_with_approval": True,
                 "workspace_preserved": True,
                 "restored_without_launch": True,
+                "dispatch_delivery": report.delivery,
                 **readback,
             },
         }

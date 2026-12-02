@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TypedDict, cast, get_type_hints
 
 import pytest
+from managed_live_rig import require_ack_order
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESSES = ("claude", "codex", "pi", "opencode")
@@ -668,3 +669,29 @@ def test_live_target_rejects_collection_skip_even_with_a_passing_case(tmp_path: 
     assert result.returncode != 0, output
     assert "1 passed" in output, output
     assert "1 skipped" in output, output
+
+
+@pytest.mark.parametrize("ack_seq", [3, 4, 5, 6])
+def test_ack_must_follow_delivery_of_its_instruction(ack_seq: int) -> None:
+    events = [
+        {
+            "seq": seq,
+            "message_id": message,
+            "status": status,
+            "actor": actor,
+            "attempt_id": "attempt",
+        }
+        for seq, message, status, actor in (
+            (1, "work", "queued", "alice"),
+            (2, "work", "delivered", "worker"),
+            (3, "instruction", "queued", "user"),
+            (5, "instruction", "delivered", "worker"),
+            (ack_seq, "work", "acked", "worker"),
+        )
+    ]
+    receipt = {"delivery_trace": [*events[:2], events[-1]], "ack_instruction": events[2:4]}
+    if ack_seq > 5:
+        require_ack_order(receipt)
+    else:
+        with pytest.raises(ValueError, match="ACK must follow"):
+            require_ack_order(receipt)

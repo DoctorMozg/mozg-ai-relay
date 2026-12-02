@@ -214,6 +214,39 @@ def require_release_evidence(raw: object) -> None:
     log.info("Managed release evidence verified for all four harnesses")
 
 
+def require_ack_order(raw: object) -> None:
+    delivery = Evidence(raw, "delivery")
+    original = delivery.items("delivery_trace")
+    instruction = delivery.items("ack_instruction")
+    delivery.require("ack_instruction", len(original) == 3 and len(instruction) == 2)
+    events = [
+        Evidence(item, "delivery event") for item in original[:2] + instruction + original[2:]
+    ]
+    expected = ("queued", "delivered", "queued", "delivered", "acked")
+    sequence: list[int] = []
+    worker = events[1].text("actor")
+    attempt = events[1].text("attempt_id")
+    message = events[0].text("message_id")
+    command = events[2].text("message_id")
+    delivery.require("ack_instruction", command != message)
+    for index, (event, status) in enumerate(zip(events, expected, strict=True)):
+        seq = event.data.get("seq")
+        if type(seq) is not int or seq <= 0:
+            raise ValueError("delivery event sequence is missing")
+        sequence.append(seq)
+        event.require("status", event.text("status") == status)
+        event.require("attempt_id", event.text("attempt_id") == attempt)
+        event.require(
+            "message_id", event.text("message_id") == (command if index in (2, 3) else message)
+        )
+        allowed = (
+            event.text("actor") != worker if status == "queued" else event.text("actor") == worker
+        )
+        event.require("actor", allowed)
+    if len(set(sequence)) != len(sequence) or sequence != sorted(sequence):
+        raise ValueError("ACK must follow keeper delivery of its explicit instruction")
+
+
 CANONICAL_RELEASE = (
     "plugins/mz-relay/tests/live/test_live_managed.py::test_real_managed_mixed_team_release"
 )
@@ -237,6 +270,10 @@ class _StrictOutcomes:
         if not self.require_release or request.node is not self.selected:
             raise ValueError("only the canonical managed scenario can record release evidence")
         require_release_evidence(evidence)
+        combined = Evidence(evidence, "release")
+        for row in combined.items("providers"):
+            require_ack_order(row)
+        require_ack_order(combined.child("shared").data.get("dispatch_delivery"))
         self.release_recorded = True
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
