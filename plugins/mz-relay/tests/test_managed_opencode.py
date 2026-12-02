@@ -95,6 +95,17 @@ class Handler(BaseHTTPRequestHandler):
             data = [{"id": p.parent.name, "path": str(p)} for root in config["skills"]
                     for p in Path(root).glob("*/SKILL.md")]
         elif path.endswith("/wait"):
+            if Path("slow-response").exists():
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    for _ in range(40):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.04)
+                except OSError:
+                    return
+                return
             time.sleep(0.15)
         elif path.endswith("/message"):
             data = list(reversed(messages))
@@ -102,6 +113,10 @@ class Handler(BaseHTTPRequestHandler):
             assert isinstance(body["text"], str) and "parts" not in body
             code = {"invalid": 400, "ambiguous": 503}.get(body["text"], 200)
             data = {"id": body["id"], "sessionID": "ses_worker", "type": "user"}
+            reject_once = Path("reject-initial")
+            if reject_once.exists() and body["text"] == reject_once.read_text():
+                reject_once.unlink()
+                code = 400
             if body["text"] == "wrong session":
                 data["sessionID"] = "ses_wrong"
             if "mz_relay_peers" in body["text"]:
@@ -145,7 +160,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LaunchRequest:
             "fixture",
             Harness.OPENCODE,
             executable,
-            "selected",
+            "env",
             "openrouter/vendor/model#fast",
             Label.LOCAL,
             frozenset({"FAKE_ACCOUNT_KEY", "FAKE_OC_VERSION"}),
@@ -276,10 +291,41 @@ def test_probe_deadline_and_concurrent_delivery(
     assert result == [True]
 
 
+def test_probe_bounds_time_even_if_response_stays_active(
+    launch: LaunchRequest, native: tuple[OpenCodeDriver, NativeSession]
+) -> None:
+    driver, session = native
+    (launch.workspace.path / "slow-response").touch()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        driver.probe(ProbeRequest(session, started + 0.2, False))
+    assert time.monotonic() - started < 0.9
+
+
+def test_explicit_initial_rejection_does_not_discard_prompt(launch: LaunchRequest) -> None:
+    prompt = "Summarize the workspace."
+    (launch.workspace.path / "reject-initial").write_text(prompt)
+    driver = OpenCodeDriver()
+    session = driver.start(replace(launch, initial_prompt=prompt))
+    try:
+        assert not driver.probe(ProbeRequest(session, time.monotonic() + 4, False))
+        assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True))
+        submitted = [
+            body.get("text")
+            for _, path, body in wire(launch)
+            if str(path).endswith("/prompt") and isinstance(body, dict)
+        ]
+        assert submitted.count(prompt) == 2
+    finally:
+        driver.stop(session)
+
+
 def test_v1_and_implicit_model_are_rejected(
     launch: LaunchRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     driver = OpenCodeDriver()
+    with pytest.raises(ValueError, match="environment"):
+        driver.validate(replace(launch.profile, account="named-oauth"))
     with pytest.raises(ValueError, match="provider/model"):
         driver.validate(replace(launch.profile, model="implicit"))
     monkeypatch.setenv("FAKE_OC_VERSION", "v1.19.5")
@@ -302,6 +348,7 @@ def test_live_managed_opencode_exact_profile(
     assert profile_id in config.profiles, "unknown approved profile"
     profile = config.profiles[profile_id]
     assert (account, model) == (profile.account, profile.model), "approved profile facts changed"
+    assert account == "env", "the live probe requires the scoped environment profile"
     assert any(profile.executable.is_relative_to(root) for root in config.executable_roots), (
         "profile executable is outside trusted roots"
     )
