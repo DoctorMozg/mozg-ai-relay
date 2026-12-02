@@ -99,17 +99,26 @@ def fake_pi() -> None:
             kind = request["type"]
             data: dict[str, object] = {}
             message = request.get("message", "")
+            accepted = True
             if kind == "get_state":
+                busy_file = Path("busy-count")
+                busy = int(busy_file.read_text()) if busy_file.exists() else 0
+                if busy:
+                    busy_file.write_text(str(busy - 1))
                 data = {
                     "sessionId": SESSION,
                     "model": {"provider": "fixture", "id": "model"},
-                    "isStreaming": False,
+                    "isStreaming": busy > 0,
                     "isCompacting": False,
                 }
             elif kind == "prompt":
                 data["disposition"] = "handled" if message.startswith("/mcp ") else "started"
                 if message == "/mcp reconnect relay":
                     connect()
+                reject = Path("reject-prompt")
+                if reject.exists() and message == reject.read_text():
+                    reject.unlink()
+                    accepted = False
                 with Path("prompts").open("a") as prompts:
                     prompts.write(message.replace("\n", " ") + "\n")
             send(
@@ -117,7 +126,7 @@ def fake_pi() -> None:
                     "type": "response",
                     "id": request["id"],
                     "command": kind,
-                    "success": True,
+                    "success": accepted,
                     "data": data,
                 }
             )
@@ -232,7 +241,9 @@ def test_scoped_rpc_probe_and_refresh(
         rig.service = compose_service(rig, identity)
         with service_wire(rig):
             assert worker not in rig.store.ready_names({worker: request.attempt.attempt_id})
+            (rig.home / "busy-count").write_text("2")
             assert driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=True))
+            assert (rig.home / "busy-count").read_text() == "0"
             assert worker in rig.store.ready_names({worker: request.attempt.attempt_id})
             assert driver.attach(session)
             assert (rig.home / "wire").read_text().splitlines() == [
@@ -245,6 +256,23 @@ def test_scoped_rpc_probe_and_refresh(
     finally:
         driver.stop(session)
     assert not driver.attach(session)
+
+
+def test_initial_prompt_retries_after_explicit_rejection(
+    launch_request: LaunchRequest, managed_rig: tuple[ServiceRig, ManagedIdentity]
+) -> None:
+    rig, _ = managed_rig
+    prompt = "Summarize the workspace."
+    (rig.home / "reject-prompt").write_text(prompt)
+    driver = PiDriver()
+    with service_wire(rig):
+        session = driver.start(replace(launch_request, initial_prompt=prompt))
+        try:
+            assert not driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=False))
+            assert driver.probe(ProbeRequest(session, time.monotonic() + 5, refresh=True))
+            assert (rig.home / "prompts").read_text().splitlines().count(prompt) == 2
+        finally:
+            driver.stop(session)
 
 
 def test_probe_deadline_and_concurrent_delivery(

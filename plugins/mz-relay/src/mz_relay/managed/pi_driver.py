@@ -358,13 +358,16 @@ class PiDriver:
             rpc = self._rpc
             if rpc is None or not self.attach(request.session):
                 return False
-            state = _state(rpc.command("get_state", request.deadline))
-            if (
-                state.get("sessionId") != request.session.reference
-                or state.get("isStreaming")
-                or state.get("isCompacting")
-            ):
-                return False
+            while True:
+                state = _state(rpc.command("get_state", request.deadline))
+                if state.get("sessionId") != request.session.reference:
+                    return False
+                if not (state.get("isStreaming") or state.get("isCompacting")):
+                    break
+                remaining = request.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Pi session did not become idle before relay probe")
+                time.sleep(min(0.05, remaining))
             if request.refresh:
                 reply = rpc.command("prompt", request.deadline, message="/mcp reconnect relay")
                 if reply.get("success") is not True:
@@ -379,12 +382,15 @@ class PiDriver:
             finally:
                 rpc.finish_probe()
             if self._initial_prompt:
-                prompt, self._initial_prompt = self._initial_prompt, ""
-                if prompt.lstrip().startswith("/"):
-                    prompt = f"Worker task\n\n{prompt}"
-                reply = rpc.command("prompt", request.deadline, message=prompt)
+                initial, self._initial_prompt = self._initial_prompt, ""
+                message = initial
+                if message.lstrip().startswith("/"):
+                    message = f"Worker task\n\n{message}"
+                reply = rpc.command("prompt", request.deadline, message=message)
                 if reply.get("success") is not True:
-                    log.warning("Pi rejected the initial worker prompt")
+                    if reply.get("success") is False:
+                        self._initial_prompt = initial
+                    log.warning("Pi did not accept the initial worker prompt")
                     return False
             return True
         finally:
