@@ -23,8 +23,9 @@ import pytest
 from mz_relay.client import RelayClient
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.managed.compose import ManagedRuntime
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
 from mz_relay.managed.driver import wire_object, wire_text
+from mz_relay.managed.records import ManagedRecords
 from mz_relay.protocol import Request
 from mz_relay.relayd import DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
@@ -48,6 +49,7 @@ PROJECT = "team"
 ARCHIVE_LIMIT = 512 * 1024
 REPORT = "Durable fixture report"
 NATIVE_ID = "native-fixture-123"
+ATTEMPT_ID = "fixture-attempt"
 TRACKED = "working.txt"
 UNTRACKED = "untracked.txt"
 RESTORE_OP = "restore-project"
@@ -58,12 +60,24 @@ ACTIONS = '"create", "team_save", "start", "status", "dispatch"'
 ARGS = {"project": PROJECT, "operation_id": "save-project"}
 TOOLS = {"project_save", "project_export"}
 GIT_ENV = {
-    **{key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    "PATH": os.environ.get("PATH", os.defpath),
+    "LC_ALL": "C",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z",
     "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
 }
+
+
+@pytest.fixture(autouse=True)
+def isolated_fixture_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The shared managed_files fixture inherits process environment for its initial commit.
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    for key, value in GIT_ENV.items():
+        if key.startswith("GIT_"):
+            monkeypatch.setenv(key, value)
 
 
 def git(repo: Path, *args: str, stdin: str | None = None) -> str:
@@ -260,12 +274,12 @@ def source_state(managed_files: ManagedFiles, destination: OfflineRuntime) -> Sn
                 "INSERT INTO managed_attempts "
                 "(attempt_id,worker_id,revision,process_state,native_state,native_session_id,"
                 "workspace_path) VALUES (?, ?, 1, 'lost', 'bound', ?, ?)",
-                ("fixture-attempt", worker, NATIVE_ID, str(source.repo)),
+                (ATTEMPT_ID, worker, NATIVE_ID, str(source.repo)),
             )
             db.execute(
                 "UPDATE tasks SET state='in_progress',assignee=?,lease_until=2000000,"
-                "attempt_id='fixture-attempt',designated_worker=? WHERE id=?",
-                (worker, worker, ticket),
+                "attempt_id=?,designated_worker=? WHERE id=?",
+                (worker, ATTEMPT_ID, worker, ticket),
             )
             db.execute(
                 "INSERT INTO task_events(task,at,actor,kind,note) VALUES(?,1,?,'note',?)",
@@ -332,7 +346,14 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
                 "created_at": 1,
             }
         ],
-        "sessions": [],
+        "sessions": [
+            {
+                "worker_id": state.worker,
+                "attempt_id": ATTEMPT_ID,
+                "native_session_id": NATIVE_ID,
+                "revision": 1,
+            }
+        ],
         "git": {
             "refs": [{"name": "refs/heads/fixture", "commit": head}],
             "head": head,
@@ -355,6 +376,7 @@ def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
     (worker,) = rows(status, "workers")
     assert worker["worker_id"] == snapshot.worker
     assert worker["profile_id"] == "opencode"
+    assert worker["role"] == "worker"
     (ticket,) = rows(status, "tickets")
     assert ticket["id"] == snapshot.ticket
     assert ticket["state"] == "open"
@@ -372,6 +394,40 @@ def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
         assert attempt["process_state"] == "lost"
         assert attempt["ready"] is False
         assert attempt["native_session_id"] is None
+
+
+def assert_restored_grants(files: ManagedFiles, snapshot: Snapshot) -> None:
+    grants = sql_rows(files, "board", "SELECT agent, access FROM grants WHERE project='team'")
+    assert set(grants) == {("alice", "write"), (snapshot.worker, "write")}
+    records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+    worker = records.worker(snapshot.worker)
+    assert worker is not None
+    assert worker.spec is not None
+    assert worker.spec.grants == GrantSet(
+        board_read=True,
+        board_write=True,
+        actions=frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE, WorkerAction.NOTE}),
+    )
+
+
+def assert_diagnostic_archive(content: str, snapshot: Snapshot) -> None:
+    (session,) = rows(read_archive(content), "sessions")
+    assert (
+        session["worker_id"],
+        session["attempt_id"],
+        session["native_session_id"],
+        session["revision"],
+    ) == (
+        snapshot.worker,
+        ATTEMPT_ID,
+        NATIVE_ID,
+        1,
+    )
+
+
+def assert_diagnostic_survived(client: RelayClient, snapshot: Snapshot) -> None:
+    card = human(client, "export", project=PROJECT, operation_id="verify-diagnostic")
+    assert_diagnostic_archive(download(client, export_id(card)), snapshot)
 
 
 def test_checkpoint_and_export_mcp_respect_current_grants(
@@ -392,8 +448,10 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
             assert catalog(mcp) >= TOOLS
             assert call(mcp, "project_save", **ARGS)["project_id"] == PROJECT
             for action in sorted(TOOLS):
-                assert mcp.tool_result(action, **{**ARGS, "project": "blocked"})["isError"] is True
-            exported = call(mcp, "project_export", project=PROJECT, operation_id="publish-project")
+                denied = mcp.tool_result(action, project="blocked", operation_id=f"scope-{action}")
+                assert denied["isError"] is True
+            export_args = {"project": PROJECT, "operation_id": "publish-project"}
+            exported = call(mcp, "project_export", **export_args)
             artifact = export_id(exported)
             assert "archive" not in exported
             assert read_archive(download(client, artifact))["version"] == 1
@@ -408,9 +466,8 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
                         operator_call(client, action, proof, **args)
             files.edit_config(f'{ACTIONS}, "save", "export"', ACTIONS)
             assert not (catalog(mcp) & TOOLS)
-            for name in sorted(TOOLS):
-                denied = mcp.tool_result(name, **{**ARGS, "operation_id": f"denied-{name}"})
-                assert denied["isError"] is True
+            assert mcp.tool_result("project_save", **ARGS)["isError"] is True
+            assert mcp.tool_result("project_export", **export_args)["isError"] is True
 
 
 def test_checkpoint_persists_each_saved_board_and_notes_view(managed_files: ManagedFiles) -> None:
@@ -466,6 +523,7 @@ def test_restore_preserves_records_refs_and_checkout(
             restore(client, seal(altered))
         assert conflict.value.code == "conflict"
         assert_restored(client, snapshot)
+        assert_restored_grants(files, snapshot)
         unresolved = rows(restored, "unresolved_refs")
         assert {entry["commit"] for entry in unresolved} == {snapshot.missing_commit}
         (available,) = [
@@ -481,6 +539,19 @@ def test_restore_preserves_records_refs_and_checkout(
             (None, None, None),
         ]
         assert sql_rows(files, "board", "SELECT * FROM managed_launch_jobs") == []
+        assert (
+            sql_rows(
+                files,
+                "board",
+                "SELECT * FROM managed_attempts WHERE native_state='bound' "
+                "OR process_state IN ('starting', 'running')",
+            )
+            == []
+        )
+    fresh = OfflineRuntime(files)
+    with fresh.daemon(), files.client() as client:
+        assert_diagnostic_survived(client, snapshot)
+    assert not fresh.keepers
     assert not destination.keepers
     assert git(files.repo, "rev-parse", "HEAD") == snapshot.head
     assert git(files.repo, "status", "--porcelain=v1") == before
@@ -515,12 +586,7 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         head_name: source_state.head,
         "refs/heads/unavailable": source_state.missing_commit,
     }
-    (session,) = rows(data, "sessions")
-    assert (session["worker_id"], session["attempt_id"], session["native_session_id"]) == (
-        source_state.worker,
-        "fixture-attempt",
-        NATIVE_ID,
-    )
+    assert_diagnostic_archive(content, source_state)
     raw = base64.b64decode(content).decode()
     assert REPORT in raw
     for secret in (
@@ -716,29 +782,37 @@ def assert_archive_progress(
     files: ManagedFiles,
     snapshot: Snapshot,
     content: str,
-    completed: int,
+    cursor: int,
+    effects: int,
 ) -> None:
     state = board_and_notes_state(files)
     artifacts = archive_files(files)
-    assert bool(state["managed_projects"]) == (completed >= 2)
-    assert bool(state["managed_workers"]) == (completed >= 2)
-    assert bool(state["grants"]) == (completed >= 2)
-    assert bool(state["tasks"]) == (completed >= 2)
-    assert bool(state["task_events"]) == (completed >= 2)
-    assert bool(state["notes"]) == (completed >= 3)
+    for table, count in (
+        ("managed_projects", 1),
+        ("managed_workers", 1),
+        ("grants", 2),
+        ("tasks", 1),
+        ("task_events", 1),
+    ):
+        assert len(state[table]) == (count if effects >= 2 else 0)
+    assert len(state["notes"]) == (1 if effects >= 3 else 0)
+    assert state["managed_launch_jobs"] == []
     refs = git_refs(files.repo, "refs/mz-relay/")
-    assert list(refs.values()) == ([snapshot.head] if completed >= 4 else [])
-    assert (PENDING in artifacts) == (0 < completed < len(RESTORE_STAGES))
-    assert (RESTORE_RECEIPT in artifacts) == (completed == len(RESTORE_STAGES))
+    assert list(refs.values()) == ([snapshot.head] if effects >= 4 else [])
+    assert (PENDING in artifacts) == (0 < cursor < len(RESTORE_STAGES))
+    assert (RESTORE_RECEIPT in artifacts) == (effects == len(RESTORE_STAGES))
     if PENDING in artifacts:
         pending = wire_object(json.loads(artifacts[PENDING]))
         assert pending["operation_id"] == RESTORE_OP
         assert pending["archive_sha256"] == sha256(base64.b64decode(content)).hexdigest()
-        assert pending["next_stage"] == RESTORE_STAGES[completed]
+        assert pending["next_stage"] == RESTORE_STAGES[cursor]
 
 
-@pytest.mark.parametrize("stage", RESTORE_STAGES)
-@pytest.mark.parametrize("when", ["before", "after"])
+@pytest.mark.parametrize(
+    ("stage", "when"),
+    [(stage, when) for stage in RESTORE_STAGES for when in ("before", "after")]
+    + [(stage, "effect") for stage in RESTORE_STAGES[1:]],
+)
 def test_restore_recovers_each_durable_boundary(
     portable: tuple[Snapshot, str],
     destination: OfflineRuntime,
@@ -749,7 +823,9 @@ def test_restore_recovers_each_durable_boundary(
     snapshot, content = portable
     files = destination.files
     marker = files.paths.runtime_dir / "archive-paused"
-    completed = RESTORE_STAGES.index(stage) + (when == "after")
+    index = RESTORE_STAGES.index(stage)
+    cursor = index + (when == "after")
+    effects = index + (when != "before")
     with crashing_daemon(files, stage, when) as process, files.client() as client:
         attempt = InThread(lambda: restore(client, content))
         assert wait_until(lambda: marker.exists() or attempt.done(), PROC_WAIT_S)
@@ -757,7 +833,7 @@ def test_restore_recovers_each_durable_boundary(
             pytest.fail(
                 f"restore returned before the {stage}/{when} interruption: {attempt.result()}"
             )
-        assert_archive_progress(files, snapshot, content, completed)
+        assert_archive_progress(files, snapshot, content, cursor, effects)
         process.kill()
         assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
         with pytest.raises(DaemonUnavailable):
@@ -768,8 +844,8 @@ def test_restore_recovers_each_durable_boundary(
     checked = Event()
 
     def check_before_bind(server: socketserver.UnixStreamServer) -> None:
-        expected = len(RESTORE_STAGES) if completed else 0
-        assert_archive_progress(files, snapshot, content, expected)
+        expected = len(RESTORE_STAGES) if cursor else 0
+        assert_archive_progress(files, snapshot, content, expected, expected)
         checked.set()
         bind(server)
 
@@ -777,12 +853,11 @@ def test_restore_recovers_each_durable_boundary(
     fresh = OfflineRuntime(files)
     with fresh.daemon(), files.client() as client:
         assert checked.is_set()
-        if completed == 0:
+        if cursor == 0:
             assert rows(human(client, "list"), "projects") == []
-            assert_archive_progress(files, snapshot, content, 0)
+            assert_archive_progress(files, snapshot, content, 0, 0)
             receipt = restore(client, content)
         else:
-            assert_archive_progress(files, snapshot, content, len(RESTORE_STAGES))
             assert_restored(client, snapshot)
             receipt = wire_object(
                 wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
@@ -792,6 +867,7 @@ def test_restore_recovers_each_durable_boundary(
         assert git_refs(files.repo, "refs/mz-relay/") == refs_before_retry
         assert list(refs_before_retry.values()) == [snapshot.head]
         assert_restored(client, snapshot)
+        assert_diagnostic_survived(client, snapshot)
     assert not fresh.keepers
 
 
