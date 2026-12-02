@@ -165,17 +165,22 @@ test("reloads on reconnect and reset and discards a response from before the gap
 test("discards outstanding worker pages after a project switch or stream reset", async () => {
   const first = worker("mz-worker-a");
   const stale = worker("mz-worker-stale");
-  const fresh = worker("mz-worker-fresh");
+  const cursor = "7:mz-worker-a";
   for (const project of ["harbor", "atlas"]) {
     const { view, request } = await started(snapshot("atlas", {
-      workers: [first], next_cursor: "7:mz-worker-a",
+      workers: [first], next_cursor: cursor,
     }));
     const append = view.loadMoreWorkers();
-    const oldPage = await request({ project: "atlas", after: "7:mz-worker-a" });
+    const oldPage = await request({ project: "atlas", after: cursor });
     const replace = project === "harbor"
       ? view.selectProject(project)
       : view.handleStreamEvent(streamEvent("reset", 3));
-    const current = snapshot(project, { revision: 7, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh] });
+    const fresh = project === "atlas" ? { ...first, role: "reviewer" } : worker("mz-worker-harbor");
+    // Atlas can keep its cursor and revision across a stream reset.
+    const currentCursor = `7:${fresh.worker_id}`;
+    const current = snapshot(project, {
+      revision: 7, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh], next_cursor: currentCursor,
+    });
     (await request({ project })).resolve(current);
     await replace;
     oldPage.resolve(snapshot("atlas", {
@@ -187,7 +192,7 @@ test("discards outstanding worker pages after a project switch or stream reset",
     assert.deepEqual(state.snapshot.workers, [fresh]);
     assert.equal(state.snapshot.revision, 7);
     assert.equal(state.snapshot.watch_seq, current.watch_seq);
-    assert.equal(state.snapshot.next_cursor, null);
+    assert.equal(state.snapshot.next_cursor, currentCursor);
   }
 });
 
