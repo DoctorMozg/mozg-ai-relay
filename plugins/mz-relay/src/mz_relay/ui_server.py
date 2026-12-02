@@ -73,6 +73,8 @@ ERROR_STATUS = {
     "not_found": HTTPStatus.NOT_FOUND,
     "not_held": HTTPStatus.CONFLICT,
     "not_allowed": HTTPStatus.FORBIDDEN,
+    "archive_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
+    "restore_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
 }
 SIGNED_IN = (
     '<!doctype html><meta charset=utf-8><meta http-equiv="refresh" content="0;url=/">'
