@@ -101,11 +101,11 @@ export function createManagedDashboard({ api }) {
       if (request !== catalogRequest) return;
       let projects = after ? mergeById(state.projects, response.projects, "project_id") : response.projects;
       let cursor = response.next_cursor;
-      const hasSelected = () => projects.some((project) => project.project_id === state.projectId);
+      const hasProject = (projectId) => projects.some((project) => project.project_id === projectId);
       let append = pendingCatalogPage;
       // Rebuild the visible range before honoring an append superseded by a stream event.
       while (!after && cursor) {
-        const restoring = projects.length < loadedCount || (state.projectId && !hasSelected());
+        const restoring = projects.length < loadedCount || (state.projectId && !hasProject(state.projectId));
         if (!restoring && !append) break;
         if (!restoring) append = false;
         const page = await api(managedUrl(null, cursor));
@@ -114,7 +114,9 @@ export function createManagedDashboard({ api }) {
         cursor = page.next_cursor;
       }
       pendingCatalogPage = false;
-      const missingProjectId = !after && state.projectId && !hasSelected() ? state.projectId : state.missingProjectId;
+      let { missingProjectId } = state;
+      if (hasProject(missingProjectId)) missingProjectId = null;
+      if (!after && state.projectId && !hasProject(state.projectId)) missingProjectId = state.projectId;
       update({ projects, projectCursor: cursor, missingProjectId });
       if (!after && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];

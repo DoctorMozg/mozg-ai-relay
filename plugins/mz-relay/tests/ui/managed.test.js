@@ -203,6 +203,36 @@ test("reconciles the catalog on mutations, gaps and reconnect while retaining a 
   assert.equal(view.getState().missingProjectId, "tundra");
 });
 
+test("clears the missing-project notice when the project returns to the catalog", async () => {
+  for (const laterPage of [false, true]) {
+    const { view, request } = await controller();
+    const start = view.start();
+    (await request()).resolve(projects(["tundra"]));
+    (await request({ project: "tundra" })).resolve(snapshot("tundra"));
+    await start;
+
+    const gone = view.refreshProjects();
+    (await request()).resolve(projects([]));
+    await gone;
+    assert.equal(view.getState().missingProjectId, "tundra");
+
+    const refresh = view.refreshProjects();
+    (await request()).resolve(laterPage ? projects(["harbor"], "harbor") : projects(["tundra"]));
+    const selected = laterPage ? "harbor" : "tundra";
+    (await request({ project: selected })).resolve(snapshot(selected));
+    await refresh;
+
+    if (laterPage) {
+      assert.equal(view.getState().missingProjectId, "tundra");
+      const append = view.loadMoreProjects();
+      (await request({ after: "harbor" })).resolve(projects(["tundra"]));
+      await append;
+    }
+    assert.equal(view.getState().missingProjectId, null);
+    assert.equal(view.getState().projectId, selected);
+  }
+});
+
 test("continues a requested project page from the fresh cursor after reconciliation", async () => {
   const { view, request } = await controller();
   const start = view.start();
