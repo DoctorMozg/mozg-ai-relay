@@ -43,7 +43,7 @@ from mz_relay.managed.team_data import current_attempt, worker_record
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
 from mz_relay.roster import NAME_RE, Harness, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
-from mz_relay.store import Store
+from mz_relay.store import Store, StoredMessage
 
 log = logging.getLogger(__name__)
 _MAX_REVISION = 2**63 - 1
@@ -324,8 +324,24 @@ class ProjectControl:
                 log.info("queued managed dispatch %s for %s", msg_id, ticket)
         return self._dispatch_card(row)
 
-    def _dispatch_card(self, row: sqlite3.Row) -> dict[str, object]:
+    def _committed_dispatch(self, row: sqlite3.Row) -> StoredMessage | None:
         stored = self.deps.store.get(row["principal"], row["message_id"])
+        if stored is None:
+            return None
+        env = stored.envelope
+        if (
+            env.to,
+            env.kind,
+            env.body,
+            env.in_reply_to,
+            env.context_id,
+            env.hop,
+        ) != (row["worker_id"], Kind.REQUEST, row["body"], None, row["message_id"], 0):
+            return None
+        return stored
+
+    def _dispatch_card(self, row: sqlite3.Row) -> dict[str, object]:
+        stored = self._committed_dispatch(row)
         status = None if stored is None else stored.status
         return {
             "project_id": row["project"],
@@ -423,15 +439,9 @@ class ProjectControl:
                     self._retry(db, row, now, exc.code)
                     return
                 reason = exc.code
-        if reason is not None:
-            # A durable relay record can prove that an earlier, authorized enqueue completed.
-            stored = self.deps.store.get(row["principal"], message_id)
-            if stored is not None and (
-                stored.envelope.to,
-                stored.envelope.kind,
-                stored.envelope.body,
-            ) == (row["worker_id"], Kind.REQUEST, row["body"]):
-                reason = None
+        # A matching relay commit can settle an earlier, authorized enqueue.
+        if reason is not None and self._committed_dispatch(row) is not None:
+            reason = None
         self._finish_dispatch(db, row, reason)
 
     @staticmethod
