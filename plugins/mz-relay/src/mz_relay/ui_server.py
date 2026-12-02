@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import parse_qs, urlsplit
 
+from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 
@@ -269,7 +270,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         with closing(self.server.cfg.connect()) as relay:
             return {
                 "status": relay.call("status", {}),
-                "peers": relay.call("peers", {}),
+                "peers": {"agents": peer_cards(relay.call)},
                 "held": relay.call("held", {}),
                 "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
                 "head": relay.call("watch", {})["last_seq"],

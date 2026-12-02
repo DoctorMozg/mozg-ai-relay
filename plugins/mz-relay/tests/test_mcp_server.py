@@ -55,8 +55,8 @@ class FakeBackend:
     def ack(self, msg_id: str) -> str:
         return self._answer("ack", msg_id)
 
-    def peers(self) -> str:
-        return self._answer("peers", None)
+    def peers(self, after: str | None = None) -> str:
+        return self._answer("peers", after)
 
     def extension_tools(self) -> list[dict[str, object]]:
         return self.ext_tools
@@ -177,7 +177,7 @@ class TestTools:
         limit = by_name["inbox"]["properties"]["limit"]
         assert (limit["type"], limit["minimum"], limit["maximum"]) == ("integer", 1, 50)
         assert by_name["ack"]["required"] == ["id"]
-        assert by_name["peers"].get("properties", {}) == {}
+        assert by_name["peers"]["properties"]["after"]["type"] == "string"
 
     @pytest.mark.parametrize("text", ["queued m1 for bob", HELD_TEXT])
     def test_send_returns_the_backend_text_verbatim(self, text: str) -> None:

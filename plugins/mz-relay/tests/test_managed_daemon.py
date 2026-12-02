@@ -227,6 +227,64 @@ def test_large_stored_role_keeps_registration_and_peers_usable(
             assert "alice" in worker.tool("peers")
 
 
+def test_peer_pages_and_registration_brief_keep_large_team_discoverable(
+    runtime: OfflineRuntime, relay_env: dict[str, str]
+) -> None:
+    from mz_relay.client import peer_cards
+    from test_managed_control import worker_specs
+
+    files = runtime.files
+    spec = worker_specs((Harness.OPENCODE,))[0]
+    workers = [spec, *(dict(spec, slot_key=f"worker-{n}", role="🚀" * 256) for n in range(68))]
+    with runtime.daemon():
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        assert wait_until(lambda: keeper.state.native is not None, PROC_WAIT_S)
+        with files.mcp(files.orchestrator(relay_env)) as setup:
+            catalog(setup)
+            call(
+                setup,
+                "project_team_save",
+                project="team",
+                workers=workers,
+                expected_revision=1,
+                operation_id=new_id(),
+            )
+        with files.client() as cli:
+            unpaged_names = {str(row["name"]) for row in rows(cli.call("status", {}), "agents")}
+            first = cli.call("peers", {})
+            after = first["next_cursor"]
+            assert isinstance(after, str)
+            second = cli.call("peers", {"after": after})
+            assert {str(row["name"]) for row in peer_cards(cli.call)} == unpaged_names
+        assert second.get("next_cursor") is None
+        first_names = [str(row["name"]) for row in rows(first, "agents")]
+        later_names = [str(row["name"]) for row in rows(second, "agents")]
+        assert after == first_names[-1]
+        assert first_names + later_names == sorted(unpaged_names)
+        with files.mcp(files.orchestrator(relay_env)) as mcp:
+            assert b"More peers are available" in mcp.seen[0]
+            assert b"Rules:" in mcp.seen[0]
+            assert later_names[-1].encode() not in mcp.seen[0]
+            catalog(mcp)
+            assert f"next_cursor: {after}" in mcp.tool("peers")
+            last = mcp.tool("peers", after=after)
+            assert later_names[-1] in last
+            assert after not in last
+            assert "next_cursor:" not in last
+        with (
+            files.mcp(
+                relay_env, name=ref.worker_id, **{ATTEMPT_ENV: str(keeper.auth_file)}
+            ) as worker,
+            files.client() as cli,
+        ):
+            catalog(worker)
+            assert f"next_cursor: {after}" in worker.tool("peers")
+            other = next(name for name in later_names if name != ref.worker_id)
+            assert other in worker.tool("peers", after=after)
+            assert wait_until(partial(is_ready, cli, ref), PROC_WAIT_S)
+
+
 def test_status_pages_without_loading_entire_team(
     runtime: OfflineRuntime, relay_env: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

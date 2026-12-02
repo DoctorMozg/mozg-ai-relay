@@ -809,9 +809,9 @@ class RelayTools {
         "mz_relay_peers",
         "mz-relay peers",
         "List the other agents on mz-relay, their roles, and who is online.",
-        objectSchema({}),
+        objectSchema({ after: { type: "string", description: "The next_cursor from the previous page." } }),
         "peers",
-        () => ({}),
+        (params) => (params.after === undefined ? {} : { after: params.after }),
       ),
     );
   }
