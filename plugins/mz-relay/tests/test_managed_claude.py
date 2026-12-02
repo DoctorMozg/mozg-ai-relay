@@ -1,0 +1,546 @@
+"""Managed Claude headless protocol, real relay bridge, and opt-in provider compatibility."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import pytest
+from mz_relay import __version__
+from mz_relay.adapters.claude import ClaudeAdapter
+from mz_relay.delivery import DeliveryEngine, EngineDeps
+from mz_relay.envelope import Status, render_text
+from mz_relay.identity import ManagedIdentity
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import AttemptRef, ProjectSpec, SkillMode, WorkerSpec
+from mz_relay.managed.driver import (
+    DeliveryAcceptance,
+    DriverEvent,
+    LaunchRequest,
+    ProbeState,
+    safe_identifier,
+)
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase
+from mz_relay.managed.resources import ResolvedResources, ResolvedSkill
+from mz_relay.managed.workspace import PreparedWorkspace
+from mz_relay.roster import Harness, Label, ToolMode
+from mz_relay.service import RelayService, ServiceDeps
+from relay_rig import SRC, ServiceRig, envelope, mid, wait_until
+from test_managed_identity import SCOPE
+from test_managed_identity import managed_rig as managed_rig
+from test_managed_mcp import service_wire
+
+# This executable models Claude's side of the stream. Only the provider process opens MCP.
+_WIRE = """import json
+import os
+import pathlib
+import subprocess
+import sys
+
+if sys.argv[1:] == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    raise SystemExit(0)
+
+def arg(flag):
+    return sys.argv[sys.argv.index(flag) + 1]
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+def exchange(method, params, request_id=None):
+    frame = dict(jsonrpc="2.0", method=method, params=params)
+    if request_id is not None:
+        frame["id"] = request_id
+    mcp.stdin.write(json.dumps(frame) + chr(10))
+    mcp.stdin.flush()
+    if request_id is not None:
+        reply = json.loads(mcp.stdout.readline())
+        assert reply["id"] == request_id and "error" not in reply
+        return reply["result"]
+
+def connect():
+    global mcp
+    mcp = subprocess.Popen([relay["command"], *relay["args"]], env={
+        **os.environ, **relay.get("env", {})
+    }, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    exchange("initialize", {"protocolVersion": "2025-06-18"}, 1)
+    exchange("notifications/initialized", {})
+    assert "peers" in {tool["name"] for tool in exchange("tools/list", {}, 2)["tools"]}
+    with pathlib.Path("connections").open("a") as log:
+        log.write("initialize/list" + chr(10))
+
+def disconnect():
+    mcp.stdin.close()
+    mcp.wait(timeout=3)
+
+config = arg("--mcp-config")
+servers = json.loads(config if config.startswith("{") else pathlib.Path(config).read_text())
+assert "-p" in sys.argv or "--print" in sys.argv
+assert {"--verbose", "--bare", "--strict-mcp-config", "--replay-user-messages"} <= set(sys.argv)
+assert arg("--input-format") == arg("--output-format") == "stream-json"
+assert arg("--permission-mode") == "dontAsk"
+assert arg("--setting-sources") == ""
+assert set(arg("--tools").split(",")) == {"Read", "Glob", "Grep"}
+unsafe_flags = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}
+assert not unsafe_flags.intersection(sys.argv)
+scope = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
+attempt_dir = pathlib.Path(os.environ["MZ_RELAY_MANAGED_AUTH_FILE"]).parent
+assert scope.is_relative_to(attempt_dir) and scope.stat().st_mode & 0o077 == 0
+settings = arg("--settings")
+settings = json.loads(settings if settings.startswith("{") else pathlib.Path(settings).read_text())
+permissions = settings["permissions"]
+assert permissions.get("defaultMode", "dontAsk") == "dontAsk"
+assert all(rule in {"Read", "Glob", "Grep"} or rule.startswith("mcp__relay")
+           for rule in permissions.get("allow", []))
+assert not settings.get("hooks") and not settings.get("env")
+assert not settings.get("apiKeyHelper")
+assert set(servers["mcpServers"]) == {"relay"}
+relay = servers["mcpServers"]["relay"]
+assert relay["args"][-3:] == ["mcp", "--harness", "claude"]
+session = arg("--session-id")
+pathlib.Path("argv.json").write_text(json.dumps(sys.argv[1:]))
+plugin = pathlib.Path(arg("--plugin-dir"))
+assert plugin.is_relative_to(attempt_dir)
+manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+skill = plugin / "skills/relay-check/SKILL.md"
+assert "isolated skill body" in skill.read_text()
+mode = pathlib.Path("probe-mode").read_text()
+initialized = False
+model = "other-model" if mode == "model" else "test-model"
+connect()
+try:
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame["type"] == "control_request":
+            req = frame["request"]
+            command = req["subtype"]
+            data = {}
+            assert isinstance(frame["request_id"], str)
+            if command == "initialize" and not initialized:
+                initialized = True
+                account = {} if mode == "account" else {
+                    "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
+                }
+                commands = [{"name": manifest["name"] + ":relay-check"}]
+                models = [{"value": "sonnet", "resolvedModel": model}]
+                data = dict(commands=commands, models=models,
+                            account=account, claude_code_version="2.1.332",
+                            current_permission_mode=arg("--permission-mode"))
+            elif initialized and command == "mcp_toggle":
+                assert req["serverName"] == "relay"
+                connect() if req["enabled"] else disconnect()
+            elif initialized and command == "mcp_status":
+                data = {"mcpServers": [{"name": "relay", "status": "connected",
+                        "tools": [{"name": "mcp__relay__peers"}]}]}
+            else:
+                emit(type="control_response", response=dict(
+                     subtype="error", request_id=frame["request_id"], error="unsupported control"))
+                continue
+            emit(type="control_response", response=dict(
+                 subtype="success", request_id=frame["request_id"], response=data))
+            continue
+        assert initialized and frame["type"] == "user" and frame["message"]["role"] == "user"
+        assert isinstance(frame["uuid"], str)
+        content = frame["message"]["content"]
+        emit(type="system", subtype="init", session_id=session, model=model,
+             apiKeySource=account.get("apiKeySource", "none"), permissionMode="dontAsk")
+        emit(**{**frame, "isReplay": True, "session_id": session})
+        with pathlib.Path("turns").open("a") as log:
+            log.write(json.dumps(content) + chr(10))
+        probe = "mcp__relay__peers" in content
+        if probe:
+            if mode == "timeout":
+                continue
+            result = {}
+            if mode != "error":
+                result = exchange("tools/call", {"name": "peers", "arguments": {}}, 3)
+            emit(type="assistant", session_id=session, message={"content": [
+                {"type": "tool_use", "id": "toolu_peers", "name": "mcp__relay__peers",
+                 "input": {"sensitive": "raw-private-payload"}}
+            ]})
+            emit(type="user", session_id=session, message={"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_peers",
+                 "is_error": mode == "error" or result.get("isError", False)}
+            ]})
+        emit(type="result", subtype="success", is_error=False, session_id=session)
+finally:
+    if mcp.poll() is None:
+        disconnect()
+"""
+
+
+@dataclass(frozen=True)
+class _ClaudeRig:
+    relay: ServiceRig
+    identity: ManagedIdentity
+    client: KeeperClient
+    request: LaunchRequest
+    adapter: ClaudeAdapter
+    sentinel: Path
+
+    def start(self) -> None:
+        assert self.client.start()
+        assert not self.client.start()
+        assert wait_until(lambda: self.client.snapshot().phase is KeeperPhase.RUNNING, 8)
+
+    def ready(self) -> bool:
+        attempt = self.client.attempt
+        return attempt.worker_id in self.relay.store.ready_names(
+            {attempt.worker_id: attempt.attempt_id}
+        )
+
+    def probe_state(self) -> ProbeState:
+        return self.client.inspect().probe
+
+
+@pytest.fixture
+def claude_executable(tmp_path: Path) -> Path:
+    executable = tmp_path / "claude"
+    executable.write_text(f"#!{sys.executable}\n" + _WIRE)
+    executable.chmod(0o700)
+    return executable
+
+
+def _profile(executable: Path) -> HarnessProfile:
+    return HarnessProfile(
+        "test",
+        Harness.CLAUDE,
+        executable,
+        "test-account",
+        "test-model",
+        Label.LOCAL,
+        frozenset({"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}),
+        ToolMode.READ_ONLY,
+        ProfileScope.READ_ONLY,
+    )
+
+
+@pytest.fixture
+def claude_rig(
+    managed_rig: tuple[ServiceRig, ManagedIdentity], relay_env: dict[str, str]
+) -> Iterator[_ClaudeRig]:
+    relay, identity = managed_rig
+    identity.records.create_project(
+        ProjectSpec("claude", "Claude", "repo"),
+        scope=SCOPE,
+        operation_id="create-claude",
+        workers=(WorkerSpec("builder", Harness.CLAUDE, "test", "builder"),),
+    )
+    worker = identity.records.team("claude")[0].worker_id
+    attempt = AttemptRef.fresh(worker)
+    root = relay.home / "keepers"
+    sentinel = relay.home / "personal-claude" / "settings.json"
+    sentinel.parent.mkdir()
+    sentinel.write_text('{"permissions":{"defaultMode":"bypassPermissions","allow":["Bash"]}}')
+    project_settings = relay.home / ".claude" / "settings.json"
+    project_settings.parent.mkdir()
+    project_settings.write_bytes(sentinel.read_bytes())
+    driver_entry = (
+        f"import sys; sys.path.insert(0, {str(SRC)!r}); "
+        "from mz_relay.cli import main; "
+        "from mz_relay.roster import Harness; "
+        "from mz_relay.managed.claude_driver import ClaudeDriver; "
+        "raise SystemExit(main(sys.argv[1:], keeper_drivers={Harness.CLAUDE: ClaudeDriver}))"
+    )
+    client = KeeperClient(
+        root,
+        attempt,
+        command=lambda *args: [sys.executable, "-I", "-c", driver_entry, *args],
+        env={
+            **relay_env,
+            "ANTHROPIC_API_KEY": "fake-wire-only",
+            "CLAUDE_CONFIG_DIR": str(sentinel.parent),
+        },
+    )
+    adapter = ClaudeAdapter(clock=relay.clock, keeper_root=root)
+    relay.service = RelayService(
+        ServiceDeps(
+            relay.store,
+            relay.roster,
+            relay.clock,
+            {Harness.CLAUDE: adapter},
+            relay.paths,
+            relay.changed,
+            __version__,
+            relay.extensions,
+            managed=identity,
+        )
+    )
+    skill = ResolvedSkill(
+        "relay-check",
+        relay.home / "unmaterialized" / "SKILL.md",
+        "---\nname: relay-check\ndescription: Check discovery.\n---\n\nisolated skill body\n",
+        SkillMode.PRELOAD,
+        True,
+    )
+    request = LaunchRequest(
+        attempt,
+        _profile(Path("/unconfigured")),
+        PreparedWorkspace(relay.home, relay.home / ".git", "a" * 40, None),
+        ResolvedResources(skills=(skill,)),
+        probe_timeout_s=5,
+    )
+    # The test service needs the expected active attempt before Claude can register its bridge.
+    with identity.records.connect() as db:
+        db.execute(
+            "INSERT INTO managed_attempts"
+            "(attempt_id, worker_id, revision, process_state, workspace_path) "
+            "VALUES (?, ?, 0, 'running', ?)",
+            (attempt.attempt_id, worker, str(relay.home)),
+        )
+    with service_wire(relay):
+        try:
+            yield _ClaudeRig(relay, identity, client, request, adapter, sentinel)
+        finally:
+            if client.status_file.exists():
+                owner = client.snapshot().keeper
+                if owner is not None and owner.is_current():
+                    os.killpg(owner.pid, signal.SIGKILL)
+
+
+def _prepare(rig: _ClaudeRig, request: LaunchRequest, mode: str) -> None:
+    rig.relay.home.joinpath("probe-mode").write_text(mode)
+    auth = rig.client.prepare(request)
+    rig.identity.set_credential(rig.client.attempt, auth.credential)
+
+
+@pytest.mark.parametrize("prompt", ["", "Summarize workspace files."])
+def test_start_probe_reattach_refresh_and_route(
+    claude_rig: _ClaudeRig, claude_executable: Path, prompt: str
+) -> None:
+    rig = claude_rig
+    request = replace(
+        rig.request,
+        profile=replace(rig.request.profile, executable=claude_executable),
+        initial_prompt=prompt,
+    )
+    personal_config = rig.sentinel.read_bytes()
+    _prepare(rig, request, "ok")
+    rig.start()
+    assert wait_until(lambda: rig.probe_state() is ProbeState.SUCCEEDED, 8)
+    assert rig.ready()
+    attached = rig.client.attach()
+    assert attached.native is not None
+    assert attached.native.pid is not None
+    assert attached.capabilities is not None
+    assert attached.capabilities.native_preload
+    assert DriverEvent("tool", "mcp__relay__peers") in attached.events
+    assert DriverEvent("profile_auth", "anthropic_api_key") in attached.events
+    assert DriverEvent("model", "test-model") in attached.events
+    assert "raw-private-payload" not in str(attached.events)
+    argv = json.loads((rig.relay.home / "argv.json").read_text())
+    assert "--bare" in argv
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--model") + 1] == request.profile.model
+    assert argv[argv.index("--session-id") + 1] == attached.native.reference
+    assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+    assert set(argv[argv.index("--tools") + 1].split(",")) == {"Read", "Glob", "Grep"}
+
+    relay, attempt = rig.relay, rig.client.attempt
+    hook = relay.hello(client="hook")
+    relay.register(
+        hook,
+        attempt.worker_id,
+        harness="claude",
+        managed_attempt=attempt.attempt_id,
+        managed_credential=rig.client.read_auth(rig.client.directory).credential,
+        delivery={"keeper": True},
+    )
+    message = envelope(mid(1), to=attempt.worker_id, at=relay.clock.now(), body="native delivery")
+    relay.store.insert_message(
+        message, Status.QUEUED, relay.clock.now(), next_attempt_at=relay.clock.now()
+    )
+    engine = DeliveryEngine(
+        EngineDeps(
+            relay.store, relay.service.effective_roster, {Harness.CLAUDE: rig.adapter}, relay.clock
+        )
+    )
+    assert engine.run_once(Harness.CLAUDE) == 1
+    row = relay.store.get(message.source, message.id)
+    assert row is not None
+    assert row.status is Status.DELIVERED
+    assert [item.envelope.id for item in relay.store.awaiting_ack(attempt.worker_id)] == [
+        message.id
+    ]
+    rendered = render_text(message, relay.service.effective_roster())
+    assert (
+        rig.client.deliver(message.id, rendered, source=message.source)
+        is DeliveryAcceptance.ACCEPTED
+    )
+    with pytest.raises(KeeperError):
+        rig.client.deliver(message.id, "changed", source=message.source)
+    relay.store.mark_all_offline()
+    assert not rig.ready()
+    assert rig.client.probe() is ProbeState.PENDING
+    assert wait_until(lambda: rig.probe_state() is ProbeState.SUCCEEDED, 8)
+    assert rig.ready()
+    assert rig.client.attach().native == attached.native
+    log = (relay.home / "turns").read_text()
+    assert log.count("native delivery") == 1
+    assert (relay.home / "connections").read_text().splitlines() == ["initialize/list"] * 2
+    if prompt:
+        assert log.index("mcp__relay__peers") < log.index(prompt)
+    assert rig.client.stop().phase is KeeperPhase.STOPPED
+    assert rig.sentinel.read_bytes() == personal_config
+    assert set(rig.sentinel.parent.iterdir()) == {rig.sentinel}
+    assert (relay.home / ".claude" / "settings.json").read_bytes() == personal_config
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("error", ProbeState.FAILED),
+        ("timeout", ProbeState.TIMED_OUT),
+        ("model", ProbeState.FAILED),
+        ("account", ProbeState.FAILED),
+    ],
+)
+def test_probe_failure_keeps_reference(
+    claude_rig: _ClaudeRig, claude_executable: Path, mode: str, expected: ProbeState
+) -> None:
+    rig = claude_rig
+    request = replace(
+        rig.request,
+        profile=replace(rig.request.profile, executable=claude_executable),
+        probe_timeout_s=1.5 if mode == "timeout" else 5,
+    )
+    _prepare(rig, request, mode)
+    rig.start()
+    original = rig.client.attach().native
+    assert original is not None
+    assert original.reference
+    assert wait_until(lambda: rig.probe_state() is expected, 8)
+    assert not rig.ready()
+    fresh = KeeperClient(rig.client.root, rig.client.attempt)
+    assert fresh.attach().native == original
+
+
+@pytest.mark.parametrize("version", ["", "2.1.333 (Claude Code)"])
+def test_unknown_cli_version_is_unsupported(tmp_path: Path, version: str) -> None:
+    from mz_relay.managed.claude_driver import ClaudeDriver
+
+    binary = tmp_path / "claude"
+    binary.write_text(f"#!{sys.executable}\nprint({version!r})\n")
+    binary.chmod(0o700)
+    with pytest.raises(ValueError, match="Claude"):
+        ClaudeDriver().validate(_profile(binary))
+
+
+def _managed_invocation(binary: Path, pid: int, model: str) -> str:
+    argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().removesuffix("\0").split("\0")
+    forbidden = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}
+    if forbidden.intersection(argv):
+        pytest.fail("managed Claude invocation requested a permission bypass", pytrace=False)
+    if Path(argv[0]).resolve() != binary:
+        pytest.fail("managed Claude executable differs from the selected binary", pytrace=False)
+    booleans = {"--verbose", "--bare", "--strict-mcp-config", "--replay-user-messages"}
+    verified = {
+        "--input-format": "stream-json",
+        "--output-format": "stream-json",
+        "--permission-mode": "dontAsk",
+        "--tools": "Read,Glob,Grep",
+        "--setting-sources": "",
+        "--model": model,
+    }
+    protected = {"--session-id", "--settings", "--mcp-config", "--plugin-dir"}
+    optional = {"--append-system-prompt-file", "--allowedTools", "--allowed-tools"}
+    seen: set[str] = set()
+    args = iter(argv[1:])
+    summary = [str(binary)]
+    for flag in args:
+        if flag in seen:
+            pytest.fail("managed Claude invocation repeats an option", pytrace=False)
+        seen.add(flag)
+        if flag in booleans or flag in {"-p", "--print"}:
+            summary.append(flag)
+        elif flag in verified:
+            if next(args, None) != verified[flag]:
+                pytest.fail(
+                    "managed Claude invocation has an unexpected option value", pytrace=False
+                )
+            summary.extend((flag, verified[flag]))
+        elif flag in protected or flag in optional:
+            if not next(args, None):
+                pytest.fail("managed Claude invocation is missing an option value", pytrace=False)
+            summary.extend((flag, "<redacted>"))
+        else:
+            pytest.fail("managed Claude invocation has an unrecognized argument", pytrace=False)
+    if len(seen & {"-p", "--print"}) != 1 or not (booleans | verified.keys() | protected) <= seen:
+        pytest.fail("managed Claude invocation is missing required options", pytrace=False)
+    return shlex.join(summary)
+
+
+@pytest.mark.live_claude
+def test_live_managed_claude_compatibility(claude_rig: _ClaudeRig) -> None:
+    """Run explicitly with an authorized API key, account alias, and model."""
+    account = os.environ.get("MZ_RELAY_LIVE_CLAUDE_ACCOUNT")
+    model = os.environ.get("MZ_RELAY_LIVE_CLAUDE_MODEL")
+    executable = shutil.which(os.environ.get("MZ_RELAY_LIVE_CLAUDE_EXE", "claude"))
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not account or not model or not executable or not key:
+        pytest.skip("requires an authorized Claude executable, account alias, model and API key")
+    assert safe_identifier(account, 80)
+    assert safe_identifier(model, 80)
+    rig = claude_rig
+    # Build the live client with the explicitly authorized key and the otherwise isolated relay env.
+    client = KeeperClient(
+        rig.client.root,
+        rig.client.attempt,
+        command=rig.client.command,
+        env={
+            "PATH": os.environ["PATH"],
+            "MZ_RELAY_HOME": str(rig.relay.home),
+            "ANTHROPIC_API_KEY": key,
+        },
+    )
+    rig = replace(rig, client=client)
+    binary = Path(executable).resolve()
+    version = subprocess.run(
+        [str(binary), "--version"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    ).stdout.strip()
+    print(f"claude={binary} version={version} profile={account} requested_model={model}")
+    request = replace(
+        rig.request,
+        profile=replace(rig.request.profile, executable=binary, account=account, model=model),
+        probe_timeout_s=90,
+    )
+    _prepare(rig, request, "ok")
+    rig.start()
+    native = rig.client.attach().native
+    assert native is not None
+    assert native.pid is not None
+    print(f"managed invocation {_managed_invocation(binary, native.pid, model)}")
+    assert wait_until(lambda: rig.probe_state() is not ProbeState.PENDING, 95)
+    state = rig.client.inspect()
+    assert state.probe is ProbeState.SUCCEEDED, state.events
+    assert rig.ready()
+    assert DriverEvent("skill_available", "relay-check") in state.events
+    assert DriverEvent("profile_auth", "anthropic_api_key") in state.events
+    assert DriverEvent("model", model) in state.events
+    rig.relay.store.mark_all_offline()
+    assert not rig.ready()
+    assert rig.client.probe() is ProbeState.PENDING
+    assert wait_until(lambda: rig.probe_state() is not ProbeState.PENDING, 95)
+    state = rig.client.inspect()
+    assert state.probe is ProbeState.SUCCEEDED, state.events
+    assert rig.ready()
+    assert rig.client.attach().native == native
+    assert (
+        rig.client.deliver(mid(2), "Reply with 'ready'.", source="alice")
+        is DeliveryAcceptance.ACCEPTED
+    )
+    assert rig.client.stop().phase is KeeperPhase.STOPPED
+    print(f"model={model} auth=anthropic_api_key")
+    print("empty-start=peers refresh=same-session skill=relay-check input=accepted")

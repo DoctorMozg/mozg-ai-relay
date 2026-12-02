@@ -1,4 +1,4 @@
-"""Claude delivery: a frame to the session's inbox socket, confirmed by its transcript line."""
+"""Claude delivery through static inbox sockets and managed keeper sessions."""
 
 from __future__ import annotations
 
@@ -23,12 +23,16 @@ from mz_relay.clock import Clock
 from mz_relay.delivery import DeliveryBinding, DeliveryJob, DeliveryResult, Outcome
 from mz_relay.envelope import Status
 from mz_relay.errors import BindingError
-from mz_relay.roster import AgentSpec, ToolMode
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import DeliveryAcceptance
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
 
 log = logging.getLogger(__name__)
 
 NATIVE = "native"
 FALLBACK = "fallback"
+KEEPER = "keeper"
 BUSY_DETAIL = "recipient busy; read_only deliveries wait for idle"
 # Claude never answers on its inbox socket, so this only bounds connect and sendall.
 POST_TIMEOUT_S = 5.0
@@ -77,11 +81,20 @@ class ClaudeAdapter:
     exhausted_status: Status = Status.FALLBACK
     via: str = "claude"
 
-    def __init__(self, *, clock: Clock, timing: ClaudeTiming = DEFAULT_TIMING) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Clock,
+        timing: ClaudeTiming = DEFAULT_TIMING,
+        keeper_root: Path | None = None,
+    ) -> None:
         if not isinstance(timing, ClaudeTiming):
             raise ValueError(f"timing must be a ClaudeTiming, got {type(timing).__name__}")
         self._clock = clock
         self._timing = timing
+        if keeper_root is not None and (not keeper_root.is_absolute() or ".." in keeper_root.parts):
+            raise ValueError("Claude keeper root must be an absolute local path")
+        self._keeper_root = keeper_root
         # Keyed by (source, id); a confirm after a daemon restart reads the whole transcript.
         self._marks: dict[tuple[str, str], _Mark] = {}
 
@@ -96,6 +109,10 @@ class ClaudeAdapter:
             return None
         if not isinstance(binding, Mapping):
             raise BindingError(f"claude delivery must be an object, got {type(binding).__name__}")
+        if spec.name.startswith(MANAGED_PREFIX):
+            if self._keeper_root is None or binding != {"keeper": True}:
+                raise BindingError("managed Claude delivery requires a keeper binding")
+            return DeliveryBinding(KEEPER, dict(binding))
         config_dir = _config_dir(spec, binding)
         if "messaging_socket" in binding:
             native = _native(binding)
@@ -129,6 +146,8 @@ class ClaudeAdapter:
         raise BindingError("claude delivery needs messaging_socket or rewake: true")
 
     def deliver(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == KEEPER:
+            return self._keeper_delivery(job)
         env = job.message.envelope
         if job.binding.mode != NATIVE:
             log.info("%s to %s goes to the waiter: no native inbox", env.id, env.to)
@@ -168,12 +187,40 @@ class ClaudeAdapter:
         return DeliveryResult(Outcome.NOT_CONFIRMED, detail)
 
     def confirm(self, job: DeliveryJob) -> DeliveryResult:
+        if job.binding.mode == KEEPER:
+            return self._keeper_delivery(job)
         env = job.message.envelope
         self._prune_marks()
         result = self._confirm(job)
         if result.outcome is not Outcome.HANDED_OFF:
             self._marks.pop((env.source, env.id), None)
         return result
+
+    def _keeper_delivery(self, job: DeliveryJob) -> DeliveryResult:
+        env = job.message.envelope
+        if (
+            self._keeper_root is None
+            or job.attempt_id is None
+            or not job.spec.name.startswith(MANAGED_PREFIX)
+            or env.to != job.spec.name
+        ):
+            return DeliveryResult(Outcome.UNREACHABLE, "missing managed Claude attempt binding")
+        try:
+            client = KeeperClient(self._keeper_root, AttemptRef(env.to, job.attempt_id))
+            acceptance = client.deliver(env.id, job.text, source=env.source)
+        except (KeeperError, ValueError):
+            # A disconnected reply can hide an accepted input. Only the same keeper may resolve it.
+            log.debug("Claude keeper delivery outcome unavailable for %s", env.id)
+            return DeliveryResult(Outcome.HANDED_OFF, "keeper receipt unavailable")
+        match acceptance:
+            case DeliveryAcceptance.ACCEPTED:
+                return DeliveryResult(Outcome.CONFIRMED)
+            case DeliveryAcceptance.REJECTED:
+                return DeliveryResult(Outcome.DEFERRED, "keeper did not accept input yet")
+            case DeliveryAcceptance.UNSUPPORTED:
+                return DeliveryResult(Outcome.UNREACHABLE, "keeper input is unsupported")
+            case DeliveryAcceptance.UNKNOWN:
+                return DeliveryResult(Outcome.HANDED_OFF, "keeper input acceptance is unknown")
 
     def _prune_marks(self) -> None:
         cutoff = self._clock.now() - (self._timing.busy_grace_s + MARK_MARGIN_S)
