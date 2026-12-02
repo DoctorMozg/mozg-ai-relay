@@ -257,16 +257,24 @@ def test_complete_evidence_rejects_an_extra_provider(
 
 
 def test_one_worker_cannot_supply_two_provider_identities(evidence: ReleaseEvidence) -> None:
-    claude, codex, *_ = evidence["providers"]
-    worker = claude["worker_id"]
-    codex["worker_id"] = worker
-    codex["mcp_worker_id"] = worker
-    codex["reconnected_worker_id"] = worker
-    codex["post_restart_mcp_worker_id"] = worker
-    for event in codex["delivery_trace"][1:]:
+    worker = provider_row(evidence, "claude")["worker_id"]
+    opencode = provider_row(evidence, "opencode")
+    opencode["worker_id"] = worker
+    opencode["mcp_worker_id"] = worker
+    opencode["reconnected_worker_id"] = worker
+    opencode["post_restart_mcp_worker_id"] = worker
+    for event in opencode["delivery_trace"][1:]:
         event["actor"] = worker
-    with pytest.raises(ValueError, match=r"claude|codex"):
+    with pytest.raises(ValueError, match=r"claude|opencode"):
         validate_release_evidence(evidence)
+
+
+@pytest.mark.parametrize("harness", ["pi", "opencode"])
+def test_generic_relay_mcp_does_not_prove_harness_transport(
+    evidence: ReleaseEvidence, harness: str
+) -> None:
+    row = provider_row(evidence, harness)
+    reject_provider_row(evidence, row, {**row, "transport": "relay_mcp"})
 
 
 @pytest.mark.parametrize("harness", HARNESSES)
@@ -456,6 +464,23 @@ def test_shared_scenario_requires_all_its_evidence(
     invalid_value: object,
 ) -> None:
     shared = dict(evidence["shared"]) | {field: invalid_value}
+    with pytest.raises(ValueError, match=field):
+        validate_release_evidence({**evidence, "shared": shared})
+
+
+@pytest.mark.parametrize(
+    "field",
+    [name for name, annotation in get_type_hints(SharedEvidence).items() if annotation is bool],
+)
+@pytest.mark.parametrize("value", [None, "false", 1], ids=["missing", "truthy-text", "truthy-int"])
+def test_shared_lifecycle_requires_explicit_boolean_evidence(
+    evidence: ReleaseEvidence, field: str, value: object
+) -> None:
+    shared: dict[str, object] = dict(evidence["shared"])
+    if value is None:
+        del shared[field]
+    else:
+        shared[field] = value
     with pytest.raises(ValueError, match=field):
         validate_release_evidence({**evidence, "shared": shared})
 
