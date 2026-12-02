@@ -30,6 +30,8 @@ log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 65_536
 # Base64 plus room for the JSON envelope and operation ID.
 RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
+# The editor can resubmit the worker definitions from a complete portable archive.
+_MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": ARCHIVE_LIMIT + 1024}
 MANAGED_PATH = "/api/managed"
 MANAGED_ACTIONS = frozenset(
     {
@@ -240,7 +242,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             action = path.removeprefix(f"{MANAGED_PATH}/")
             if action not in MANAGED_ACTIONS:
                 raise _Refused(HTTPStatus.NOT_FOUND, "unknown managed UI action")
-            budget = RESTORE_BODY_BYTES if action == "restore" else MAX_BODY_BYTES
+            budget = _MANAGED_BODY_BUDGETS.get(action, MAX_BODY_BYTES)
             self._managed(action, self._read_json(budget))
             return
         body = self._read_json()

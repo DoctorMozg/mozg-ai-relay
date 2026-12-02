@@ -287,6 +287,7 @@ export function createManagedDashboard({ api }) {
 
   return {
     actionApi: api,
+    actionControls: createManagedControls({ api }),
     selectActionProject,
     start: () => { if (state.status === "idle") return loadCatalog(); },
     getState,
@@ -484,8 +485,7 @@ function watchActivity(dashboard) {
 // App shares its controller. Standalone consumers can provide the same API and action slot.
 export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
-  const [controls] = useState(() => !renderActions && dashboard.actionApi
-    ? createManagedControls({ api: dashboard.actionApi }) : null);
+  const controls = renderActions ? null : dashboard.actionControls;
   const [actionState, setActionState] = useState(() => controls?.getState());
   const [state, setState] = useState(dashboard.getState);
   const grid = useRef(null);

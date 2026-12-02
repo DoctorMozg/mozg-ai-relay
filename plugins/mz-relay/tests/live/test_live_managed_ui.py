@@ -41,6 +41,7 @@ pytestmark = pytest.mark.live_ui
 WAIT_S = 25.0
 EDITOR = '[aria-label="Team setup"]'
 EDITOR_PROJECT = "demo-editor"
+EDITOR_SAVED_REVISION = 6
 START = "^Start(?: team)?$"
 SAVE = "^Save team$"
 EDIT = "^(Edit team|Team setup)$"
@@ -199,6 +200,11 @@ class Session:
                     const response = await trace.fetch(url, init);
                     row.status = response.status;
                     row.result = await response.clone().json();
+                    if (response.ok && url.pathname === '/api/managed/team_save'
+                        && trace.holdSnapshotAfterSave) {
+                        trace.holdSnapshotAfterSave = false;
+                        trace.holdNext = '/api/managed';
+                    }
                     if (definitions && row.query.after && trace.mismatchDefinition && response.ok) {
                         trace.mismatchDefinition = false;
                         row.result.revision += 1;
@@ -674,8 +680,10 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     create_project(ui, project, "Editor project")
     ui.fill("Project", project, within=".managed")
     editor_create(ui, files, project)
+    ui.text("Team saved at revision 1", within=".managed")
 
     seeded = editor_workers()
+    seeded["reviewer"]["guides"] = ["review-guide.md", "review-guide.md"]
     ui.action(
         "team_save",
         project=project,
@@ -684,6 +692,8 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
         workers=list(seeded.values()),
     )
     assert worker_definitions(ui, project, revision=2) == seeded
+    ui.button_disabled(START)
+    ui.text(r"saved team changed", within=EDITOR)
     assert all("definition" not in row for row in rows(ui.status(project), "workers"))
     ui.click("^relay$", within="nav[aria-label=Views]")
     ui.click("^dashboard$", within="nav[aria-label=Views]")
@@ -794,13 +804,23 @@ def editor_round_trip(ui: Session, files: ManagedFiles) -> None:
     ui.click(RELOAD, within=".managed")
     ui.field_value("Role", "Build the feature", slot="builder")
     ui.fill_editor("Role", "Build and verify", slot="builder")
+    ui.chrome.evaluate("window.relayTest.holdSnapshotAfterSave = true")
     ui.click(SAVE, within=EDITOR)
-    assert wait_until(lambda: ui.status(project)["revision"] == 5, WAIT_S)
-    expected = {**peer, "builder": {**peer["builder"], "role": "Build and verify"}}
-    assert worker_definitions(ui, project, revision=5) == expected
+    ui.await_held()
     final = wire_object(ui.requests(path)[-1]["body"])
     assert final["expected_revision"] == 4
     assert final["operation_id"] != wire_object(stale["body"])["operation_id"]
+    saved = {**peer, "builder": {**peer["builder"], "role": "Build and verify"}}
+    assert worker_definitions(ui, project, revision=5) == saved
+    ui.fill_editor("Role", "Build, verify, and report", slot="builder")
+    ui.release()
+    ui.click(SAVE, within=EDITOR)
+    ui.text(f"Team saved at revision {EDITOR_SAVED_REVISION}", within=".managed")
+    subsequent = wire_object(ui.requests(path)[-1]["body"])
+    assert subsequent["expected_revision"] == 5
+    assert subsequent["operation_id"] != final["operation_id"]
+    expected = {**peer, "builder": {**peer["builder"], "role": "Build, verify, and report"}}
+    assert worker_definitions(ui, project, revision=EDITOR_SAVED_REVISION) == expected
 
 
 def start_saved_editor_team(ui: Session, files: ManagedFiles) -> None:
@@ -816,7 +836,7 @@ def start_saved_editor_team(ui: Session, files: ManagedFiles) -> None:
     assert operation_id
     assert request == {
         "project": EDITOR_PROJECT,
-        "expected_revision": 5,
+        "expected_revision": EDITOR_SAVED_REVISION,
         "operation_id": operation_id,
     }
 
@@ -837,7 +857,7 @@ def start_saved_editor_team(ui: Session, files: ManagedFiles) -> None:
     assert [item["attempt_id"] for item in rows(ui.status(EDITOR_PROJECT), "attempts")] == [
         item["attempt_id"] for item in committed
     ]
-    assert all(item["revision"] == 5 for item in committed)
+    assert all(item["revision"] == EDITOR_SAVED_REVISION for item in committed)
 
 
 def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -> None:
@@ -863,7 +883,7 @@ def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -
     dialog = 'dialog[open], [role="dialog"], [role="alertdialog"]'
     path = "/api/managed/restart"
     ui.click(restart, within=".managed", keyboard=True, index=1)
-    ui.text(old_id, r"revision\s+5\b", within=dialog)
+    ui.text(old_id, rf"revision\s+{EDITOR_SAVED_REVISION}\b", within=dialog)
     assert not ui.requests(path)
     ui.until("document.documentElement.scrollWidth <= window.innerWidth")
     ui.capture(f"managed-restart-{width}")
@@ -871,7 +891,7 @@ def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -
     ui.until("/restart/i.test(document.activeElement?.textContent ?? '')")
     assert not ui.requests(path)
     ui.click(restart, within=".managed", keyboard=True, index=1)
-    ui.text(old_id, r"revision\s+5\b", within=dialog)
+    ui.text(old_id, rf"revision\s+{EDITOR_SAVED_REVISION}\b", within=dialog)
     assert not ui.requests(path)
     ui.click("^(Confirm restart|Restart worker|Restart)$", within=dialog, keyboard=True)
     ui.until("window.relayTest.requests.some(row => row.path.endsWith('/restart') && row.result)")
@@ -884,7 +904,7 @@ def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -
         "project": EDITOR_PROJECT,
         "worker_id": second["worker_id"],
         "attempt_id": old_id,
-        "expected_revision": 5,
+        "expected_revision": EDITOR_SAVED_REVISION,
     }
     untouched, replacement = rows(ui.status(EDITOR_PROJECT), "attempts")
     for field in ("worker_id", "attempt_id", "job_id"):
@@ -892,7 +912,7 @@ def restart_second_editor_worker(ui: Session, files: ManagedFiles, width: int) -
     assert untouched["process_state"] == "exited"
     assert replacement["worker_id"] == second["worker_id"]
     assert replacement["attempt_id"] != old_id
-    assert replacement["revision"] == 5
+    assert replacement["revision"] == EDITOR_SAVED_REVISION
     assert replacement["job_id"] != second["job_id"]
     assert replacement["job_id"] == wire_object(approved["result"])["job_id"]
     ui.capture(f"managed-dashboard-{width}")

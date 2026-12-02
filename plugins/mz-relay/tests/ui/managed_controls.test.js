@@ -110,7 +110,7 @@ test("replays saved-revision writes after daemon unavailability and rejected fet
   (await request("team_save", team)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
   await saving;
   assert.ok(controls.getState().error);
-  const rejectedSave = controls.retry();
+  const rejectedSave = controls.saveTeam([reviewer]);
   (await request("team_save", team)).reject(new TypeError("Failed to fetch"));
   await rejectedSave;
   assert.ok(controls.getState().error);
@@ -125,7 +125,7 @@ test("replays saved-revision writes after daemon unavailability and rejected fet
   initial.reject(new TypeError("Failed to fetch"));
   await starting;
   assert.ok(controls.getState().error);
-  const unavailableStart = controls.retry();
+  const unavailableStart = controls.start();
   (await request("start", body)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
   await unavailableStart;
   assert.ok(controls.getState().error);
@@ -134,6 +134,39 @@ test("replays saved-revision writes after daemon unavailability and rejected fet
   await retry;
   assert.equal(controls.getState().pending, false);
   assert.equal(controls.getState().error, null);
+});
+
+test("retains an uncertain operation when switching panels and projects", async () => {
+  for (const returnBeforeFailure of [false, true]) {
+    const { controls, request, show } = await rig();
+    const start = { project: "atlas", expected_revision: 7, operation_id: "operation-1" };
+    const starting = controls.start();
+    const lost = await request("start", start);
+    show("harbor", 8);
+    if (returnBeforeFailure) show("atlas", 7);
+    lost.reject(new TypeError("Failed to fetch"));
+    await starting;
+    if (!returnBeforeFailure) {
+      assert.equal(controls.getState().canRetry, false);
+      show("atlas", 7);
+    }
+    assert.equal(controls.getState().canRetry, true);
+    controls.clear();
+    const replay = controls.start();
+    (await request("start", start)).resolve({ project_id: "atlas", revision: 7, jobs: ["job-atlas"] });
+    await replay;
+    assert.equal(controls.getState().canRetry, false);
+  }
+});
+
+test("refuses to start a newer team on behalf of a stale editor", async () => {
+  const { controls, noRequest, request, show } = await rig();
+  show("atlas", 8);
+  await noRequest(controls.start(7));
+  const start = controls.start(8);
+  (await request("start", { project: "atlas", expected_revision: 8, operation_id: "operation-1" }))
+    .resolve({ project_id: "atlas", revision: 8, jobs: ["job-atlas"] });
+  await start;
 });
 
 test("shows revision conflicts and requires a current revision before resubmitting the team", async () => {
