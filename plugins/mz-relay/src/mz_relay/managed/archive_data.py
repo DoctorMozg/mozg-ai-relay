@@ -7,8 +7,11 @@ import binascii
 import json
 import math
 import re
+import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from pathlib import Path
 from typing import TypedDict, cast
 
 from mz_relay.errors import RelayError
@@ -25,6 +28,14 @@ from mz_relay.managed.contracts import (
     WorkspaceSpec,
 )
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
+from mz_relay.managed.team_data import _WORKER_SELECT, ManagedWorker, _worker
+from mz_relay.managed.workspace import (
+    WorkspaceRequest,
+    _git,
+    _output,
+    inspect_workspace,
+    prepare_workspace,
+)
 from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness
 
 ARCHIVE_LIMIT = 512 * 1024
@@ -373,3 +384,186 @@ def decode_upload(content: str) -> bytes:
     if len(raw) > ARCHIVE_LIMIT:
         raise RelayError("invalid_args", "archive size exceeds the decoded limit")
     return raw
+
+
+def _budget_error() -> RelayError:
+    return RelayError("invalid_args", "portable project exceeds the archive size limit")
+
+
+def encode_archive(data: ArchiveData) -> bytes:
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    if len(raw) > ARCHIVE_LIMIT:
+        raise _budget_error()
+    return raw
+
+
+def _select(db: sqlite3.Connection, statement: str, project: str) -> list[Row]:
+    result: list[Row] = []
+    size = 0
+    for row in db.execute(statement, (project,)):
+        item: Row = dict(row)
+        size += len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode())
+        if size > ARCHIVE_LIMIT:
+            raise _budget_error()
+        result.append(item)
+    return result
+
+
+def _worker_wire(worker: ManagedWorker) -> Row:
+    spec = worker.spec
+    if spec is None:
+        return {"worker_id": worker.worker_id, "slot_key": worker.slot_key, "retired": True}
+    return {
+        "worker_id": worker.worker_id,
+        **asdict(spec),
+        "grants": {
+            "board_read": spec.grants.board_read,
+            "board_write": spec.grants.board_write,
+            "actions": sorted(spec.grants.actions),
+            "send_peers": sorted(spec.grants.send_peers),
+        },
+    }
+
+
+def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
+    spec = db.execute(
+        "SELECT p.name AS slug, p.title, m.repo_alias, m.revision, p.archived,"
+        " p.created_at, p.default_access FROM managed_projects m"
+        " JOIN projects p ON p.name=m.project WHERE m.project=?",
+        (project,),
+    ).fetchone()
+    if spec is None:
+        raise RelayError("not_found", "no managed project")
+    workers: list[Row] = []
+    size = 0
+    for row in db.execute(f"{_WORKER_SELECT} WHERE w.project=? ORDER BY w.slot_key", (project,)):
+        worker = _worker_wire(_worker(row))
+        size += len(json.dumps(worker, ensure_ascii=False).encode())
+        if size > ARCHIVE_LIMIT:
+            raise _budget_error()
+        workers.append(worker)
+    tickets = _select(
+        db,
+        "SELECT id,n,title,body,acceptance,state,priority,creator,designated_worker,"
+        "version,created_at,updated_at FROM tasks WHERE project=? ORDER BY n",
+        project,
+    )
+    for ticket in tickets:
+        if ticket["state"] == "in_progress":
+            ticket["state"] = "open"
+    # Keep relationships inside the selected project. Other projects are separate archives.
+    dependencies = _select(
+        db,
+        "SELECT d.task,d.depends_on FROM task_deps d JOIN tasks t ON t.id=d.task"
+        " JOIN tasks p ON p.id=d.depends_on AND p.project=t.project WHERE t.project=?"
+        " ORDER BY d.task,d.depends_on",
+        project,
+    )
+    return {
+        "version": _VERSION,
+        "project": dict(spec),
+        "workers": workers,
+        "grants": _select(
+            db, "SELECT agent,access FROM grants WHERE project=? ORDER BY agent", project
+        ),
+        "tickets": tickets,
+        "dependencies": dependencies,
+        "reports": _select(
+            db,
+            "SELECT e.task,e.actor,e.at,e.kind,e.note FROM task_events e"
+            " JOIN tasks t ON t.id=e.task WHERE t.project=? ORDER BY e.id",
+            project,
+        ),
+        "sessions": _select(
+            db,
+            "SELECT a.worker_id,a.attempt_id,coalesce(s.native_session_id,a.native_session_id)"
+            " AS native_session_id,a.revision FROM managed_attempts a"
+            " JOIN managed_workers w ON w.worker_id=a.worker_id"
+            " LEFT JOIN managed_archive_sessions s ON s.attempt_id=a.attempt_id"
+            " WHERE w.project=? AND (a.is_current OR s.attempt_id IS NOT NULL)"
+            " ORDER BY a.worker_id,a.revision,a.attempt_id",
+            project,
+        ),
+        "notes": [],
+        "git": {},
+    }
+
+
+def capture_notes(db: sqlite3.Connection, project: str) -> list[Row]:
+    return _select(
+        db,
+        "SELECT id,author,kind,title,body,created_at FROM notes WHERE project=? ORDER BY id",
+        project,
+    )
+
+
+def capture_git(repo: Path) -> Row:
+    view = inspect_workspace(prepare_workspace(WorkspaceRequest(repo, WorkspaceSpec())))
+    result = _git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)",
+        "refs/heads/",
+        "refs/tags/",
+        stdout_limit=ARCHIVE_LIMIT,
+    )
+    if len(result.stdout) > ARCHIVE_LIMIT:
+        raise _budget_error()
+    refs: list[Row] = []
+    for line in _output(result, "could not list portable Git refs").splitlines():
+        name, kind, obj, target_kind, target = line.split("\t")
+        if kind == "commit":
+            refs.append({"name": name, "commit": obj})
+        elif target_kind == "commit":
+            refs.append({"name": name, "commit": target})
+    return {
+        "head": view.head_commit,
+        "dirty": any(change.status != "??" for change in view.changed_files),
+        "untracked": any(change.status == "??" for change in view.changed_files),
+        "truncated": view.changes_truncated,
+        "refs": refs,
+    }
+
+
+class RefResult(TypedDict):
+    restored_refs: list[Row]
+    unresolved_refs: list[Row]
+
+
+def _restore_ref_name(project: str, ref: GitRef) -> str:
+    return f"refs/mz-relay/restored/{project}/{sha256(ref.name.encode()).hexdigest()}"
+
+
+def _ref_value(repo: Path, name: str) -> str | None:
+    if _git(repo, "symbolic-ref", "-q", name).returncode == 0:
+        raise RelayError("conflict", "portable Git ref collides with a local symbolic ref")
+    result = _git(repo, "show-ref", "--hash", "--verify", name)
+    return _output(result, "could not read portable Git ref") if result.returncode == 0 else None
+
+
+def validate_git(repo: Path, archive: ParsedArchive) -> None:
+    for ref in archive.refs:
+        if _git(repo, "check-ref-format", ref.name).returncode != 0:
+            raise RelayError("invalid_args", "archive contains an invalid Git ref")
+        existing = _ref_value(repo, _restore_ref_name(archive.project.slug, ref))
+        if existing is not None and existing != ref.commit:
+            raise RelayError("conflict", "portable Git ref already exists with different content")
+
+
+def restore_git(repo: Path, archive: ParsedArchive) -> RefResult:
+    result: RefResult = {"restored_refs": [], "unresolved_refs": []}
+    for ref in archive.refs:
+        name = _restore_ref_name(archive.project.slug, ref)
+        card: Row = {"name": ref.name, "commit": ref.commit}
+        kind = _git(repo, "cat-file", "-t", ref.commit)
+        if kind.returncode != 0 or kind.stdout.strip() != b"commit":
+            result["unresolved_refs"].append(card)
+            continue
+        if _ref_value(repo, name) is None:
+            _git(repo, "update-ref", "--no-deref", name, ref.commit, "0" * len(ref.commit))
+        if _ref_value(repo, name) != ref.commit:
+            raise RelayError(
+                "conflict", "could not restore portable Git ref without replacing local state"
+            )
+        result["restored_refs"].append({**card, "restored_ref": name})
+    return result
