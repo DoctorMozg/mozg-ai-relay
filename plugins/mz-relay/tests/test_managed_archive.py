@@ -7,14 +7,16 @@ import json
 import os
 import shutil
 import signal
+import socketserver
 import sqlite3
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import Event
 from typing import Never
 
 import pytest
@@ -23,8 +25,10 @@ from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_object, wire_text
+from mz_relay.protocol import Request
 from mz_relay.relayd import DaemonConfig, RelayDaemon
 from mz_relay.roster import Harness
+from mz_relay.service import ConnState, RelayService
 from relay_rig import PROC_WAIT_S, SRC, FakeClock, InThread, paths_in, socket_accepts, wait_until
 from test_managed_control import (
     OPERATOR,
@@ -535,6 +539,121 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
         assert secret not in raw
 
 
+def observe_dispatch(patch: pytest.MonkeyPatch, arrivals: dict[str, Event]) -> None:
+    original = RelayService.dispatch
+
+    def watch(service: RelayService, conn: ConnState, request: Request) -> dict[str, object]:
+        action = str(request.args.get("action", request.args.get("tool", "")))
+        if action in arrivals:
+            arrivals[action].set()
+        return original(service, conn, request)
+
+    patch.setattr(RelayService, "dispatch", watch)
+
+
+def test_export_holds_project_writes_through_snapshot_capture(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    files = managed_files
+    paused, release, write_called, write_finished = Event(), Event(), Event(), Event()
+
+    def pause(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("snapshot_board", "after"):
+            paused.set()
+            assert release.wait(PROC_WAIT_S)
+
+    def mutate() -> str:
+        ticket = post(files, grant=False)
+        with files.client() as writer:
+            human(writer, "notes_add", project=PROJECT, title="Later", body="After snapshot")
+        write_finished.set()
+        return ticket
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        first = post(files)
+        human(client, "notes_add", project=PROJECT, title="First", body="Before snapshot")
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        observe_dispatch(monkeypatch, {"board_post": write_called})
+        exporter = InThread(lambda: human(client, "export", **ARGS))
+        try:
+            assert wait_until(lambda: paused.is_set() or exporter.done(), PROC_WAIT_S)
+            if exporter.done():
+                pytest.fail(f"export returned before the snapshot boundary: {exporter.result()}")
+            writer = InThread(mutate)
+            assert write_called.wait(PROC_WAIT_S)
+            assert not write_finished.wait(0.25)
+            assert sql_rows(files, "board", "SELECT id FROM tasks") == [(first,)]
+            assert sql_rows(files, "notes", "SELECT title FROM notes") == [("First",)]
+        finally:
+            release.set()
+        artifact = export_id(exporter.result())
+        second = writer.result()
+        snapshot = read_archive(download(client, artifact))
+        assert [row["id"] for row in rows(snapshot, "tickets")] == [first]
+        assert [row["title"] for row in rows(snapshot, "notes")] == ["First"]
+        current = human(client, "status", project=PROJECT)
+        assert {row["id"] for row in rows(current, "tickets")} == {first, second}
+        notes = human(client, "notes_list", project=PROJECT)
+        assert {row["title"] for row in rows(notes, "notes")} == {"First", "Later"}
+
+
+def published_exports(files: ManagedFiles) -> dict[str, bytes]:
+    exports = archive_root(files) / "exports"
+    return {path.stem: path.read_bytes() for path in exports.glob("*.json")}
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_export_publication_fault_preserves_complete_artifacts(
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    when: str,
+) -> None:
+    files = managed_files
+    interrupted = Event()
+
+    def prevent_reply(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("archive_replace", when):
+            interrupted.set()
+            raise OSError("interrupted archive publication")
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        create_project(client)
+        old_id = export_id(human(client, "export", **ARGS))
+        old_content = download(client, old_id)
+        assert published_exports(files) == {old_id: base64.b64decode(old_content)}
+        human(client, "notes_add", project=PROJECT, title="Later", body="Updated snapshot")
+        new_args = {**ARGS, "operation_id": "later-export"}
+        with monkeypatch.context() as patch:
+            patch.setattr(ManagedRuntime, "_archive_stage", prevent_reply, raising=False)
+            with pytest.raises(RelayError):
+                human(client, "export", **new_args)
+        assert interrupted.is_set()
+        published = published_exports(files)
+        assert published.pop(old_id) == base64.b64decode(old_content)
+        if when == "before":
+            assert published == {}
+            published_id = None
+        else:
+            (published_id,) = published
+            expected = read_archive(download(client, published_id))
+            assert [row["title"] for row in rows(expected, "notes")] == ["Later"]
+            assert published[published_id] == base64.b64decode(download(client, published_id))
+        assert download(client, old_id) == old_content
+
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        receipt = human(client, "export", **new_args)
+        identifier = export_id(receipt)
+        if published_id is not None:
+            assert identifier == published_id
+        assert human(client, "export", **new_args) == receipt
+        artifact = read_archive(download(client, identifier))
+        assert [row["title"] for row in rows(artifact, "notes")] == ["Later"]
+        assert download(client, old_id) == old_content
+        assert set(published_exports(files)) == {old_id, identifier}
+
+
 def crash_daemon(home: str, stage: str, when: str) -> int:
     """Subprocess entry point. Stop at the boundary so the parent can kill the daemon."""
     paths = paths_in(Path(home))
@@ -623,6 +742,7 @@ def assert_archive_progress(
 def test_restore_recovers_each_durable_boundary(
     portable: tuple[Snapshot, str],
     destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
     stage: str,
     when: str,
 ) -> None:
@@ -644,8 +764,19 @@ def test_restore_recovers_each_durable_boundary(
             attempt.result()
     assert not (files.paths.runtime_dir / "archive-keeper-called").exists()
 
+    bind = socketserver.UnixStreamServer.server_bind
+    checked = Event()
+
+    def check_before_bind(server: socketserver.UnixStreamServer) -> None:
+        expected = len(RESTORE_STAGES) if completed else 0
+        assert_archive_progress(files, snapshot, content, expected)
+        checked.set()
+        bind(server)
+
+    monkeypatch.setattr(socketserver.UnixStreamServer, "server_bind", check_before_bind)
     fresh = OfflineRuntime(files)
     with fresh.daemon(), files.client() as client:
+        assert checked.is_set()
         if completed == 0:
             assert rows(human(client, "list"), "projects") == []
             assert_archive_progress(files, snapshot, content, 0)
@@ -662,6 +793,130 @@ def test_restore_recovers_each_durable_boundary(
         assert list(refs_before_retry.values()) == [snapshot.head]
         assert_restored(client, snapshot)
     assert not fresh.keepers
+
+
+@dataclass(frozen=True)
+class Reader:
+    client: RelayClient
+    op: str
+    args: dict[str, object]
+
+    def read(self) -> dict[str, object]:
+        return self.client.call(self.op, self.args)
+
+
+def project_readers(stack: ExitStack, files: ManagedFiles) -> dict[str, Reader]:
+    readers: dict[str, Reader] = {}
+    for action in ("status", "notes_list"):
+        readers[action] = Reader(
+            stack.enter_context(files.client()),
+            "managed_human",
+            {
+                "action": action,
+                "operator_credential": OPERATOR,
+                "args": {"project": PROJECT},
+            },
+        )
+    for ext, action, args in (
+        ("board", "overview", {}),
+        ("notes", "list", {"project": PROJECT}),
+    ):
+        readers[action] = Reader(
+            stack.enter_context(files.client()),
+            "ext_human",
+            {
+                "ext": ext,
+                "action": action,
+                "operator_credential": OPERATOR,
+                "args": args,
+            },
+        )
+    for tool in ("board_list", "notes_search"):
+        client = stack.enter_context(files.client("mcp"))
+        readers[tool] = Reader(
+            client,
+            "ext_call",
+            {
+                "tool": tool,
+                "token": register(client, files, "alice"),
+                "args": {"project": PROJECT},
+            },
+        )
+    return readers
+
+
+def assert_no_staged_read(name: str, response: InThread[dict[str, object]]) -> None:
+    if not response.done():
+        return
+    try:
+        result = response.result()
+    except RelayError as error:
+        if error.code not in {"restore_pending", "not_found"}:
+            raise
+    else:
+        if name == "overview":
+            assert result["projects"] == []
+            assert result["tasks"] == []
+        elif name in {"notes_list", "list"}:
+            assert result["projects"] == []
+            assert result["notes"] == []
+        else:
+            pytest.fail(f"{name} exposed a staged project")
+
+
+def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    paused, release = Event(), Event()
+
+    def pause(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("board", "after"):
+            paused.set()
+            assert release.wait(PROC_WAIT_S)
+
+    with destination.daemon(), files.client() as client, ExitStack() as stack:
+        readers = project_readers(stack, files)
+        arrivals = {name: Event() for name in readers}
+        observe_dispatch(monkeypatch, arrivals)
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", pause, raising=False)
+        writer = InThread(lambda: restore(client, content))
+        try:
+            assert wait_until(lambda: paused.is_set() or writer.done(), PROC_WAIT_S)
+            if writer.done():
+                pytest.fail(f"restore returned before Board publication barrier: {writer.result()}")
+            assert sql_rows(files, "board", "SELECT project FROM managed_projects") == [(PROJECT,)]
+            assert sql_rows(files, "notes", "SELECT id FROM notes") == []
+            pending = {name: InThread(reader.read) for name, reader in readers.items()}
+            for arrival in arrivals.values():
+                assert arrival.wait(PROC_WAIT_S)
+            wait_until(lambda: all(response.done() for response in pending.values()), 0.25)
+            for name, response in pending.items():
+                assert_no_staged_read(name, response)
+        finally:
+            release.set()
+        assert writer.result()["project_id"] == PROJECT
+        for response in pending.values():
+            try:
+                response.result()
+            except RelayError as error:
+                if error.code not in {"restore_pending", "not_found"}:
+                    raise
+        status = readers["status"].read()
+        assert [row["id"] for row in rows(status, "tickets")] == [snapshot.ticket]
+        overview = readers["overview"].read()
+        assert [row["name"] for row in rows(overview, "projects")] == [PROJECT]
+        assert [row["id"] for row in rows(overview, "tasks")] == [snapshot.ticket]
+        for name in ("list", "notes_list"):
+            notes = readers[name].read()
+            assert notes["projects"] == [PROJECT]
+            assert [row["id"] for row in rows(notes, "notes")] == [snapshot.note]
+        assert snapshot.ticket in wire_text(readers["board_list"].read()["text"])
+        assert "Preserve this" in wire_text(readers["notes_search"].read()["text"])
+    assert not destination.keepers
 
 
 @pytest.mark.parametrize(
