@@ -82,7 +82,7 @@ test("settles an empty project list and recovers a failed list on refresh", asyn
   (await request()).reject(new Error("Relay fixture offline"));
   await starting;
   assert.equal(view.getState().status, "error");
-  assert.match(String(view.getState().error), /Relay fixture offline/);
+  assert.match(view.getState().error.message, /Relay fixture offline/);
   const refresh = view.refresh();
   (await request()).resolve(projects([]));
   await refresh;
@@ -470,7 +470,7 @@ for (const pollFails of [true, false]) {
     else pending.resolve({ ...initial, watch_seq: 21 });
     await poll;
     assert.equal(view.getState().status, "error");
-    assert.equal(view.getState().error, "catalog unavailable");
+    assert.equal(view.getState().error.message, "catalog unavailable");
 
     const retry = view.retry();
     (await request({ after: "atlas" })).resolve(projects(["harbor"]));
@@ -480,6 +480,35 @@ for (const pollFails of [true, false]) {
     assert.equal(view.getState().error, null);
   });
 }
+
+test("keeps the selected-project retry when a catalog page succeeds", async () => {
+  const { view, request } = await controller();
+  const start = view.start();
+  (await request()).resolve(projects(["atlas"], "atlas"));
+  const initial = snapshot("atlas");
+  (await request({ project: "atlas" })).resolve(initial);
+  await start;
+
+  const refresh = view.refresh();
+  (await request({ project: "atlas" })).reject(Object.assign(new Error("project unavailable"), { status: 403 }));
+  await refresh;
+  assert.equal(view.getState().status, "error");
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).resolve(projects(["harbor"]));
+  await more;
+
+  assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "harbor"]);
+  assert.equal(view.getState().status, "error");
+  assert.equal(view.getState().error.message, "project unavailable");
+  assert.equal(view.getState().snapshot, initial);
+
+  const retry = view.retry();
+  const current = snapshot("atlas", { watch_seq: 21 });
+  (await request({ project: "atlas" })).resolve(current);
+  await retry;
+  assert.equal(view.getState().status, "ready");
+  assert.equal(view.getState().snapshot, current);
+});
 
 const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
   project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
