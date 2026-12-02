@@ -102,13 +102,18 @@ test("sends only authorized aliases and the complete saved worker setup", async 
   await saving;
 });
 
-test("starts against the saved revision and replays an uncertain start with the same operation ID", async () => {
+test("replays saved-revision writes after daemon unavailability and rejected fetches", async () => {
   const { controls, request, show, loadCatalog } = await rig();
   await loadCatalog();
   const team = { project: "atlas", expected_revision: 7, operation_id: "operation-1", workers: [reviewer] };
   const saving = controls.saveTeam([reviewer]);
-  (await request("team_save", team)).reject(refused("timeout", "Team save outcome unknown", 504));
+  (await request("team_save", team)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
   await saving;
+  assert.ok(controls.getState().error);
+  const rejectedSave = controls.retry();
+  (await request("team_save", team)).reject(new TypeError("Failed to fetch"));
+  await rejectedSave;
+  assert.ok(controls.getState().error);
   const retrySave = controls.retry();
   (await request("team_save", team)).resolve({ project_id: "atlas", revision: 8 });
   await retrySave;
@@ -117,9 +122,13 @@ test("starts against the saved revision and replays an uncertain start with the 
   const starting = controls.start();
   const initial = await request("start", body);
   assert.equal(controls.getState().pending, true);
-  initial.reject(refused("timeout", "Start outcome unknown", 504));
+  initial.reject(new TypeError("Failed to fetch"));
   await starting;
-  assert.match(controls.getState().error.message, /outcome unknown/i);
+  assert.ok(controls.getState().error);
+  const unavailableStart = controls.retry();
+  (await request("start", body)).reject(refused("daemon_unavailable", "relay is unavailable", 503));
+  await unavailableStart;
+  assert.ok(controls.getState().error);
   const retry = controls.retry();
   (await request("start", body)).resolve({ project_id: "atlas", revision: 8, jobs: ["job-atlas"] });
   await retry;
