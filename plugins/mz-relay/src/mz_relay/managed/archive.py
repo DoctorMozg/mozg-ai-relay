@@ -19,9 +19,12 @@ from mz_relay.ext.board_data import transaction
 from mz_relay.ids import new_id, valid_id
 from mz_relay.managed.archive_data import (
     ARCHIVE_LIMIT,
+    GitReplay,
     ParsedArchive,
+    RefOutcome,
     RefResult,
     RestoreIdentity,
+    bind_repository,
     capture_board,
     capture_git,
     capture_notes,
@@ -30,20 +33,24 @@ from mz_relay.managed.archive_data import (
     decode_upload,
     encode_archive,
     migrate_archive,
+    parse_ref_plan,
+    plan_git,
     restore_board,
-    restore_git,
     restore_notes,
     validate_local,
+    worst_ref_result,
 )
 from mz_relay.managed.config import ManagedConfig
 from mz_relay.managed.contracts import ControlAction
 from mz_relay.managed.driver import wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords, _Mutation, project_record
+from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
 from mz_relay.service import ManagedControlCall
 
 log = logging.getLogger(__name__)
 RESTORE_INTENT = Path("archives", "restore-pending.json")
 _JOURNAL_LIMIT = 2 * ARCHIVE_LIMIT
+_RESTORE_REPLY_LIMIT = MAX_LINE_BYTES - 8192
 _NEXT = {"board": "notes", "notes": "refs", "refs": "publish"}
 
 
@@ -116,8 +123,25 @@ def _read_document(path: Path) -> dict[str, object] | None:
         raise RelayError("restore_pending", "invalid project restore journal or receipt") from exc
 
 
+def _document_bytes(data: object) -> bytes:
+    raw = json.dumps(data, separators=(",", ":"), allow_nan=False).encode()
+    if len(raw) > _JOURNAL_LIMIT:
+        raise RelayError("invalid_args", "restore journal or receipt exceeds the size limit")
+    return raw
+
+
 def _write_document(path: Path, data: object) -> None:
-    _atomic_write(path, json.dumps(data, separators=(",", ":"), allow_nan=False).encode())
+    _atomic_write(path, _document_bytes(data))
+
+
+def _check_reply(result: dict[str, object]) -> dict[str, object]:
+    if len(encode(Response(0, True, result=result))) > _RESTORE_REPLY_LIMIT:
+        raise RelayError("invalid_args", "restore reply exceeds the size limit")
+    return result
+
+
+def _restore_result(archive: ParsedArchive, refs: RefResult) -> dict[str, object]:
+    return _check_reply({"project_id": archive.project.slug, "revision": archive.revision, **refs})
 
 
 @dataclass(frozen=True)
@@ -133,9 +157,9 @@ class Journal(TypedDict):
     operation_id: str
     archive_sha256: str
     archive: str
-    repository: str
+    repository: dict[str, object]
     next_stage: str
-    refs: dict[str, object]
+    ref_plan: list[RefOutcome]
 
 
 class ProjectArchive:
@@ -183,7 +207,9 @@ class ProjectArchive:
                         data["notes"] = capture_notes(notes, project)
                     spec = project_record(board, project)
                     assert spec is not None
-                    data["git"] = capture_git(self.deps.config().resolve_repository(spec.spec))
+                    data["git"] = capture_git(
+                        self.deps.config().resolve_repository(spec.spec), board, project
+                    )
                     pending = encode_archive(data)
                     identifier = new_id()
                     revision = spec.revision
@@ -236,23 +262,28 @@ class ProjectArchive:
             return previous
         if self.pending:
             raise RelayError("restore_pending", "a project restore requires recovery")
-        repo = self._validate(archive)
+        binding = validate_local(archive, self.deps.config(), self.deps.principals())
+        plan = plan_git(binding, archive)
         with self.board.connect() as board, self.notes.connect() as notes:
             check_collisions(board, notes, archive)
         journal: Journal = {
             "operation_id": operation,
             "archive_sha256": identity.digest,
             "archive": base64.b64encode(raw).decode("ascii"),
-            "repository": str(repo),
+            "repository": binding.document(),
             "next_stage": "board",
-            "refs": {},
+            "ref_plan": plan,
         }
+        # Check the longest cursor and result before any project store is modified.
+        _document_bytes({**journal, "next_stage": "publish"})
+        maximum = _restore_result(archive, worst_ref_result(archive))
+        _document_bytes({"archive_sha256": identity.digest, "result": maximum})
         self._epoch += 1
         try:
             self.deps.stage("journal", "before")
             _write_document(self.intent, journal)
             self.deps.stage("journal", "after")
-            return self._finish(journal, archive, repo)
+            return self._finish(journal, GitReplay(binding, archive, identity, plan))
         finally:
             self._epoch += 1
 
@@ -264,9 +295,8 @@ class ProjectArchive:
             operation = wire_text(document["operation_id"])
             digest = wire_text(document["archive_sha256"])
             content = wire_text(document["archive"])
-            repository = wire_text(document["repository"])
+            repository = wire_object(document["repository"])
             stage = wire_text(document["next_stage"])
-            refs = wire_object(document["refs"])
             raw = decode_upload(content)
             if (
                 not valid_id(operation)
@@ -276,9 +306,21 @@ class ProjectArchive:
                 raise ValueError("invalid restore journal identity")
         except (KeyError, ValueError) as exc:
             raise RelayError("restore_pending", "invalid project restore journal") from exc
+        identity = RestoreIdentity(operation, digest)
+        if self._receipt(identity) is not None:
+            if stage != "publish":
+                raise RelayError("restore_pending", "restore receipt does not match its cursor")
+            self._retire_intent()
+            return
         archive = decode_archive(raw)
-        repo = self._validate(archive)
-        if str(repo) != repository:
+        try:
+            plan = parse_ref_plan(archive, document["ref_plan"])
+            binding = bind_repository(self.deps.config().resolve_repository(archive.project))
+        except (KeyError, ValueError, RelayError, OSError) as exc:
+            raise RelayError(
+                "restore_pending", "cannot verify the pending restore binding"
+            ) from exc
+        if binding.document() != repository:
             raise RelayError(
                 "restore_pending", "restore repository mapping changed during recovery"
             )
@@ -288,13 +330,10 @@ class ProjectArchive:
             "archive": content,
             "repository": repository,
             "next_stage": stage,
-            "refs": refs,
+            "ref_plan": plan,
         }
         log.info("recovering project restore for %s from %s", archive.project.slug, stage)
-        self._finish(journal, archive, repo)
-
-    def _validate(self, archive: ParsedArchive) -> Path:
-        return validate_local(archive, self.deps.config(), self.deps.principals())
+        self._finish(journal, GitReplay(binding, archive, identity, plan))
 
     def _receipt(self, identity: RestoreIdentity) -> dict[str, object] | None:
         previous = _read_document(self.restores / f"{identity.operation}.json")
@@ -302,10 +341,13 @@ class ProjectArchive:
             return None
         if previous.get("archive_sha256") != identity.digest:
             raise RelayError("conflict", "restore operation ID already used with different input")
-        return wire_object(previous.get("result"))
+        try:
+            return _check_reply(wire_object(previous.get("result")))
+        except ValueError as exc:
+            raise RelayError("restore_pending", "invalid saved restore result") from exc
 
-    def _finish(self, journal: Journal, archive: ParsedArchive, repo: Path) -> dict[str, object]:
-        identity = RestoreIdentity(journal["operation_id"], journal["archive_sha256"])
+    def _finish(self, journal: Journal, replay: GitReplay) -> dict[str, object]:
+        archive, identity = replay.archive, replay.identity
         while (stage := journal["next_stage"]) != "publish":
             self.deps.stage(stage, "before")
             if stage == "board":
@@ -315,27 +357,25 @@ class ProjectArchive:
                 with self.notes.connect() as notes:
                     restore_notes(notes, archive, identity)
             else:
-                refs: RefResult = restore_git(repo, archive)
-                journal["refs"] = dict(refs)
+                with self.board.connect() as board:
+                    replay.apply(board)
             self.deps.stage(stage, "effect")
             journal["next_stage"] = _NEXT[stage]
             _write_document(self.intent, journal)
             self.deps.stage(stage, "after")
         self.deps.stage("publish", "before")
-        receipt = self._receipt(identity)
-        if receipt is None:
-            receipt = {
-                "project_id": archive.project.slug,
-                "revision": archive.revision,
-                **journal["refs"],
-            }
-            _write_document(
-                self.restores / f"{identity.operation}.json",
-                {"archive_sha256": identity.digest, "result": receipt},
-            )
+        with self.board.connect() as board:
+            receipt = _restore_result(archive, replay.result(board))
+        _write_document(
+            self.restores / f"{identity.operation}.json",
+            {"archive_sha256": identity.digest, "result": receipt},
+        )
         self.deps.stage("publish", "effect")
-        self.intent.unlink()
-        _sync_directory(self.root)
+        self._retire_intent()
         self.deps.stage("publish", "after")
         log.info("published restored managed project %s", archive.project.slug)
         return receipt
+
+    def _retire_intent(self) -> None:
+        self.intent.unlink()
+        _sync_directory(self.root)

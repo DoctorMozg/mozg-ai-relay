@@ -313,7 +313,7 @@ def export_source(files: ManagedFiles) -> tuple[str, str]:
 @pytest.fixture
 def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
     head = git(destination.files.repo, "rev-parse", "HEAD")
-    state = Snapshot("mzr-fixture", "fixture-ticket", 1, head, "f" * len(head))
+    state = Snapshot("mzr-fixture", f"{PROJECT}-1", 1, head, "f" * len(head))
     archive = {
         "version": 1,
         "project": {
@@ -364,11 +364,13 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
                 "attempt_id": ATTEMPT_ID,
                 "native_session_id": NATIVE_ID,
                 "revision": 1,
+                "is_current": 1,
             }
         ],
         "git": {
             "refs": [{"name": "refs/heads/fixture", "commit": head}],
             "head": head,
+            "head_ref": "refs/heads/fixture",
             "dirty": False,
             "untracked": False,
             "truncated": False,
@@ -1411,3 +1413,330 @@ def test_archive_transfer_requires_operator_and_rejects_paths(
             assert error.value.code == "invalid_args"
             assert "unknown managed operator action" not in error.value.message
         assert rows(human(client, "list"), "projects") == []
+
+
+def test_archive_refuses_cross_project_board_dependency(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    with OfflineRuntime(files).daemon(), files.client() as operator, files.client("mcp") as agent:
+        create_project(operator)
+        create_project(operator, "prerequisites")
+        for project in (PROJECT, "prerequisites"):
+            legacy(operator, "board", "set_access", project=project, agent="alice", access="write")
+        token = register(agent, files, "alice")
+        prereq = agent.call(
+            "ext_call",
+            {
+                "token": token,
+                "tool": "board_post",
+                "args": {"project": "prerequisites", **TICKET},
+            },
+        )
+        ticket = agent.call(
+            "ext_call",
+            {
+                "token": token,
+                "tool": "board_post",
+                "args": {"project": PROJECT, "depends_on": [prereq["id"]], **TICKET},
+            },
+        )
+        before = archive_files(files)
+        blocker = legacy(operator, "board", "task", id=ticket["id"])["deps"]
+        assert blocker == [{"id": prereq["id"], "state": "open"}]
+        for action in ("save", "export"):
+            with pytest.raises(RelayError, match="another project") as refused:
+                human(operator, action, project=PROJECT, operation_id=f"dependent-{action}")
+            assert refused.value.code == "invalid_args"
+        assert archive_files(files) == before
+
+
+def test_restore_rejects_ticket_with_inconsistent_identity(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    _, content = portable
+    data = read_archive(content)
+    tickets = rows(data, "tickets")
+    tickets[0]["id"] = f"{PROJECT}-2"
+    data["tickets"] = tickets
+    reports = rows(data, "reports")
+    reports[0]["task"] = tickets[0]["id"]
+    data["reports"] = reports
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        with pytest.raises(RelayError) as refused:
+            restore(client, seal(data))
+        assert refused.value.code == "invalid_args"
+        assert rows(legacy(client, "board", "overview"), "projects") == []
+        assert archive_files(files) == {}
+
+
+def test_archive_preserves_exact_current_attempt_at_same_revision(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    data = read_archive(content)
+    (current,) = rows(data, "sessions")
+    retired = {
+        **current,
+        "attempt_id": "zz-superseded-attempt",
+        "native_session_id": "old-session",
+        "is_current": 0,
+    }
+    data["sessions"] = [retired, current]
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        restore(client, seal(data))
+        (attempt,) = rows(human(client, "status", project=PROJECT), "attempts")
+        assert attempt["worker_id"] == snapshot.worker
+        assert attempt["attempt_id"] == ATTEMPT_ID
+        assert attempt["process_state"] == "lost"
+        assert attempt["native_session_id"] is None
+        artifact = export_id(
+            human(client, "export", project=PROJECT, operation_id="attempt-export")
+        )
+        sessions = rows(read_archive(download(client, artifact)), "sessions")
+        assert {row["attempt_id"]: row["is_current"] for row in sessions} == {
+            ATTEMPT_ID: 1,
+            "zz-superseded-attempt": 0,
+        }
+    assert not destination.keepers
+
+
+def test_archive_carries_detached_head_and_named_refs_across_exports(
+    managed_files: ManagedFiles,
+    destination: OfflineRuntime,
+) -> None:
+    source, target = managed_files, destination.files
+    base = git(source.repo, "rev-parse", "HEAD")
+    tree = git(source.repo, "rev-parse", "HEAD^{tree}")
+    detached = git(source.repo, "commit-tree", tree, "-p", base, stdin="detached fixture\n")
+    assert git(target.repo, "commit-tree", tree, "-p", base, stdin="detached fixture\n") == detached
+    absent = git(source.repo, "commit-tree", tree, "-p", base, stdin="unavailable fixture\n")
+    git(source.repo, "checkout", "--detach", detached)
+    git(source.repo, "update-ref", "refs/heads/source-only", absent)
+    git(target.repo, "update-ref", "refs/heads/source-only", base)
+    git(target.repo, "update-ref", "refs/heads/target-only", base)
+    with OfflineRuntime(source).daemon(), source.client() as client:
+        create_project(client)
+        identifier = export_id(human(client, "export", **ARGS))
+        content = download(client, identifier)
+        manifest = wire_object(read_archive(content)["git"])
+        assert manifest["head_ref"] is None
+        assert manifest["head"] == detached
+    target_head = git(target.repo, "symbolic-ref", "HEAD")
+    with destination.daemon(), target.client() as client:
+        receipt = restore(client, content)
+        (head,) = [row for row in rows(receipt, "restored_refs") if row["name"] == "HEAD"]
+        assert git(target.repo, "rev-parse", wire_text(head["restored_ref"])) == detached
+        assert {row["name"]: row["commit"] for row in rows(receipt, "unresolved_refs")} == {
+            "refs/heads/source-only": absent,
+        }
+    with OfflineRuntime(target).daemon(), target.client() as client:
+        identifier = export_id(human(client, "export", **ARGS))
+        manifest = wire_object(read_archive(download(client, identifier))["git"])
+        assert manifest["head_ref"] is None
+        assert manifest["head"] == detached
+        refs = {row["name"]: row["commit"] for row in rows(manifest, "refs")}
+        assert refs["refs/heads/source-only"] == absent
+        assert refs["refs/heads/target-only"] == base
+        assert all(str(name).startswith("refs/heads/") for name in refs)
+    assert git(target.repo, "symbolic-ref", "HEAD") == target_head
+    assert git(target.repo, "rev-parse", "HEAD") == base
+
+
+@pytest.mark.parametrize("relative", ["ancestor", "descendant"])
+def test_restore_keeps_existing_git_ref_namespace(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    relative: str,
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    root = f"refs/mz-relay/restored/{PROJECT}"
+    target = f"{root}/{sha256(b'refs/heads/fixture').hexdigest()}"
+    existing = root if relative == "ancestor" else f"{target}/local"
+    git(files.repo, "update-ref", existing, snapshot.head)
+    before = git_refs(files.repo, "refs/")
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert receipt["restored_refs"] == []
+        (entry,) = rows(receipt, "unresolved_refs")
+        assert entry["name"] == "refs/heads/fixture"
+        assert entry["reason"] == "ref_conflict"
+        assert_restored(client, snapshot)
+        assert restore(client, content) == receipt
+    assert git_refs(files.repo, "refs/") == before
+
+
+def test_restore_syncs_ref_and_directories_before_advancing(
+    portable: tuple[Snapshot, str],
+    destination: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, content = portable
+    files = destination.files
+    common = files.repo / ".git"
+    root = common / "refs" / "mz-relay" / "restored" / PROJECT
+    leaf = root / sha256(b"refs/heads/fixture").hexdigest()
+    fsync = os.fsync
+    synced: set[Path] = set()
+    reached_effect = Event()
+
+    def observe(fd: int) -> None:
+        path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+        fsync(fd)
+        synced.add(path)
+
+    def effect(_runtime: ManagedRuntime, stage: str, boundary: str) -> None:
+        if (stage, boundary) == ("refs", "effect"):
+            assert {leaf, root, common / "refs", common} <= synced
+            reached_effect.set()
+
+    with destination.daemon(), files.client() as client:
+        monkeypatch.setattr(os, "fsync", observe)
+        monkeypatch.setattr(ManagedRuntime, "_archive_stage", effect)
+        restore(client, content)
+        assert reached_effect.is_set()
+
+
+def interrupt_restore(files: ManagedFiles, content: str, stage: str, when: str) -> None:
+    marker = files.paths.runtime_dir / "archive-paused"
+    with crashing_daemon(files, stage, when) as process, files.client() as client:
+        request = InThread(lambda: restore(client, content))
+        assert wait_until(lambda: marker.exists() or request.done(), PROC_WAIT_S)
+        assert marker.exists()
+        assert PENDING in archive_files(files)
+        process.kill()
+        assert process.wait(PROC_WAIT_S) == -signal.SIGKILL
+        with pytest.raises(DaemonUnavailable):
+            request.result()
+
+
+def test_restore_ref_plan_stays_local_and_stable_after_missing_object_arrives(
+    managed_files: ManagedFiles,
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    tree = git(files.repo, "rev-parse", "HEAD^{tree}")
+    missing = git(managed_files.repo, "commit-tree", tree, "-p", snapshot.head, stdin="later\n")
+    git(managed_files.repo, "update-ref", "refs/heads/source-object", missing)
+    git(files.repo, "config", "remote.fixture.url", str(managed_files.repo))
+    git(files.repo, "config", "remote.fixture.promisor", "true")
+    data = read_archive(content)
+    manifest = wire_object(data["git"])
+    manifest["refs"] = [
+        *rows(manifest, "refs"),
+        {"name": "refs/heads/source-object", "commit": missing},
+    ]
+    data["git"] = manifest
+    content = seal(data)
+    interrupt_restore(files, content, "refs", "effect")
+    assert list(git_refs(files.repo, "refs/mz-relay/").values()) == [snapshot.head]
+    assert git(files.repo, "commit-tree", tree, "-p", snapshot.head, stdin="later\n") == missing
+    with destination.daemon(), files.client() as client:
+        receipt = restore(client, content)
+        assert rows(receipt, "unresolved_refs") == [
+            {"name": "refs/heads/source-object", "commit": missing, "reason": "object_missing"},
+        ]
+        assert list(git_refs(files.repo, "refs/mz-relay/").values()) == [snapshot.head]
+        assert_restored(client, snapshot)
+
+
+def test_restore_recovery_handles_new_namespace_conflict(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "refs", "before")
+    existing = f"refs/mz-relay/restored/{PROJECT}"
+    git(files.repo, "update-ref", existing, snapshot.head)
+    with destination.daemon(), files.client() as client:
+        assert_restored(client, snapshot)
+        receipt = restore(client, content)
+        assert receipt["restored_refs"] == []
+        assert rows(receipt, "unresolved_refs")[0]["reason"] == "ref_conflict"
+        assert PENDING not in archive_files(files)
+    assert git_refs(files.repo, "refs/mz-relay/") == {existing: snapshot.head}
+
+
+def test_restore_blocks_recovery_when_git_repository_at_same_path_is_replaced(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    _, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "notes", "before")
+    (files.repo / ".git").rename(files.repo / ".git-preserved")
+    git(files.repo, "init", "-q")
+    git(files.repo, "commit", "--allow-empty", "-qm", "replacement")
+    daemon = RelayDaemon(DaemonConfig(files.paths, destination.clock), {})
+    runner = InThread(daemon.serve_forever)
+    try:
+        assert wait_until(lambda: runner.done() or socket_accepts(files.paths.socket), PROC_WAIT_S)
+        assert runner.done()
+        assert runner.result() == EXIT_CONFIG
+        assert not socket_accepts(files.paths.socket)
+    finally:
+        if not runner.done():
+            daemon.request_stop()
+            runner.result()
+    assert PENDING in archive_files(files)
+    assert sql_rows(files, "notes", "SELECT id FROM notes") == []
+    assert git_refs(files.repo, "refs/mz-relay/") == {}
+
+
+def test_restore_cleans_completed_intent_despite_repository_remap(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    interrupt_restore(files, content, "publish", "effect")
+    expected = wire_object(json.loads(archive_files(files)[RESTORE_RECEIPT]))["result"]
+    other = files.repo.with_name("alternate-repository")
+    other.mkdir()
+    git(other, "init", "-q")
+    files.edit_config(str(files.repo), str(other))
+    with destination.daemon(), files.client() as client:
+        assert_restored(client, snapshot)
+        assert restore(client, content) == expected
+        assert PENDING not in archive_files(files)
+    assert git_refs(other, "refs/mz-relay/") == {}
+
+
+def test_restore_ref_plan_bound_keeps_large_replies_readable(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+) -> None:
+    snapshot, content = portable
+    files = destination.files
+    data = read_archive(content)
+    manifest = wire_object(data["git"])
+    data["git"] = manifest
+    missing = {
+        "commit": snapshot.missing_commit,
+    }
+    refs = rows(manifest, "refs") + [
+        {**missing, "name": f"refs/heads/archived-{n:03d}/" + "illustration-" * 25}
+        for n in range(511)
+    ]
+    manifest["refs"] = [*refs, {**missing, "name": "refs/heads/over-limit"}]
+    over_limit = seal(data)
+    assert len(base64.b64decode(over_limit)) < ARCHIVE_LIMIT
+    manifest["refs"] = refs
+    content = seal(data)
+    with destination.daemon(), files.client() as client:
+        with pytest.raises(RelayError, match="reference limit"):
+            restore(client, over_limit)
+        assert archive_files(files) == {}
+        assert rows(legacy(client, "board", "overview"), "projects") == []
+        receipt = restore(client, content)
+        assert len(rows(receipt, "restored_refs")) == 1
+        assert len(rows(receipt, "unresolved_refs")) == 511
+    with OfflineRuntime(files).daemon(), files.client() as client:
+        assert restore(client, content) == receipt
+        assert PENDING not in archive_files(files)
