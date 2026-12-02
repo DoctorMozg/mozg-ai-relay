@@ -221,16 +221,15 @@ class ManagedRuntime:
         return attested if attested is not None and attested.ref == ref else None
 
     def _mcp_epoch(self, ref: AttemptRef) -> str | None:
-        # Keep the epoch across disconnects so socket liveness can change independently.
-        attestation = self._attestation(ref)
-        return None if attestation is None else attestation.epoch
-
-    def _attestation_live(self, ref: AttemptRef) -> bool:
+        # Keep the connection watermark but stop trusting a disconnected socket.
         attestation = self._attestation(ref)
         if attestation is None:
-            return False
+            return None
         reg = self._deps.store.registration(attestation.token)
-        return reg is not None and reg.online
+        return attestation.epoch if reg is not None and reg.online else None
+
+    def _attestation_live(self, ref: AttemptRef) -> bool:
+        return self._mcp_epoch(ref) is not None
 
     def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
         observed = self._activity.get(ref.worker_id)

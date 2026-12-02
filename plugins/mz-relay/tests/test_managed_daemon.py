@@ -296,6 +296,31 @@ def test_four_provider_routes_ack_and_reconnect(
         assert all(keeper.starts == 1 for keeper in runtime.keepers.values())
 
 
+def test_disconnect_refreshes_live_keeper_without_daemon_restart(
+    runtime: OfflineRuntime, relay_env: dict[str, str]
+) -> None:
+    files = runtime.files
+    with runtime.daemon(), files.client() as cli:
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (ref, keeper) = next(iter(runtime.keepers.items()))
+        attempt_env = {ATTEMPT_ENV: str(keeper.auth_file)}
+        with files.mcp(relay_env, name=ref.worker_id, **attempt_env) as worker:
+            catalog(worker)
+            worker.tool("peers")
+            assert wait_until(partial(is_ready, cli, ref), PROC_WAIT_S)
+            before = attempt_status(cli, ref)
+            refreshes = keeper.refreshes
+        assert wait_until(lambda: keeper.refreshes > refreshes, PROC_WAIT_S)
+        assert not is_ready(cli, ref)
+        with files.mcp(relay_env, name=ref.worker_id, **attempt_env) as worker:
+            catalog(worker)
+            worker.tool("peers")
+            keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+            assert wait_until(partial(is_ready, cli, ref), PROC_WAIT_S)
+        assert attempt_status(cli, ref)["native_session_id"] == before["native_session_id"]
+        assert keeper.starts == 1
+
+
 def test_superseded_mcp_cannot_attest_or_route_for_replacement(
     runtime: OfflineRuntime, relay_env: dict[str, str]
 ) -> None:

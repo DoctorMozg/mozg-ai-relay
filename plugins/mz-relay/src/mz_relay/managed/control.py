@@ -13,7 +13,7 @@ from mz_relay.envelope import Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ext.board_admin import designate_worker
-from mz_relay.extensions import Extensions, object_schema
+from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
@@ -47,6 +47,7 @@ from mz_relay.store import Store
 log = logging.getLogger(__name__)
 _MAX_REVISION = 2**63 - 1
 _PAGE = 32
+_STATUS_PREVIEW_CHARS = 256
 _STRING = {"type": "string", "minLength": 1}
 _PAGE_FIELDS = {"after": _STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 64}}
 _PROJECT = {"project": _STRING}
@@ -471,7 +472,7 @@ class ProjectControl:
                 "slot_key": member.slot_key,
                 "harness": member.spec.harness,
                 "profile_id": member.spec.profile_id,
-                "role": member.spec.role,
+                "role": member.spec.role[:_STATUS_PREVIEW_CHARS],
             }
             for member in page
             if member.spec is not None
@@ -489,10 +490,11 @@ class ProjectControl:
                 (slug, limit),
             ).fetchall()
             reports = db.execute(
-                "SELECT e.task AS ticket_id,e.at,e.actor,e.note AS text FROM task_events e "
+                "SELECT e.task AS ticket_id,e.at,e.actor,substr(e.note,1,?) AS text "
+                "FROM task_events e "
                 "JOIN tasks t ON t.id=e.task WHERE t.project=? AND e.kind='note' "
                 "ORDER BY e.id DESC LIMIT ?",
-                (slug, limit),
+                (_STATUS_PREVIEW_CHARS, slug, limit),
             ).fetchall()
             dispatches = db.execute(
                 "SELECT * FROM managed_dispatch_outbox WHERE project=? "
@@ -501,6 +503,7 @@ class ProjectControl:
             ).fetchall()
         return {
             **asdict(project.spec),
+            "title": project.spec.title[:_STATUS_PREVIEW_CHARS],
             "project_id": slug,
             "revision": project.revision,
             "workers": workers,
@@ -613,16 +616,17 @@ def legacy_managed_target(
     board = state_dir / "ext" / "board.db"
     if ext not in {"board", "notes"} or not board.is_file():
         return False
-    project = arguments.get("project")
+    args = ExtArgs(arguments, set(arguments))
+    project: str | None = None
     records = ManagedRecords(board)
     with records.connect() as db:
         if not board_data.managed_schema(db):
             return False
         if ext == "board" and action in {"create_project", "archive_project"}:
-            project = arguments.get("name")
+            project = args.optional_text("name")
         elif ext == "board" and action != "set_access":
-            ticket = arguments.get("id")
-            if not isinstance(ticket, str):
+            ticket = args.optional_text("id")
+            if ticket is None:
                 return False
             found = db.execute("SELECT project FROM tasks WHERE id=?", (ticket,)).fetchone()
             project = None if found is None else found["project"]
@@ -637,4 +641,6 @@ def legacy_managed_target(
                     "SELECT project FROM notes WHERE id=?", (note_id,)
                 ).fetchone()
                 project = None if found is None else found["project"]
-        return isinstance(project, str) and board_data.managed_project(db, project)
+        else:
+            project = args.optional_text("project")
+        return project is not None and board_data.managed_project(db, project)
