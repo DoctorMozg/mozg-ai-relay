@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import signal
+import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -23,6 +26,7 @@ from mz_relay.managed.driver import (
     DriverEvent,
     LaunchRequest,
     ProbeState,
+    safe_identifier,
 )
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase
 from mz_relay.managed.resources import ResolvedResources, ResolvedSkill
@@ -388,3 +392,155 @@ def test_start_probe_reattach_refresh_and_route(
     assert rig.sentinel.read_bytes() == personal_config
     assert set(rig.sentinel.parent.iterdir()) == {rig.sentinel}
     assert (relay.home / ".claude" / "settings.json").read_bytes() == personal_config
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("error", ProbeState.FAILED),
+        ("timeout", ProbeState.TIMED_OUT),
+        ("model", ProbeState.FAILED),
+        ("account", ProbeState.FAILED),
+    ],
+)
+def test_probe_failure_keeps_reference(
+    claude_rig: _ClaudeRig, claude_executable: Path, mode: str, expected: ProbeState
+) -> None:
+    rig = claude_rig
+    request = replace(
+        rig.request,
+        profile=replace(rig.request.profile, executable=claude_executable),
+        probe_timeout_s=1.5 if mode == "timeout" else 5,
+    )
+    _prepare(rig, request, mode)
+    rig.start()
+    original = rig.client.attach().native
+    assert original is not None
+    assert original.reference
+    assert wait_until(lambda: rig.probe_state() is expected, 8)
+    assert not rig.ready()
+    fresh = KeeperClient(rig.client.root, rig.client.attempt)
+    assert fresh.attach().native == original
+
+
+@pytest.mark.parametrize("version", ["", "2.1.333 (Claude Code)"])
+def test_unknown_cli_version_is_unsupported(tmp_path: Path, version: str) -> None:
+    from mz_relay.managed.claude_driver import ClaudeDriver
+
+    binary = tmp_path / "claude"
+    binary.write_text(f"#!{sys.executable}\nprint({version!r})\n")
+    binary.chmod(0o700)
+    with pytest.raises(ValueError, match="Claude"):
+        ClaudeDriver().validate(_profile(binary))
+
+
+def _managed_invocation(binary: Path, pid: int, model: str) -> str:
+    argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().removesuffix("\0").split("\0")
+    forbidden = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}
+    if forbidden.intersection(argv):
+        pytest.fail("managed Claude invocation requested a permission bypass", pytrace=False)
+    if Path(argv[0]).resolve() != binary:
+        pytest.fail("managed Claude executable differs from the selected binary", pytrace=False)
+    booleans = {"--verbose", "--bare", "--strict-mcp-config", "--replay-user-messages"}
+    verified = {
+        "--input-format": "stream-json",
+        "--output-format": "stream-json",
+        "--permission-mode": "dontAsk",
+        "--tools": "Read,Glob,Grep",
+        "--setting-sources": "",
+        "--model": model,
+    }
+    protected = {"--session-id", "--settings", "--mcp-config", "--plugin-dir"}
+    optional = {"--append-system-prompt-file", "--allowedTools", "--allowed-tools"}
+    seen: set[str] = set()
+    args = iter(argv[1:])
+    summary = [str(binary)]
+    for flag in args:
+        if flag in seen:
+            pytest.fail("managed Claude invocation repeats an option", pytrace=False)
+        seen.add(flag)
+        if flag in booleans or flag in {"-p", "--print"}:
+            summary.append(flag)
+        elif flag in verified:
+            if next(args, None) != verified[flag]:
+                pytest.fail(
+                    "managed Claude invocation has an unexpected option value", pytrace=False
+                )
+            summary.extend((flag, verified[flag]))
+        elif flag in protected or flag in optional:
+            if not next(args, None):
+                pytest.fail("managed Claude invocation is missing an option value", pytrace=False)
+            summary.extend((flag, "<redacted>"))
+        else:
+            pytest.fail("managed Claude invocation has an unrecognized argument", pytrace=False)
+    if len(seen & {"-p", "--print"}) != 1 or not (booleans | verified.keys() | protected) <= seen:
+        pytest.fail("managed Claude invocation is missing required options", pytrace=False)
+    return shlex.join(summary)
+
+
+@pytest.mark.live_claude
+def test_live_managed_claude_compatibility(claude_rig: _ClaudeRig) -> None:
+    """Run explicitly with an authorized API key, account alias, and model."""
+    account = os.environ.get("MZ_RELAY_LIVE_CLAUDE_ACCOUNT")
+    model = os.environ.get("MZ_RELAY_LIVE_CLAUDE_MODEL")
+    executable = shutil.which(os.environ.get("MZ_RELAY_LIVE_CLAUDE_EXE", "claude"))
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not account or not model or not executable or not key:
+        pytest.skip("requires an authorized Claude executable, account alias, model and API key")
+    assert safe_identifier(account, 80)
+    assert safe_identifier(model, 80)
+    rig = claude_rig
+    # Build the live client with the explicitly authorized key and the otherwise isolated relay env.
+    client = KeeperClient(
+        rig.client.root,
+        rig.client.attempt,
+        command=rig.client.command,
+        env={
+            "PATH": os.environ["PATH"],
+            "MZ_RELAY_HOME": str(rig.relay.home),
+            "ANTHROPIC_API_KEY": key,
+        },
+    )
+    rig = replace(rig, client=client)
+    binary = Path(executable).resolve()
+    version = subprocess.run(
+        [str(binary), "--version"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    ).stdout.strip()
+    print(f"claude={binary} version={version} profile={account} requested_model={model}")
+    request = replace(
+        rig.request,
+        profile=replace(rig.request.profile, executable=binary, account=account, model=model),
+        probe_timeout_s=90,
+    )
+    _prepare(rig, request, "ok")
+    rig.start()
+    native = rig.client.attach().native
+    assert native is not None
+    assert native.pid is not None
+    print(f"managed invocation {_managed_invocation(binary, native.pid, model)}")
+    assert wait_until(lambda: rig.probe_state() is not ProbeState.PENDING, 95)
+    state = rig.client.inspect()
+    assert state.probe is ProbeState.SUCCEEDED, state.events
+    assert rig.ready()
+    assert DriverEvent("skill_available", "relay-check") in state.events
+    assert DriverEvent("profile_auth", "anthropic_api_key") in state.events
+    assert DriverEvent("model", model) in state.events
+    rig.relay.store.mark_all_offline()
+    assert not rig.ready()
+    assert rig.client.probe() is ProbeState.PENDING
+    assert wait_until(lambda: rig.probe_state() is not ProbeState.PENDING, 95)
+    state = rig.client.inspect()
+    assert state.probe is ProbeState.SUCCEEDED, state.events
+    assert rig.ready()
+    assert rig.client.attach().native == native
+    assert (
+        rig.client.deliver(mid(2), "Reply with 'ready'.", source="alice")
+        is DeliveryAcceptance.ACCEPTED
+    )
+    assert rig.client.stop().phase is KeeperPhase.STOPPED
+    print(f"model={model} auth=anthropic_api_key")
+    print("empty-start=peers refresh=same-session skill=relay-check input=accepted")
