@@ -15,6 +15,7 @@ from mz_relay.ext import board_data
 from mz_relay.ext.board_admin import designate_worker
 from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
+from mz_relay.managed.archive import ProjectArchive
 from mz_relay.managed.archive_data import decode_worker
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
@@ -62,6 +63,8 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
     ControlAction.START: {**_PROJECT, **_REVISION, **_WRITE},
     ControlAction.STATUS: {**_PROJECT, **_PAGE_FIELDS},
     ControlAction.DISPATCH: {**_PROJECT, **_WRITE, "worker_id": _STRING, "ticket_id": _STRING},
+    ControlAction.SAVE: {**_PROJECT, **_WRITE},
+    ControlAction.EXPORT: {**_PROJECT, **_WRITE},
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -69,6 +72,8 @@ _DESCRIPTIONS = {
     ControlAction.START: "Queue missing worker attempts for the authorized project revision.",
     ControlAction.STATUS: "Read a bounded snapshot of a managed project.",
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
+    ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
+    ControlAction.EXPORT: "Create a portable export and return its opaque artifact ID.",
 }
 
 
@@ -104,6 +109,7 @@ class ControlDeps:
     extensions: Extensions
     activity: Callable[[AttemptRef], tuple[DriverEvent, ...]]
     attestation_live: Callable[[AttemptRef], bool]
+    archive: ProjectArchive
 
 
 class ProjectControl:
@@ -146,7 +152,7 @@ class ProjectControl:
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
         project = self._project(slug)
-        if action is ControlAction.STATUS:
+        if action in {ControlAction.STATUS, ControlAction.SAVE, ControlAction.EXPORT}:
             with self.records.connect() as db:
                 profiles = frozenset(
                     row["profile_id"]
@@ -178,6 +184,8 @@ class ProjectControl:
         if action is ControlAction.STATUS:
             return self.status(slug, args)
         operation = args.message_id("operation_id")
+        if action in {ControlAction.SAVE, ControlAction.EXPORT}:
+            return self.deps.archive.save(call, operation)
         if action is ControlAction.CREATE:
             spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
             config.resolve_repository(spec)
@@ -545,6 +553,14 @@ class ProjectControl:
             return self.deps.extensions.human(
                 "notes", action.removeprefix("notes_"), arguments, self.deps.clock.now()
             )
+        if action == "download":
+            if arguments.keys() != {"export_id"}:
+                raise RelayError("invalid_args", "download requires only an export ID")
+            return self.deps.archive.download(args.message_id("export_id"))
+        if action == "restore":
+            if arguments.keys() != {"archive", "operation_id"}:
+                raise RelayError("invalid_args", "restore requires an archive and operation ID")
+            return self.deps.archive.restore(args.text("archive"), args.message_id("operation_id"))
         if action == "restart":
             slug = args.text("project")
             revision = args.integer("expected_revision", 0, _MAX_REVISION)

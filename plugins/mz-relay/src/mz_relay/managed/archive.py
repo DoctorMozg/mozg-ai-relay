@@ -147,6 +147,7 @@ class ProjectArchive:
         self.checkpoints = self.root / "checkpoints"
         self.restores = self.root / "restores"
         self.intent = self.root / "restore-pending.json"
+        self._epoch = 0
         for directory in (self.root, self.exports, self.checkpoints, self.restores):
             _private_directory(directory)
         with self.board.connect() as board, self.notes.connect() as notes:
@@ -155,6 +156,12 @@ class ProjectArchive:
     @property
     def pending(self) -> bool:
         return self.intent.exists()
+
+    def read_epoch(self) -> int:
+        epoch = self._epoch
+        if epoch % 2 or self.pending:
+            raise RelayError("restore_pending", "project restore requires recovery")
+        return epoch
 
     def save(self, call: ManagedControlCall, operation: str) -> dict[str, object]:
         selection, scope = call.selection, call.scope
@@ -239,10 +246,14 @@ class ProjectArchive:
             "next_stage": "board",
             "refs": {},
         }
-        self.deps.stage("journal", "before")
-        _write_document(self.intent, journal)
-        self.deps.stage("journal", "after")
-        return self._finish(journal, archive, repo)
+        self._epoch += 1
+        try:
+            self.deps.stage("journal", "before")
+            _write_document(self.intent, journal)
+            self.deps.stage("journal", "after")
+            return self._finish(journal, archive, repo)
+        finally:
+            self._epoch += 1
 
     def recover(self) -> None:
         document = _read_document(self.intent)

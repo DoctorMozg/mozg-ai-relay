@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -13,10 +14,11 @@ from pathlib import Path
 from mz_relay.clock import Clock
 from mz_relay.delivery import DeliveryBinding, DeliveryJob, DeliveryResult, HarnessAdapter, Outcome
 from mz_relay.envelope import Status
-from mz_relay.errors import AuthError, BindingError
+from mz_relay.errors import AuthError, BindingError, RelayError
 from mz_relay.extensions import Extensions
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
+from mz_relay.managed.archive import ArchiveDeps, ProjectArchive
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, ProcessState
@@ -106,8 +108,44 @@ class _KeeperRoute:
                 return DeliveryResult(Outcome.HANDED_OFF, "keeper acceptance unknown")
 
 
+class _ProjectGate:
+    def __init__(self, pending: Callable[[], bool], wait: Callable[[], None]) -> None:
+        self._lock = threading.RLock()
+        self._pending = pending
+        self._wait = wait
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self._wait()
+            self._lock.acquire()
+        try:
+            if self._pending():
+                raise RelayError("restore_pending", "project restore requires recovery")
+        except BaseException:
+            self._lock.release()
+            raise
+
+    def __exit__(self, *_error: object) -> None:
+        self._lock.release()
+
+
+class _CoordinatedRecords(ManagedRecords):
+    def __init__(self, board_db: Path, archive: ProjectArchive) -> None:
+        super().__init__(board_db)
+        self._archive = archive
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        # Delivery may already hold its notification lock while reading the roster.
+        epoch = self._archive.read_epoch()
+        with super().connect() as db:
+            yield db
+        if self._archive.read_epoch() != epoch:
+            raise RelayError("restore_pending", "project restore changed the read view")
+
+
 class _CoordinatedAttempts(AttemptRecords):
-    def __init__(self, records: ManagedRecords, lock: threading.RLock) -> None:
+    def __init__(self, records: ManagedRecords, lock: _ProjectGate) -> None:
         super().__init__(records)
         self._lock = lock
 
@@ -137,11 +175,26 @@ class ManagedDeps:
 class ManagedRuntime:
     def __init__(self, deps: ManagedDeps) -> None:
         self._deps = deps
-        self.project_lock = threading.RLock()
         self.keeper_root = (deps.paths.state_dir / "keepers").resolve()
-        self.records = ManagedRecords(deps.paths.state_dir / "ext" / "board.db")
-        with self.records.connect() as db:
+        raw_records = ManagedRecords(deps.paths.state_dir / "ext" / "board.db")
+        with raw_records.connect() as db:
             migrate_managed(db)
+        self.archive = ProjectArchive(
+            ArchiveDeps(
+                deps.paths.state_dir,
+                raw_records,
+                self.config,
+                lambda: deps.roster.current().agents.keys(),
+                lambda stage, boundary: self._archive_stage(stage, boundary),
+            )
+        )
+        # Roll forward before any project reader or background reconciler is exposed.
+        self.archive.recover()
+        self.project_lock = _ProjectGate(
+            lambda: self.archive.pending,
+            lambda: self._archive_fence_wait(),
+        )
+        self.records = _CoordinatedRecords(raw_records.board_db, self.archive)
         self.identity = ManagedIdentity(self.records, self._load)
         self.attempts = _CoordinatedAttempts(self.records, self.project_lock)
         self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
@@ -175,8 +228,15 @@ class ManagedRuntime:
                 deps.extensions,
                 self._attempt_activity,
                 self._attestation_live,
+                self.archive,
             )
         )
+
+    def _archive_stage(self, stage: str, boundary: str) -> None:
+        """Fault boundary around a durable archive operation."""
+
+    def _archive_fence_wait(self) -> None:
+        """Called when an operation actually contends for the project fence."""
 
     @classmethod
     def open(cls, deps: ManagedDeps) -> ManagedRuntime | None:

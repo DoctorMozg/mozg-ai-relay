@@ -373,7 +373,10 @@ def decode_archive(raw: bytes) -> ParsedArchive:
     if not raw or len(raw) > ARCHIVE_LIMIT:
         raise RelayError("invalid_args", "archive size exceeds the decoded limit")
     try:
-        return _parse_payload(json.loads(raw, object_pairs_hook=_distinct_json_object))
+        decoded: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_distinct_json_object)
+        # Escaped surrogates can parse as JSON but cannot be committed as SQLite UTF-8 text.
+        json.dumps(decoded, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return _parse_payload(decoded)
     except (KeyError, ValueError, RecursionError) as exc:
         raise RelayError("invalid_args", "invalid portable project archive") from exc
 
