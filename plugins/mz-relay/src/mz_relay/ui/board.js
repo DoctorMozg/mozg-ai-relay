@@ -148,11 +148,11 @@ function Drawer({ id, agents, act, tick, onClose }) {
     </aside>`;
 }
 
-export function Board({ api, agents, tick }) {
+export function Board({ api, agents, tick, target }) {
   const { act, error } = useBoard(api);
   const [view, setView] = useState(null);
-  const [project, setProject] = useState("");
-  const [openId, setOpenId] = useState(null);
+  const [project, setProject] = useState(target?.projectId ?? "");
+  const [openTicket, setOpenTicket] = useState(target?.ticketId ? target : null);
   const [cancelled, setCancelled] = useState(false);
   useEffect(() => {
     act("overview").then((r) => r && setView(r));
@@ -160,11 +160,15 @@ export function Board({ api, agents, tick }) {
   if (!view) return html`<section class="panel"><p class=${error ? "error" : "muted"}>${error ?? "loading…"}</p></section>`;
   const current = view.projects.find((p) => p.name === project) ?? view.projects[0];
   const columns = current ? boardColumns(view.tasks, current.name, { cancelled }) : {};
+  const openId = openTicket?.projectId === current?.name ? openTicket?.ticketId : null;
   return html`
     <div class="board">
       <div class="row toolbar">
         ${view.projects.length > 0 && html`
-          <select aria-label="Project" value=${current?.name} onChange=${(e) => setProject(e.target.value)}>
+          <select aria-label="Project" value=${current?.name} onChange=${(event) => {
+            setProject(event.target.value);
+            setOpenTicket(null);
+          }}>
             ${view.projects.map((p) => html`<option value=${p.name}>${p.title} (${p.name})</option>`)}
           </select>`}
         <label><input type="checkbox" checked=${cancelled} onChange=${(e) => setCancelled(e.target.checked)} /> cancelled</label>
@@ -178,10 +182,11 @@ export function Board({ api, agents, tick }) {
           ${Object.entries(columns).map(([state, tasks]) => html`
             <section class="panel column" key=${state}>
               <h2>${state.replace("_", " ")} <span class="count">${tasks.length}</span></h2>
-              <ul>${tasks.map((t) => html`<${Card} key=${t.id} task=${t} onOpen=${setOpenId} />`)}</ul>
+              <ul>${tasks.map((t) => html`<${Card} key=${t.id} task=${t}
+                onOpen=${(ticketId) => setOpenTicket({ projectId: current.name, ticketId })} />`)}</ul>
             </section>`)}
         </div>
-        ${openId && html`<${Drawer} id=${openId} agents=${agents} act=${act} tick=${tick} onClose=${() => setOpenId(null)} />`}
+        ${openId && html`<${Drawer} key=${openId} id=${openId} agents=${agents} act=${act} tick=${tick} onClose=${() => setOpenTicket(null)} />`}
       </div>
     </div>`;
 }

@@ -1,5 +1,6 @@
 // The mz-relay UI: agents, live traffic, the held queue, a composer and the user's inbox.
 import { Board } from "./board.js";
+import { createManagedDashboard, ManagedView } from "./managed.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
 import {
@@ -25,7 +26,11 @@ async function api(path, body) {
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const resp = await fetch(path, { ...init, credentials: "same-origin" });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(data.error?.message ?? `${resp.status} ${resp.statusText}`);
+  if (!resp.ok) {
+    throw Object.assign(new Error(data.error?.message ?? `${resp.status} ${resp.statusText}`), {
+      status: resp.status, code: data.error?.code,
+    });
+  }
   return data;
 }
 
@@ -240,6 +245,8 @@ function App() {
   const [error, setError] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [tab, setTab] = useState("relay");
+  const [dashboard] = useState(() => createManagedDashboard({ api }));
+  const [boardTarget, setBoardTarget] = useState(null);
   // Bumped on every extension change, reset and reconnect; extension panels reload on it.
   const [extTick, setExtTick] = useState(0);
   const bumpExt = () => setExtTick((n) => n + 1);
@@ -274,27 +281,37 @@ function App() {
     pullInbox();
     const source = new EventSource("/api/events");
     const onEvent = (e) => {
-      const result = applyEvent(latest.current, JSON.parse(e.data));
+      const entry = JSON.parse(e.data);
+      const result = applyEvent(latest.current, entry);
       latest.current = result.model;
       setModel(result.model);
       if (result.refresh) reloadSoon();
       if (result.ext) bumpExt();
       if (result.inbox) pullInbox();
+      dashboard.handleStreamEvent(e, entry);
     };
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
-    source.addEventListener("reset", () => {
+    source.addEventListener("reset", (event) => {
       reload();
       bumpExt();
+      dashboard.handleStreamEvent(event);
     });
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
     // Not onopen: the server sends hello only once relayd has answered.
-    source.addEventListener("hello", () => {
+    source.addEventListener("hello", (event) => {
       setStream("live");
       reload();
       bumpExt();
+      dashboard.handleStreamEvent(event);
     });
-    source.onerror = () => setStream("reconnecting");
-    return () => source.close();
+    source.onerror = (event) => {
+      setStream("reconnecting");
+      dashboard.handleStreamEvent(event);
+    };
+    return () => {
+      clearTimeout(timer.current);
+      source.close();
+    };
   }, []);
 
   const ack = async (m) => {
@@ -306,20 +323,33 @@ function App() {
     }
   };
 
-  const tabs = viewTabs(model.extensions);
+  const [relayTab, ...extensionTabs] = viewTabs(model.extensions);
+  const tabs = [relayTab, "dashboard", ...extensionTabs];
+  const openBoard = (projectId, ticketId = null) => {
+    setBoardTarget({ projectId, ticketId });
+    setTab("board");
+  };
+  const showTab = (name) => {
+    if (name === "board" && tab !== "board") openBoard(dashboard.getState().projectId);
+    else setTab(name);
+  };
   return html`
-    <header>
+    <header class="app-header">
       <h1>mz-relay</h1>
       <span class="stream ${stream}" role="status">${stream}</span>
       ${model.relay && html`<span class="muted">relayd ${model.relay.version} · pid ${model.relay.pid}</span>`}
-      ${tabs.length > 1 && html`
-        <nav class="tabs" aria-label="Views">
-          ${tabs.map((name) => html`
-            <button class=${tab === name ? "active" : ""} aria-pressed=${tab === name} onClick=${() => setTab(name)}>${name}</button>`)}
-        </nav>`}
+      <nav class="tabs" aria-label="Views">
+        ${tabs.map((name) => html`
+          <button class=${tab === name ? "active" : ""} aria-pressed=${tab === name} onClick=${() => showTab(name)}>${name}</button>`)}
+      </nav>
     </header>
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
-    ${tab === "board" && html`<main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} /></main>`}
+    ${tab === "dashboard" && html`
+      <main class="wide">
+        <${ManagedView} controller=${dashboard} log=${model.log} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
+      </main>`}
+    ${tab === "board" && html`
+      <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}
     ${tab === "notes" && html`<main class="wide"><${Notes} api=${api} tick=${extTick} /></main>`}
     <main hidden=${tab !== "relay"}>
       <div class="col">

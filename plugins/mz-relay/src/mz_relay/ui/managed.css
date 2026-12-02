@@ -1,0 +1,139 @@
+.managed {
+  overflow-wrap: anywhere;
+}
+
+.managed-toolbar,
+.managed-activity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.managed-toolbar {
+  margin-bottom: 12px;
+}
+
+.managed-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.managed-toolbar select {
+  min-width: 0;
+  font-weight: normal;
+}
+
+.managed-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.managed-context {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.managed-activity-row {
+  justify-content: space-between;
+}
+
+.managed-report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+}
+
+.managed summary {
+  cursor: pointer;
+}
+
+.managed .panel p {
+  margin: 4px 0 0;
+}
+
+.managed .panel .managed-source-note {
+  border-top: 1px solid var(--line);
+  margin-top: 8px;
+  padding-top: 8px;
+}
+
+.managed-detail {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.managed-detail h3 {
+  font-size: 14px;
+  margin: 8px 0 4px;
+}
+
+.managed-detail h3:first-child {
+  margin-top: 0;
+}
+
+.managed-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 6px 0 0;
+}
+
+.managed-facts div {
+  display: flex;
+  gap: 4px;
+}
+
+.managed-facts dt {
+  color: var(--muted);
+}
+
+.managed-facts dt::after {
+  content: ":";
+}
+
+.managed-facts dd {
+  margin: 0;
+}
+
+.managed-ticket {
+  text-align: left;
+}
+
+@media (prefers-color-scheme: light) {
+  .managed .tone-ok {
+    color: color-mix(in srgb, var(--ok) 88%, var(--text));
+  }
+
+  .managed .tone-warn {
+    color: color-mix(in srgb, var(--warn) 88%, var(--text));
+  }
+}
+
+@media (max-width: 960px) {
+  .managed-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 560px) {
+  .app-header {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .app-header .tabs {
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    margin-left: 0;
+  }
+}

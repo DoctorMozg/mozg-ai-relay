@@ -1,0 +1,649 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setImmediate, setTimeout } from "node:timers/promises";
+
+// Import in the test body so test discovery can run before the implementation exists.
+const managed = () => import("../../src/mz_relay/ui/managed.js");
+const projects = (ids, next_cursor = null, watch_seq = 20) => ({
+  projects: ids.map((project_id) => ({ project_id, title: title(project_id), archived: false, repo_alias: "local", revision: 7 })),
+  next_cursor,
+  watch_seq,
+});
+const title = (id) => ({ atlas: "Atlas Search", harbor: "Harbor CLI", tundra: "Tundra Docs" })[id];
+const snapshot = (project_id, fields = {}) => ({
+  project_id, slug: project_id, title: title(project_id), repo_alias: "local", revision: 7, watch_seq: 20,
+  workers: [], attempts: [], tickets: [], reports: [], dispatches: [], next_cursor: null, ...fields,
+});
+const worker = (worker_id) => ({ worker_id, slot_key: worker_id, profile_id: "local", harness: "codex", role: "builder" });
+const messageId = "79efdda323ca44a486cbe02dedc4aca1";
+const ticket = { id: "atlas-3", title: "Review index migration", state: "review", priority: 4, assignee: "mz-worker-a", designated_worker: null };
+const boardProject = (name) => ({ name, title: title(name), default_access: "read", grants: {}, archived: false });
+
+async function controller() {
+  const { createManagedDashboard } = await managed();
+  const requests = [];
+  const view = createManagedDashboard({
+    api(path) {
+      const pending = Promise.withResolvers();
+      requests.push({ url: new URL(path, "http://fixture"), ...pending });
+      return pending.promise;
+    },
+  });
+  async function request({ project = null, after = null } = {}) {
+    await setImmediate();
+    const pending = requests.shift();
+    assert.ok(pending, `expected a managed GET for ${project ?? "the project list"}`);
+    assert.equal(pending.url.pathname, "/api/managed");
+    assert.equal(pending.url.searchParams.get("project"), project);
+    assert.equal(pending.url.searchParams.get("after"), after);
+    return pending;
+  }
+  return { view, request, requests };
+}
+
+async function started(initial = snapshot("atlas")) {
+  const rig = await controller();
+  const ready = rig.view.start();
+  (await rig.request()).resolve(projects(["atlas", "harbor"]));
+  (await rig.request({ project: "atlas" })).resolve(initial);
+  await ready;
+  return rig;
+}
+
+test("loads projects and uses the project cursor without changing the selection", async () => {
+  const { view, request, requests } = await controller();
+  const starting = view.start();
+  const first = await request();
+  assert.equal(view.getState().status, "loading");
+  assert.equal(view.getState().snapshot, null);
+  first.resolve(projects(["atlas"], "atlas"));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas"));
+  await starting;
+  const more = view.loadMoreProjects();
+  (await request({ after: "atlas" })).resolve(projects(["harbor", "tundra"]));
+  await more;
+  assert.deepEqual(view.getState().projects.map(({ project_id }) => project_id), ["atlas", "harbor", "tundra"]);
+  assert.equal(view.getState().projectId, "atlas");
+  assert.equal(view.getState().snapshot.project_id, "atlas");
+  await view.loadMoreProjects();
+  assert.equal(requests.length, 0, "a null cursor ends pagination");
+});
+
+test("settles an empty project list and recovers a failed list on refresh", async () => {
+  const { view, request, requests } = await controller();
+  const starting = view.start();
+  (await request()).reject(new Error("Relay fixture offline"));
+  await starting;
+  assert.equal(view.getState().status, "error");
+  assert.match(String(view.getState().error), /Relay fixture offline/);
+  const refresh = view.refresh();
+  (await request()).resolve(projects([]));
+  await refresh;
+  assert.equal(view.getState().status, "empty");
+  assert.equal(view.getState().error, null);
+  assert.equal(view.getState().projectId, null);
+  assert.equal(requests.length, 0);
+});
+
+test("keeps a newer project selection when prior success and failure arrive late", async () => {
+  const { view, request } = await started();
+  const older = view.refresh();
+  const lateError = await request({ project: "atlas" });
+  const choosing = view.selectProject("harbor");
+  const lateSuccess = await request({ project: "harbor" });
+  assert.equal(view.getState().projectId, "harbor");
+  assert.equal(view.getState().snapshot, null, "Atlas must not display under Harbor");
+  const returning = view.selectProject("atlas");
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, watch_seq: 32 }));
+  await returning;
+  lateSuccess.resolve(snapshot("harbor", { revision: 30, watch_seq: 100 }));
+  lateError.reject(new Error("Stale request"));
+  await Promise.all([older, choosing]);
+  assert.equal(view.getState().projectId, "atlas");
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.equal(view.getState().error, null);
+});
+
+test("appends matching worker pages and starts over on a revision conflict", async () => {
+  const workerA = worker("mz-worker-a");
+  const workerB = worker("mz-worker-b");
+  const workerC = worker("mz-worker-c");
+  const { view, request } = await started(snapshot("atlas", { workers: [workerA], next_cursor: "7:mz-worker-a" }));
+  const append = view.loadMoreWorkers();
+  (await request({ project: "atlas", after: "7:mz-worker-a" })).resolve(
+    snapshot("atlas", { workers: [workerB], next_cursor: "7:mz-worker-b" }),
+  );
+  await append;
+  assert.deepEqual(view.getState().snapshot.workers, [workerA, workerB]);
+  const restart = view.loadMoreWorkers();
+  (await request({ project: "atlas", after: "7:mz-worker-b" })).reject(
+    Object.assign(new Error("project revision changed; restart pagination"), { code: "conflict", status: 409 }),
+  );
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, workers: [workerC] }));
+  await restart;
+  assert.deepEqual(view.getState().snapshot.workers, [workerC]);
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.equal(view.getState().snapshot.next_cursor, null);
+});
+
+const streamEvent = (type, seq, data = { last_seq: seq }) => ({
+  type, lastEventId: String(seq), data: JSON.stringify(data),
+});
+const eventTime = "2026-12-02T10:00:00Z";
+const managedChange = (seq) => ({
+  seq, time: eventTime, kind: "ext", ext: "managed", agent: "orchestrator",
+});
+
+test("reloads on reconnect and reset and discards a response from before the gap", async () => {
+  const { view, request } = await started();
+  await view.handleStreamEvent({ type: "error" });
+  assert.equal(view.getState().stream, "reconnecting");
+  const reconnect = view.handleStreamEvent(streamEvent("hello", 20));
+  const old = await request({ project: "atlas" });
+  // A daemon restart can move the event head backwards.
+  const reset = view.handleStreamEvent(streamEvent("reset", 3));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 8, watch_seq: 3 }));
+  await reset;
+  old.resolve(snapshot("atlas", { revision: 7, watch_seq: 25 }));
+  await reconnect;
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.equal(view.getState().snapshot.watch_seq, 3);
+  assert.equal(view.getState().stream, "live");
+  const change = view.handleStreamEvent(streamEvent("ext", 4, managedChange(4)));
+  (await request({ project: "atlas" })).resolve(snapshot("atlas", { revision: 9, watch_seq: 4 }));
+  await change;
+  assert.equal(view.getState().snapshot.revision, 9);
+});
+
+test("discards outstanding worker pages after a project switch or stream reset", async () => {
+  const first = worker("mz-worker-a");
+  const stale = worker("mz-worker-stale");
+  const cursor = "7:mz-worker-a";
+  for (const project of ["harbor", "atlas"]) {
+    const { view, request } = await started(snapshot("atlas", {
+      workers: [first], next_cursor: cursor,
+    }));
+    const append = view.loadMoreWorkers();
+    const oldPage = await request({ project: "atlas", after: cursor });
+    const replace = project === "harbor"
+      ? view.selectProject(project)
+      : view.handleStreamEvent(streamEvent("reset", 3));
+    const fresh = project === "atlas" ? { ...first, role: "reviewer" } : worker("mz-worker-harbor");
+    // Atlas can keep its cursor and revision across a stream reset.
+    const currentCursor = `7:${fresh.worker_id}`;
+    const current = snapshot(project, {
+      revision: 7, watch_seq: project === "atlas" ? 3 : 21, workers: [fresh], next_cursor: currentCursor,
+    });
+    (await request({ project })).resolve(current);
+    await replace;
+    oldPage.resolve(snapshot("atlas", {
+      workers: [stale], watch_seq: 25, next_cursor: "7:mz-worker-stale",
+    }));
+    await append;
+    const state = view.getState();
+    assert.equal(state.projectId, project);
+    assert.deepEqual(state.snapshot.workers, [fresh]);
+    assert.equal(state.snapshot.revision, 7);
+    assert.equal(state.snapshot.watch_seq, current.watch_seq);
+    assert.equal(state.snapshot.next_cursor, currentCursor);
+  }
+});
+
+test("retains a managed change that arrives during a same-project refresh", async () => {
+  const { view, request, requests } = await started();
+  const refresh = view.refresh();
+  const old = await request({ project: "atlas" });
+  const change = view.handleStreamEvent(streamEvent("ext", 21, managedChange(21)));
+  await setImmediate();
+  const current = snapshot("atlas", { revision: 8, watch_seq: 21, workers: [worker("mz-worker-new")] });
+  const stale = snapshot("atlas", { watch_seq: 20, workers: [worker("mz-worker-stale")] });
+  if (requests.length) {
+    // If refreshes overlap, make the earlier response arrive last.
+    (await request({ project: "atlas" })).resolve(current);
+    await until(() => view.getState().snapshot?.watch_seq === 21, "the newer snapshot to commit");
+    old.resolve(stale);
+  } else {
+    // Serial refresh is also valid if it remembers the event and catches up.
+    old.resolve(stale);
+    await until(() => requests.length > 0, "the remembered change to request a fresh snapshot");
+    (await request({ project: "atlas" })).resolve(current);
+  }
+  await Promise.all([refresh, change]);
+  assert.equal(view.getState().snapshot.watch_seq, 21);
+  assert.equal(view.getState().snapshot.revision, 8);
+  assert.deepEqual(view.getState().snapshot.workers, current.workers);
+});
+
+const attempt = {
+  worker_id: "mz-worker-a", attempt_id: "attempt-a", revision: 7,
+  process_state: "running", native_state: "bound", native_session_id: "fixture-session",
+  workspace_path: "/fixture/atlas", job_id: "job-a", job: "succeeded", stage: "handed_off",
+  reason: null, probe: "unsupported", ready: false, presence: "offline", activity: [{ kind: "item/completed", tool: "fixture-read" }],
+};
+const dispatch = (delivery_status, delivered = false, acknowledged = false) => ({
+  project_id: "atlas", ticket_id: ticket.id, worker_id: attempt.worker_id, attempt_id: attempt.attempt_id,
+  message_id: messageId, state: "processed", retry_at: null, reason: null, delivery_status, delivered, acknowledged,
+});
+const logRow = (extra = {}) => ({
+  id: messageId, source: "orchestrator", to: attempt.worker_id, kind: "request", status: "delivered",
+  reason: null, time: eventTime, preview: `Ticket: ${ticket.id}`, ...extra,
+});
+
+test("projects process, presence, job and ticket states independently and retains only approved activity", async () => {
+  const { projectActivity } = await managed();
+  const result = projectActivity(snapshot("atlas", {
+    workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
+    reports: [{ ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" }],
+  }), []);
+  const [member] = result.workers;
+  assert.deepEqual([member.process, member.presence, member.job], ["running", "offline", "succeeded"]);
+  assert.equal(result.tickets[0].state, "review");
+  assert.equal(result.reports[0].text, "Index verified locally");
+  assert.deepEqual(member.activity, [{ kind: "item/completed", tool: "fixture-read" }]);
+  assert.equal(member.changedFiles, null);
+  assert.equal(member.probe, "unsupported");
+});
+
+test("uses dispatch transitions for delivery and ACK without inventing a sender or pull receipt", async () => {
+  const { projectActivity } = await managed();
+  const read = (row, messages) => {
+    const { messages: items } = projectActivity(snapshot("atlas", { tickets: [ticket], dispatches: [row] }), messages);
+    assert.equal(items.length, 1, "the unrelated relay log must stay out of scoped activity");
+    assert.equal(items[0].recipient, attempt.worker_id);
+    return items[0];
+  };
+  for (const [status, delivered, acknowledged] of [
+    ["queued", false, false],
+    ["handed_off", false, false],
+    ["delivered", true, false],
+    ["acked", true, true],
+    ["acked", false, true],
+  ]) {
+    const result = read(dispatch(status, delivered, acknowledged), [logRow({ status }), logRow({ id: "unrelated" })]);
+    assert.deepEqual([result.status, result.delivered, result.acknowledged], [status, delivered, acknowledged]);
+    assert.equal(result.source, "orchestrator");
+    assert.equal(result.pullReceived, null, "the wire status does not identify the delivery method");
+  }
+  assert.equal(read(dispatch("delivered", true), []).source, null);
+  assert.equal(read(dispatch("delivered", true), [logRow(), logRow({ source: "other" })]).source, null);
+  const wrongRoute = logRow({ source: "other", to: "mz-worker-other" });
+  const wrongKind = logRow({ source: "other", kind: "inform" });
+  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind]).source, null);
+  assert.equal(read(dispatch("delivered", true), [wrongRoute, wrongKind, logRow()]).source, "orchestrator");
+  const pending = read({ ...dispatch(null), state: "pending" }, []);
+  assert.deepEqual([pending.status, pending.delivered, pending.acknowledged, pending.source], [null, false, false, null]);
+});
+
+const chromeNames = process.env.MZ_RELAY_LIVE_CHROME?.trim()
+  ? [process.env.MZ_RELAY_LIVE_CHROME]
+  : ["google-chrome", "chromium", "chromium-browser"];
+const chrome = chromeNames
+  .flatMap((name) => name.includes("/") ? [name] : (process.env.PATH ?? "").split(":").map((part) => join(part, name)))
+  .find(existsSync);
+
+async function until(probe, description) {
+  const deadline = performance.now() + 3000;
+  while (!(await probe())) {
+    assert.ok(performance.now() < deadline, `timed out waiting for ${description}`);
+    await setTimeout(20);
+  }
+}
+
+async function openChrome(t, binary) {
+  const profile = await mkdtemp(join(tmpdir(), "mzr-dashboard-"));
+  const chrome = spawn(binary, [
+    "--headless=new", "--remote-debugging-pipe", `--user-data-dir=${profile}`,
+    "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "about:blank",
+  ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
+  const exited = once(chrome, "close");
+  const pending = new Map();
+  t.after(async () => {
+    chrome.kill();
+    await exited;
+    await rm(profile, { recursive: true, force: true });
+  });
+  const input = chrome.stdio[3];
+  const output = chrome.stdio[4];
+  let buffer = "";
+  let id = 0;
+  output.setEncoding("utf8").on("data", (chunk) => {
+    buffer += chunk;
+    const frames = buffer.split("\0");
+    buffer = frames.pop();
+    for (const frame of frames) {
+      const reply = JSON.parse(frame);
+      const resolve = pending.get(reply.id);
+      if (resolve) resolve(reply);
+    }
+  });
+  const closed = exited.then(([code]) => { throw new Error(`Chrome closed unexpectedly (${code})`); });
+  closed.catch(() => {}); // A normal test teardown also closes the pipe.
+  async function call(method, params = {}, sessionId) {
+    const commandId = ++id;
+    const { promise, resolve } = Promise.withResolvers();
+    pending.set(commandId, resolve);
+    try {
+      input.write(JSON.stringify({ id: commandId, method, params, sessionId }) + "\0");
+      const reply = await Promise.race([promise, closed]);
+      assert.ok(!reply.error, `${method}: ${reply.error?.message}`);
+      return reply.result;
+    } finally {
+      pending.delete(commandId);
+    }
+  }
+  const { targetInfos } = await call("Target.getTargets");
+  const page = targetInfos.find(({ type }) => type === "page");
+  assert.ok(page, "expected a Chrome page");
+  const { sessionId } = await call("Target.attachToTarget", { targetId: page.targetId, flatten: true });
+  const evaluate = async (expression) => {
+    const reply = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    assert.ok(!reply.exceptionDetails, reply.exceptionDetails?.exception?.description);
+    return reply.result.value;
+  };
+  return {
+    navigate: (url) => call("Page.navigate", { url }, sessionId),
+    evaluate,
+    until: (expression) => until(() => evaluate(expression), expression),
+    resize: (width, height) => call("Emulation.setDeviceMetricsOverride", {
+      width, height, deviceScaleFactor: 1, mobile: false,
+    }, sessionId),
+    async enter() {
+      const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await call("Input.dispatchKeyEvent", { ...enter, type: "keyDown", text: "\r", unmodifiedText: "\r" }, sessionId);
+      await call("Input.dispatchKeyEvent", { ...enter, type: "keyUp" }, sessionId);
+    },
+  };
+}
+
+const held = { ...logRow(), id: "held-message", status: "held", source_label: "personal", to_label: "personal", preview: "Held fixture" };
+const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user", body: "Inbox fixture" };
+const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
+const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
+
+async function serveUi(t, { paginated = false } = {}) {
+  const streams = new Set();
+  const requests = [];
+  let head = 20;
+  const boards = [
+    { ...ticket, project: "atlas", ready: false, creator: "user", acceptance: "Atlas criterion", body: "Atlas ticket fixture" },
+    { ...harborTicket, project: "harbor", ready: false, creator: "user", acceptance: "Harbor criterion", body: "Harbor ticket fixture" },
+  ];
+  const atlas = {
+    workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
+    reports: [report], dispatches: [dispatch("delivered", true)],
+    next_cursor: paginated ? "7:mz-worker-a" : null,
+  };
+  const snapshots = new Map([
+    ["atlas", snapshot("atlas", atlas)],
+    ["harbor", snapshot("harbor", { tickets: [harborTicket] })],
+  ]);
+  const workerPages = new Map([["7:mz-worker-a", {
+    ...atlas, workers: [worker("mz-worker-b")], attempts: [], next_cursor: "7:mz-worker-b",
+  }]]);
+  const mime = { html: "text/html", js: "text/javascript", css: "text/css" };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://fixture");
+    const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/managed" && req.method === "GET") {
+      const project = url.searchParams.get("project");
+      const after = url.searchParams.get("after");
+      const request = { project, after, status: 200 };
+      requests.push(request);
+      if (!project && !after) {
+        return json(paginated ? projects(["atlas"], "atlas", head) : projects(["atlas", "harbor"], null, head));
+      }
+      if (!project && after === "atlas" && paginated) return json(projects(["harbor"], null, head));
+      const current = snapshots.get(project);
+      if (current && !after) return json(current);
+      if (current && after.split(":")[0] !== String(current.revision)) {
+        request.status = 409;
+        return json({ error: { code: "conflict", message: "project revision changed; restart pagination" } }, 409);
+      }
+      if (project === "atlas" && workerPages.has(after)) return json(snapshot(project, workerPages.get(after)));
+      request.status = 400;
+      return json({ error: { code: "invalid_args", message: "unexpected fixture cursor" } }, 400);
+    }
+    if (url.pathname === "/api/events") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(`id: ${head}\nevent: hello\ndata: ${JSON.stringify({ last_seq: head })}\n\n`);
+      streams.add(res);
+      res.on("close", () => streams.delete(res));
+      return;
+    }
+    if (url.pathname === "/api/state") {
+      return json({
+        status: { agents: [], extensions: ["board", "notes"], pid: 42, version: "fixture" },
+        peers: { agents: [] }, log: { messages: [logRow()] }, held: { messages: [held] }, head,
+      });
+    }
+    if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
+    if (url.pathname === "/api/ext/board/overview") return json({ projects: ["atlas", "harbor"].map(boardProject), tasks: boards });
+    if (url.pathname === "/api/ext/board/task") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { id } = JSON.parse(Buffer.concat(chunks));
+      return json({ task: boards.find((item) => item.id === id), deps: [], events: [] });
+    }
+    if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
+    const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
+    const type = file && mime[file.split(".").at(-1)];
+    if (!type) return res.writeHead(404).end();
+    try {
+      const bytes = await readFile(new URL(`../../src/mz_relay/ui/${file}`, import.meta.url));
+      return res.writeHead(200, { "Content-Type": type }).end(bytes);
+    } catch (error) {
+      if (error.code === "ENOENT") return res.writeHead(404).end();
+      return res.writeHead(500).end(error.message);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  await once(server, "listening");
+  return {
+    url: `http://127.0.0.1:${server.address().port}/`,
+    requests,
+    setSnapshot: (value) => snapshots.set(value.project_id, value),
+    emit(type, seq, data = { last_seq: seq }) {
+      assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
+      head = seq;
+      for (const stream of streams) stream.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
+  };
+}
+
+const browserOnly = {
+  skip: chrome ? false : "Chrome or Chromium is required for the browser integration case",
+};
+const nav = (label) => `[...document.querySelectorAll('nav[aria-label="Views"] button')].find(button => button.textContent.trim().toLowerCase() === "${label}")`;
+const picker = `document.querySelector('main:not([hidden]) select[aria-label="Project"]')`;
+const dashboard = `document.querySelector('main:not([hidden])')`;
+const section = (name) => `[...${dashboard}.querySelectorAll('h2, h3')]
+  .find(heading => ${name}.test(heading.textContent.trim()))?.closest('section, [role="region"]')`;
+const activity = section(/^(?:recent )?(?:activity|work)\b/i);
+const team = section(/^(?:project )?(?:team(?: status)?|workers)\b/i);
+const board = section(/^(?:project )?(?:board(?: context)?|tickets)\b/i);
+
+function selectProject(browser, project) {
+  return browser.evaluate(`(() => {
+    const select = ${picker};
+    select.value = ${JSON.stringify(project)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+}
+
+function hasText(scope, pattern) {
+  return `${pattern}.test((${scope})?.innerText ?? '')`;
+}
+
+async function openDashboard(t, url) {
+  const browser = await openChrome(t, chrome);
+  await browser.resize(1280, 800);
+  await browser.navigate(url);
+  await browser.until(`!!${nav("dashboard")}`);
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(`${picker}?.value === 'atlas'`);
+  return browser;
+}
+
+test("wires live App, scoped Board tickets, Notes, Relay and the managed action slot", browserOnly, async (t) => {
+  const { url, requests, setSnapshot, emit } = await serveUi(t);
+  const browser = await openDashboard(t, url);
+  await selectProject(browser, "harbor");
+  const ticketLink = (name) => `[...document.querySelectorAll('main:not([hidden]) a, main:not([hidden]) button')]
+    .find(control => control.textContent.includes(${JSON.stringify(name)}))`;
+  await browser.until(`!!(${ticketLink(harborTicket.title)})`);
+  const requestsFor = (id) => requests.filter(({ project }) => project === id).length;
+  const before = requestsFor("harbor");
+  const resetTitle = "Refresh help examples";
+  setSnapshot(snapshot("harbor", { revision: 8, watch_seq: 2, tickets: [{ ...harborTicket, title: resetTitle }] }));
+  emit("reset", 2);
+  await until(() => requestsFor("harbor") > before, "the live App to refresh Harbor after reset");
+  await browser.until(`!!(${ticketLink(resetTitle)}) && !(${ticketLink(harborTicket.title)})`);
+  await browser.evaluate(`(${ticketLink(resetTitle)}).click()`);
+  await browser.until(`document.querySelector('aside[aria-label="Task harbor-2"]')?.innerText.includes('Harbor criterion')`);
+  assert.equal(await browser.evaluate(`${picker}.value`), "harbor");
+  await browser.evaluate(`${nav("notes")}.click()`);
+  await browser.until(`!!document.querySelector('[aria-label="Search notes"]')`);
+  await browser.evaluate(`${nav("relay")}.click()`);
+  await browser.until(`document.body.innerText.includes('Held fixture') && document.body.innerText.includes('Inbox fixture')`);
+  await browser.evaluate(`(async () => {
+    const { ManagedView } = await import('/static/managed.js');
+    const { h, render } = await import('/static/preact-htm.module.js');
+    const slot = document.body.appendChild(document.createElement('div'));
+    slot.id = 'fixture-managed-slot';
+    render(h(ManagedView, {
+      api: async (path) => (await fetch(path)).json(),
+      onProjectChange: (id) => { slot.dataset.project = id; },
+      renderActions: ({ projectId, refresh }) =>
+        h('button', { onClick: refresh }, 'Fixture action for ' + projectId),
+    }), slot);
+  })()`);
+  const action = `[...document.querySelectorAll('#fixture-managed-slot button')]
+    .find(button => button.textContent === 'Fixture action for atlas')`;
+  await browser.until(`!!(${action}) && document.querySelector('#fixture-managed-slot').dataset.project === 'atlas' && document.querySelector('#fixture-managed-slot').innerText.includes('Review index migration')`);
+  const count = requestsFor("atlas");
+  await browser.evaluate(`(${action}).click()`);
+  await until(() => requestsFor("atlas") > count, "the action slot to refresh its selected project");
+});
+
+test("renders activity first at both widths and opens inline work details from the keyboard", browserOnly, async (t) => {
+  const { url, emit, setSnapshot } = await serveUi(t);
+  const atlas = {
+    workers: [worker(attempt.worker_id)], attempts: [attempt], reports: [report],
+    tickets: [{ ...ticket, title: "Atlas search migration" }], dispatches: [dispatch("delivered", true)],
+  };
+  setSnapshot(snapshot("atlas", atlas));
+  const browser = await openDashboard(t, url);
+  await browser.until(`!!(${activity}) && !!(${team}) && !!(${board})`);
+  const layout = `(() => {
+    const first = ${activity};
+    const context = [${team}, ${board}];
+    return context.map(section => ({
+      follows: !!(first.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING),
+      activity: first.getBoundingClientRect().toJSON(),
+      context: section.getBoundingClientRect().toJSON(),
+    }));
+  })()`;
+  const desktop = await browser.evaluate(layout);
+  for (const pair of desktop) {
+    assert.ok(pair.follows, "activity must lead in reading order");
+    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both desktop regions must render");
+    assert.ok(pair.activity.right <= pair.context.left + 1, "context must sit beside activity on desktop");
+  }
+  assert.ok(desktop[0].context.top < desktop[0].activity.bottom, "team status begins alongside activity");
+  await browser.resize(390, 844);
+  const narrow = await browser.evaluate(layout);
+  for (const pair of narrow) {
+    assert.ok(pair.follows && pair.activity.bottom <= pair.context.top + 1, "narrow context must stack after activity");
+    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both narrow regions must render");
+    assert.ok(pair.activity.right <= 391 && pair.context.right <= 391, "narrow regions must fit the viewport");
+  }
+  await browser.until(hasText(team, /process\s*:?\s*running/i));
+  await browser.until(hasText(team, /presence\s*:?\s*offline/i));
+  await browser.until(hasText(team, /job\s*:?\s*succeeded/i));
+  await browser.until(hasText(board, /\breview\b/i));
+  await browser.until(hasText(activity, /orchestrator[\s·]*(?:→|->|to:?)[\s·]*mz-worker-a/i));
+  await browser.until(hasText(activity, /\bdelivered\b/i));
+  const awaitingAcknowledgement = /(?:awaiting|pending|not)\s+ack(?:nowledg\w*)?\b|unacknowledged|ack(?:nowledged|nowledgement)?\s*:\s*(?:no|pending)/i;
+  await browser.until(hasText(activity, awaitingAcknowledgement));
+
+  const disclosure = `[...(${activity}).querySelectorAll('button[aria-expanded], details > summary')]
+    .find(control => /mz-worker-a|fixture-read|atlas search migration|details|peek/i.test(control.textContent) &&
+      control.getClientRects().length > 0 && control.tabIndex >= 0)`;
+  await browser.until(`!!(${disclosure})`);
+  assert.equal(await browser.evaluate(hasText(activity, /fixture-read.*index verified locally/is)), false, "combined work detail starts closed");
+  await browser.evaluate(`(() => {
+    window.fixtureDisclosure = ${disclosure};
+    window.fixtureDisclosure.focus();
+  })()`);
+  await browser.enter();
+  const inlineDetail = `(window.fixtureDisclosure.closest('details') ??
+    document.getElementById(window.fixtureDisclosure.getAttribute('aria-controls')))`;
+  await browser.until(`(${activity}).contains(${inlineDetail}) && ${hasText(inlineDetail, /fixture-read/i)} && ${hasText(inlineDetail, /index verified locally/i)}`);
+  await browser.until(hasText(inlineDetail, /changed files\s*:?\s*(?:unavailable|not available|unsupported)/i));
+  assert.equal(await browser.evaluate("document.activeElement === window.fixtureDisclosure"), true);
+  await browser.enter();
+  await browser.until(`window.fixtureDisclosure.closest('details')
+    ? !window.fixtureDisclosure.closest('details').open
+    : window.fixtureDisclosure.getAttribute('aria-expanded') === 'false'`);
+  assert.equal(await browser.evaluate("document.activeElement === window.fixtureDisclosure"), true);
+
+  setSnapshot(snapshot("atlas", { ...atlas, watch_seq: 21, dispatches: [dispatch("acked", true, true)] }));
+  emit("message", 21, {
+    seq: 21, time: eventTime, kind: "message", source: "orchestrator",
+    id: messageId, to: attempt.worker_id, status: "acked",
+  });
+  await browser.until(`${hasText(activity, /\b(?:acked|acknowledged)\b/i)} &&
+    !${hasText(activity, awaitingAcknowledgement)}`);
+  await selectProject(browser, "harbor");
+  await browser.until(`${picker}.value === 'harbor' && ${hasText(team, /\bno (?:managed )?workers\b/i)}`);
+  assert.equal(await browser.evaluate(hasText(dashboard, /fixture-read|index verified locally/i)), false);
+});
+
+test("pages project and worker controls through App fetch and applies a normal managed SSE change", browserOnly, async (t) => {
+  const { url, requests, setSnapshot, emit } = await serveUi(t, { paginated: true });
+  const browser = await openDashboard(t, url);
+  const control = (scope, label) => `[...(${scope}).querySelectorAll('button')]
+    .find(button => ${label}.test(button.getAttribute('aria-label') ?? button.textContent.trim()) &&
+      !button.disabled && button.getClientRects().length > 0)`;
+  const projectsMore = control(dashboard, /(?:more|next) projects/i);
+  const workersMore = control(team, /(?:more|next)(?: workers)?\s*$/i);
+  await browser.until(`!!(${projectsMore}) && !!(${team})`);
+  await browser.evaluate(`(${projectsMore}).click()`);
+  await browser.until(`[...${picker}.options].some(option => option.value === 'harbor')`);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+  assert.ok(requests.some(({ project, after, status }) => project === null && after === "atlas" && status === 200));
+  await browser.until(`!!(${workersMore}) && ${hasText(team, /\bmz-worker-a\b/)}`);
+  await browser.evaluate(`(${workersMore}).click()`);
+  await browser.until(`${hasText(team, /\bmz-worker-a\b/)} && ${hasText(team, /\bmz-worker-b\b/)}`);
+  assert.ok(requests.some(({ project, after, status }) => project === "atlas" && after === "7:mz-worker-a" && status === 200));
+
+  const beforeConflict = requests.length;
+  setSnapshot(snapshot("atlas", { revision: 8, workers: [worker("mz-worker-c")], tickets: [ticket] }));
+  await browser.until(`!!(${workersMore})`);
+  await browser.evaluate(`(${workersMore}).click()`);
+  await browser.until(`${hasText(team, /\bmz-worker-c\b/)} && !${hasText(team, /\bmz-worker-[ab]\b/)}`);
+  const conflict = requests.slice(beforeConflict).findIndex(({ after, status }) => after === "7:mz-worker-b" && status === 409);
+  assert.ok(conflict >= 0, "the App must receive the real worker cursor conflict");
+  assert.ok(requests.slice(beforeConflict + conflict + 1).some(({ project, after, status }) =>
+    project === "atlas" && after === null && status === 200), "recover with a new first page");
+  assert.equal(await browser.evaluate(`!!(${workersMore})`), false);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+
+  const replacement = worker("mz-worker-d");
+  const changed = snapshot("atlas", { revision: 9, watch_seq: 21, workers: [replacement], tickets: [ticket] });
+  setSnapshot(changed);
+  emit("ext", 21, managedChange(21));
+  await browser.until(`${hasText(team, /\bmz-worker-d\b/)} && !${hasText(team, /\bmz-worker-c\b/)}`);
+  assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+});
