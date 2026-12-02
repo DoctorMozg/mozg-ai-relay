@@ -55,6 +55,22 @@ class Browser:
         *,
         headers: Mapping[str, str] | None = None,
     ) -> Iterator[http.client.HTTPResponse]:
+        with self.exchange(path, payload, headers) as (response, _):
+            yield response
+
+    @contextmanager
+    def events(self, *, since: object = None) -> Iterator[EventStream]:
+        headers = {} if since is None else {"Last-Event-ID": str(since)}
+        with self.exchange("/api/events", None, headers) as (response, transport):
+            assert response.status == 200
+            assert response.headers.get_content_type() == "text/event-stream"
+            assert all(OPERATOR not in value for _, value in response.getheaders())
+            yield EventStream(response, transport)
+
+    @contextmanager
+    def exchange(
+        self, path: str, payload: Mapping[str, object] | None, headers: Mapping[str, str] | None
+    ) -> Iterator[tuple[http.client.HTTPResponse, socket.socket]]:
         host = f"127.0.0.1:{self.port}"
         sent = {"Host": host, "Cookie": self.cookie}
         if payload is not None:
@@ -64,8 +80,11 @@ class Browser:
                 conn.request("GET", path, headers={**sent, **(headers or {})})
             else:
                 conn.request("POST", path, json.dumps(payload), headers={**sent, **(headers or {})})
+            transport = conn.sock
+            assert transport is not None
+            # The response file keeps the socket descriptor open on HTTP/1.0.
             with conn.getresponse() as response:
-                yield response
+                yield response, transport
 
     def ok(self, path: str, payload: Mapping[str, object] | None = None) -> dict[str, object]:
         with self.request(path, payload) as response:
@@ -89,29 +108,44 @@ class Browser:
             return wire_object(json.loads(raw))
 
 
-def sse_events(response: http.client.HTTPResponse) -> Iterator[dict[str, str]]:
-    assert response.status == 200
-    assert response.headers.get_content_type() == "text/event-stream"
-    assert response.fp is not None
-    buffered = b""
-    deadline = time.monotonic() + 5
-    while True:
-        assert time.monotonic() < deadline, "timed out waiting for an SSE event"
-        if b"\n\n" not in buffered:
-            chunk = response.fp.read1(4096)
-            assert chunk, "SSE connection closed before the expected frame"
-            buffered += chunk
-            assert len(buffered) <= 16_384, "unexpectedly large SSE frame"
-            continue
-        frame, buffered = buffered.split(b"\n\n", 1)
-        fields = {}
-        for line in frame.decode().splitlines():
-            name, separator, value = line.partition(": ")
-            if name and separator:
-                fields[name] = value
-        if "event" in fields:
-            yield fields
-            deadline = time.monotonic() + 5
+@dataclass
+class EventStream:
+    response: http.client.HTTPResponse
+    transport: socket.socket
+    buffered: bytes = b""
+
+    def read(self, deadline: float) -> bytes:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, "timed out waiting on the SSE connection"
+        self.transport.settimeout(remaining)
+        return self.response.read1(4096)
+
+    def event(self) -> dict[str, str]:
+        deadline = time.monotonic() + 5
+        while True:
+            if b"\n\n" not in self.buffered:
+                chunk = self.read(deadline)
+                assert chunk, "SSE connection closed before the expected frame"
+                self.buffered += chunk
+                assert len(self.buffered) <= 16_384, "unexpectedly large SSE frame"
+                continue
+            frame, self.buffered = self.buffered.split(b"\n\n", 1)
+            assert OPERATOR.encode() not in frame
+            fields = {}
+            for line in frame.decode().splitlines():
+                name, separator, value = line.partition(": ")
+                if name and separator:
+                    fields[name] = value
+            if "event" in fields:
+                return fields
+
+    def expect_eof(self) -> None:
+        deadline = time.monotonic() + 2
+        tail = self.buffered
+        while chunk := self.read(deadline):
+            tail += chunk
+            assert len(tail) <= 16_384, "unexpected SSE output during shutdown"
+        assert OPERATOR.encode() not in tail
 
 
 @dataclass(frozen=True)
@@ -130,8 +164,17 @@ class DaemonUi:
             assert "HttpOnly" in cookie
             assert "SameSite=Strict" in cookie
             assert OPERATOR not in cookie
-            assert b'content="0;url=/"' in response.read()
+            html = response.read()
+            assert OPERATOR.encode() not in html
+            assert b'content="0;url=/"' in html
         self.browser.cookie = cookie.split(";", 1)[0]
+
+    def assert_clean_logs(self) -> None:
+        assert self.process.returncode is not None
+        for capture in (self.stdout, self.stderr):
+            output = capture.read_text()
+            assert OPERATOR not in output
+            assert self.token not in output
 
 
 def home_for(files: ManagedFiles, env: Mapping[str, str]) -> Home:
@@ -142,16 +185,20 @@ def home_for(files: ManagedFiles, env: Mapping[str, str]) -> Home:
 import json
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 record = Path(__file__).with_name("browser-handoff.json")
 argument = urlsplit(sys.argv[1]) if len(sys.argv) == 2 else urlsplit("")
 local_file = argument.scheme == "file" and not (
     argument.netloc or argument.query or argument.fragment
 )
+has_proof = any({OPERATOR!r} in unquote(arg) for arg in sys.argv[1:])
 pending = record.with_suffix(".pending")
-pending.write_text(json.dumps({{"argc": len(sys.argv) - 1,
-                              "file": argument.path if local_file else None}}))
+pending.write_text(json.dumps({{
+    "argc": len(sys.argv) - 1,
+    "file": argument.path if local_file and not has_proof else None,
+    "has_proof": has_proof,
+}}))
 pending.replace(record)
 """)
     browser.chmod(0o700)
@@ -165,12 +212,14 @@ pending.replace(record)
 def launched_page(home: Home, record: Path) -> tuple[Path, str]:
     handoff = wire_object(json.loads(record.read_text()))
     assert handoff["argc"] == 1
+    assert handoff["has_proof"] is False
     assert isinstance(handoff["file"], str), "browser was not given a plain local file URI"
     page = Path(unquote(handoff["file"]))
     assert page.parent == home.paths.runtime_dir
     assert page.stat().st_uid == os.getuid()
     assert stat.S_IMODE(page.stat().st_mode) == 0o600
     html = page.read_text()
+    assert OPERATOR not in html
     match = URL_PATTERN.search(html)
     assert match is not None, "launch page lacks a loopback sign-in URL"
     assert f'content="0;url={match.group()}"' in html
@@ -187,7 +236,13 @@ def listener_addresses(pid: int, port: int) -> set[str]:
             continue
     addresses = set()
     for table in ("tcp", "tcp6"):
-        for line in (proc / "net" / table).read_text().splitlines()[1:]:
+        try:
+            lines = (proc / "net" / table).read_text().splitlines()
+        except FileNotFoundError:
+            if table == "tcp6" and proc.is_dir():
+                continue
+            raise
+        for line in lines[1:]:
             fields = line.split()
             address, local_port = fields[1].split(":")
             if (
@@ -196,6 +251,7 @@ def listener_addresses(pid: int, port: int) -> set[str]:
                 and f"socket:[{fields[9]}]" in owned
             ):
                 addresses.add(address)
+    assert proc.is_dir(), "daemon exited during listener inspection"
     return addresses
 
 
@@ -273,6 +329,7 @@ def signed_in_ui(managed_home: Home) -> Iterator[DaemonUi]:
     with launch_ui(managed_home) as ui:
         ui.sign_in()
         yield ui
+    ui.assert_clean_logs()
 
 
 @pytest.mark.parametrize(
@@ -306,27 +363,79 @@ def test_daemon_ui_and_relay_share_the_foreground_lifecycle(
             assert page.status == 200
             assert b"mz-relay" in page.read()
         assert ui.browser.ok("/api/state")["status"]
-        ui.process.send_signal(signal.SIGTERM)
-        assert ui.process.wait(timeout=PROC_WAIT_S) == 0
+        with ui.browser.events() as stream:
+            assert stream.event()["event"] == "hello"
+            ui.process.send_signal(signal.SIGTERM)
+            assert ui.process.wait(timeout=PROC_WAIT_S) == 0
+            stream.expect_eof()
         assert not managed_home.paths.socket.exists()
         assert not ui.page.exists()
         assert lock_is_free(managed_home.paths.lock)
         with closing(socket.socket()) as connection:
             assert connection.connect_ex(("127.0.0.1", ui.browser.port)) != 0
-        assert OPERATOR not in ui.stdout.read_text() + ui.stderr.read_text()
-        assert ui.token not in ui.stderr.read_text()
+        ui.assert_clean_logs()
+
+
+def collision_run(home: Home, port: int) -> tuple[dict[str, object], str]:
+    stderr = home.path / "collision-stderr.txt"
+    # The isolated harness adopts detached descendants even before they create a socket.
+    harness = """
+import ctypes
+import json
+import os
+import signal
+import subprocess
+import sys
+from contextlib import suppress
+from pathlib import Path
+
+binary, port, stderr = sys.argv[1:]
+prctl = ctypes.CDLL(None, use_errno=True).prctl
+PR_SET_CHILD_SUBREAPER = 36
+if prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+    raise OSError(ctypes.get_errno(), "could not isolate daemon descendants")
+children = Path(f"/proc/self/task/{os.getpid()}/children")
+adopted = []
+try:
+    with open(stderr, "wb") as diagnostics:
+        result = subprocess.run(
+            [binary, "daemon", "--ui", "--ui-port", port],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=diagnostics,
+            timeout=10,
+            check=False,
+        )
+finally:
+    while pending := children.read_text().split():
+        for child in map(int, pending):
+            adopted.append(child)
+            with suppress(ProcessLookupError):
+                os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+print(json.dumps({"returncode": result.returncode, "adopted": adopted}))
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", harness, str(BIN), str(port), str(stderr)],
+        env=home.env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+    )
+    return wire_object(json.loads(result.stdout)), stderr.read_text()
 
 
 def test_ui_port_collision_leaves_no_relay_listener(managed_home: Home) -> None:
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
         occupied.listen()
-        port = str(occupied.getsockname()[1])
-        result = run_cli(managed_home, "daemon", "--ui", "--ui-port", port)
-    assert result.returncode != 0
-    assert "127.0.0.1" in result.stderr
-    assert not managed_home.paths.socket.exists()
-    assert lock_is_free(managed_home.paths.lock)
+        result, stderr = collision_run(managed_home, int(occupied.getsockname()[1]))
+        assert result["returncode"] != 0
+        assert "127.0.0.1" in stderr
+        assert result["adopted"] == []
+        assert not managed_home.paths.socket.exists()
+        assert lock_is_free(managed_home.paths.lock)
 
 
 def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui: DaemonUi) -> None:
@@ -336,9 +445,11 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     browser.expect(403, MANAGED, headers={"Host": f"other.example:{browser.port}"})
     browser.expect(403, f"{MANAGED}/create", CREATE, headers={"Origin": "http://other.example"})
     assert browser.ok(MANAGED)["projects"] == []
-    assert browser.ok(f"{MANAGED}/create", CREATE)["project_id"] == "team"
+    created = browser.ok(f"{MANAGED}/create", CREATE)
+    assert created["project_id"] == "team"
+    (project,) = rows(browser.ok(MANAGED), "projects")
+    assert (project["project_id"], project["revision"]) == ("team", created["revision"])
     browser.expect(404, f"{MANAGED}/unlisted", {})
-    assert OPERATOR not in signed_in_ui.stdout.read_text() + signed_in_ui.stderr.read_text()
 
 
 def test_revisioned_snapshot_pagination_and_stream_rehydration(
@@ -369,20 +480,18 @@ def test_revisioned_snapshot_pagination_and_stream_rehydration(
     message = {"id": new_id(), "to": "bob", "kind": "request", "body": "stream fixture"}
     with managed_files.client() as local:
         local.call("send_as_user", message)
-    with browser.request("/api/events", headers={"Last-Event-ID": str(first["watch_seq"])}) as sse:
-        events = sse_events(sse)
-        hello = next(events)
+    with browser.events(since=first["watch_seq"]) as stream:
+        hello = stream.event()
         assert (hello["event"], hello["id"]) == ("hello", str(first["watch_seq"]))
-        event = next(events)
+        event = stream.event()
         assert event["event"] == "message"
         assert wire_object(json.loads(event["data"]))["id"] == message["id"]
         assert int(event["id"]) > int(str(first["watch_seq"]))
     # A browser can carry a cursor from a relay database with a higher event head.
     resume = str(int(event["id"]) + 100)
-    with browser.request("/api/events", headers={"Last-Event-ID": resume}) as sse:
-        events = sse_events(sse)
-        assert next(events)["event"] == "hello"
-        reset = next(events)
+    with browser.events(since=resume) as stream:
+        assert stream.event()["event"] == "hello"
+        reset = stream.event()
         assert reset["event"] == "reset"
         with managed_files.client() as local:
             changed = human(
@@ -506,9 +615,11 @@ def test_archive_download_and_restore_across_two_daemons(
 ) -> None:
     source = signed_in_ui.browser
     source.ok(f"{MANAGED}/create", CREATE)
-    note_count = 64
-    for index in range(note_count):
-        source.ok(f"{MANAGED}/notes_add", {**NOTE, "title": f"Note {index}", "body": "n" * 8000})
+    notes = [
+        (f"Note {index:02d}", f"Fixture note {index:02d}\n".ljust(8000, "n")) for index in range(64)
+    ]
+    for title, body in notes:
+        source.ok(f"{MANAGED}/notes_add", {**NOTE, "title": title, "body": body})
     checkpoint = source.ok(f"{MANAGED}/save", {"project": "team", "operation_id": "save"})
     assert checkpoint["checkpoint_id"]
     export = source.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export"})
@@ -530,6 +641,8 @@ def test_archive_download_and_restore_across_two_daemons(
         target.expect(413, f"{MANAGED}/notes_add", {**NOTE, "body": "n" * MAX_BODY_BYTES})
         assert target.ok(MANAGED)["projects"] == []
         assert target.ok(f"{MANAGED}/restore", payload)["project_id"] == "team"
-        restored = sql_rows(destination.files, "notes", "SELECT title, length(body) FROM notes")
-        assert set(restored) == {(f"Note {index}", 8000) for index in range(note_count)}
+        restored = sql_rows(
+            destination.files, "notes", "SELECT title, body FROM notes ORDER BY title"
+        )
+        assert restored == notes
         assert target.ok(f"{MANAGED}?project=team")["attempts"] == []
