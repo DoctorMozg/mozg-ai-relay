@@ -619,7 +619,8 @@ def configure_editor_workers(files: ManagedFiles) -> None:
 
 def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     ui.click(EDIT, within=".managed", keyboard=True)
-    ui.click("^Add worker$", within=EDITOR, keyboard=True)
+    ui.focus_editor_field(ui.button("^Add worker$", EDITOR))
+    ui.key("Enter", "Enter", 13)
     ui.fill_editor("Slot", "builder")
     ui.fill_editor("Harness", "opencode")
     ui.fill_editor("Profile", "local-builder")
@@ -630,7 +631,8 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     ui.fill_editor("Workspace mode", "worktree")
     ui.fill_editor("Base ref", "HEAD")
     ui.fill_editor("Guides", "build-guide.md")
-    ui.click("^Add skill$", within=EDITOR, keyboard=True)
+    ui.focus_editor_field(ui.button("^Add skill$", EDITOR))
+    ui.key("Enter", "Enter", 13)
     ui.fill_editor("Skill ID", "build")
     ui.fill_editor("Skill mode", "request")
     ui.check("Required")
