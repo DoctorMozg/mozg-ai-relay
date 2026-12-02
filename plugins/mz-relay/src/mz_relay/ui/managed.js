@@ -1,4 +1,5 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
+import { createManagedControls, ManagedActions } from "./managed_controls.js";
 import { statusTone } from "./view.js";
 
 const ACTIVITY_REFRESH_MS = 5000;
@@ -43,6 +44,7 @@ export function createManagedDashboard({ api }) {
   let pendingSnapshotGeneration = null;
   let lastEvent = null;
   let activityPolling = false;
+  let pendingActionProject = null;
 
   function activeReadError() {
     return state.catalogRebuildError ?? state.catalogPageError ?? state.projectError;
@@ -115,8 +117,15 @@ export function createManagedDashboard({ api }) {
 
   function selectProject(projectId) {
     if (!state.projects.some((project) => project.project_id === projectId)) return;
+    pendingActionProject = null;
     if (state.missingProjectId) update({ missingProjectId: null });
     return fetchSnapshot(projectId);
+  }
+
+  function selectActionProject(projectId) {
+    if (state.projects.some((project) => project.project_id === projectId)) return selectProject(projectId);
+    pendingActionProject = projectId;
+    return reconcile();
   }
 
   async function loadCatalog(after = null) {
@@ -133,7 +142,8 @@ export function createManagedDashboard({ api }) {
       let append = pendingCatalogPage;
       // Rebuild the visible range before honoring an append superseded by a stream event.
       while (!after && cursor) {
-        const restoring = projects.length < loadedCount || (state.projectId && !hasProject(state.projectId));
+        const requested = pendingActionProject ?? state.projectId;
+        const restoring = projects.length < loadedCount || (requested && !hasProject(requested));
         if (!restoring && !append) break;
         if (!restoring) append = false;
         const page = await api(managedUrl(null, cursor));
@@ -153,7 +163,9 @@ export function createManagedDashboard({ api }) {
         ...(!after ? { catalogRebuildError: null } : {}),
         ...(!after || recovered ? { catalogPageError: null } : {}),
       });
-      if (reloadProject && projects.length) {
+      if (pendingActionProject && hasProject(pendingActionProject)) {
+        await selectProject(pendingActionProject);
+      } else if (reloadProject && projects.length) {
         const selected = projects.find((project) => project.project_id === state.projectId) ?? projects[0];
         if (!pendingSnapshot || selected.project_id !== state.projectId) {
           await fetchSnapshot(selected.project_id);
@@ -274,6 +286,8 @@ export function createManagedDashboard({ api }) {
   }
 
   return {
+    actionApi: api,
+    selectActionProject,
     start: () => { if (state.status === "idle") return loadCatalog(); },
     getState,
     subscribe(listener) {
@@ -322,7 +336,6 @@ export function projectActivity(snapshot) {
 }
 
 const label = (value) => value?.replaceAll("_", " ") ?? "Unavailable";
-const noActions = () => null;
 const reportTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
 function acknowledgementLabel(message) {
@@ -396,7 +409,7 @@ function Activity({ data, openTicket }) {
     </section>`;
 }
 
-function Team({ data, state, loadMore }) {
+function Team({ data, state, loadMore, onRestart, actionsPending }) {
   return html`
     <section class="panel managed-team">
       <h2>Team status</h2>
@@ -412,6 +425,9 @@ function Team({ data, state, loadMore }) {
               <div><dt>Job</dt><dd>${label(worker.job)}</dd></div>
             </dl>
             ${worker.workspace && html`<p class="muted">Workspace <code>${worker.workspace}</code></p>`}
+            ${onRestart && ["lost", "exited"].includes(worker.process) && html`
+              <button type="button" class="managed-restart" disabled=${actionsPending}
+                onClick=${() => onRestart(worker.worker_id)}>Restart worker</button>`}
           </li>`)}
       </ul>
       ${state.snapshot.next_cursor && html`
@@ -466,25 +482,37 @@ function watchActivity(dashboard) {
 }
 
 // App shares its controller. Standalone consumers can provide the same API and action slot.
-export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions = noActions }) {
+export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
+  const [controls] = useState(() => !renderActions && dashboard.actionApi
+    ? createManagedControls({ api: dashboard.actionApi }) : null);
+  const [actionState, setActionState] = useState(() => controls?.getState());
   const [state, setState] = useState(dashboard.getState);
   const grid = useRef(null);
   const picker = useRef(null);
   const previousFocus = useRef(null);
-  useEffect(() => {
-    const unsubscribe = dashboard.subscribe((next) => {
+  useLayoutEffect(() => {
+    const stopActions = controls?.subscribe(() => setActionState(controls.getState()));
+    const sync = (next) => {
       if (grid.current?.contains(document.activeElement)) previousFocus.current = document.activeElement;
+      controls?.setContext({
+        projectId: next.projectId, snapshot: next.snapshot,
+        refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects,
+        selectProject: dashboard.selectActionProject,
+      });
       setState(next);
-    });
-    setState(dashboard.getState());
+    };
+    const unsubscribe = dashboard.subscribe(sync);
+    sync(dashboard.getState());
     dashboard.start();
     const stopWatching = watchActivity(dashboard);
     return () => {
       stopWatching();
       unsubscribe();
+      stopActions?.();
+      controls?.setContext({});
     };
-  }, [dashboard]);
+  }, [dashboard, controls]);
   useLayoutEffect(() => {
     const previous = previousFocus.current;
     previousFocus.current = null;
@@ -508,8 +536,11 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
           </label>`}
         ${state.projectCursor && html`
           <button disabled=${state.loadingProjects} onClick=${dashboard.loadMoreProjects}>Load more projects</button>`}
-        ${renderActions({ projectId, snapshot, refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects, selectProject: dashboard.selectProject })}
+        ${renderActions?.({ projectId, snapshot, refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects, selectProject: dashboard.selectProject })}
       </div>
+      ${controls && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
+        state=${actionState} projectId=${projectId} snapshot=${snapshot}
+        loading=${!snapshot && (status === "idle" || status === "loading")} />`}
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
       ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
       ${state.error && html`<p role="alert" class="error">${state.error.message}
@@ -521,7 +552,8 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
         <div class="managed-grid" key=${projectId} ref=${grid}>
           <${Activity} data=${data} openTicket=${openTicket} />
           <div class="managed-context">
-            <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers} />
+            <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers}
+              onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
             <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
               openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
           </div>
