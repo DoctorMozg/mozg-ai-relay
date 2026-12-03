@@ -7,7 +7,6 @@ import fcntl
 import logging
 import os
 import subprocess
-import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 
@@ -15,10 +14,11 @@ from mz_relay.client import CLIENT_KINDS, RelayClient
 from mz_relay.clock import Clock
 from mz_relay.errors import DaemonUnavailable, PathError, ProtocolMismatch
 from mz_relay.paths import Paths
+from mz_relay.runtime_assets import PLUGIN_DIR as PLUGIN_DIR
+from mz_relay.runtime_assets import relay_command as relay_command
 
 log = logging.getLogger(__name__)
 
-PLUGIN_DIR = Path(__file__).resolve().parents[2]
 POLL_S = 0.05
 RETIRE_WAIT_S = 2.0
 ENV_NAMES = frozenset(
@@ -33,12 +33,6 @@ ENV_NAMES = frozenset(
         "MZ_RELAY_PYTHON",
     }
 )
-
-
-def relay_command(*args: str) -> list[str]:
-    """Runs the plugin's runner directly, bypassing the shell shim's interpreter search."""
-    runner = PLUGIN_DIR / "bin" / "_mz_relay_run.py"
-    return [sys.executable, "-I", "-B", str(runner), *args]
 
 
 def daemon_command() -> list[str]:
