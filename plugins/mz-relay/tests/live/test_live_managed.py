@@ -711,7 +711,14 @@ def approval_restart(rig: LiveRelay, ref: AttemptRef) -> None:
             "project_start", project=PROJECT, operation_id=new_id(), expected_revision=revision
         )
         assert denied.get("isError") is True
-        assert "use operator restart" in str(denied["content"])
+        (error,) = wire_items(denied["content"])
+        assert wire_text(wire_object(error)["text"]).startswith("mz-relay error conflict:")
+        unchanged = exited()
+        assert unchanged is not None
+        assert unchanged["revision"] == revision
+        assert {row["attempt_id"] for row in rows(unchanged, "attempts")} == {
+            row["attempt_id"] for row in rows(state, "attempts")
+        }
     approval = {
         "project": PROJECT,
         "worker_id": ref.worker_id,
