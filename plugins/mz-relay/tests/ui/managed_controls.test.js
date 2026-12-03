@@ -343,8 +343,15 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   const exportBody = { project: "atlas", operation_id: "operation-2" };
   (await request("export", exportBody)).reject(refused("archive_outcome_unknown", "Export outcome unknown", 504));
   await exported;
+  const invalidId = controls.retry();
+  const receipt = { project_id: "atlas", revision: 7, export_id: "export-a" };
+  (await request("export", exportBody)).resolve({ ...receipt, export_id: "bad/id" });
+  await setImmediate();
+  assert.deepEqual(calls, [], "an invalid receipt must never start a download");
+  await invalidId;
+  assert.equal(controls.getState().canRetry, true);
   const retryExport = controls.retry();
-  (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
+  (await request("export", exportBody)).resolve(receipt);
   (await request("download", { export_id: "export-a" }))
     .resolve({ export_id: "export-a", archive: Buffer.from("{").toString("base64") });
   await retryExport;
@@ -353,8 +360,30 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   (await request("save", { project: "atlas", operation_id: "operation-3" }))
     .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-b" });
   await nextCheckpoint;
-  const downloadExport = controls.exportArchive();
-  const manifest = { git: { dirty: true, untracked: true, truncated: false, refs: [] } };
+  const manifest = {
+    version: 1,
+    project: {
+      slug: "atlas", revision: 7, title: "Atlas", repo_alias: "work",
+      created_at: 1, archived: 0, default_access: "none",
+    },
+    workers: [], grants: [], tickets: [], dependencies: [], reports: [], notes: [], sessions: [],
+    git: { head: "a".repeat(40), head_ref: null, dirty: true, untracked: true, truncated: false, refs: [] },
+  };
+  const invalidArchives = [
+    { git: {} },
+    { ...manifest, version: 2 },
+    { ...manifest, project: { ...manifest.project, slug: "harbor" } },
+    { ...manifest, project: { ...manifest.project, revision: 6 } },
+  ];
+  for (const invalid of invalidArchives) {
+    const download = controls.exportArchive();
+    (await request("download", { export_id: "export-a" }))
+      .resolve({ export_id: "export-a", archive: Buffer.from(JSON.stringify(invalid)).toString("base64") });
+    await download;
+    assert.equal(controls.getState().result, null);
+    assert.equal(controls.getState().canRetry, true);
+  }
+  const downloadExport = controls.retry();
   const archive = Buffer.from(JSON.stringify(manifest)).toString("base64");
   (await request("download", { export_id: "export-a" })).resolve({ export_id: "export-a", archive });
   await downloadExport;

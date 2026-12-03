@@ -2,6 +2,7 @@ import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm
 import { Notes } from "./notes.js";
 
 const actionUrl = (action) => `/api/managed/${action}`;
+const ARCHIVE_LIMIT = 512 * 1024;
 const canReplace = (attempt) => ["lost", "exited"].includes(attempt?.process_state);
 const conflict = (error) => error?.status === 409 || error?.code === "conflict";
 const uncertain = (error) => error instanceof TypeError || error?.status >= 500;
@@ -20,6 +21,31 @@ function archiveBytes(content) {
 }
 
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
+const relayId = (value) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(value);
+const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const commitId = (value) => typeof value === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value);
+const archiveCollections = ["workers", "grants", "tickets", "dependencies", "reports", "notes", "sessions"];
+
+function exportedGit(content, receipt) {
+  const bytes = archiveBytes(content);
+  if (bytes.length > ARCHIVE_LIMIT) throw unreadableReceipt();
+  const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  if (manifest?.version !== 1 || !record(manifest.project) || !record(manifest.git)
+    || !archiveCollections.every((key) => Array.isArray(manifest[key]) && manifest[key].every(record))) {
+    throw unreadableReceipt();
+  }
+  const { project, git } = manifest;
+  if (project.slug !== receipt.project_id || project.revision !== receipt.revision
+    || !nonempty(project.title) || !nonempty(project.repo_alias)
+    || !Number.isFinite(project.created_at) || project.created_at < 0
+    || ![0, 1].includes(project.archived) || !["none", "read", "write"].includes(project.default_access)
+    || !commitId(git.head) || !["dirty", "untracked", "truncated"].every((key) => typeof git[key] === "boolean")
+    || !Array.isArray(git.refs) || !git.refs.every((ref) => record(ref) && nonempty(ref.name) && commitId(ref.commit))
+    || (git.head_ref !== null && !git.refs.some((ref) => ref.name === git.head_ref && ref.commit === git.head))) {
+    throw unreadableReceipt();
+  }
+  return git;
+}
 
 function validReceipt(name, body, result) {
   const target = body.project ?? body.slug;
@@ -30,13 +56,13 @@ function validReceipt(name, body, result) {
     case "team_save": return result.revision === body.expected_revision + 1;
     case "start":
       return result.revision === body.expected_revision
-        && Array.isArray(result.jobs) && result.jobs.every(nonempty);
-    case "save": return nonempty(result.checkpoint_id);
-    case "export": return nonempty(result.export_id);
+        && Array.isArray(result.jobs) && result.jobs.every(relayId);
+    case "save": return relayId(result.checkpoint_id);
+    case "export": return relayId(result.export_id);
     case "restore":
       return Array.isArray(result.restored_refs) && Array.isArray(result.unresolved_refs)
         && result.unresolved_refs.every((ref) => nonempty(ref?.name));
-    case "restart": return result.revision === body.expected_revision && nonempty(result.job_id);
+    case "restart": return result.revision === body.expected_revision && relayId(result.job_id);
     default: return false;
   }
 }
@@ -142,8 +168,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
         operation.exportReceipt = result;
         const download = await api(actionUrl("download"), { export_id: result.export_id });
         if (download?.export_id !== result.export_id || !nonempty(download.archive)) throw unreadableReceipt();
-        const { git } = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(archiveBytes(download.archive)));
-        if (!git || typeof git !== "object" || Array.isArray(git)) throw unreadableReceipt();
+        const git = exportedGit(download.archive, result);
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {
@@ -465,8 +490,6 @@ function downloadArchive(result) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-
-const ARCHIVE_LIMIT = 512 * 1024;
 
 export function ManagedActions({ api, controls, state, projectId, snapshot, loading }) {
   const [panel, setPanel] = useState(null);
