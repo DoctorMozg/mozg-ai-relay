@@ -1,4 +1,4 @@
-"""The five version fields of the repo agree, so a release never ships two numbers."""
+"""The repository and wheel version fields agree."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_MANIFEST = ROOT / "plugins" / "mz-relay" / ".claude-plugin" / "plugin.json"
+WHEEL_PROJECT = ROOT / "plugins" / "mz-relay" / "pyproject.toml"
 EXPECTED = "0.2.1"
 
 
@@ -28,8 +29,10 @@ def marketplace_entry() -> dict[str, Any]:
 
 def version_fields() -> dict[str, object]:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    wheel_project = tomllib.loads(WHEEL_PROJECT.read_text(encoding="utf-8"))
     return {
         "pyproject.toml": pyproject["project"]["version"],
+        "plugins/mz-relay/pyproject.toml": wheel_project["project"]["version"],
         "marketplace metadata": read_json(MARKETPLACE)["metadata"]["version"],
         "marketplace entry": marketplace_entry()["version"],
         "plugin.json": read_json(PLUGIN_MANIFEST)["version"],
@@ -38,9 +41,10 @@ def version_fields() -> dict[str, object]:
 
 
 class TestVersions:
-    def test_all_five_version_fields_are_0_1_0(self) -> None:
+    def test_repository_and_wheel_versions_agree(self) -> None:
         assert version_fields() == {
             "pyproject.toml": EXPECTED,
+            "plugins/mz-relay/pyproject.toml": EXPECTED,
             "marketplace metadata": EXPECTED,
             "marketplace entry": EXPECTED,
             "plugin.json": EXPECTED,
