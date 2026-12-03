@@ -157,9 +157,19 @@ while :; do
   directory=$(dirname -- "$directory")
 done
 
-cargo_exec=$(type -P cargo) || fail 'rustup cargo is required'
 rustup_home=$(realpath -- "${HOME:?HOME is required for the pinned Rust toolchain}/.rustup")
-rust_bin="$rustup_home/toolchains/$rust_version-$target/bin"
+rust_bin=$(realpath -e -- "$rustup_home/toolchains/$rust_version-$target/bin") ||
+  fail "install Rust $rust_version for $target before building"
+cargo_exec="$rust_bin/cargo"
+for tool in "$cargo_exec" "$rust_bin/rustc" "$rust_bin/rustdoc"; do
+  [[ -f $tool && -x $tool && $(realpath -e -- "$tool") == "$tool" ]] ||
+    fail "expected a toolchain executable: $tool"
+done
+cargo_version=$(env -i PATH=/usr/bin:/bin LC_ALL=C "$cargo_exec" --version)
+rustc_version=$(env -i PATH=/usr/bin:/bin LC_ALL=C "$rust_bin/rustc" --version)
+[[ "$cargo_version " == "cargo $rust_version "* && "$rustc_version " == "rustc $rust_version "* ]] ||
+  fail "Cargo and rustc must match Rust $rust_version"
+cargo_hash=$(sha256sum <"$cargo_exec")
 driver=$(realpath -e /usr/bin/gcc) || fail 'the GNU compiler driver is required'
 linker=$(realpath -e /usr/bin/ld.bfd) || fail 'the GNU BFD linker is required'
 [[ -x $driver && -x $linker && $(realpath -e /usr/bin/cc) == "$driver" ]] ||
@@ -213,7 +223,7 @@ for package in packages:
     expected[f"{package['name']}-{package['version']}.crate"] = checksum
 Path(sys.argv[1]).write_text(json.dumps(expected, sort_keys=True), encoding="utf-8")
 PYCODE
-  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" "+$rust_version" fetch --locked --target "$target"
+  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" fetch --locked --target "$target"
   verify_digest Cargo.lock "${lock_hash%% *}" Cargo.lock
   python3 -I - "$workspace" <<'PYCODE'
 import hashlib
@@ -242,9 +252,10 @@ if extracted.exists():
 PYCODE
   verify_digest "$driver" "${driver_hash%% *}" host-compiler-driver
   verify_digest "$linker" "${linker_hash%% *}" host-linker
+  verify_digest "$cargo_exec" "${cargo_hash%% *}" Cargo
   verify_digest "$wheel_input" "$wheel_sha" wheel
   verify_digest "$dist_input" "${dist_sha:-$dist_pin}" Python-distribution
-  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" "+$rust_version" build --frozen --release --target "$target"
+  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" build --frozen --release --target "$target"
 )
 binary="$workspace/src/target/$target/release/pyapp"
 python3 -I - "$binary" <<'PY'
@@ -260,7 +271,7 @@ mkdir -p -- "$(dirname -- "$output")"
 python3 -I - "$output" "$binary" "$target" "$rust_version" "$pyapp_version" "$wheel_name" "${wheel_sha,,}" \
   "${source_archive:-$source_url}" "${source_sha:-$source_pin}" "${dist_archive:-$dist_url}" "${dist_sha:-$dist_pin}" \
   "$driver" "${driver_hash%% *}" "$linker" "${linker_hash%% *}" "$glibc" "${lock_hash%% *}" \
-  "$workspace/dependencies.json" <<'PY'
+  "$workspace/dependencies.json" "$cargo_exec" "${cargo_hash%% *}" "$cargo_version" <<'PY'
 import hashlib
 import json
 import os
@@ -270,7 +281,8 @@ from pathlib import Path
 
 output, binary = map(Path, sys.argv[1:3])
 target, rust, pyapp, wheel, wheel_sha, source, source_sha, dist, dist_sha = sys.argv[3:12]
-driver, driver_sha, linker, linker_sha, glibc, lock_sha, dependencies = sys.argv[12:]
+driver, driver_sha, linker, linker_sha, glibc, lock_sha, dependencies = sys.argv[12:19]
+cargo, cargo_sha, cargo_version = sys.argv[19:]
 with binary.open("rb") as stream:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
 report = {
@@ -283,6 +295,7 @@ report = {
         "driver": driver, "driver_sha256": driver_sha, "linker": linker, "linker_sha256": linker_sha,
     },
     "cargo": {"fetch": "locked", "build": "frozen",
+              "executable": cargo, "executable_sha256": cargo_sha, "version": cargo_version,
               "verified_crates": json.loads(Path(dependencies).read_text(encoding="utf-8"))},
 }
 with output.open("xb") as destination:

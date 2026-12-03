@@ -104,7 +104,9 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-root = Path(__file__).resolve().parents[1]
+program = Path(__file__).resolve()
+in_toolchain = program.parents[2].name == "toolchains" if len(program.parents) > 2 else False
+root = program.parents[4] if in_toolchain else program.parents[1]
 fixture = json.loads((root / "fixture.json").read_text())
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -142,15 +144,18 @@ elif tool == "curl":
     else:
         output.write_bytes(data)
     record(asset=asset, url=url, file=str(output.resolve()))
-elif tool == "cargo":
+elif tool in ("cargo", "rustc", "rustdoc"):
     pins = [arg[1:] for arg in args if arg.startswith("+")]
-    pin = pins[0] if pins else os.environ.get("RUSTUP_TOOLCHAIN", "")
+    pin = program.parents[1].name.split("-")[0] if in_toolchain else (
+        pins[0] if pins else os.environ.get("RUSTUP_TOOLCHAIN", "")
+    )
     if "--version" in args or "-V" in args:
-        print("cargo " + pin)
+        print(tool + " " + pin)
         raise SystemExit(0)
+    assert tool == "cargo"
     assert re.fullmatch(r"\d+\.\d+\.\d+", pin), pin
     if "fetch" in args:
-        record(tool="cargo-fetch", pin=pin, locked="--locked" in args)
+        record(tool="cargo-fetch", pin=pin, locked="--locked" in args, executable=str(program))
         if key := fixture.get("change_after_fetch"):
             path = Path(os.environ[key])
             path.chmod(0o600)
@@ -160,6 +165,7 @@ elif tool == "cargo":
     assert "--locked" in args or "--frozen" in args, args
     record(
         tool="cargo-boundary",
+        executable=str(program),
         pin=pin,
         frozen="--frozen" in args,
         cargo_home=os.environ.get("CARGO_HOME"),
@@ -303,6 +309,10 @@ def build_rig(tmp_path: Path, release_wheel: Path) -> BuildRig:
     bin_dir.mkdir()
     for tool in ("uname", "curl", "rustup", "cargo", "wget", "rustc"):
         executable(bin_dir / tool, BUILD_TOOLS)
+    rust_bin = fixture_toolchain_bin(tmp_path)
+    rust_bin.mkdir(parents=True)
+    for tool in ("cargo", "rustc", "rustdoc"):
+        executable(rust_bin / tool, BUILD_TOOLS)
     make_tar(
         tmp_path / "source.tgz",
         {
@@ -359,10 +369,15 @@ def assert_build_provenance(
     return cargo
 
 
+def fixture_toolchain_bin(root: Path) -> Path:
+    return root / ".rustup" / "toolchains" / "1.97.1-x86_64-unknown-linux-gnu" / "bin"
+
+
 def build_trial(build_rig: BuildRig, name: str) -> BuildRig:
     root = build_rig.root / name
     root.mkdir()
     shutil.copytree(build_rig.root / "bin", root / "bin")
+    shutil.copytree(build_rig.root / ".rustup", root / ".rustup")
     for item in ("source.tgz", "distribution.tgz", "fake-elf"):
         shutil.copy2(build_rig.root / item, root / item)
     return BuildRig(root, build_rig.wheel, build_rig.archive_digests)
@@ -433,6 +448,7 @@ def test_build_uses_clean_cargo_config_and_frozen_pinned_toolchain(build_rig: Bu
     caller_cargo = rig.root / "caller-cargo"
     caller_cargo.mkdir()
     (caller_cargo / "config.toml").write_text('[build]\nrustc-wrapper = "caller-poison"\n')
+    executable(rig.root / "bin" / "cargo", "raise SystemExit('unexpected PATH Cargo')\n")
     result = rig.invoke(
         CARGO_HOME=str(caller_cargo),
         RUSTFLAGS="caller-poison",
@@ -462,6 +478,11 @@ def test_build_uses_clean_cargo_config_and_frozen_pinned_toolchain(build_rig: Bu
     assert compile_boundary["cargo_config"] is False
     assert compile_boundary["overrides_absent"] is True
     receipt = json_object(rig.output.with_name(rig.output.name + ".json").read_text())
+    cargo_path = fixture_toolchain_bin(rig.root) / "cargo"
+    assert fetch["executable"] == compile_boundary["executable"] == str(cargo_path)
+    cargo_receipt = as_object(receipt["cargo"])
+    assert cargo_receipt["executable"] == str(cargo_path)
+    assert cargo_receipt["executable_sha256"] == sha256(cargo_path)
     linker = as_object(receipt["host_linker"])
     assert linker["driver"] == compile_boundary["configured_linker"]
     for name in ("driver", "linker"):
