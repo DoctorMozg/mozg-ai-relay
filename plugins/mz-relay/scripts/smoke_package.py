@@ -74,11 +74,26 @@ class Smoke:
     checks: dict[str, str] = field(default_factory=dict)
     private_values: set[str] = field(default_factory=set)
     diagnostic: str = ""
+    cancellation: int | None = None
+    operator_keys: set[Path] = field(default_factory=set)
+
+    def request_cancellation(self, signum: int, _frame: object) -> None:
+        # Setting a flag keeps signal delivery out of spawn and cleanup critical sections.
+        if self.cancellation is None:
+            self.cancellation = signum
+
+    def check_cancellation(self) -> None:
+        if self.cancellation is not None:
+            raise SmokeError(f"cancelled by {signal.Signals(self.cancellation).name}")
 
     @contextmanager
     def check(self, name: str) -> Iterator[None]:
         self.checks[name] = "fail"
+        if name != "shutdown":
+            self.check_cancellation()
         yield
+        if name != "shutdown":
+            self.check_cancellation()
         self.checks[name] = "pass"
 
     def environment(self, relay: Path) -> dict[str, str]:
@@ -181,7 +196,9 @@ class Smoke:
         )
         capability = secrets.token_hex(32)
         self.private_values.add(capability)
-        (relay / "operator.key").write_text(capability + "\n", encoding="utf-8")
+        key = relay / "operator.key"
+        self.operator_keys.add(key)
+        key.write_text(capability + "\n", encoding="utf-8")
         (relay / "managed.toml").write_text(
             'operator_capability = "operator.key"\n[repositories]\n'
             f"local = {json.dumps(str(repo))}\n",
@@ -238,6 +255,7 @@ enabled = ["board", "notes"]
     def wait_for_ui(self, child: subprocess.Popen[bytes], relay: Path, log: BinaryIO) -> UI:
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline and child.poll() is None:
+            self.check_cancellation()
             for page in (relay / "run").glob("ui-*.html"):
                 match = LOGIN_URL.search(page.read_text(encoding="utf-8"))
                 if match:
@@ -263,6 +281,7 @@ enabled = ["board", "notes"]
                 child.wait(timeout=5)
             require(child.returncode == 0, "daemon did not shut down cleanly")
             require(not (relay / "run" / "relayd.sock").exists(), "daemon socket survived shutdown")
+            require(not any((relay / "run").glob("ui-*.html")), "login page survived shutdown")
         finally:
             if child.poll() is None:
                 try:
@@ -461,9 +480,12 @@ def main() -> int:
         parser.error("provide an existing artifact and fresh work and report paths")
     work.mkdir(mode=0o700)
     smoke = Smoke(work, args.offline)
+    for watched in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(watched, smoke.request_cancellation)
     code = 0
     try:
         exercise(smoke, args.kind, artifact)
+        smoke.check_cancellation()
     except (
         OSError,
         SmokeError,
@@ -475,6 +497,19 @@ def main() -> int:
         smoke.diagnostic = safe_diagnostic(str(exc), smoke.private_values)
         print(f"smoke_package: {smoke.diagnostic}", file=sys.stderr)
         code = 1
+    finally:
+        for key in smoke.operator_keys:
+            try:
+                key.unlink(missing_ok=True)
+            except OSError as exc:
+                detail = safe_diagnostic(str(exc), smoke.private_values)
+                smoke.diagnostic = f"{smoke.diagnostic} could not remove fixture key: {detail}"
+                print(f"smoke_package: could not remove fixture key: {detail}", file=sys.stderr)
+                code = 1
+    if smoke.cancellation is not None:
+        code = 128 + smoke.cancellation
+        if not smoke.diagnostic:
+            smoke.diagnostic = f"cancelled by {signal.Signals(smoke.cancellation).name}"
     report.parent.mkdir(parents=True, exist_ok=True)
     with report.open("x", encoding="utf-8") as output:
         json.dump(
