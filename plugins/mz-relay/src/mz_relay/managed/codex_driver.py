@@ -340,6 +340,18 @@ def _launch_parameters(request: LaunchRequest) -> Wire:
         "cwd": cwd,
         "env": request.auth_environment(),
         "env_vars": sorted(ENV_NAMES),
+        # Relay still checks each call against the worker's authenticated grants.
+        "tools": {
+            name: {"approval_mode": "approve"}
+            for name in (
+                "ack",
+                "notes_add",
+                "board_get",
+                "board_claim",
+                "board_update",
+                "board_review",
+            )
+        },
     }
     if request.profile.tools is ToolMode.READ_ONLY:
         # Preserve explicit ACK and the Board/Notes catalog granted by the relay.

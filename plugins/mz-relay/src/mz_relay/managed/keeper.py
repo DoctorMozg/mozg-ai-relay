@@ -189,12 +189,26 @@ class _Keeper:
         previous = read_record(receipt, 128)
         if previous is not None:
             recorded = previous.decode("ascii").split()
-            if len(recorded) != 2 or recorded[0] != digest:
+            if len(recorded) not in (2, 3) or recorded[0] != digest:
                 raise KeeperError("delivery ID already used for different content")
             acceptance = DeliveryAcceptance(recorded[1])
             if acceptance is not DeliveryAcceptance.REJECTED:
                 return acceptance
-        request = DeliveryRequest(self.native(), source, message_id, body)
+
+        accepted_by_callback = False
+
+        def record_acceptance() -> None:
+            nonlocal accepted_by_callback
+            try:
+                stamp = time.time()
+                write_record(
+                    receipt, f"{digest} {DeliveryAcceptance.ACCEPTED.value} {stamp}\n".encode()
+                )
+                accepted_by_callback = True
+            except OSError:
+                log.exception("could not persist asynchronous native delivery receipt")
+
+        request = DeliveryRequest(self.native(), source, message_id, body, record_acceptance)
         directory.mkdir(mode=0o700, exist_ok=True)
         write_record(receipt, f"{digest} {DeliveryAcceptance.UNKNOWN.value}\n".encode())
         try:
@@ -202,7 +216,9 @@ class _Keeper:
         except Exception:
             log.warning("native delivery outcome is unknown")
             return DeliveryAcceptance.UNKNOWN
-        write_record(receipt, f"{digest} {acceptance.value}\n".encode())
+        # UNKNOWN is already persisted. Rewriting it could erase a concurrent acceptance.
+        if acceptance is not DeliveryAcceptance.UNKNOWN and not accepted_by_callback:
+            write_record(receipt, f"{digest} {acceptance.value}\n".encode())
         return acceptance
 
     def dispatch(self, driver: HarnessDriver, message: dict[str, object]) -> dict[str, object]:

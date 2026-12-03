@@ -713,6 +713,39 @@ def test_ack_must_follow_delivery_of_its_instruction(ack_seq: int) -> None:
             require_ack_order(receipt)
 
 
+@pytest.mark.parametrize("native_accepted_at", [3.5, 4.5])
+def test_ack_order_uses_native_receipt_when_relay_observation_lags(
+    native_accepted_at: float,
+) -> None:
+    work = [
+        {"seq": 1, "status": "queued", "actor": "alice", "event_at": 1.0},
+        {"seq": 2, "status": "delivered", "actor": "worker", "event_at": 2.0},
+        {"seq": 4, "status": "acked", "actor": "worker", "event_at": 4.0},
+    ]
+    command = [
+        {"seq": 3, "status": "queued", "actor": "user", "event_at": 3.0},
+        {
+            "seq": 5,
+            "status": "delivered",
+            "actor": "worker",
+            "event_at": 5.0,
+            "native_accepted_at": native_accepted_at,
+        },
+    ]
+    evidence = {
+        "delivery_trace": [dict(event, message_id="work", attempt_id="attempt") for event in work],
+        "ack_instruction": [
+            dict(event, message_id="command", attempt_id="attempt") for event in command
+        ],
+        "ack_instruction_for": "work",
+    }
+    if native_accepted_at < 4.0:
+        require_ack_order(evidence)
+    else:
+        with pytest.raises(ValueError, match="ACK must follow"):
+            require_ack_order(evidence)
+
+
 @pytest.mark.parametrize("actual", ["not_found", "invalid_args", "internal_error"])
 def test_policy_evidence_requires_the_specific_result(actual: str) -> None:
     def read() -> None:

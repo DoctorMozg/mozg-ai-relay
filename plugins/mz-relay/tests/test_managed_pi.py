@@ -212,7 +212,8 @@ def test_scoped_rpc_probe_and_refresh(
             assert session.reference == SESSION
             assert not driver.attach(replace(session, reference="wrong-session"))
             args = json.loads((rig.home / "argv.json").read_text())
-            assert {"--no-approve", "--no-extensions", "builtin:mcp"} <= set(args)
+            assert {"--no-approve", "--no-extensions", "--no-skills"} <= set(args)
+            assert args[args.index("--extension") + 1] == "builtin:mcp"
             config = Path(args[args.index("--agent-dir") + 1])
             assert config.stat().st_mode & 0o777 == 0o700
             server = json.loads((config / "mcp.json").read_text())["mcpServers"]["relay"]

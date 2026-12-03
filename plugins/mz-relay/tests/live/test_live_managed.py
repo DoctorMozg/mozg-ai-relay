@@ -43,7 +43,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
-from mz_relay.managed.keeper_client import KeeperClient
+from mz_relay.managed.keeper_client import KeeperClient, encode, read_record
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.presence import MANAGED_AUTH_FILE, RegisterArgs
 from mz_relay.roster import Harness
@@ -311,7 +311,8 @@ def delivery_events(
 ) -> list[dict[str, object]]:
     events = query(
         rig.paths.db,
-        "SELECT e.seq, e.id, e.source, e.recipient, e.status, m.via, m.delivery_attempt_id "
+        "SELECT e.seq, e.id, e.source, e.recipient, e.status, e.at, m.via, "
+        "m.delivery_attempt_id "
         "FROM events e JOIN messages m ON (m.source=e.source AND m.id=e.id) "
         "WHERE e.kind='message' AND e.source=? AND e.id=? AND e.recipient=? "
         "AND e.status IN ('queued','delivered','acked') ORDER BY e.seq",
@@ -323,15 +324,28 @@ def delivery_events(
         return []
     assert events[0]["via"] == "keeper"
     assert events[0]["delivery_attempt_id"] == ref.attempt_id
+    keeper = KeeperClient(rig.keepers, ref)
+    receipt_name = hashlib.sha256(encode([source, msg])).hexdigest()
+    record = read_record(keeper.directory / "deliveries" / receipt_name, 128)
+    fields = record.decode("ascii").split() if record is not None else []
+    native_accepted_at = float(fields[2]) if len(fields) == 3 and fields[1] == "accepted" else None
+    # Leading requeues represent an unaccepted submission of the same logical message.
+    queued_count = 0
+    for event in events:
+        if event["status"] != "queued":
+            break
+        queued_count += 1
     return [
         {
             "seq": row["seq"],
+            "event_at": row["at"],
+            "native_accepted_at": native_accepted_at if row["status"] == "delivered" else None,
             "status": row["status"],
             "message_id": row["id"],
             "attempt_id": row["delivery_attempt_id"],
             "actor": row["source"] if row["status"] == "queued" else row["recipient"],
         }
-        for row in events
+        for row in [*events[:1], *events[max(1, queued_count) :]]
     ]
 
 

@@ -66,6 +66,7 @@ def _objects(raw: object) -> Iterator[dict[str, object]]:
 @dataclass
 class _Turn:
     token: str
+    on_accept: Callable[[], None] | None = None
     replayed: bool = False
     done: bool = False
     success: bool = False
@@ -155,9 +156,11 @@ class _Stream:
             raise _ProtocolError("Claude rejected a control operation")
         return wire_object(reply.get("response", {}))
 
-    def submit(self, body: str, deadline: float) -> _Turn:
+    def submit(
+        self, body: str, deadline: float, *, on_accept: Callable[[], None] | None = None
+    ) -> _Turn:
         self.wait(lambda: self.turn is None or self.turn.done, deadline)
-        turn = _Turn(str(uuid4()))
+        turn = _Turn(str(uuid4()), on_accept=on_accept)
         with self.state:
             self.turn = turn
         try:
@@ -222,15 +225,20 @@ class _Stream:
                 self.events.append(DriverEvent("model", self.model))
             return
         turn = self.turn
-        if turn is None or turn.done or frame.get("parent_tool_use_id") is not None:
+        if turn is None or frame.get("parent_tool_use_id") is not None:
+            return
+        if kind == "user" and frame.get("isReplay") is True and frame.get("uuid") == turn.token:
+            if not turn.replayed and turn.on_accept is not None:
+                turn.on_accept()
+            turn.replayed = True
+            return
+        if turn.done:
             return
         if kind == "result":
             turn.done = True
             turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
             if not turn.success:
                 self.events.append(DriverEvent("native_turn_failed"))
-        elif kind == "user" and frame.get("isReplay") is True and frame.get("uuid") == turn.token:
-            turn.replayed = True
         elif kind in ("user", "assistant"):
             self._observe_content(wire_object(frame.get("message")), turn)
 
@@ -442,7 +450,7 @@ class ClaudeDriver:
             except (TimeoutError, _ProtocolError):
                 return DeliveryAcceptance.REJECTED
             try:
-                turn = stream.submit(request.body, deadline)
+                turn = stream.submit(request.body, deadline, on_accept=request.on_accept)
             except TimeoutError:
                 return DeliveryAcceptance.UNKNOWN if stream.closed else DeliveryAcceptance.REJECTED
             except (_ProtocolError, OSError, ValueError):

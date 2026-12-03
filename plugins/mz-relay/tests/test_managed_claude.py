@@ -45,6 +45,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 if sys.argv[1:] == ["--version"]:
     print("2.1.332 (Claude Code)")
@@ -153,10 +154,17 @@ try:
         content = frame["message"]["content"]
         emit(type="system", subtype="init", session_id=session, model=model,
              apiKeySource=account.get("apiKeySource", "none"), permissionMode="dontAsk")
-        emit(**{**frame, "isReplay": True, "session_id": session})
         with pathlib.Path("turns").open("a") as log:
             log.write(json.dumps(content) + chr(10))
         probe = "mcp__relay__peers" in content
+        if mode == "late-replay" and "native delivery" in content:
+            emit(**{**frame, "isReplay": True, "session_id": "another-session"})
+            emit(**{**frame, "isReplay": True, "uuid": "another-turn"})
+            deadline = time.monotonic() + 12
+            while not pathlib.Path("release-replay").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+        emit(**{**frame, "isReplay": True, "session_id": session})
         if probe:
             if mode == "timeout":
                 continue
@@ -313,9 +321,12 @@ def _prepare(rig: _ClaudeRig, request: LaunchRequest, mode: str) -> None:
     rig.identity.set_credential(rig.client.attempt, auth.credential)
 
 
-@pytest.mark.parametrize("prompt", ["", "Summarize workspace files."])
+@pytest.mark.parametrize(
+    ("prompt", "mode"),
+    [("", "ok"), ("Summarize workspace files.", "ok"), ("", "late-replay")],
+)
 def test_start_probe_reattach_refresh_and_route(
-    claude_rig: _ClaudeRig, claude_executable: Path, prompt: str
+    claude_rig: _ClaudeRig, claude_executable: Path, prompt: str, mode: str
 ) -> None:
     rig = claude_rig
     request = replace(
@@ -324,7 +335,7 @@ def test_start_probe_reattach_refresh_and_route(
         initial_prompt=prompt,
     )
     personal_config = rig.sentinel.read_bytes()
-    _prepare(rig, request, "ok")
+    _prepare(rig, request, mode)
     rig.start()
     assert wait_until(lambda: rig.probe_state() is ProbeState.SUCCEEDED, 8)
     assert rig.ready()
@@ -365,6 +376,24 @@ def test_start_probe_reattach_refresh_and_route(
         )
     )
     assert engine.run_once(Harness.CLAUDE) == 1
+    if mode == "late-replay":
+        row = relay.store.get(message.source, message.id)
+        assert row is not None
+        assert row.status is Status.HANDED_OFF
+        rendered = render_text(message, relay.service.effective_roster())
+        assert rig.client.deliver(message.id, rendered, source=message.source) is (
+            DeliveryAcceptance.UNKNOWN
+        )
+        (relay.home / "release-replay").touch()
+        assert wait_until(
+            lambda: (
+                rig.client.deliver(message.id, rendered, source=message.source)
+                is DeliveryAcceptance.ACCEPTED
+            ),
+            4,
+        )
+        relay.clock.advance(1)
+        assert engine.run_once(Harness.CLAUDE) == 1
     row = relay.store.get(message.source, message.id)
     assert row is not None
     assert row.status is Status.DELIVERED

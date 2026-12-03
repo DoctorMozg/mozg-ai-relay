@@ -125,6 +125,7 @@ class DeliveryRequest:
     source: str
     message_id: str
     body: str = field(repr=False)
+    on_accept: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (

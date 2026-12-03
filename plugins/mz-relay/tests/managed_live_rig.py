@@ -16,7 +16,6 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import pairwise
 from pathlib import Path
 from typing import TypedDict
 
@@ -251,7 +250,22 @@ def require_ack_order(raw: object) -> None:
             event.text("actor") != worker if status == "queued" else event.text("actor") == worker
         )
         event.require("actor", allowed)
-    if len(set(sequence)) != len(sequence) or sequence != sorted(sequence):
+    queued_at = events[2].data.get("event_at")
+    native_at = events[3].data.get("native_accepted_at")
+    acked_at = events[4].data.get("event_at")
+    native_order = (
+        isinstance(queued_at, (int, float))
+        and isinstance(native_at, (int, float))
+        and isinstance(acked_at, (int, float))
+        and 0 < queued_at <= native_at < acked_at
+    )
+    # A keeper may record acceptance before the daemon's next confirmation poll.
+    if (
+        len(set(sequence)) != len(sequence)
+        or sequence[:4] != sorted(sequence[:4])
+        or sequence[4] <= sequence[2]
+        or (sequence[4] < sequence[3] and not native_order)
+    ):
         raise ValueError("ACK must follow keeper delivery of its explicit instruction")
 
 
@@ -513,17 +527,24 @@ def expect_policy_error(operation: Callable[[], object], code: str, message: str
     raise AssertionError(f"expected the specific {code} release policy result")
 
 
+def _pi_agent_directory(keeper: KeeperClient, native: ProcessIdentity) -> Path:
+    # Pi rewrites its process title after startup. Its private HOME still identifies the agent dir.
+    assert native.is_current()
+    environment = Path(f"/proc/{native.pid}/environ").read_bytes().split(b"\0")
+    (home,) = (value[5:] for value in environment if value.startswith(b"HOME="))
+    agent_dir = Path(os.fsdecode(home)).resolve()
+    assert agent_dir.parent == keeper.directory.resolve()
+    assert native.is_current()
+    return agent_dir
+
+
 def observed_pi_route(keeper: KeeperClient, state: KeeperStatus, mcp_pid: int) -> str:
     native = state.native_process
     probe = ProcessIdentity.capture(mcp_pid)
     assert native is not None
     assert probe is not None
     proc = Path("/proc")
-    command = (proc / str(native.pid) / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-    scopes = [inner for flag, inner in pairwise(command) if flag == b"--extension"]
-    assert b"builtin:mcp" in scopes
-    cwd = Path(os.fsdecode(command[command.index(b"--agent-dir") + 1]))
-    assert cwd.resolve().is_relative_to(keeper.directory)
+    cwd = _pi_agent_directory(keeper, native)
     catalog = wire_object(json.loads((cwd / "mcp.json").read_bytes()))
     relay = wire_object(wire_object(catalog["mcpServers"])["relay"])
     expected = relay_command("mcp", "--harness", "pi")
@@ -558,7 +579,9 @@ def observe_managed_preload(
         assert ("skill_available", name) in events, "Claude command catalog lacks the preload"
         _check_appended_prompt(keeper, state, "--append-system-prompt-file", skill.content)
     elif harness is Harness.PI:
-        _check_appended_prompt(keeper, state, "--append-system-prompt", skill.content)
+        assert state.native_process is not None
+        agent_dir = _pi_agent_directory(keeper, state.native_process)
+        assert skill.content in (agent_dir / "guidance.md").read_text(encoding="utf-8")
     else:
         assert ("release_skill_available", name) in events, "native catalog lacks the preload"
         assert ("release_skill_admitted", name) in events, "no native preload admission"
@@ -572,8 +595,6 @@ def _check_appended_prompt(
     assert process is not None
     assert process.is_current()
     argv = Path(f"/proc/{process.pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-    if flag == "--append-system-prompt":
-        assert b"--no-skills" in argv, "Pi ambient skill discovery was enabled"
     prompt = Path(os.fsdecode(argv[argv.index(os.fsencode(flag)) + 1])).resolve()
     assert prompt.is_relative_to(keeper.directory)
     assert content in prompt.read_text(encoding="utf-8")

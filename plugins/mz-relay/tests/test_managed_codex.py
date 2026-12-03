@@ -176,6 +176,18 @@ class _FakeAppServer:
         assert roots == [cwd]
         approval = wire_text(params["approvalPolicy"])
         assert approval == "never"
+        assert "default_tools_approval_mode" not in self.server
+        assert self.server["tools"] == {
+            name: {"approval_mode": "approve"}
+            for name in (
+                "ack",
+                "notes_add",
+                "board_get",
+                "board_claim",
+                "board_update",
+                "board_review",
+            )
+        }
         model = wire_text(params["model"])
         assert model == MODEL
         permission = wire_text(params["permissions"])
