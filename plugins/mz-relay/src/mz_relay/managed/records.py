@@ -218,6 +218,7 @@ class ManagedRecords:
         expected_revision: int,
         scope: MutationScope,
         operation_id: str,
+        removed_slots: Sequence[str] | None = None,
     ) -> int:
         if not isinstance(project, str) or not NAME_RE.fullmatch(project):
             raise RelayError("invalid_args", "invalid managed project slug")
@@ -225,9 +226,18 @@ class ManagedRecords:
             raise RelayError("invalid_args", "expected revision must be a non-negative integer")
         ordered = ordered_workers(workers)
         desired = tuple(map(canonical_worker, ordered))
-        mutation = _Mutation.from_input(
-            scope, operation_id, (ControlAction.TEAM_SAVE, project, expected_revision, desired)
-        )
+        payload: tuple[object, ...] = (ControlAction.TEAM_SAVE, project, expected_revision, desired)
+        if removed_slots is not None:
+            if any(
+                not isinstance(slot, str) or not NAME_RE.fullmatch(slot) for slot in removed_slots
+            ):
+                raise RelayError("invalid_args", "invalid removed worker slot")
+            removed = frozenset(removed_slots)
+            changed = {worker.slot_key for worker in ordered}
+            if len(removed) != len(removed_slots) or removed & changed:
+                raise RelayError("invalid_args", "duplicate or conflicting worker slot change")
+            payload += (tuple(sorted(removed)),)
+        mutation = _Mutation.from_input(scope, operation_id, payload)
         with self.connect() as db, transaction(db):
             replay = mutation.replay(db)
             if replay is not None:
@@ -247,6 +257,17 @@ class ManagedRecords:
             scope.require(selection)
             if current.revision != expected_revision:
                 raise RelayError("conflict", f"managed team revision is {current.revision}")
+            if removed_slots is not None:
+                # Match the patch against the same revision and transaction that commits it.
+                existing = {
+                    worker.slot_key: worker.spec
+                    for worker in team_records(db, project)
+                    if worker.spec is not None
+                }
+                if not removed <= existing.keys():
+                    raise RelayError("invalid_args", "cannot remove an unknown worker slot")
+                kept = [spec for slot, spec in existing.items() if slot not in removed | changed]
+                ordered = ordered_workers([*kept, *ordered])
             save_workers(db, project, ordered)
             revision = expected_revision + 1
             db.execute(

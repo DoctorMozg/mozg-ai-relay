@@ -6,6 +6,11 @@ const canReplace = (attempt) => ["lost", "exited"].includes(attempt?.process_sta
 const conflict = (error) => error?.status === 409 || error?.code === "conflict";
 const uncertain = (error) => error instanceof TypeError || error?.status >= 500;
 const unreadableReceipt = () => new TypeError("The relay receipt could not be read. The outcome is unknown.");
+// Match the signed-in team-save body budget, including a browser UUID.
+const TEAM_SAVE_BODY_LIMIT = 992 * 1024;
+const teamSaveSize = (body) => new TextEncoder().encode(
+  JSON.stringify({ ...body, operation_id: "0".repeat(36) }),
+).length;
 const changedRevision = () => Object.assign(
   new Error("The saved team revision changed. Reload the saved team."), { code: "conflict" },
 );
@@ -218,7 +223,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       }
       return send("create", { slug, title, repo_alias });
     },
-    saveTeam(workers, revision = savedRevision, editor) {
+    saveTeam(workers, revision = savedRevision, { id, saved } = {}) {
       if (!project() || revision == null || state.pending) return null;
       const slots = new Set();
       for (const worker of workers) {
@@ -230,7 +235,19 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
           || slots.has(worker.slot_key)) return validate("Use a unique slot and role for every worker.");
         slots.add(worker.slot_key);
       }
-      return send("team_save", { project: project(), expected_revision: revision, workers }, editor);
+      let body = { project: project(), expected_revision: revision, workers };
+      if (teamSaveSize(body) > TEAM_SAVE_BODY_LIMIT) {
+        const tooLarge = "These changes are too large to save together. Save a smaller set of edits.";
+        if (!saved) return validate(tooLarge);
+        const original = new Map(saved.map((worker) => [worker.slot_key, JSON.stringify(worker)]));
+        body = {
+          ...body,
+          workers: workers.filter((worker) => original.get(worker.slot_key) !== JSON.stringify(worker)),
+          removed_slots: saved.filter((worker) => !slots.has(worker.slot_key)).map((worker) => worker.slot_key),
+        };
+        if (teamSaveSize(body) > TEAM_SAVE_BODY_LIMIT) return validate(tooLarge);
+      }
+      return send("team_save", body, id);
     },
     start(revision = savedRevision) {
       if (!project() || revision == null || revision < savedRevision) return null;
@@ -469,7 +486,9 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
     const { action, result, submittedEditor } = state;
     if (action === "team_save" && result?.project_id === projectId) {
       setEditor((previous) => previous?.id === submittedEditor && previous?.revision < result.revision
-        ? { ...previous, revision: result.revision, dirty: false } : previous);
+        ? {
+            ...previous, revision: result.revision, saved: previous.workers.map(workerPayload), dirty: false,
+          } : previous);
     }
   }, [projectId, state.action, state.result, state.submittedEditor]);
 
@@ -486,7 +505,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
         const saved = await controls.loadTeam(projectId);
         if (saved && ticket === read.current) {
           setEditor({
-            id: Symbol(), revision: saved.revision, workers: saved.workers.map(editWorker), dirty: false,
+            id: Symbol(), revision: saved.revision, saved: saved.workers,
+            workers: saved.workers.map(editWorker), dirty: false,
           });
         }
       }
@@ -511,7 +531,7 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
 
   function submitTeam(event) {
     event.preventDefault();
-    execute(() => controls.saveTeam(editor.workers.map(workerPayload), editor.revision, editor.id));
+    execute(() => controls.saveTeam(editor.workers.map(workerPayload), editor.revision, editor));
   }
 
   async function restore() {

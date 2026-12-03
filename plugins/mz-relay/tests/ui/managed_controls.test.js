@@ -211,6 +211,26 @@ test("retries writes whose receipts lack action-specific confirmation", async (t
   }
 });
 
+test("saves only the changed and removed slots when the full team would exceed the body limit", async () => {
+  const { controls, request, loadCatalog } = await rig();
+  await loadCatalog();
+  const original = ["reviewer", "helper", "auditor", "reserve"].map((slot_key) => ({
+    ...reviewer, slot_key, initial_prompt: "é".repeat(170_000),
+  }));
+  const edited = { ...original[0], role: "Review the current plan" };
+  const workers = [edited, ...original.slice(1, 3)];
+  const body = {
+    project: "atlas", expected_revision: 7, workers: [edited], removed_slots: ["reserve"],
+    operation_id: "operation-1",
+  };
+  const save = controls.saveTeam(workers, 7, { id: Symbol(), saved: original });
+  (await request("team_save", body)).reject(new TypeError("Failed to fetch"));
+  await save;
+  const retry = controls.retry();
+  (await request("team_save", body)).resolve({ project_id: "atlas", revision: 8 });
+  await retry;
+});
+
 test("refuses to start a newer team on behalf of a stale editor", async () => {
   const { controls, noRequest, request, show } = await rig();
   show("atlas", 8);
