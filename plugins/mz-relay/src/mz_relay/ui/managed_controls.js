@@ -23,28 +23,24 @@ function archiveBytes(content) {
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
 const relayId = (value) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(value);
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
-const commitId = (value) => typeof value === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(value);
-const archiveCollections = ["workers", "grants", "tickets", "dependencies", "reports", "notes", "sessions"];
 
-function exportedGit(content, receipt) {
-  const bytes = archiveBytes(content);
+async function exportedGit(download, receipt) {
+  if (download?.export_id !== receipt.export_id || !nonempty(download.archive)
+    || typeof download.archive_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(download.archive_sha256)) {
+    throw unreadableReceipt();
+  }
+  const bytes = archiveBytes(download.archive);
   if (bytes.length > ARCHIVE_LIMIT) throw unreadableReceipt();
+  // The daemon runs the Restore schema validator before hashing the exact download bytes.
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const checksum = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (checksum !== download.archive_sha256) throw unreadableReceipt();
   const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  if (manifest?.version !== 1 || !record(manifest.project) || !record(manifest.git)
-    || !archiveCollections.every((key) => Array.isArray(manifest[key]) && manifest[key].every(record))) {
+  if (manifest?.version !== 1 || !record(manifest.git)
+    || manifest.project?.slug !== receipt.project_id || manifest.project.revision !== receipt.revision) {
     throw unreadableReceipt();
   }
-  const { project, git } = manifest;
-  if (project.slug !== receipt.project_id || project.revision !== receipt.revision
-    || !nonempty(project.title) || !nonempty(project.repo_alias)
-    || !Number.isFinite(project.created_at) || project.created_at < 0
-    || ![0, 1].includes(project.archived) || !["none", "read", "write"].includes(project.default_access)
-    || !commitId(git.head) || !["dirty", "untracked", "truncated"].every((key) => typeof git[key] === "boolean")
-    || !Array.isArray(git.refs) || !git.refs.every((ref) => record(ref) && nonempty(ref.name) && commitId(ref.commit))
-    || (git.head_ref !== null && !git.refs.some((ref) => ref.name === git.head_ref && ref.commit === git.head))) {
-    throw unreadableReceipt();
-  }
-  return git;
+  return manifest.git;
 }
 
 function validReceipt(name, body, result) {
@@ -167,8 +163,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       if (name === "export") {
         operation.exportReceipt = result;
         const download = await api(actionUrl("download"), { export_id: result.export_id });
-        if (download?.export_id !== result.export_id || !nonempty(download.archive)) throw unreadableReceipt();
-        const git = exportedGit(download.archive, result);
+        const git = await exportedGit(download, result);
         result = { ...result, git, archive: download.archive };
       }
     } catch (error) {

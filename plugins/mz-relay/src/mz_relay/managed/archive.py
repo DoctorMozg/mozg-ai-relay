@@ -250,7 +250,16 @@ class ProjectArchive:
         raw = _read(self.exports / f"{identifier}.json", ARCHIVE_LIMIT)
         if raw is None:
             raise RelayError("not_found", "project export is unavailable")
-        return {"export_id": identifier, "archive": base64.b64encode(raw).decode("ascii")}
+        try:
+            decode_archive(raw)
+        except RelayError as exc:
+            log.warning("stored project export %s failed archive validation", identifier)
+            raise RelayError("invalid_request", "stored project export is invalid") from exc
+        return {
+            "export_id": identifier,
+            "archive": base64.b64encode(raw).decode("ascii"),
+            "archive_sha256": sha256(raw).hexdigest(),
+        }
 
     def restore(self, content: str, operation: str) -> dict[str, object]:
         if not valid_id(operation):

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -363,29 +364,37 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   const manifest = {
     version: 1,
     project: {
-      slug: "atlas", revision: 7, title: "Atlas", repo_alias: "work",
+      slug: "atlas", revision: 7, title: "\uFEFF", repo_alias: "work",
       created_at: 1, archived: 0, default_access: "none",
     },
     workers: [], grants: [], tickets: [], dependencies: [], reports: [], notes: [], sessions: [],
     git: { head: "a".repeat(40), head_ref: null, dirty: true, untracked: true, truncated: false, refs: [] },
   };
   const invalidArchives = [
-    { git: {} },
-    { ...manifest, version: 2 },
-    { ...manifest, project: { ...manifest.project, slug: "harbor" } },
-    { ...manifest, project: { ...manifest.project, revision: 6 } },
+    [{ ...manifest, notes: [{}] }, manifest],
+    [manifest, null],
+    [{ ...manifest, version: 2 }],
+    [{ ...manifest, project: { ...manifest.project, slug: "harbor" } }],
+    [{ ...manifest, project: { ...manifest.project, revision: 6 } }],
   ];
-  for (const invalid of invalidArchives) {
+  for (const [invalid, verified = invalid] of invalidArchives) {
     const download = controls.exportArchive();
     (await request("download", { export_id: "export-a" }))
-      .resolve({ export_id: "export-a", archive: Buffer.from(JSON.stringify(invalid)).toString("base64") });
+      .resolve({
+        export_id: "export-a",
+        archive: Buffer.from(JSON.stringify(invalid)).toString("base64"),
+        archive_sha256: verified && createHash("sha256").update(JSON.stringify(verified)).digest("hex"),
+      });
     await download;
     assert.equal(controls.getState().result, null);
     assert.equal(controls.getState().canRetry, true);
   }
   const downloadExport = controls.retry();
   const archive = Buffer.from(JSON.stringify(manifest)).toString("base64");
-  (await request("download", { export_id: "export-a" })).resolve({ export_id: "export-a", archive });
+  (await request("download", { export_id: "export-a" })).resolve({
+    export_id: "export-a", archive,
+    archive_sha256: createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
+  });
   await downloadExport;
   assert.equal(controls.getState().result.git.dirty, true);
   assert.equal(controls.getState().result.git.untracked, true);

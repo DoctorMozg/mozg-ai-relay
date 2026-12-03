@@ -147,6 +147,7 @@ def download(client: RelayClient, artifact: str) -> str:
     result = human(client, "download", export_id=artifact)
     content = wire_text(result["archive"])
     assert result["export_id"] == artifact
+    assert result["archive_sha256"] == sha256(base64.b64decode(content)).hexdigest()
     assert 0 < len(base64.b64decode(content, validate=True)) <= ARCHIVE_LIMIT
     return content
 
@@ -827,16 +828,33 @@ def test_export_refuses_a_project_that_exceeds_the_outbound_archive_limit(
         assert download(client, small_id) == small_content
 
 
-def test_download_refuses_an_oversized_stored_archive(managed_files: ManagedFiles) -> None:
+@pytest.mark.parametrize("damage", ["oversized", "incomplete-note"])
+def test_download_refuses_a_damaged_stored_archive(
+    managed_files: ManagedFiles, damage: str
+) -> None:
     files = managed_files
     with OfflineRuntime(files).daemon(), files.client() as client:
-        create_project(client)
+        title = "\ufeff"
+        human(
+            client,
+            "create",
+            slug=PROJECT,
+            title=title,
+            repo_alias="local",
+            operation_id="create-team",
+        )
         artifact = export_id(human(client, "export", **ARGS))
-        original = base64.b64decode(download(client, artifact))
+        encoded = human(client, "download", export_id=artifact)["archive"]
+        original = base64.b64decode(wire_text(encoded))
+        manifest = wire_object(json.loads(original))
+        assert wire_object(manifest["project"])["title"] == title
         path = archive_root(files) / "exports" / f"{artifact}.json"
-        oversized = original.ljust(ARCHIVE_LIMIT + 1, b" ")
-        assert json.loads(oversized) == json.loads(original)
-        path.write_bytes(oversized)
+        if damage == "oversized":
+            invalid = original.ljust(ARCHIVE_LIMIT + 1, b" ")
+            assert json.loads(invalid) == json.loads(original)
+        else:
+            invalid = json.dumps({**manifest, "notes": [{}]}).encode()
+        path.write_bytes(invalid)
         try:
             with pytest.raises(RelayError):
                 human(client, "download", export_id=artifact)
