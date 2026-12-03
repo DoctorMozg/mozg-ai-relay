@@ -471,6 +471,48 @@ def test_wheel_installs_native_adapter_with_working_command(
     assert daemon_pid(paths.socket) == pid
 
 
+def test_wheel_adapter_reinstall_ignores_shared_console_script(
+    installed_wheel: InstalledWheel, private_relay_home: Path
+) -> None:
+    installed = installed_wheel
+    paths = paths_in(private_relay_home)
+    env = {**installed.env, "MZ_RELAY_HOME": str(private_relay_home), "PATH": ""}
+    del env["MZ_RELAY_PYTHON"]
+    command = [
+        str(installed.python),
+        "-c",
+        "from mz_relay.cli import main; raise SystemExit(main())",
+        "install",
+        "pi",
+        "--dest",
+        str(private_relay_home / "adapter.ts"),
+    ]
+    run(command, cwd=installed.cwd, env=env)
+    original = json.loads(paths.install_record.read_text())["bin"]
+    console = installed.cli
+    saved = console.with_name("mz-relay-original")
+    console.rename(saved)
+    try:
+        for present in (True, False):
+            if present:
+                console.write_text("#!/bin/sh\nexit 94\n")
+                console.chmod(0o700)
+            else:
+                console.unlink()
+            run(command, cwd=installed.cwd, env=env)
+            assert json.loads(paths.install_record.read_text())["bin"] == original
+            snippet = run(
+                [*command[:3], "snippet", "opencode", "--name", "alice"],
+                cwd=installed.cwd,
+                env=env,
+            )
+            assert json.loads(snippet.stdout)["mcp"]["mz-relay"]["command"][0] == original
+            result = run([original, "version"], cwd=installed.cwd, env=env, installed=installed)
+            assert result.stdout == f"mz-relay {repository_version()}\n"
+    finally:
+        saved.replace(console)
+
+
 def test_failed_install_record_publication_preserves_previous_record(
     relay_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

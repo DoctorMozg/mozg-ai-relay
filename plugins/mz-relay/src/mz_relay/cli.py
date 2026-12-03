@@ -426,10 +426,13 @@ def _report_findings(findings: Sequence[Finding]) -> int:
 
 def _snippet(kind: str, name: str) -> int:
     try:
+        launcher = plugin_bin(PLUGIN_DIR)
         if kind == "codex":
-            text = codex_snippet(plugin_bin(PLUGIN_DIR), name)
+            text = codex_snippet(launcher, name)
         else:
-            text = json.dumps(opencode_snippet(plugin_bin(PLUGIN_DIR), name), indent=2) + "\n"
+            text = json.dumps(opencode_snippet(launcher, name), indent=2) + "\n"
+    except PathError as exc:
+        return _fail(exc, EXIT_USAGE)
     except ValueError as exc:
         sys.stderr.write(f"{PROG}: {exc}\n")
         return EXIT_USAGE
