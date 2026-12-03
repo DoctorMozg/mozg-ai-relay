@@ -23,6 +23,8 @@ from zipfile import ZipFile
 
 import pytest
 from fakes_claude import claude_roster
+from mz_relay.errors import PathError
+from mz_relay.install import Installer
 from relay_rig import (
     BIN,
     PLUGIN,
@@ -352,6 +354,9 @@ def test_wheel_installs_native_adapter_with_working_command(
     assert record["version"] == repository_version()
     executable = Path(record["bin"])
     assert_installed_executable(executable, installed, relay_home)
+    del env["MZ_RELAY_PYTHON"]
+    env["PATH"] = ""
+    run([str(executable), "version"], cwd=installed.cwd, env=env, installed=installed)
     roster = pull_roster(relay_home).replace('harness = "opencode"', f'harness = "{harness}"')
     paths.roster.write_text(roster, encoding="utf-8")
     run([str(executable), "daemon", "--ensure"], cwd=installed.cwd, env=env, installed=installed)
@@ -366,6 +371,31 @@ def test_wheel_installs_native_adapter_with_working_command(
         peer="bob",
     )
     assert daemon_pid(paths.socket) == pid
+
+
+def test_failed_install_record_publication_preserves_previous_record(
+    relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = paths_in(relay_home)
+    dest = relay_home / "adapter" / "index.ts"
+    installer = Installer(paths, plugin_root=PLUGIN, env={})
+    installer.pi(dest)
+    record = paths.install_record
+    previous = record.read_bytes()
+    original_replace = os.replace
+
+    def replace(source: Path, target: Path) -> None:
+        if target == record:
+            assert source.parent == record.parent
+            assert json.loads(source.read_bytes()) == json.loads(previous)
+            assert record.read_bytes() == previous
+            raise OSError("fixture record publication failed")
+        original_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(PathError, match="fixture record publication failed"):
+        installer.pi(dest)
+    assert record.read_bytes() == previous
 
 
 def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(

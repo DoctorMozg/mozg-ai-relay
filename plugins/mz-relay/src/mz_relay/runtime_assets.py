@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,27 @@ def relay_command(*args: str) -> list[str]:
 
 
 def native_launcher(plugin_root: Path) -> Path:
-    if plugin_root == BUNDLED_PLUGIN and (executable := pyapp_executable()) is not None:
-        return executable
+    if plugin_root == BUNDLED_PLUGIN:
+        if (executable := pyapp_executable()) is not None:
+            return executable
+        if (script := _installed_console_script()) is not None:
+            return script
     return plugin_root / "bin" / "mz-relay"
+
+
+def _installed_console_script() -> Path | None:
+    try:
+        installed = distribution("mz-relay")
+    except PackageNotFoundError:
+        return None
+    if Path(str(installed.locate_file("mz_relay"))).resolve() != PACKAGE_DIR:
+        return None
+    # Wheel installers add the generated console script to RECORD with the
+    # interpreter bound in its shebang, including for user-site installs.
+    for entry in installed.files or ():
+        if entry.name != "mz-relay" or entry.parent.name != "bin":
+            continue
+        path = Path(str(entry.locate())).resolve()
+        if not path.is_relative_to(BUNDLED_PLUGIN) and path.is_file() and os.access(path, os.X_OK):
+            return path
+    return None

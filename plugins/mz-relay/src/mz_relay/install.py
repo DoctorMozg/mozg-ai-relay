@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import ClassVar
 
 from mz_relay import __version__
@@ -95,14 +96,34 @@ class Installer:
             log.warning("overwriting %s, which is not an mz-relay adapter, as forced", dest)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(plan.source, dest)
             plan.record.parent.mkdir(parents=True, exist_ok=True)
             record = {"bin": str(plan.bin), "version": __version__}
-            plan.record.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+            encoded_record = (json.dumps(record, indent=2) + "\n").encode()
+            with (
+                _stage_install_file(dest, plan.source.read_bytes()) as staged_adapter,
+                _stage_install_file(plan.record, encoded_record) as staged_record,
+            ):
+                os.replace(staged_adapter, dest)
+                os.replace(staged_record, plan.record)
         except OSError as exc:
             raise PathError(f"cannot install the {kind} adapter to {dest}: {exc}") from exc
         log.info("installed the %s adapter to %s, bin %s", kind, dest, plan.bin)
         return plan
+
+
+@contextmanager
+def _stage_install_file(path: Path, content: bytes) -> Iterator[Path]:
+    staged: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".mz-relay-install-", delete=False) as file:
+            staged = Path(file.name)
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        yield staged
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def _is_ours(dest: Path) -> bool:
