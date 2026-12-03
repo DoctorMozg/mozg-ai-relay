@@ -15,8 +15,9 @@ from mz_relay.cli import main
 from mz_relay.managed.archive_data import decode_worker
 from mz_relay.managed.config import ControlSelection, load_managed_config
 from mz_relay.managed.contracts import ControlAction, ProjectSpec, SkillMode, WorkspaceMode
+from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.paths import Paths
-from mz_relay.roster import Harness
+from mz_relay.roster import Harness, ToolMode, parse_roster
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -35,7 +36,10 @@ def fenced_blocks(guide: str, language: str) -> list[str]:
 
 
 def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
-    (config_example,) = fenced_blocks(guide, "toml")
+    roster_example, config_example = fenced_blocks(guide, "toml")
+    roster = parse_roster(roster_example, pw_home=tmp_path)
+    assert set(roster.extensions) >= {"board", "notes"}
+    assert roster.get("planner").tools is ToolMode.FULL
     (team_example,) = fenced_blocks(guide, "json")
     root = tmp_path / "relay"
     root.mkdir()
@@ -65,6 +69,17 @@ def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
         (SkillMode.PRELOAD, True),
         (SkillMode.REQUEST, False),
     }
+
+    catalog_skill = root / "repo" / ".agents" / "skills" / "review" / "SKILL.md"
+    shared_skill = root / "skills" / "review" / "SKILL.md"
+    for skill in (catalog_skill, shared_skill):
+        skill.parent.mkdir(parents=True)
+        skill.write_text("# Review\n", encoding="utf-8")
+    (reviewer,) = [worker for worker in workers if worker.harness is Harness.CODEX]
+    resources = resolve_resources(
+        ResourceRequest(reviewer, config.guide_roots, config.skill_roots, True)
+    )
+    assert [skill.path for skill in resources.skills] == [catalog_skill]
 
     for action in ControlAction:
         selection = ControlSelection(action, "demo-team", "local", profiles)
