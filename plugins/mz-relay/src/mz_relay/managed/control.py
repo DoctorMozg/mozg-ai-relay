@@ -26,7 +26,7 @@ from mz_relay.managed.contracts import (
     ProjectSpec,
     WorkerSpec,
 )
-from mz_relay.managed.driver import DriverEvent, wire_items
+from mz_relay.managed.driver import DriverEvent, wire_items, wire_text
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -177,7 +177,9 @@ class ProjectControl:
             action, slug, project.spec.repo_alias, frozenset(spec.profile_id for spec in specs)
         )
 
-    def dispatch(self, call: ManagedControlCall) -> dict[str, object]:
+    def dispatch(
+        self, call: ManagedControlCall, *, removed_slots: tuple[str, ...] | None = None
+    ) -> dict[str, object]:
         action, slug = call.selection.action, call.selection.project
         args = _Args(action, call.arguments)
         config = self.deps.config()
@@ -200,6 +202,7 @@ class ProjectControl:
                 expected_revision=args.integer("expected_revision", 0, _MAX_REVISION),
                 scope=call.scope,
                 operation_id=operation,
+                removed_slots=removed_slots,
             )
         elif action is ControlAction.START:
             config.resolve_repository(self._project(slug).spec)
@@ -627,6 +630,28 @@ class ProjectControl:
             status_args = {key: value for key, value in arguments.items() if key != "definitions"}
             selection = self.select(control, status_args)
             return self._saved_team_page(selection.project, _Args(action, status_args))
+        if control is ControlAction.TEAM_SAVE and "removed_slots" in arguments:
+            if arguments.keys() != _FIELDS[control].keys() | {"removed_slots"}:
+                raise RelayError("invalid_args", "invalid managed team edit arguments")
+            try:
+                removed_slots = tuple(map(wire_text, wire_items(arguments["removed_slots"])))
+            except ValueError as exc:
+                raise RelayError("invalid_args", "invalid removed worker slots") from exc
+            slug = args.text("project")
+            repo = self._project(slug).spec.repo_alias
+            selection = ControlSelection(control, slug, repo)
+            # Operators are authorized for the project even if a replay removed a profile.
+            scope = MutationScope(
+                "user",
+                lambda selected: (
+                    selected.action is control
+                    and selected.project == slug
+                    and selected.repo_alias == repo
+                ),
+            )
+            return self.dispatch(
+                ManagedControlCall(selection, arguments, scope), removed_slots=removed_slots
+            )
         selection = self.select(control, arguments)
         if control is ControlAction.STATUS:
             return self.status(selection.project, args, operator=True)

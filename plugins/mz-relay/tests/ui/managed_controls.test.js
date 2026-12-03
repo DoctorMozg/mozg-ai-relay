@@ -180,6 +180,57 @@ test("keeps an unreadable Start receipt recoverable after a checkpoint", async (
   assert.equal(controls.getState().canRetry, false);
 });
 
+test("retries writes whose receipts lack action-specific confirmation", async (t) => {
+  const cases = [
+    ["team_save", (controls) => controls.saveTeam([reviewer]), {
+      project: "atlas", expected_revision: 7, workers: [reviewer],
+    }, { revision: 8 }],
+    ["start", (controls) => controls.start(), {
+      project: "atlas", expected_revision: 7,
+    }, { jobs: ["job-atlas"] }],
+    ["save", (controls) => controls.saveCheckpoint(), { project: "atlas" }, {
+      checkpoint_id: "checkpoint-a",
+    }],
+  ];
+  for (const [name, submit, fields, confirmation] of cases) {
+    await t.test(name, async () => {
+      const { controls, request, loadCatalog } = await rig();
+      await loadCatalog();
+      const body = { ...fields, operation_id: "operation-1" };
+      const incomplete = { project_id: "atlas", revision: 7 };
+      const first = submit(controls);
+      (await request(name, body)).resolve(incomplete);
+      await first;
+      assert.equal(controls.getState().result, null);
+      assert.equal(controls.getState().canRetry, true);
+      const retry = submit(controls);
+      (await request(name, body)).resolve({ ...incomplete, ...confirmation });
+      await retry;
+      assert.equal(controls.getState().canRetry, false);
+    });
+  }
+});
+
+test("saves only the changed and removed slots when the full team would exceed the body limit", async () => {
+  const { controls, request, loadCatalog } = await rig();
+  await loadCatalog();
+  const original = ["reviewer", "helper", "auditor", "reserve"].map((slot_key) => ({
+    ...reviewer, slot_key, initial_prompt: "é".repeat(170_000),
+  }));
+  const edited = { ...original[0], role: "Review the current plan" };
+  const workers = [edited, ...original.slice(1, 3)];
+  const body = {
+    project: "atlas", expected_revision: 7, workers: [edited], removed_slots: ["reserve"],
+    operation_id: "operation-1",
+  };
+  const save = controls.saveTeam(workers, 7, { id: Symbol(), saved: original });
+  (await request("team_save", body)).reject(new TypeError("Failed to fetch"));
+  await save;
+  const retry = controls.retry();
+  (await request("team_save", body)).resolve({ project_id: "atlas", revision: 8 });
+  await retry;
+});
+
 test("refuses to start a newer team on behalf of a stale editor", async () => {
   const { controls, noRequest, request, show } = await rig();
   show("atlas", 8);
@@ -294,14 +345,15 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   await exported;
   const retryExport = controls.retry();
   (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
-  (await request("download", { export_id: "export-a" })).reject(new TypeError("Failed to fetch"));
+  (await request("download", { export_id: "export-a" }))
+    .resolve({ export_id: "export-a", archive: Buffer.from("{").toString("base64") });
   await retryExport;
+  assert.equal(controls.getState().canRetry, true);
   const nextCheckpoint = controls.saveCheckpoint();
   (await request("save", { project: "atlas", operation_id: "operation-3" }))
     .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-b" });
   await nextCheckpoint;
   const downloadExport = controls.exportArchive();
-  (await request("export", exportBody)).resolve({ project_id: "atlas", revision: 7, export_id: "export-a" });
   const manifest = { git: { dirty: true, untracked: true, truncated: false, refs: [] } };
   const archive = Buffer.from(JSON.stringify(manifest)).toString("base64");
   (await request("download", { export_id: "export-a" })).resolve({ export_id: "export-a", archive });

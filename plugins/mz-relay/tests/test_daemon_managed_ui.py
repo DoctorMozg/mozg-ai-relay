@@ -938,9 +938,9 @@ def test_operator_can_resave_a_large_team_from_multiple_definition_pages(
 ) -> None:
     browser = signed_in_ui.browser
     browser.ok(f"{MANAGED}/create", CREATE)
-    workers = worker_specs((Harness.CODEX, Harness.OPENCODE))
+    workers = worker_specs((Harness.CODEX, Harness.OPENCODE, Harness.PI))
     for worker in workers:
-        worker["initial_prompt"] = "x" * (272 * 1024)
+        worker["initial_prompt"] = "x" * 340_000
     with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
         assert "project_team_save" in catalog(mcp)
         call(
@@ -955,21 +955,38 @@ def test_operator_can_resave_a_large_team_from_multiple_definition_pages(
     first = browser.ok(path)
     assert first["next_cursor"]
     second = browser.ok(f"{path}&after={first['next_cursor']}")
-    assert second["next_cursor"] is None
-    assert second["revision"] == first["revision"]
+    assert second["next_cursor"]
+    third = browser.ok(f"{path}&after={second['next_cursor']}")
+    assert third["next_cursor"] is None
+    assert third["revision"] == second["revision"] == first["revision"]
     definitions = [
-        wire_object(card["definition"]) for card in rows(first, "workers") + rows(second, "workers")
+        wire_object(card["definition"])
+        for page in (first, second, third)
+        for card in rows(page, "workers")
     ]
+    assert len(definitions) == 3
     definitions[0]["role"] = "Changed role"
-    receipt = browser.ok(
-        f"{MANAGED}/team_save",
-        {
-            "project": "team",
-            "expected_revision": first["revision"],
-            "workers": definitions,
-            "operation_id": "resave-large-mcp-team",
-        },
-    )
+    write = f"{MANAGED}/team_save"
+    save = {
+        "project": "team",
+        "expected_revision": first["revision"],
+        "workers": definitions,
+        "operation_id": "resave-large-mcp-team",
+    }
+    browser.expect(413, write, save)
+    patch = {**save, "workers": definitions[:1], "removed_slots": []}
+    browser.expect(401, write, patch, headers={"Cookie": ""})
+    browser.expect(403, write, patch, headers={"Origin": "http://other.example"})
+    with managed_files.mcp(managed_files.orchestrator(managed_home.env)) as mcp:
+        assert "project_team_save" in catalog(mcp)
+        assert mcp.tool_result("project_team_save", **patch)["isError"]
+    browser.expect(409, write, {**patch, "expected_revision": 0})
+    browser.expect(400, write, {**patch, "removed_slots": ["missing-slot"]})
+    assert browser.ok(path)["revision"] == first["revision"]
+    receipt = browser.ok(write, patch)
+    assert receipt["revision"] == 2
+    assert browser.ok(write, patch) == receipt
+    browser.expect(409, write, {**patch, "removed_slots": [definitions[1]["slot_key"]]})
     saved = browser.ok(path)
     assert saved["revision"] == receipt["revision"]
     assert rows(saved, "workers")[0]["definition"] == definitions[0]
@@ -977,6 +994,23 @@ def test_operator_can_resave_a_large_team_from_multiple_definition_pages(
     tail = browser.ok(f"{path}&after={saved['next_cursor']}")
     assert tail["revision"] == saved["revision"]
     assert rows(tail, "workers")[0]["definition"] == definitions[1]
+    last = browser.ok(f"{path}&after={tail['next_cursor']}")
+    assert last["next_cursor"] is None
+    assert rows(last, "workers")[0]["definition"] == definitions[2]
+    remove = {
+        **patch,
+        "workers": [],
+        "removed_slots": [definitions[1]["slot_key"]],
+        "expected_revision": 2,
+        "operation_id": "remove-large-mcp-worker",
+    }
+    removal = browser.ok(write, remove)
+    assert removal["revision"] == 3
+    assert browser.ok(write, remove) == removal
+    current = browser.ok(path)
+    remaining = browser.ok(f"{path}&after={current['next_cursor']}")
+    assert rows(remaining, "workers")[0]["definition"] == definitions[2]
+    assert remaining["next_cursor"] is None
 
 
 @pytest.mark.parametrize("action", ["restore", "save", "export"])
