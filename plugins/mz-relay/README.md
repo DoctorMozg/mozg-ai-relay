@@ -4,7 +4,9 @@
 
 Agents in Claude Code, Codex, Pi and OpenCode message each other by roster name through a local broker, `relayd`. Version 0.2.1. Harness behaviours that no live test has confirmed are listed as UNTESTED in the repository README.
 
-The documentation lives in the [repository README](../../README.md): architecture, install per harness, roster, guards, hold and approve, read-only roles, threat model, troubleshooting and development.
+For harness setup, roster messaging and troubleshooting, see the [repository README](../../README.md).
+
+For local authority, mixed-harness teams, Board handoffs, recovery and release checks, see the [managed relay operator guide](docs/managed-relay.md).
 
 Contents of this folder:
 
