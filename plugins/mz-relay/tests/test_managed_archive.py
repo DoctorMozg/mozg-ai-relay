@@ -834,16 +834,25 @@ def test_download_refuses_a_damaged_stored_archive(
 ) -> None:
     files = managed_files
     with OfflineRuntime(files).daemon(), files.client() as client:
-        create_project(client)
+        title = "\ufeff"
+        human(
+            client,
+            "create",
+            slug=PROJECT,
+            title=title,
+            repo_alias="local",
+            operation_id="create-team",
+        )
         artifact = export_id(human(client, "export", **ARGS))
         encoded = human(client, "download", export_id=artifact)["archive"]
         original = base64.b64decode(wire_text(encoded))
+        manifest = wire_object(json.loads(original))
+        assert wire_object(manifest["project"])["title"] == title
         path = archive_root(files) / "exports" / f"{artifact}.json"
         if damage == "oversized":
             invalid = original.ljust(ARCHIVE_LIMIT + 1, b" ")
             assert json.loads(invalid) == json.loads(original)
         else:
-            manifest = wire_object(json.loads(original))
             invalid = json.dumps({**manifest, "notes": [{}]}).encode()
         path.write_bytes(invalid)
         try:

@@ -364,7 +364,7 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
   const manifest = {
     version: 1,
     project: {
-      slug: "atlas", revision: 7, title: "Atlas", repo_alias: "work",
+      slug: "atlas", revision: 7, title: "\uFEFF", repo_alias: "work",
       created_at: 1, archived: 0, default_access: "none",
     },
     workers: [], grants: [], tickets: [], dependencies: [], reports: [], notes: [], sessions: [],
