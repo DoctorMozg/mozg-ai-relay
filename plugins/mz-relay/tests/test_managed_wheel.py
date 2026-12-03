@@ -23,6 +23,8 @@ from zipfile import ZipFile
 
 import pytest
 from fakes_claude import claude_roster
+from mz_relay.errors import PathError
+from mz_relay.install import Installer
 from relay_rig import (
     BIN,
     PLUGIN,
@@ -212,7 +214,11 @@ def test_clean_wheel_has_no_runtime_dependencies_and_launches(
     installed_wheel: InstalledWheel, private_relay_home: Path
 ) -> None:
     installed = installed_wheel
-    env = {**installed.env, "MZ_RELAY_HOME": str(private_relay_home)}
+    env = {
+        **installed.env,
+        "MZ_RELAY_HOME": str(private_relay_home),
+        "PYAPP": str(installed.python),
+    }
     assert_installed_executable(installed.cli, installed)
     probe = """
 import importlib.metadata as metadata
@@ -250,10 +256,104 @@ print(json.dumps([dist.version, mz_relay.__version__, relay_command("version")])
         assert result.stdout == f"mz-relay {expected}\n"
 
 
+def test_pyapp_entrypoint_binds_location_only_for_standalone_launch(
+    installed_wheel: InstalledWheel, private_relay_home: Path
+) -> None:
+    installed = installed_wheel
+    executable = private_relay_home / "renamed standalone"
+    executable.write_text("#!/bin/sh\nexit 93\n")
+    executable.chmod(0o700)
+    env = {
+        **installed.env,
+        "MZ_RELAY_HOME": str(private_relay_home),
+        "PYAPP": str(executable),
+    }
+    probe = """
+import os
+import sys
+from unittest.mock import patch
+
+from mz_relay.runtime_assets import BUNDLED_PLUGIN, native_launcher, pyapp_main, relay_command
+
+owning_executable = os.environ["PYAPP"]
+assert relay_command("version")[0] == sys.executable
+assert str(native_launcher(BUNDLED_PLUGIN)) != owning_executable
+
+def check_entry():
+    commands = (
+        ("daemon", "--ui"),
+        ("_managed-keeper", "/worker-root", "worker", "attempt"),
+        ("mcp", "--harness", "claude"),
+    )
+    for args in commands:
+        assert relay_command(*args) == [owning_executable, *args]
+    assert str(native_launcher(BUNDLED_PLUGIN)) == owning_executable
+    return 0
+
+with patch("mz_relay.cli.main", check_entry):
+    assert pyapp_main() == 0
+
+for invalid in (None, "1", "relative", owning_executable + ".missing"):
+    if invalid is None:
+        os.environ.pop("PYAPP", None)
+    else:
+        os.environ["PYAPP"] = invalid
+    with patch("mz_relay.cli.main", return_value=0):
+        assert pyapp_main() == 0
+    assert relay_command("version")[0] == sys.executable
+"""
+    run([str(installed.python), "-c", probe], cwd=installed.cwd, env=env)
+    run(
+        [
+            str(installed.python),
+            "-c",
+            "from mz_relay.runtime_assets import pyapp_main; raise SystemExit(pyapp_main())",
+            "install",
+            "pi",
+            "--dest",
+            str(private_relay_home / "adapter.ts"),
+        ],
+        cwd=installed.cwd,
+        env=env,
+    )
+    record = json.loads(paths_in(private_relay_home).install_record.read_text())
+    assert record["bin"] == str(executable)
+
+
+def test_bundled_hook_import_failure(installed_wheel: InstalledWheel, tmp_path: Path) -> None:
+    installed = installed_wheel
+    with ZipFile(installed.wheel) as wheel:
+        runner = Path(wheel.extract("mz_relay/native/bin/_mz_relay_run.py", tmp_path))
+    package = tmp_path / "mz_relay"
+    (package / "__init__.py").touch()
+    (package / "cli.py").write_text("def broken(\n")
+    command = [str(installed.python), "-I", "-B", str(runner)]
+    hook = run([*command, "hook", "gate"], cwd=installed.cwd, env=installed.env)
+    assert hook.stdout == ""
+    assert hook.stderr.startswith("mz-relay: cannot load the package from ")
+    assert "Traceback" not in hook.stderr
+    normal = subprocess.run(
+        [*command, "version"],
+        cwd=installed.cwd,
+        env=installed.env,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert normal.returncode == 2
+    assert normal.stderr == hook.stderr
+
+
 def test_source_relay_command_runs_checkout_runner(tmp_path: Path) -> None:
     assert not tmp_path.resolve().is_relative_to(REPO)
     expected = repository_version()
-    env = {"HOME": str(tmp_path), "PATH": os.defpath, "MZ_RELAY_PYTHON": sys.executable}
+    env = {
+        "HOME": str(tmp_path),
+        "PATH": os.defpath,
+        "MZ_RELAY_PYTHON": sys.executable,
+        "PYAPP": sys.executable,
+    }
     source_probe = """
 import json
 import sys
@@ -352,6 +452,9 @@ def test_wheel_installs_native_adapter_with_working_command(
     assert record["version"] == repository_version()
     executable = Path(record["bin"])
     assert_installed_executable(executable, installed, relay_home)
+    del env["MZ_RELAY_PYTHON"]
+    env["PATH"] = ""
+    run([str(executable), "version"], cwd=installed.cwd, env=env, installed=installed)
     roster = pull_roster(relay_home).replace('harness = "opencode"', f'harness = "{harness}"')
     paths.roster.write_text(roster, encoding="utf-8")
     run([str(executable), "daemon", "--ensure"], cwd=installed.cwd, env=env, installed=installed)
@@ -366,6 +469,31 @@ def test_wheel_installs_native_adapter_with_working_command(
         peer="bob",
     )
     assert daemon_pid(paths.socket) == pid
+
+
+def test_failed_install_record_publication_preserves_previous_record(
+    relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = paths_in(relay_home)
+    dest = relay_home / "adapter" / "index.ts"
+    installer = Installer(paths, plugin_root=PLUGIN, env={})
+    installer.pi(dest)
+    record = paths.install_record
+    previous = record.read_bytes()
+    original_replace = os.replace
+
+    def replace(source: Path, target: Path) -> None:
+        if target == record:
+            assert source.parent == record.parent
+            assert json.loads(source.read_bytes()) == json.loads(previous)
+            assert record.read_bytes() == previous
+            raise OSError("fixture record publication failed")
+        original_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(PathError, match="fixture record publication failed"):
+        installer.pi(dest)
+    assert record.read_bytes() == previous
 
 
 def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
@@ -401,6 +529,13 @@ def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
             for key, value in mcp["env"].items()
         },
     }
+    competing_bin = private_relay_home / "competing-python"
+    competing_bin.mkdir()
+    competing_python = competing_bin / "python3.14"
+    competing_python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    competing_python.chmod(0o700)
+    del env["MZ_RELAY_PYTHON"]
+    env["PATH"] = os.pathsep.join((str(competing_bin), os.defpath))
     run([str(installed.cli), "daemon", "--ensure"], cwd=installed.cwd, env=env, installed=installed)
     pid = daemon_pid(paths.socket)
     assert pid is not None, "Claude fixture daemon did not start"

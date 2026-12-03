@@ -46,8 +46,13 @@ exec "$here/_mz_relay_shim" "$@"
 NATIVE_RUNNER = """import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from mz_relay.cli import main
+purelib = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(purelib))
+try:
+    from mz_relay.cli import main
+except (ImportError, SyntaxError) as error:
+    sys.stderr.write(f"mz-relay: cannot load the package from {purelib}: {error}\\n")
+    raise SystemExit(0 if sys.argv[1:2] == ["hook"] else 2) from None
 
 raise SystemExit(main())
 """
