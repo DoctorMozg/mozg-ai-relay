@@ -16,7 +16,7 @@ import tarfile
 import tempfile
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from itertools import chain, permutations
+from itertools import chain
 from pathlib import Path
 from typing import cast
 from urllib.parse import unquote
@@ -92,15 +92,13 @@ def release_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return wheel
 
 
-# These doubles stand in only for upstream tools. Archive checks still run GNU sha256sum
-# against fixture digests after recording the production pins. A byte change fails that check.
+# Upstream downloads and the compiler are doubles. The build verifies the bytes itself.
 BUILD_TOOLS = r"""
 import hashlib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -136,71 +134,12 @@ elif tool == "curl":
         assert destination.is_absolute(), "fixture download needs an output file"
         output = None
     data = (root / (asset + ".tgz")).read_bytes()
-    if os.environ["FIXTURE_CORRUPT"] == asset:
-        data += b"changed by fixture"
     if output is None:
         sys.stdout.buffer.write(data)
         output = destination
     else:
         output.write_bytes(data)
     record(asset=asset, url=url, file=str(output.resolve()))
-elif tool == "sha256sum":
-    options = {"-c", "--check", "--status", "--quiet", "--strict", "-b", "--binary", "-t", "--text"}
-    operands = [arg for arg in args if arg not in options and arg != "--"]
-    downloaded = {}
-    if events.exists():
-        for event in map(json.loads, events.read_text().splitlines()):
-            if event["tool"] == "curl":
-                downloaded[Path(event["file"])] = event["asset"]
-
-    def fixture_digest(asset):
-        return hashlib.sha256((root / (asset + ".tgz")).read_bytes()).hexdigest()
-
-    def observe(path, pinned):
-        asset = downloaded.get(path.resolve())
-        if not asset:
-            return pinned
-        record(asset=asset, expected=pinned)
-        return fixture_digest(asset)
-
-    if "-c" in args or "--check" in args:
-        status = 0
-        for source in operands or ["-"]:
-            lines = sys.stdin.read() if source == "-" else Path(source).read_text()
-            converted = []
-            for line in lines.splitlines():
-                match = re.fullmatch(r"([0-9a-f]{64}) ([ *])(.+)", line)
-                if not match:
-                    converted.append(line)
-                    continue
-                pinned, kind, name = match.groups()
-                digest = observe(Path(name), pinned)
-                converted.append(f"{digest} {kind}{name}")
-            flags = [arg for arg in args if arg in options]
-            rc = subprocess.run(
-                ["/usr/bin/sha256sum", *flags, "-"],
-                input="\n".join(converted) + "\n", text=True,
-            ).returncode
-            status = status or rc
-        raise SystemExit(status)
-
-    pins = json.loads(os.environ["FIXTURE_HASH_PINS"])
-    for name in operands or ["-"]:
-        path = Path(os.readlink("/proc/self/fd/0")) if name == "-" else Path(name)
-        data = sys.stdin.buffer.read() if name == "-" else path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
-        asset = downloaded.get(path.resolve())
-        if asset is None and name == "-":
-            asset = next((
-                candidate for candidate in downloaded.values()
-                if data.startswith((root / (candidate + ".tgz")).read_bytes())
-            ), None)
-        if asset:
-            pin = pins.get(asset)
-            record(asset=asset, expected=pin, computed=True)
-            if pin and digest == fixture_digest(asset):
-                digest = pin
-        print(f"{digest}  {name}")
 elif tool == "cargo":
     pins = [arg[1:] for arg in args if arg.startswith("+")]
     pin = pins[0] if pins else os.environ.get("RUSTUP_TOOLCHAIN", "")
@@ -264,6 +203,7 @@ def make_tar(path: Path, files: Mapping[str, bytes]) -> None:
 class BuildRig:
     root: Path
     wheel: Path
+    archive_digests: Mapping[str, str]
 
     @property
     def output(self) -> Path:
@@ -274,9 +214,27 @@ class BuildRig:
         return self.root / "tools.jsonl"
 
     def invoke(
-        self, *, wheel: Path | None = None, digest: str | None = None, **overrides: str
+        self,
+        *,
+        wheel: Path | None = None,
+        digest: str | None = None,
+        release_defaults: bool = False,
+        **overrides: str,
     ) -> subprocess.CompletedProcess[str]:
         self.output.parent.mkdir(exist_ok=True)
+        archives: list[str] = []
+        if not release_defaults:
+            # Local inputs carry explicit checksums. The production defaults still select
+            # and verify the upstream releases when these options are absent.
+            for name, expected in self.archive_digests.items():
+                archives.extend(
+                    (
+                        f"--{name}-archive",
+                        str(self.root / f"{name}.tgz"),
+                        f"--{name}-sha256",
+                        expected,
+                    )
+                )
         return run(
             [
                 "/bin/bash",
@@ -287,6 +245,7 @@ class BuildRig:
                 sha256(self.wheel) if digest is None else digest,
                 "--output",
                 str(self.output),
+                *archives,
             ],
             self.root,
             {
@@ -296,8 +255,6 @@ class BuildRig:
                 "FIXTURE_ROOT": str(self.root),
                 "FIXTURE_OS": "Linux",
                 "FIXTURE_ARCH": "x86_64",
-                "FIXTURE_CORRUPT": "",
-                "FIXTURE_HASH_PINS": "{}",
                 "RUSTUP_TOOLCHAIN": "stable",
                 "PYAPP_PROJECT_PATH": "/wrong.whl",
                 "PYAPP_EXEC_SPEC": "foreign.module:main",
@@ -313,7 +270,7 @@ class BuildRig:
 def build_rig(tmp_path: Path, release_wheel: Path) -> BuildRig:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for tool in ("uname", "curl", "sha256sum", "rustup", "cargo", "wget", "rustc"):
+    for tool in ("uname", "curl", "rustup", "cargo", "wget", "rustc"):
         executable(bin_dir / tool, BUILD_TOOLS)
     make_tar(
         tmp_path / "source.tgz",
@@ -339,12 +296,13 @@ def build_rig(tmp_path: Path, release_wheel: Path) -> BuildRig:
         )
     )
     elf.chmod(0o755)
-    return BuildRig(tmp_path, release_wheel)
+    pins = {name: sha256(tmp_path / f"{name}.tgz") for name in ("source", "distribution")}
+    return BuildRig(tmp_path, release_wheel, pins)
 
 
 def assert_build_provenance(
     build_rig: BuildRig, result: subprocess.CompletedProcess[str]
-) -> list[dict[str, object]]:
+) -> dict[str, object]:
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert os.access(build_rig.output, os.X_OK)
     events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
@@ -364,24 +322,10 @@ def assert_build_provenance(
     )
     for value in (sha256(build_rig.wheel), sha256(build_rig.output), cargo["pin"], cargo["target"]):
         assert str(value) in provenance
-    for asset in ("source", "distribution"):
-        (download,) = [
-            item for item in events if item.get("asset") == asset and item["tool"] == "curl"
-        ]
-        pins = {
-            pin
-            for item in events[events.index(download) + 1 : events.index(cargo)]
-            if item.get("asset") == asset
-            and item["tool"] == "sha256sum"
-            and isinstance(pin := item.get("expected"), str)
-        }
-        assert pins, f"no verified digest before compiling {asset}"
-        assert str(download["url"]) in provenance
-        assert all(
-            re.fullmatch(r"[0-9a-f]{64}", pin) and pin != BAD_SHA and pin in provenance
-            for pin in pins
-        )
-    return events
+    for digest in build_rig.archive_digests.values():
+        assert digest in provenance
+    assert not any(item["tool"] == "curl" for item in events), "local archive build downloaded data"
+    return cargo
 
 
 def build_trial(build_rig: BuildRig, name: str) -> BuildRig:
@@ -390,36 +334,13 @@ def build_trial(build_rig: BuildRig, name: str) -> BuildRig:
     shutil.copytree(build_rig.root / "bin", root / "bin")
     for item in ("source.tgz", "distribution.tgz", "fake-elf"):
         shutil.copy2(build_rig.root / item, root / item)
-    return BuildRig(root, build_rig.wheel)
-
-
-def observe_baseline(build_rig: BuildRig) -> tuple[list[dict[str, object]], str]:
-    baseline = build_trial(build_rig, "control")
-    result = baseline.invoke()
-    if result.returncode == 0 or not baseline.witness.is_file():
-        return assert_build_provenance(baseline, result), "{}"
-    events = [json_object(line) for line in baseline.witness.read_text().splitlines()]
-    if not any(item.get("computed") for item in events):
-        return assert_build_provenance(baseline, result), "{}"
-
-    # In compare mode the checksum tool sees bytes, and the shell sees the two pins.
-    # Fit the fake download bytes to the script's literal release pins, then freeze the
-    # assignment before either poisoning the caller or corrupting an archive.
-    candidates = sorted(set(re.findall(r"\b[0-9a-f]{64}\b", BUILD.read_text())) - {BAD_SHA})
-    assert 2 <= len(candidates) <= 6, "fixture needs two literal upstream pins for compare mode"
-    for index, (source, distribution) in enumerate(permutations(candidates, 2)):
-        trial = build_trial(build_rig, f"digest-trial-{index}")
-        pins = json.dumps({"source": source, "distribution": distribution})
-        attempt = trial.invoke(FIXTURE_HASH_PINS=pins)
-        if attempt.returncode == 0:
-            return assert_build_provenance(trial, attempt), pins
-    pytest.fail("build rejected all candidate pin assignments for the local fake archives")
+    return BuildRig(root, build_rig.wheel, build_rig.archive_digests)
 
 
 def test_build_uses_same_pins_and_target_under_caller_overrides(build_rig: BuildRig) -> None:
-    expected, pins = observe_baseline(build_rig)
+    baseline = build_trial(build_rig, "control")
+    expected = assert_build_provenance(baseline, baseline.invoke())
     poisoned = build_rig.invoke(
-        FIXTURE_HASH_PINS=pins,
         CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu",
         RUSTUP_TOOLCHAIN="9.8.7",
         PYAPP_VERSION="99.99.99",
@@ -428,26 +349,38 @@ def test_build_uses_same_pins_and_target_under_caller_overrides(build_rig: Build
         PYAPP_DISTRIBUTION_SHA256=BAD_SHA,
     )
     actual = assert_build_provenance(build_rig, poisoned)
-    keys = ("tool", "asset", "url", "expected", "pin", "target")
-    for key in keys:
-        assert [row.get(key) for row in actual if row["tool"] != "rustup"] == [
-            row.get(key) for row in expected if row["tool"] != "rustup"
-        ]
+    assert actual == expected
 
 
-@pytest.mark.parametrize("asset", ["source", "distribution"])
-def test_build_rejects_corrupt_download_before_cargo(build_rig: BuildRig, asset: str) -> None:
-    _, pins = observe_baseline(build_rig)
-    result = build_rig.invoke(FIXTURE_CORRUPT=asset, FIXTURE_HASH_PINS=pins)
+def assert_archive_rejected(build_rig: BuildRig, result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode != 0
     assert re.search(
         r"check(s|sum)|sha.256|digest", result.stdout + result.stderr, re.IGNORECASE
     ), (result.stdout, result.stderr)
-    events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
-    assert any(item["tool"] == "sha256sum" and item.get("asset") == asset for item in events)
-    assert not any(item["tool"] == "cargo" for item in events)
-    assert not build_rig.output.exists()
+    if build_rig.witness.is_file():
+        events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
+        assert not any(item["tool"] == "cargo" for item in events)
     assert not list(build_rig.output.parent.iterdir())
+
+
+@pytest.mark.parametrize("asset", ["source", "distribution"])
+def test_build_rejects_corrupt_local_archive_before_cargo(build_rig: BuildRig, asset: str) -> None:
+    archive = build_rig.root / f"{asset}.tgz"
+    with archive.open("ab") as stream:
+        stream.write(b"changed by fixture")
+    assert sha256(archive) != build_rig.archive_digests[asset]
+    assert_archive_rejected(build_rig, build_rig.invoke())
+
+
+def test_release_defaults_reject_substituted_upstream_bytes(build_rig: BuildRig) -> None:
+    result = build_rig.invoke(
+        release_defaults=True,
+        PYAPP_SOURCE_SHA256=build_rig.archive_digests["source"],
+        PYAPP_DISTRIBUTION_SHA256=build_rig.archive_digests["distribution"],
+    )
+    assert_archive_rejected(build_rig, result)
+    events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
+    assert any(item["tool"] == "curl" and item["asset"] == "source" for item in events)
 
 
 @pytest.mark.parametrize(
@@ -507,8 +440,18 @@ from pathlib import Path
 
 root, strace, limit, *command = sys.argv[1:]
 root = Path(root)
+private_root = None
+if command[:1] == ["--observe-settings"]:
+    private_root = Path(command[1]).resolve()
+    command = command[2:]
 trace = root / "syscall"
 tracer = Path(strace).resolve()
+
+
+def is_fixture_tracer(entry, argv):
+    return os.fsencode(trace) in argv and os.readlink(entry / "exe") == str(tracer)
+
+
 def survivors(*, tracers=False):
     children = {}
     for entry in Path("/proc").glob("[0-9]*"):
@@ -520,14 +463,49 @@ def survivors(*, tracers=False):
             if state == "Z":
                 continue
             argv = (entry / "cmdline").read_bytes().split(b"\0")
-            is_tracer = os.readlink(entry / "exe") == str(tracer) and os.fsencode(trace) in argv
-            if is_tracer != tracers:
+            if is_fixture_tracer(entry, argv) != tracers:
                 continue
             fd = os.pidfd_open(pid)
         except (FileNotFoundError, ProcessLookupError):
             continue
         children[pid] = fd
     return children
+
+def child_settings(entry, private_root):
+    # Only fixture-owned processes in this PID namespace reach this check.
+    # Persist the conclusions, never the environment or any selected value.
+    private_keys = {
+        b"HOME", b"XDG_CACHE_HOME", b"XDG_CONFIG_HOME", b"XDG_DATA_HOME",
+        b"XDG_STATE_HOME", b"XDG_RUNTIME_DIR", b"MZ_RELAY_HOME",
+    }
+    wanted = private_keys | {b"OPENAI_API_KEY"}
+    selected = {}
+    for item in (entry / "environ").read_bytes().split(b"\0"):
+        key, _, value = item.partition(b"=")
+        if key in wanted:
+            selected[key] = value
+    paths = [Path(os.fsdecode(selected.get(key, b""))) for key in private_keys]
+    return {
+        "private_paths": all(
+            path.is_absolute() and path.resolve().is_relative_to(private_root) for path in paths
+        ),
+        "provider_cleared": not bool(selected.get(b"OPENAI_API_KEY")),
+    }
+
+
+def observe_children(private_root, observed):
+    for entry in Path("/proc").glob("[0-9]*"):
+        if int(entry.name) in (1, os.getpid()):
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+            if is_fixture_tracer(entry, argv):
+                continue
+            if b"daemon" in argv[1:] or b"ui" in argv[1:]:
+                observed[entry.name] = child_settings(entry, private_root)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+
 
 with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
     process = subprocess.Popen(
@@ -536,10 +514,20 @@ with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
          "-o", str(trace), *command],
         stdin=subprocess.DEVNULL, stdout=out, stderr=err,
     )
+    settings = {}
+    timeout = int(limit)
+    if private_root is not None:
+        deadline = time.monotonic() + timeout
+        while process.poll() is None and time.monotonic() < deadline:
+            observe_children(private_root, settings)
+            time.sleep(0.01)
+        timeout = max(0, deadline - time.monotonic())
     try:
-        code = process.wait(timeout=int(limit))
+        code = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         code = 124
+    if private_root is not None:
+        (root / "settings.json").write_text(json.dumps(settings))
     leaked = set()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         children = survivors()
@@ -845,6 +833,8 @@ class SmokeRig:
         caller.mkdir(mode=0o700)
         result = self.supervised(
             [
+                "--observe-settings",
+                str(self.work_dir),
                 interpreter,
                 "-I",
                 CANDIDATE_SMOKE,
@@ -873,7 +863,22 @@ class SmokeRig:
         assert not list(self.work_dir.rglob("relayd.sock")), "relay socket survived shutdown"
         trace = Trace.load(self.root / "observer")
         trace.assert_offline()
-        return result.returncode, trace, self.diagnostics(result, artifact, trace.transfers())
+        settings = json_object((self.root / "observer" / "settings.json").read_text())
+        for pid in trace.daemon_pids():
+            observed = settings.get(str(pid))
+            assert observed == {"private_paths": True, "provider_cleared": True}, (
+                f"serving child {pid} lacks private configuration or retained caller credentials"
+            )
+        headless_pids = {
+            pid
+            for pid in trace.lines
+            if any(
+                launch.command("ui") and "--no-open" in launch.args
+                for launch in trace.invocations(pid)
+            )
+        }
+        credentials = ui_credentials(trace.transfers(), headless_pids)
+        return result.returncode, trace, self.diagnostics(result, artifact, credentials)
 
     def supervised(
         self,
@@ -920,16 +925,17 @@ class SmokeRig:
         self,
         outer: subprocess.CompletedProcess[str],
         artifact: Path,
-        wires: list[Wire],
+        discovered: set[str],
     ) -> str:
         observer = self.root / "observer"
         captured = [observer / "stdout", observer / "stderr", self.report]
-        credentials = {TOKEN, COOKIE, PROVIDER_SENTINEL, *ui_credentials(wires)}
+        credentials = {TOKEN, COOKIE, PROVIDER_SENTINEL, *discovered}
         secrets = {value.encode() for value in credentials}
         assert not any(secret in (outer.stdout + outer.stderr).encode() for secret in secrets)
         retained = []
         artifact_digest = sha256(artifact)
-        for path in chain(captured, self.work_dir.rglob("*"), (self.root / "caller").rglob("*")):
+        candidates = (path for path in self.root.rglob("*") if not path.is_relative_to(observer))
+        for path in chain(captured, candidates):
             if not path.is_file() or path.is_symlink():
                 continue
             raw = path.read_bytes()
@@ -937,7 +943,7 @@ class SmokeRig:
                 # A copied fixture launcher contains its own injected sentinel literals.
                 continue
             assert not any(secret in raw for secret in secrets), (
-                f"fixture secret in {path.relative_to(self.root)}"
+                "a retained smoke diagnostic contains a credential"
             )
             if path in captured or b"fixture runtime failure" in raw:
                 retained.append(raw.decode(errors="replace"))
@@ -1026,19 +1032,24 @@ def tcp_streams(wires: list[Wire]) -> dict[tuple[str, str], bytes]:
     return {key: bytes(data) for key, data in streams.items()}
 
 
-def ui_credentials(wires: list[Wire]) -> set[str]:
-    # A launch page can contain a real token even if the candidate never makes the
-    # HTTP request or the sign-in attempt fails. The trace sees the write before unlink.
+def ui_credentials(wires: list[Wire], headless_pids: set[int]) -> set[str]:
+    # Headless stdout and launch pages can disclose a login URL before any HTTP request.
     pages: dict[str, bytearray] = {}
+    headless: dict[int, bytearray] = {}
     for item in wires:
-        if not item.reading and re.search(r"/ui-[0-9]+\.html$", item.channel):
+        if item.reading:
+            continue
+        if re.search(r"/ui-[0-9]+\.html$", item.channel):
             pages.setdefault(item.channel, bytearray()).extend(item.data)
-    payloads = chain(tcp_streams(wires).values(), pages.values())
-    tokens = {
-        unquote(match[1].decode("ascii"))
+        if item.pid in headless_pids and item.fd == 1:
+            headless.setdefault(item.pid, bytearray()).extend(item.data)
+    payloads = chain(tcp_streams(wires).values(), pages.values(), headless.values())
+    encoded = {
+        match[1].decode("ascii")
         for payload in payloads
         for match in re.finditer(rb"[?&]token=([0-9A-Za-z_%-]+)", bytes(payload))
     }
+    tokens = encoded | {unquote(token) for token in encoded}
     tokens.update(cookie.split("=", 1)[1] for cookie in ui_cookies(wires))
     return tokens
 
