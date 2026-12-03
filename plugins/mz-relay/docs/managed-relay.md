@@ -1,0 +1,188 @@
+# Run a managed relay team
+
+A managed project keeps a desired team, launches workers through their native harnesses, and tracks the Board and Notes across attempts. The relay operator sets up local authority first. A static orchestrator can then use MCP to manage the projects and profiles it has been granted.
+
+## Set up local authority
+
+Put `managed.toml` beside `roster.toml`, normally in `~/.config/mz-relay` (or `$XDG_CONFIG_HOME/mz-relay`). An absolute `MZ_RELAY_HOME` makes that directory the config directory and places state and sockets under its `state/` and `run/` directories. Set the same relay home for the daemon and the orchestrator's MCP server.
+
+Make `managed.toml` and each capability file regular files owned by your user with mode `0600` or `0400`. Create two distinct random proofs, one per file, with a single whitespace-free value per file. Put only the filenames in TOML. Use `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` to point the static orchestrator's MCP process at the absolute path to its proof. Give `planner` a matching static roster entry and connect it over the normal roster route. The daemon checks that identity as well as the proof, project, repository, profile and action. The local UI uses the separate operator proof through the daemon. Keep both proofs out of worker profiles, archives and Git.
+
+Replace the example paths and model IDs with values for your machine. Each executable must be under an approved executable root. Repository aliases point to local checkouts. The `environment` arrays contain variable **names** for the daemon to pass to the harness.
+
+```toml
+operator_capability = "operator.key"
+executable_roots = ["/srv/relay/bin"]
+guide_roots = ["/srv/relay/guides"]
+skill_roots = ["/srv/relay/skills", "/srv/relay/repo/.agents/skills"]
+
+[repositories]
+local = "/srv/relay/repo"
+
+[profiles.claude-dev]
+harness = "claude"
+executable = "/srv/relay/bin/claude"
+account = "env"
+model = "claude-model-id"
+label = "corporate"
+environment = ["ANTHROPIC_API_KEY"]
+tools = "full"
+scope = "workspace"
+
+[profiles.codex-review]
+harness = "codex"
+executable = "/srv/relay/bin/codex"
+account = "/srv/relay/accounts/codex"
+model = "codex-model-id"
+label = "corporate"
+tools = "full"
+scope = "read_only"
+
+[profiles.pi-dev]
+harness = "pi"
+executable = "/srv/relay/bin/pi"
+account = "anthropic"
+model = "pi-model-id"
+label = "corporate"
+environment = ["ANTHROPIC_API_KEY"]
+tools = "full"
+scope = "workspace"
+
+[profiles.opencode-dev]
+harness = "opencode"
+executable = "/srv/relay/bin/opencode"
+account = "env"
+model = "anthropic/opencode-model-id"
+label = "corporate"
+environment = ["ANTHROPIC_API_KEY"]
+tools = "full"
+scope = "workspace"
+
+[orchestrators.planner]
+capability = "planner.key"
+projects = ["demo-*"]
+profiles = ["claude-dev", "codex-review", "pi-dev", "opencode-dev"]
+repositories = ["local"]
+actions = ["create", "team_save", "start", "status", "dispatch", "save", "export"]
+```
+
+These profiles illustrate the config format. Check each account, CLI and model on the intended host before relying on it.
+
+| Harness     | What the managed driver expects                                                                                                                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | CLI `2.1.332`, `account = "env"`, an exact model ID and the allowlisted `ANTHROPIC_API_KEY`. The driver checks the first-party API-key source.                                                                              |
+| Codex       | An existing absolute account directory, used as `CODEX_HOME`, and an exact model ID. The App Server checks the account, model and workspace sandbox. Native preload depends on the harness catalog for the worker checkout. |
+| Pi          | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                       |
+| OpenCode    | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                 |
+
+## Create, save and start the team
+
+Start the daemon from a local operator terminal and keep it open. If a relay daemon is already running for this relay home, stop it with `mz-relay stop` before starting the UI. Open the local sign-in page if the browser fails to open. Use `--ui-port PORT` to select a loopback port. The Managed view can create projects, edit teams, start workers and handle recovery and archives.
+
+```bash
+mz-relay daemon --ui
+```
+
+For automation, call these MCP tools from the authenticated static orchestrator. Use a fresh UUID or ULID for each new `operation_id`. If a call times out, retry with the same ID and arguments to recover its receipt. On a revision conflict, read status and review the current team before submitting a new mutation.
+
+1. Create the project with `project_create`. Pass `slug`, `title`, `repo_alias` and `operation_id`. For this config, use a slug such as `demo-team` and the alias `local`.
+1. Save the desired team with `project_team_save`. Pass `project` (the slug), the full `workers` array, the returned revision as `expected_revision`, and `operation_id`. Keep `slot_key` values stable across saves to preserve worker identities.
+1. Queue launches with `project_start`. Pass `project`, the saved `expected_revision`, and `operation_id`. The returned jobs are launch receipts.
+1. Poll `project_status` with `project` and follow `next_cursor` as `after` when present. Check job, process, native session and presence state, and wait for `ready` before dispatching.
+
+This is the `workers` array for the sample team. Add the required skill under a configured skill root before launching, or omit that slot's skill list for a run without preload.
+
+```json
+[
+  {
+    "slot_key": "builder",
+    "harness": "claude",
+    "profile_id": "claude-dev",
+    "role": "implementer",
+    "workspace": {"mode": "worktree", "base_ref": "HEAD"},
+    "grants": {"board_read": true, "board_write": true, "actions": ["claim", "update", "note"]}
+  },
+  {
+    "slot_key": "reviewer",
+    "harness": "codex",
+    "profile_id": "codex-review",
+    "role": "reviewer",
+    "grants": {"board_read": true, "board_write": true, "actions": ["review", "note"]},
+    "skills": [{"skill_id": "review", "mode": "preload", "required": true}]
+  },
+  {
+    "slot_key": "queue-worker",
+    "harness": "pi",
+    "profile_id": "pi-dev",
+    "role": "implementer",
+    "workspace": {"mode": "worktree"},
+    "grants": {"board_read": true, "board_write": true, "actions": ["claim", "update"]}
+  },
+  {
+    "slot_key": "researcher",
+    "harness": "opencode",
+    "profile_id": "opencode-dev",
+    "role": "researcher",
+    "workspace": {"mode": "worktree"},
+    "grants": {"board_read": true, "board_write": true, "actions": ["update", "claim", "note"]},
+    "skills": [{"skill_id": "research", "mode": "request", "required": false}]
+  }
+]
+```
+
+Relay grants control Board access, actions (`claim`, `update`, `review`, `note`) and allowed peer recipients (`send_peers`). Workspace rules come from the selected profile and its harness. The reviewer above has a read-only workspace and can still submit Board reviews and Notes. With `workspace.mode = "current"`, the worker uses the existing checkout, including local changes. With `"worktree"`, it uses an attempt-specific Git worktree outside the checkout under the relay state directory. Set `base_ref` only for a worktree. If omitted, the worktree starts from `HEAD`.
+
+Resolve `guides` relative to the configured guide roots and use skill IDs such as `review` for `review/SKILL.md` under a skill root. `preload` asks the harness to admit the skill natively. `request` adds a request to the initial prompt. A missing required skill or unavailable required preload fails the launch. An unavailable optional skill produces a warning and the launch can continue.
+
+## Hand off, claim and review work
+
+In the Board view, give the static orchestrator write access to the project. This is separate from its managed project authority. The orchestrator can then call `board_post` with `project`, `title`, `body` and `acceptance`. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
+
+- For a designated handoff, call `project_dispatch` with `project`, `ticket_id`, the ready worker's relay `worker_id` from status, and `operation_id`. The receipt returns the designated worker, attempt and handoff message ID. The target claims that exact ticket with `board_claim` and `id`. Other workers cannot claim the reservation. Inspect delivery and recipient ACK separately from the ticket state.
+- For queue work, call `board_claim` with only `project`. The Board selects the highest-priority ready ticket the caller may claim, skipping tickets reserved for other workers. Use a separate unreserved ticket when checking this flow alongside dispatch.
+- The assignee uses `board_update` with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
+- Use `notes_search` with `project` and an optional `query` to recover prior decisions. Use `notes_add` with `project`, `title` and `body` to leave a durable decision for later attempts.
+
+## Restart or restore
+
+When an attempt exits or is lost, inspect its status and any retained work before using **Restart** in the Managed view. **Confirm restart** approves one replacement attempt for the selected worker, current attempt and project revision. A stale or already used approval fails. If the view has changed, refresh it and check the new attempt before confirming. `project_start` cannot replace an exited or lost attempt.
+
+`project_save` takes `project` and `operation_id` and returns a local `checkpoint_id`. `project_export` takes the same fields and returns an `export_id` for a portable archive. The operator can save a checkpoint, download an export, or select **Restore archive** from the Managed view.
+
+The archive carries the desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Configure matching local aliases and profiles on the destination, check for missing or conflicting refs, and reconcile the dormant worker records before approving a restart.
+
+## Verify release artifacts
+
+### Offline package smoke
+
+From the repository root, build the actual wheel, then build the native PyApp from that wheel. The PyApp builder pins Rust and records provenance in `mz-relay.json` beside the binary. It can fetch pinned release inputs and Cargo dependencies during the build. To supply the release archives locally, pass `--source-archive` with `--source-sha256`, and `--distribution-archive` with `--distribution-sha256`.
+
+```bash
+release_dir=$(mktemp -d /tmp/mzr.XXXXXX)
+uv build --wheel --out-dir "$release_dir" plugins/mz-relay
+wheel=$(find "$release_dir" -maxdepth 1 -name 'mz_relay-*.whl')
+wheel_sha=$(sha256sum "$wheel" | cut -d ' ' -f 1)
+bash plugins/mz-relay/scripts/build_pyapp.sh \
+  --wheel "$wheel" --wheel-sha256 "$wheel_sha" --output "$release_dir/mz-relay"
+```
+
+Run smoke against each artifact on a fresh, short work path outside the checkout. The commands below work from the repository root. For release evidence, copy the runner and artifacts into a cold namespace with loopback available, external networking disabled and the source checkout inaccessible. There, invoke the copied runner with Python 3.12 or newer and keep Git and, for the wheel, uv on PATH. The runner's `--offline` flag disables Python installer network use. Each report records the artifact hash and check results.
+
+```bash
+uv run python plugins/mz-relay/scripts/smoke_package.py wheel "$wheel" \
+  --work-dir "$release_dir/wheel-cold" --report "$release_dir/wheel-smoke.json" --offline
+uv run python plugins/mz-relay/scripts/smoke_package.py pyapp "$release_dir/mz-relay" \
+  --work-dir "$release_dir/pyapp-cold" --report "$release_dir/pyapp-smoke.json" --offline
+```
+
+The smoke exercises the installed CLI, daemon and UI, bundled adapters, and archive round trip with local fixtures. The reviewed wheel and PyApp each passed nine checks in a cold, loopback-only namespace on Linux x86-64 GNU with glibc 2.39. That PyApp requires glibc 2.39. Other architectures, operating systems and libc combinations remain unverified.
+
+### Four-provider release gate
+
+Run this opt-in check only with authorized, dedicated live profiles for all four harnesses. Set `MZ_RELAY_LIVE_MANAGED_PROFILES` to an absolute TOML file with sections `[profiles.claude]`, `[profiles.codex]`, `[profiles.pi]` and `[profiles.opencode]`. Each takes `provider`, `executable`, `account`, `model`, and optionally `environment` (names of scoped variables present in the launch environment). This file is separate from `managed.toml`. Keep provider secrets in the designated account or environment.
+
+```bash
+uv run make live-managed
+```
+
+The gate requires the canonical mixed-team scenario and live evidence from Claude Code, Codex, Pi and OpenCode. It checks native skill availability and admission, real model turns, and the managed team workflow. A missing profile, skipped scenario or missing evidence blocks release acceptance. Offline tests and package smoke cover local behavior. The offline Codex catalog fixture check only established skill discovery under Codex CLI `0.172.0`. Native admission and live acceptance for the four providers remain unverified.
