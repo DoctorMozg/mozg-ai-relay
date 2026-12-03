@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import shlex
+import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -14,9 +17,9 @@ from typing import ClassVar
 
 from mz_relay import __version__
 from mz_relay.errors import PathError, RelayError
-from mz_relay.paths import Paths, xdg_base
+from mz_relay.paths import PRIVATE_MODE, Paths, user_home, xdg_base
 from mz_relay.roster import NAME_RE
-from mz_relay.runtime_assets import native_launcher
+from mz_relay.runtime_assets import native_launcher, relay_command
 
 log = logging.getLogger(__name__)
 
@@ -48,8 +51,31 @@ class InstallPlan:
     bin: Path
 
 
-def plugin_bin(plugin_root: Path) -> Path:
-    return native_launcher(plugin_root)
+def plugin_bin(plugin_root: Path, *, paths: Paths | None = None) -> Path:
+    if (launcher := native_launcher(plugin_root)) is not None:
+        return launcher
+    if paths is None:
+        paths = Paths.from_env(os.environ, uid=os.getuid(), pw_home=user_home())
+    directory = paths.state_dir / "launchers"
+    script = f'#!/bin/sh\nexec {shlex.join(relay_command())} "$@"\n'.encode()
+    # Shared user-site console scripts can be replaced by another Python install.
+    # Key the private launcher by its interpreter and package runner instead.
+    launcher = directory / f"mz-relay-{hashlib.sha256(script).hexdigest()}"
+    try:
+        directory.mkdir(mode=PRIVATE_MODE, parents=True, exist_ok=True)
+        info = directory.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != PRIVATE_MODE
+        ):
+            raise PathError(f"launcher directory must be owner-only: {directory}")
+        with _stage_install_file(launcher, script, mode=PRIVATE_MODE) as staged:
+            os.replace(staged, launcher)
+    except OSError as exc:
+        raise PathError(f"cannot prepare the relay launcher at {launcher}: {exc}") from exc
+    log.debug("bound wheel launcher to active interpreter at %s", launcher)
+    return launcher
 
 
 class Installer:
@@ -80,7 +106,7 @@ class Installer:
             source=self._root / "adapters" / kind / "mz_relay.ts",
             dest=dest,
             record=self._paths.install_record,
-            bin=plugin_bin(self._root),
+            bin=plugin_bin(self._root, paths=self._paths),
         )
         for required in (plan.source, plan.bin):
             if not required.is_file():
@@ -112,11 +138,12 @@ class Installer:
 
 
 @contextmanager
-def _stage_install_file(path: Path, content: bytes) -> Iterator[Path]:
+def _stage_install_file(path: Path, content: bytes, *, mode: int = 0o600) -> Iterator[Path]:
     staged: Path | None = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=".mz-relay-install-", delete=False) as file:
             staged = Path(file.name)
+            os.fchmod(file.fileno(), mode)
             file.write(content)
             file.flush()
             os.fsync(file.fileno())
