@@ -77,6 +77,8 @@ Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to conn
 
 1. Ask one agent to send another a request. `mz-relay status` shows each agent as `online` with its message counts, and `mz-relay log` lists the message with its status (`delivered`, then `acked` once handled). With the hold on, a reply from a corporate agent to a personal one waits for `mz-relay approve <id>`. To join a relay that already runs, see [Adding agents to a running relay](#adding-agents-to-a-running-relay).
 
+<p align="center"><img src="assets/gifs/demo-flow.gif" alt="An architect, a builder and a reviewer exchange request, reply and done messages through relayd until the context closes" width="100%"></p>
+
 > [!TIP]
 > `mz-relay doctor` checks paths, the roster, relayd, each agent's config and the harness versions without starting or writing anything. Run it first when a message doesn't arrive.
 
@@ -227,6 +229,8 @@ Changing `[extensions]` is different: it needs `mz-relay stop` and new sessions 
 
 The roster is one TOML file at `<config>/mz-relay/roster.toml`. `mz-relay roster check [PATH]` validates it and prints `ok: <n> agents: <names>`. relayd reloads the file when its mtime changes. Unknown keys, and harness-specific keys on the wrong harness, are errors. The annotated example is `plugins/mz-relay/data/roster.example.toml`.
 
+<p align="center"><img src="assets/gifs/roster.gif" alt="A roster.toml with two agents is typed, then mz-relay roster check and mz-relay status list them online" width="100%"></p>
+
 ```toml
 version = 1
 
@@ -326,6 +330,8 @@ With extensions enabled, an `Extensions:` list follows the rules, one line per e
 
 Delivery is attempted up to three times (delays 0 s, 2 s, 8 s) before a message is `undeliverable`. A queued message whose sender has left the roster is `undeliverable` at once. `inbox` also lists what the agent sent and its status, plus notices about its messages that ended undelivered, expired or denied. A recipient with no wake-up channel (pull-only) reads its messages on its next `inbox` call.
 
+<p align="center"><img src="assets/gifs/delivery.gif" alt="A message waits in relay.db while the offline reviewer fails two delivery attempts, then is delivered and acked" width="100%"></p>
+
 ## Guards
 
 Refusals come back to the sender as tool errors `mz-relay error <code>: <message>`. All checks run before the hold step, so a message that would be held is refused instead.
@@ -344,6 +350,8 @@ Refusals come back to the sender as tool errors `mz-relay error <code>: <message
 
 Held messages do not count as open for `inbox_cap`. A `done` to a full inbox is refused too. A held `done` does not close its context. Approving it does, and denying it leaves the context open.
 
+<p align="center"><img src="assets/gifs/hop-budget.gif" alt="Replies bounce between two agents until hop 5 is refused with mz-relay error hop_exceeded" width="100%"></p>
+
 ```console
 $ mz-relay context extend 01J... --by 10
 context 01J... turn cap is now 30
@@ -356,6 +364,8 @@ Guard counters can be overshot by concurrent sends: the caps are loop guards, no
 ## Hold and approve
 
 With `hold_corporate_to_personal = true` (the default), a message from a `corporate` agent to a `personal` one is stored as `held` and not delivered. The sender sees:
+
+<p align="center"><img src="assets/gifs/hold-approve.gif" alt="A reply from a corporate agent is held at a gate until the user runs mz-relay approve" width="100%"></p>
 
 ```text
 held <id> for user approval — ask your user to run: mz-relay approve <id>
