@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Iterator, Mapping
 from contextlib import suppress
@@ -26,6 +27,7 @@ from relay_rig import (
     BIN,
     PLUGIN,
     SRC,
+    RawConn,
     daemon_pid,
     paths_in,
     pid_running,
@@ -61,6 +63,14 @@ class InstalledWheel:
     def cli(self) -> Path:
         return self.venv / "bin" / "mz-relay"
 
+    def assert_python(self, pid: int) -> None:
+        witness = self.venv / "python-witness" / str(pid)
+        assert witness.is_file(), f"launcher PID {pid} did not enter fixture Python"
+        executable, prefix = json.loads(witness.read_text(encoding="utf-8"))
+        assert Path(prefix).resolve() == self.venv.resolve(), (pid, executable, prefix)
+        assert Path(executable).parent == self.python.parent, (pid, executable)
+        assert Path(executable).samefile(self.python), (pid, executable)
+
 
 def run(
     args: list[str],
@@ -69,19 +79,45 @@ def run(
     env: dict[str, str],
     stdin: str | None = None,
     timeout: int = TIMEOUT,
+    installed: InstalledWheel | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
+    with subprocess.Popen(
         args,
         cwd=cwd,
         env=env,
-        input=stdin,
-        capture_output=True,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=timeout,
-        check=False,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            raise
+        assert process.returncode == 0, (args, process.returncode, stdout, stderr)
+        if installed is not None:
+            installed.assert_python(process.pid)
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def install_python_witness(venv: Path) -> None:
+    # Isolated Python (-I) still loads venv .pth files. PID keys distinguish the
+    # final exec from a shim's interpreter preflight subprocess.
+    directory = venv / "python-witness"
+    directory.mkdir()
+    (site_packages,) = venv.glob("lib/python*/site-packages")
+    (site_packages / "_mz_relay_test_witness.py").write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(directory)!r}, str(os.getpid())).write_text(\n"
+        "    json.dumps([sys.executable, sys.prefix]), encoding='utf-8'\n"
+        ")\n",
+        encoding="utf-8",
     )
-    assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
-    return result
+    (site_packages / "_mz_relay_test_witness.pth").write_text(
+        "import _mz_relay_test_witness\n", encoding="utf-8"
+    )
 
 
 @pytest.fixture(scope="module")
@@ -98,7 +134,7 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
     uv_path = shutil.which("uv")
     assert uv_path is not None, "uv is required to build and install the wheel"
     uv = str(Path(uv_path).resolve())
-    uv_options = ["--no-config", "--offline", "--no-index", "--no-python-downloads"]
+    uv_options = ["--no-config", "--no-python-downloads"]
     env["UV_CACHE_DIR"] = str(root / "uv-cache")
     dist = root / "dist"
     run(
@@ -126,7 +162,11 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
         wheels[0],
         venv,
         cwd,
-        {**env, "PATH": os.pathsep.join((str(venv / "bin"), os.defpath))},
+        {
+            **env,
+            "PATH": os.pathsep.join((str(venv / "bin"), os.defpath)),
+            "MZ_RELAY_PYTHON": str(venv / "bin" / "python"),
+        },
     )
     run(
         [
@@ -134,6 +174,8 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
             "pip",
             "install",
             *uv_options,
+            "--offline",
+            "--no-index",
             "--no-deps",
             "--python",
             str(installed.python),
@@ -142,6 +184,7 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
         cwd=cwd,
         env=env,
     )
+    install_python_witness(venv)
     return installed
 
 
@@ -204,7 +247,8 @@ print(json.dumps([dist.version, mz_relay.__version__, relay_command("version")])
         if path.is_absolute():
             assert_fixture_path(path, installed.venv, Path(env["HOME"]), private_relay_home)
     for launch in ([str(installed.cli), "version"], command):
-        assert run(launch, cwd=installed.cwd, env=env).stdout == f"mz-relay {expected}\n"
+        result = run(launch, cwd=installed.cwd, env=env, installed=installed)
+        assert result.stdout == f"mz-relay {expected}\n"
 
 
 def test_source_relay_command_runs_checkout_runner(tmp_path: Path) -> None:
@@ -260,19 +304,21 @@ def private_relay_home(relay_home: Path) -> Iterator[Path]:
     try:
         yield relay_home
     finally:
-        stop_daemon(paths_in(relay_home).socket)
-        # A failed startup may leave a detached process that never bound the socket.
-        remaining = private_children(relay_home)
-        for pid in remaining:
-            with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGTERM)
-        wait_until(lambda: not any(pid_running(pid) for pid in remaining), 1)
-        for pid in private_children(relay_home):
-            with suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
-        assert wait_until(lambda: not private_children(relay_home), TIMEOUT), (
-            f"detached processes survived for {relay_home}: {private_children(relay_home)}"
-        )
+        try:
+            stop_daemon(paths_in(relay_home).socket)
+        finally:
+            # Failed startup or an invalid status reply can leave a detached daemon alive.
+            remaining = private_children(relay_home)
+            for pid in remaining:
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGTERM)
+            wait_until(lambda: not any(pid_running(pid) for pid in remaining), 1)
+            for pid in private_children(relay_home):
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            assert wait_until(lambda: not private_children(relay_home), TIMEOUT), (
+                f"detached processes survived for {relay_home}: {private_children(relay_home)}"
+            )
 
 
 @pytest.mark.parametrize("harness", ["pi", "opencode"])
@@ -288,6 +334,7 @@ def test_wheel_installs_native_adapter_with_working_command(
         [str(installed.cli), "install", harness, "--dest", str(dest)],
         cwd=installed.cwd,
         env=env,
+        installed=installed,
     )
     assert dest.read_bytes() == (PLUGIN / "adapters" / harness / "mz_relay.ts").read_bytes()
     record = json.loads(paths.install_record.read_text())
@@ -296,9 +343,10 @@ def test_wheel_installs_native_adapter_with_working_command(
     assert_installed_executable(executable, installed, relay_home)
     roster = pull_roster(relay_home).replace('harness = "opencode"', f'harness = "{harness}"')
     paths.roster.write_text(roster, encoding="utf-8")
-    run([str(executable), "daemon", "--ensure"], cwd=installed.cwd, env=env)
+    run([str(executable), "daemon", "--ensure"], cwd=installed.cwd, env=env, installed=installed)
     pid = daemon_pid(paths.socket)
     assert pid is not None, "recorded bin did not start relayd"
+    installed.assert_python(pid)
     run_mcp(
         [str(executable), "mcp", "--harness", harness],
         installed,
@@ -342,9 +390,10 @@ def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
             for key, value in mcp["env"].items()
         },
     }
-    run([str(installed.cli), "daemon", "--ensure"], cwd=installed.cwd, env=env)
+    run([str(installed.cli), "daemon", "--ensure"], cwd=installed.cwd, env=env, installed=installed)
     pid = daemon_pid(paths.socket)
     assert pid is not None, "Claude fixture daemon did not start"
+    installed.assert_python(pid)
     run_mcp([str(mcp_bin), *mcp["args"]], installed, env, agent="cc", peer="sender")
 
     hooks = json.loads((plugin / "hooks" / "hooks.json").read_text())["hooks"]
@@ -374,7 +423,13 @@ def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
             "transcript_path": str(transcript),
             "tool_name": "Bash",
         }
-        result = run([str(command), *args], cwd=installed.cwd, env=env, stdin=json.dumps(payload))
+        result = run(
+            [str(command), *args],
+            cwd=installed.cwd,
+            env=env,
+            stdin=json.dumps(payload),
+            installed=installed,
+        )
         if event == "PreToolUse":
             assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
         else:
@@ -383,6 +438,23 @@ def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
             assert result.stderr == ""
     assert paths.hooks_log.read_text().count("waiter registered as cc") == 2
     assert daemon_pid(paths.socket) == pid
+
+
+def foreground_answers(socket: Path, pid: int, deadline: float) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    try:
+        with RawConn(socket, timeout_s=min(remaining, 0.1)) as relay:
+            reply = relay.hello()
+    except (OSError, ValueError):
+        return False
+    result = reply.get("result") if isinstance(reply, dict) else None
+    return (
+        isinstance(result, dict)
+        and result.get("daemon_pid") == pid
+        and time.monotonic() <= deadline
+    )
 
 
 @pytest.fixture
@@ -410,16 +482,23 @@ def wheel_daemon(
         ):
             try:
                 handoff = paths.runtime_dir / f"ui-{process.pid}.html"
+                deadline = time.monotonic() + TIMEOUT
                 assert wait_until(
                     lambda: (
-                        (handoff.is_file() and paths.socket.exists()) or process.poll() is not None
+                        process.poll() is not None
+                        or (
+                            handoff.is_file()
+                            and foreground_answers(paths.socket, process.pid, deadline)
+                        )
                     ),
                     TIMEOUT,
-                ), stderr.read_text()
-                assert process.poll() is None, stderr.read_text()
+                ), f"foreground daemon PID {process.pid} did not answer: {stderr.read_text()}"
+                assert process.poll() is None, (
+                    f"daemon exited {process.returncode}: {stderr.read_text()}"
+                )
+                installed.assert_python(process.pid)
                 match = SIGN_IN_URL.search(handoff.read_text())
                 assert match is not None, "daemon did not publish a loopback sign-in URL"
-                assert daemon_pid(paths.socket) == process.pid, stderr.read_text()
                 yield match.group(), env, process.pid
                 assert process.poll() is None, stderr.read_text()
                 assert daemon_pid(paths.socket) == process.pid, "foreground relayd was replaced"
@@ -509,6 +588,7 @@ def run_mcp(
         stdin="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
         cwd=installed.cwd,
         env=env,
+        installed=installed,
     )
     diagnostics = (command, result.stdout, result.stderr)
     lines = result.stdout.splitlines()
@@ -522,9 +602,13 @@ def run_mcp(
         assert reply.get("jsonrpc") == "2.0", diagnostics
         assert reply.get("id") == index, diagnostics
         assert isinstance(reply.get("result"), dict), diagnostics
-    assert initialized["result"]["protocolVersion"] == "2025-11-25"
-    assert initialized["result"]["serverInfo"]["version"] == repository_version()
-    assert f'You are "{agent}"' in initialized["result"]["instructions"], diagnostics
-    assert {"send", "inbox", "ack", "peers"} <= {tool["name"] for tool in listed["result"]["tools"]}
-    assert peers["result"].get("isError", False) is False, diagnostics
-    assert peer in peers["result"]["content"][0]["text"], diagnostics
+    try:
+        assert initialized["result"]["protocolVersion"] == "2025-11-25", diagnostics
+        assert initialized["result"]["serverInfo"]["version"] == repository_version(), diagnostics
+        assert f'You are "{agent}"' in initialized["result"]["instructions"], diagnostics
+        tools = {tool["name"] for tool in listed["result"]["tools"]}
+        assert {"send", "inbox", "ack", "peers"} <= tools, diagnostics
+        assert peers["result"].get("isError", False) is False, diagnostics
+        assert peer in peers["result"]["content"][0]["text"], diagnostics
+    except (AttributeError, IndexError, KeyError, TypeError) as exc:
+        pytest.fail(f"invalid MCP result: {exc}; command/stdout/stderr: {diagnostics!r}")
