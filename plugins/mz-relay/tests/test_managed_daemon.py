@@ -296,25 +296,30 @@ def test_status_pages_without_loading_entire_team(
         raise AssertionError("status loaded the whole team")
 
     files = runtime.files
-    with runtime.daemon():
-        boot_team(runtime, relay_env, (Harness.OPENCODE, Harness.PI))
-        with files.mcp(files.orchestrator(relay_env)) as mcp, monkeypatch.context() as patch:
-            catalog(mcp)
-            patch.setattr(ManagedRecords, "team", reject_unpaged)
-            page = call(mcp, "project_status", project="team", limit=1)
-            last = call(mcp, "project_status", project="team", limit=1, after=page["next_cursor"])
-            (first_worker,) = rows(page, "workers")
-            (last_worker,) = rows(last, "workers")
-            assert {first_worker["slot_key"], last_worker["slot_key"]} == {"opencode", "pi"}
-            assert last["next_cursor"] is None
+    with runtime.daemon(), files.mcp(files.orchestrator(relay_env)) as mcp:
+        catalog(mcp)
+        create(mcp)
+        # Keep attempt cards and watch state fixed while measuring the response sizes.
+        team(mcp, profiles=(Harness.OPENCODE, Harness.PI))
+        monkeypatch.setattr(ManagedRecords, "team", reject_unpaged)
+        full = call(mcp, "project_status", project="team", limit=2)
+        page = call(mcp, "project_status", project="team", limit=1)
+        cursor = page["next_cursor"]
+        assert isinstance(cursor, str)
+        last = call(mcp, "project_status", project="team", limit=1, after=cursor)
+        (first_worker,) = rows(page, "workers")
+        (last_worker,) = rows(last, "workers")
+        assert {first_worker["slot_key"], last_worker["slot_key"]} == {"opencode", "pi"}
+        assert rows(full, "workers") == [first_worker, last_worker]
+        assert full["next_cursor"] is None
+        assert last["next_cursor"] is None
+        assert all(entry["attempts"] == [] for entry in (full, page, last))
 
-            one_row_budget = max(
-                len(encode(Response(0, True, result=entry))) for entry in (page, last)
-            )
-            patch.setattr(control, "_STATUS_PAGE_BYTES", one_row_budget)
-            limited = call(mcp, "project_status", project="team", limit=2)
-            assert len(rows(limited, "workers")) == 1
-            assert limited["next_cursor"] == page["next_cursor"]
+        one_row_budget = max(len(encode(Response(0, True, result=entry))) for entry in (page, last))
+        assert one_row_budget < len(encode(Response(0, True, result=full)))
+        monkeypatch.setattr(control, "_STATUS_PAGE_BYTES", one_row_budget)
+        assert call(mcp, "project_status", project="team", limit=2) == page
+        assert call(mcp, "project_status", project="team", limit=2, after=cursor) == last
 
 
 def dispatch(mcp: McpProc, worker: str, ticket: str) -> dict[str, object]:
