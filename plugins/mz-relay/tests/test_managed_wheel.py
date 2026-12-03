@@ -30,9 +30,8 @@ from relay_rig import (
     RawConn,
     daemon_pid,
     paths_in,
-    pid_running,
     pull_roster,
-    stop_daemon,
+    relayd_call,
     wait_until,
 )
 
@@ -287,16 +286,31 @@ def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> N
     assert (REPO / "LICENSE").read_bytes() in licenses
 
 
-def private_children(home: Path) -> list[int]:
+def is_private_child(process: Path, home: Path) -> bool:
     tag = f"MZ_RELAY_HOME={home}".encode()
-    children = []
-    for process in Path("/proc").iterdir():
-        if not process.name.isdecimal():
-            continue
-        with suppress(FileNotFoundError, PermissionError, ProcessLookupError):
-            if tag in (process / "environ").read_bytes().split(b"\0"):
-                children.append(int(process.name))
-    return children
+    with suppress(FileNotFoundError, PermissionError, ProcessLookupError):
+        return tag in (process / "environ").read_bytes().split(b"\0")
+    return False
+
+
+def private_children(home: Path) -> list[int]:
+    return [
+        int(process.name)
+        for process in Path("/proc").iterdir()
+        if process.name.isdecimal() and is_private_child(process, home)
+    ]
+
+
+def signal_private_children(home: Path, sig: signal.Signals) -> None:
+    for pid in private_children(home):
+        with suppress(ProcessLookupError):
+            fd = os.pidfd_open(pid)
+            try:
+                # Check ownership after opening the handle so PID reuse cannot redirect a signal.
+                if is_private_child(Path(f"/proc/{pid}"), home):
+                    signal.pidfd_send_signal(fd, sig)
+            finally:
+                os.close(fd)
 
 
 @pytest.fixture
@@ -305,17 +319,14 @@ def private_relay_home(relay_home: Path) -> Iterator[Path]:
         yield relay_home
     finally:
         try:
-            stop_daemon(paths_in(relay_home).socket)
+            with suppress(OSError, ValueError):
+                relayd_call(paths_in(relay_home).socket, "shutdown", {})
+                wait_until(lambda: not private_children(relay_home), 1)
         finally:
-            # Failed startup or an invalid status reply can leave a detached daemon alive.
-            remaining = private_children(relay_home)
-            for pid in remaining:
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGTERM)
-            wait_until(lambda: not any(pid_running(pid) for pid in remaining), 1)
-            for pid in private_children(relay_home):
-                with suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
+            # Socket responses never decide which processes receive OS signals.
+            signal_private_children(relay_home, signal.SIGTERM)
+            wait_until(lambda: not private_children(relay_home), 1)
+            signal_private_children(relay_home, signal.SIGKILL)
             assert wait_until(lambda: not private_children(relay_home), TIMEOUT), (
                 f"detached processes survived for {relay_home}: {private_children(relay_home)}"
             )
