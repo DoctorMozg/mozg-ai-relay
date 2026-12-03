@@ -218,15 +218,15 @@ class BuildRig:
         *,
         wheel: Path | None = None,
         digest: str | None = None,
-        release_defaults: bool = False,
+        upstream_asset: str | None = None,
         **overrides: str,
     ) -> subprocess.CompletedProcess[str]:
         self.output.parent.mkdir(exist_ok=True)
         archives: list[str] = []
-        if not release_defaults:
-            # Local inputs carry explicit checksums. The production defaults still select
-            # and verify the upstream releases when these options are absent.
-            for name, expected in self.archive_digests.items():
+        # Use a valid local archive for the other input so its checksum
+        # cannot mask the release-default check for the selected download.
+        for name, expected in self.archive_digests.items():
+            if name != upstream_asset:
                 archives.extend(
                     (
                         f"--{name}-archive",
@@ -372,15 +372,18 @@ def test_build_rejects_corrupt_local_archive_before_cargo(build_rig: BuildRig, a
     assert_archive_rejected(build_rig, build_rig.invoke())
 
 
-def test_release_defaults_reject_substituted_upstream_bytes(build_rig: BuildRig) -> None:
-    result = build_rig.invoke(
-        release_defaults=True,
-        PYAPP_SOURCE_SHA256=build_rig.archive_digests["source"],
-        PYAPP_DISTRIBUTION_SHA256=build_rig.archive_digests["distribution"],
-    )
+@pytest.mark.parametrize("asset", ["source", "distribution"])
+def test_release_defaults_reject_substituted_upstream_bytes(
+    build_rig: BuildRig, asset: str
+) -> None:
+    digest = build_rig.archive_digests[asset]
+    if asset == "source":
+        result = build_rig.invoke(upstream_asset=asset, PYAPP_SOURCE_SHA256=digest)
+    else:
+        result = build_rig.invoke(upstream_asset=asset, PYAPP_DISTRIBUTION_SHA256=digest)
     assert_archive_rejected(build_rig, result)
     events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
-    assert any(item["tool"] == "curl" and item["asset"] == "source" for item in events)
+    assert [item["asset"] for item in events if item["tool"] == "curl"] == [asset]
 
 
 @pytest.mark.parametrize(
