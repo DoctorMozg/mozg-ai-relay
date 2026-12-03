@@ -8,13 +8,29 @@ Put `managed.toml` beside `roster.toml`, normally in `~/.config/mz-relay` (or `$
 
 Make `managed.toml` and each capability file regular files owned by your user with mode `0600` or `0400`. Create two distinct random proofs, one per file, with a single whitespace-free value per file. Put only the filenames in TOML. Use `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` to point the static orchestrator's MCP process at the absolute path to its proof. Give `planner` a matching static roster entry and connect it over the normal roster route. The daemon checks that identity as well as the proof, project, repository, profile and action. The local UI uses the separate operator proof through the daemon. Keep both proofs out of worker profiles, archives and Git.
 
+For the sample, add the static orchestrator and enable both required extensions in `roster.toml`. Set `harness` to the orchestrator's actual harness. Merge these settings into an existing roster without duplicating tables.
+
+```toml
+version = 1
+
+[extensions]
+enabled = ["board", "notes"]
+
+[agents.planner]
+harness = "opencode"
+label = "corporate"
+role = "planner"
+description = "Manages the demo team and hands off Board tickets."
+tools = "full"
+```
+
 Replace the example paths and model IDs with values for your machine. Each executable must be under an approved executable root. Repository aliases point to local checkouts. The `environment` arrays contain variable **names** for the daemon to pass to the harness.
 
 ```toml
 operator_capability = "operator.key"
 executable_roots = ["/srv/relay/bin"]
 guide_roots = ["/srv/relay/guides"]
-skill_roots = ["/srv/relay/skills", "/srv/relay/repo/.agents/skills"]
+skill_roots = ["/srv/relay/repo/.agents/skills", "/srv/relay/skills"]
 
 [repositories]
 local = "/srv/relay/repo"
@@ -92,7 +108,7 @@ For automation, call these MCP tools from the authenticated static orchestrator.
 1. Queue launches with `project_start`. Pass `project`, the saved `expected_revision`, and `operation_id`. The returned jobs are launch receipts.
 1. Poll `project_status` with `project` and follow `next_cursor` as `after` when present. Check job, process, native session and presence state, and wait for `ready` before dispatching.
 
-This is the `workers` array for the sample team. Add the required skill under a configured skill root before launching, or omit that slot's skill list for a run without preload.
+This is the `workers` array for the sample team. Put the required review skill at `/srv/relay/repo/.agents/skills/review/SKILL.md`. The Codex reviewer uses the existing checkout, and the resolved file must appear as enabled at that exact path in its Codex skill catalog. Relay uses the first matching root. Keep the checkout root first so a shared copy cannot shadow it. For a run without preload, omit the reviewer's skill list.
 
 ```json
 [
@@ -141,8 +157,8 @@ Resolve `guides` relative to the configured guide roots and use skill IDs such a
 In the Board view, give the static orchestrator write access to the project. This is separate from its managed project authority. The orchestrator can then call `board_post` with `project`, `title`, `body` and `acceptance`. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
 
 - For a designated handoff, call `project_dispatch` with `project`, `ticket_id`, the ready worker's relay `worker_id` from status, and `operation_id`. The receipt returns the designated worker, attempt and handoff message ID. The target claims that exact ticket with `board_claim` and `id`. Other workers cannot claim the reservation. Inspect delivery and recipient ACK separately from the ticket state.
-- For queue work, call `board_claim` with only `project`. The Board selects the highest-priority ready ticket the caller may claim, skipping tickets reserved for other workers. Use a separate unreserved ticket when checking this flow alongside dispatch.
-- The assignee uses `board_update` with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
+- For queue work, prompt the Pi `queue-worker` to claim from `demo-team` by passing only `project`, without a ticket ID. Use `mz_relay_board_claim` in the Pi adapter or `mcp__relay__board_claim` through Pi's direct relay MCP client. The Board selects the highest-priority eligible ready ticket. To check this alongside dispatch, post a separate unreserved ticket and confirm the Board assigns it to `queue-worker` while the designated ticket remains reserved.
+- The assignee uses `board_update` (Pi adapter: `mz_relay_board_update`; direct Pi MCP: `mcp__relay__board_update`) with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
 - Use `notes_search` with `project` and an optional `query` to recover prior decisions. Use `notes_add` with `project`, `title` and `body` to leave a durable decision for later attempts.
 
 ## Restart or restore
@@ -151,11 +167,13 @@ When an attempt exits or is lost, inspect its status and any retained work befor
 
 `project_save` takes `project` and `operation_id` and returns a local `checkpoint_id`. `project_export` takes the same fields and returns an `export_id` for a portable archive. The operator can save a checkpoint, download an export, or select **Restore archive** from the Managed view.
 
-The archive carries the desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Configure matching local aliases and profiles on the destination, check for missing or conflicting refs, and reconcile the dormant worker records before approving a restart.
+The archive carries the desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Before restoring, configure the destination's roster, repository alias and profiles. Make referenced guides, required skills and peers available there. Restore refuses an existing project or local Notes for the same slug. Use a separate Relay home for a restore rehearsal. After restore, check for missing or conflicting refs and reconcile the dormant worker records before approving a restart.
 
 ## Verify release artifacts
 
 ### Offline package smoke
+
+Use an x86-64 GNU/Linux build host with Python 3.12 or later, uv, Bash, curl and GNU coreutils. Install the Rust 1.97.1 x86-64 GNU toolchain with rustup under `$HOME/.rustup`. The script needs the system GCC and BFD linker under `/usr/bin`, with `cc` resolving to GCC. The default build needs HTTPS access to the pinned release downloads and locked Cargo dependencies.
 
 From the repository root, build the actual wheel, then build the native PyApp from that wheel. The PyApp builder pins Rust and records provenance in `mz-relay.json` beside the binary. It can fetch pinned release inputs and Cargo dependencies during the build. To supply the release archives locally, pass `--source-archive` with `--source-sha256`, and `--distribution-archive` with `--distribution-sha256`.
 
@@ -177,7 +195,7 @@ uv run python plugins/mz-relay/scripts/smoke_package.py pyapp "$release_dir/mz-r
   --work-dir "$release_dir/pyapp-cold" --report "$release_dir/pyapp-smoke.json" --offline
 ```
 
-The smoke exercises the installed CLI, daemon and UI, bundled adapters, and archive round trip with local fixtures. The reviewed wheel and PyApp each passed nine checks in a cold, loopback-only namespace on Linux x86-64 GNU with glibc 2.39. That PyApp requires glibc 2.39. Other architectures, operating systems and libc combinations remain unverified.
+The smoke exercises the installed CLI, daemon and UI, bundled adapters, and archive round trip with local fixtures. The reviewed wheel and PyApp each passed nine checks in a cold, loopback-only namespace on Linux x86-64 GNU with glibc 2.39. That PyApp requires glibc 2.39. Other architectures, operating systems and libc combinations remain unverified. Compare the SHA-256 of each tested artifact with `artifact_sha256` in its smoke report and the wheel and binary hashes in `mz-relay.json`. To check the binary's glibc symbol requirements, run `readelf --version-info` on that same binary.
 
 ### Four-provider release gate
 
