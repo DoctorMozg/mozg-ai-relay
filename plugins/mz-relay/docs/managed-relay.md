@@ -6,9 +6,9 @@ A managed project keeps a desired team, launches workers through their native ha
 
 Put `managed.toml` beside `roster.toml`, normally in `~/.config/mz-relay` (or `$XDG_CONFIG_HOME/mz-relay`). An absolute `MZ_RELAY_HOME` makes that directory the config directory and places state and sockets under its `state/` and `run/` directories. Set the same relay home for the daemon and the orchestrator's MCP server.
 
-Make `managed.toml` and each capability file regular files owned by your user with mode `0600` or `0400`. Create two distinct random proofs, one per file, with a single whitespace-free value per file. Put only the filenames in TOML. Use `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` to point the static orchestrator's MCP process at the absolute path to its proof. Give `planner` a matching static roster entry and connect it over the normal roster route. The daemon checks that identity as well as the proof, project, repository, profile and action. The local UI uses the separate operator proof through the daemon. Keep both proofs out of worker profiles, archives and Git.
+Make `managed.toml` and each capability file regular files owned by your user with mode `0600` or `0400`. Create two distinct random proofs, one per file, with a single whitespace-free value per file. Put only the filenames in TOML. Use `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` to point the static orchestrator's MCP process at the absolute path to its proof. Set `MZ_RELAY_NAME=planner` in the orchestrator's MCP environment and pass the matching `--harness` value to `mz-relay mcp`. The daemon checks that identity as well as the proof, project, repository, profile and action. The local UI uses the separate operator proof through the daemon. Keep both proofs out of worker profiles, archives and Git.
 
-For the sample, add the static orchestrator and enable both required extensions in `roster.toml`. Set `harness` to the orchestrator's actual harness. Merge these settings into an existing roster without duplicating tables.
+For the sample, add the static orchestrator and enable both required extensions in `roster.toml`. Set `harness` to the orchestrator's actual harness. If you use Claude or Codex for the static planner, also set `claude_config_dir` or `codex_thread`, respectively. Merge these settings into an existing roster without duplicating tables.
 
 ```toml
 version = 1
@@ -173,7 +173,7 @@ The archive carries the desired team, Board, Notes, and Git HEAD and local branc
 
 ### Offline package smoke
 
-Use an x86-64 GNU/Linux build host with Python 3.12 or later, uv, Bash, curl and GNU coreutils. Install the Rust 1.97.1 x86-64 GNU toolchain with rustup under `$HOME/.rustup`. The script needs the system GCC and BFD linker under `/usr/bin`, with `cc` resolving to GCC. The default build needs HTTPS access to the pinned release downloads and locked Cargo dependencies.
+Use an x86-64 GNU/Linux build host with Python 3.12 or later, uv, Bash, curl and GNU coreutils. Install the Rust 1.97.1 x86-64 GNU toolchain with rustup under `$HOME/.rustup`. Install GCC, the host C development files and GNU binutils. The script uses `gcc`, `ld.bfd` and `ar` under `/usr/bin` and requires `/usr/bin/cc` to resolve to GCC. The default build needs HTTPS access to the pinned release downloads and locked Cargo dependencies.
 
 From the repository root, build the actual wheel, then build the native PyApp from that wheel. The PyApp builder pins Rust and records provenance in `mz-relay.json` beside the binary. It can fetch pinned release inputs and Cargo dependencies during the build. To supply the release archives locally, pass `--source-archive` with `--source-sha256`, and `--distribution-archive` with `--distribution-sha256`.
 
