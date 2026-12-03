@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from mz_relay import __version__
 from mz_relay.errors import PathError, RelayError
 from mz_relay.paths import Paths, xdg_base
 from mz_relay.roster import NAME_RE
+from mz_relay.runtime_assets import native_launcher
 
 log = logging.getLogger(__name__)
 
@@ -46,7 +48,7 @@ class InstallPlan:
 
 
 def plugin_bin(plugin_root: Path) -> Path:
-    return plugin_root / "bin" / "mz-relay"
+    return native_launcher(plugin_root)
 
 
 class Installer:
@@ -82,6 +84,8 @@ class Installer:
         for required in (plan.source, plan.bin):
             if not required.is_file():
                 raise PathError(f"the plugin at {self._root} has no {required}")
+        if not os.access(plan.bin, os.X_OK):
+            raise PathError(f"the relay launcher is not executable: {plan.bin}")
         if dest.exists() and not _is_ours(dest):
             if not force:
                 log.info("install of the %s adapter refused: %s is not ours", kind, dest)
