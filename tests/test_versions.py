@@ -29,6 +29,7 @@ def marketplace_entry() -> dict[str, Any]:
 
 def version_fields() -> dict[str, object]:
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert WHEEL_PROJECT.is_file(), f"missing wheel project manifest: {WHEEL_PROJECT}"
     wheel_project = tomllib.loads(WHEEL_PROJECT.read_text(encoding="utf-8"))
     return {
         "pyproject.toml": pyproject["project"]["version"],

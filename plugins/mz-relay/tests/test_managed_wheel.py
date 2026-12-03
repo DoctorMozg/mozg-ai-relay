@@ -7,10 +7,12 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from http.client import HTTPConnection
 from pathlib import Path
@@ -19,7 +21,18 @@ from urllib.parse import urlsplit
 from zipfile import ZipFile
 
 import pytest
-from relay_rig import BIN, PLUGIN, SRC, paths_in, pull_roster, wait_until
+from fakes_claude import claude_roster
+from relay_rig import (
+    BIN,
+    PLUGIN,
+    SRC,
+    daemon_pid,
+    paths_in,
+    pid_running,
+    pull_roster,
+    stop_daemon,
+    wait_until,
+)
 
 REPO = PLUGIN.parents[1].resolve()
 UI = SRC / "mz_relay" / "ui"
@@ -56,7 +69,7 @@ def run(
     env: dict[str, str],
     stdin: str | None = None,
     timeout: int = TIMEOUT,
-) -> str:
+) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(
         args,
         cwd=cwd,
@@ -68,11 +81,13 @@ def run(
         check=False,
     )
     assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
-    return result.stdout
+    return result
 
 
 @pytest.fixture(scope="module")
 def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
+    manifest = PLUGIN / "pyproject.toml"
+    assert manifest.is_file(), f"missing wheel project manifest: {manifest}"
     root = tmp_path_factory.mktemp("relay-wheel")
     assert not root.resolve().is_relative_to(REPO)
     home = root / "home"
@@ -80,15 +95,18 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
     cwd = root / "empty"
     cwd.mkdir()
     env = {"PATH": os.defpath, "HOME": str(home), "LC_ALL": "C.UTF-8"}
-    uv = shutil.which("uv")
-    assert uv is not None, "uv is required to build and install the wheel"
+    uv_path = shutil.which("uv")
+    assert uv_path is not None, "uv is required to build and install the wheel"
+    uv = str(Path(uv_path).resolve())
+    uv_options = ["--no-config", "--offline", "--no-index", "--no-python-downloads"]
+    env["UV_CACHE_DIR"] = str(root / "uv-cache")
     dist = root / "dist"
     run(
         [
             uv,
             "build",
+            *uv_options,
             "--wheel",
-            "--no-python-downloads",
             "--python",
             sys.executable,
             "--out-dir",
@@ -99,22 +117,27 @@ def installed_wheel(tmp_path_factory: pytest.TempPathFactory) -> InstalledWheel:
         env=env,
         timeout=120,
     )
-    (wheel,) = dist.glob("*.whl")
+    wheels = sorted(dist.glob("*.whl"))
+    assert len(wheels) == 1, f"expected one wheel from {manifest}, got {wheels}"
 
     venv = root / "venv"
-    run([sys.executable, "-m", "venv", "--without-pip", str(venv)], cwd=cwd, env=env)
-    installed = InstalledWheel(wheel, venv, cwd, env)
+    run([sys.executable, "-I", "-m", "venv", "--without-pip", str(venv)], cwd=cwd, env=env)
+    installed = InstalledWheel(
+        wheels[0],
+        venv,
+        cwd,
+        {**env, "PATH": os.pathsep.join((str(venv / "bin"), os.defpath))},
+    )
     run(
         [
             uv,
             "pip",
             "install",
-            "--offline",
-            "--no-index",
+            *uv_options,
             "--no-deps",
             "--python",
             str(installed.python),
-            str(wheel),
+            str(installed.wheel),
         ],
         cwd=cwd,
         env=env,
@@ -128,21 +151,27 @@ def repository_version() -> str:
     return version
 
 
-def assert_runnable(path: Path, installed: InstalledWheel) -> None:
+def assert_fixture_path(path: Path, *roots: Path) -> None:
     assert path.is_absolute(), path
-    assert not path.resolve().is_relative_to(REPO), path
+    assert any(path.resolve().is_relative_to(root.resolve()) for root in roots), path
+
+
+def assert_installed_executable(
+    path: Path, installed: InstalledWheel, *private_roots: Path
+) -> None:
+    # Venv Python may itself be a symlink to the selected base interpreter.
+    if path != installed.python:
+        assert_fixture_path(path, installed.venv, Path(installed.env["HOME"]), *private_roots)
     assert path.is_file(), path
     assert os.access(path, os.X_OK), path
-    assert run([str(path), "version"], cwd=installed.cwd, env=installed.env) == (
-        f"mz-relay {repository_version()}\n"
-    )
 
 
-def test_clean_wheel_has_no_runtime_dependencies_and_launches_in_both_modes(
-    installed_wheel: InstalledWheel,
+def test_clean_wheel_has_no_runtime_dependencies_and_launches(
+    installed_wheel: InstalledWheel, private_relay_home: Path
 ) -> None:
     installed = installed_wheel
-    assert_runnable(installed.cli, installed)
+    env = {**installed.env, "MZ_RELAY_HOME": str(private_relay_home)}
+    assert_installed_executable(installed.cli, installed)
     probe = """
 import importlib.metadata as metadata
 import json
@@ -165,18 +194,39 @@ assert [item.metadata["Name"] for item in metadata.distributions()] == ["mz-rela
 print(json.dumps([dist.version, mz_relay.__version__, relay_command("version")]))
 """
     metadata_version, module_version, command = json.loads(
-        run([str(installed.python), "-c", probe], cwd=installed.cwd, env=installed.env)
+        run([str(installed.python), "-c", probe], cwd=installed.cwd, env=env).stdout
     )
     expected = repository_version()
     assert metadata_version == module_version == expected
-    assert Path(command[0]).is_absolute()
-    for arg in command:
+    assert_installed_executable(Path(command[0]), installed, private_relay_home)
+    for arg in command[1:]:
         path = Path(arg)
         if path.is_absolute():
-            assert not path.resolve().is_relative_to(REPO), path
-    assert run(command, cwd=installed.cwd, env=installed.env) == f"mz-relay {expected}\n"
-    source_env = {**installed.env, "MZ_RELAY_PYTHON": str(installed.python)}
-    assert run([str(BIN), "version"], cwd=installed.cwd, env=source_env) == f"mz-relay {expected}\n"
+            assert_fixture_path(path, installed.venv, Path(env["HOME"]), private_relay_home)
+    for launch in ([str(installed.cli), "version"], command):
+        assert run(launch, cwd=installed.cwd, env=env).stdout == f"mz-relay {expected}\n"
+
+
+def test_source_relay_command_runs_checkout_runner(tmp_path: Path) -> None:
+    assert not tmp_path.resolve().is_relative_to(REPO)
+    expected = repository_version()
+    env = {"HOME": str(tmp_path), "PATH": os.defpath, "MZ_RELAY_PYTHON": sys.executable}
+    source_probe = """
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from mz_relay.launcher import relay_command
+
+print(json.dumps(relay_command("version")))
+"""
+    command: list[str] = json.loads(
+        run([sys.executable, "-I", "-c", source_probe, str(SRC)], cwd=tmp_path, env=env).stdout
+    )
+    assert command[0] == sys.executable
+    assert str(BIN.with_name("_mz_relay_run.py")) in command[1:-1]
+    for launch in ([str(BIN), "version"], command):
+        assert run(launch, cwd=tmp_path, env=env).stdout == f"mz-relay {expected}\n"
 
 
 def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> None:
@@ -193,11 +243,44 @@ def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> N
     assert (REPO / "LICENSE").read_bytes() in licenses
 
 
+def private_children(home: Path) -> list[int]:
+    tag = f"MZ_RELAY_HOME={home}".encode()
+    children = []
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        with suppress(FileNotFoundError, PermissionError, ProcessLookupError):
+            if tag in (process / "environ").read_bytes().split(b"\0"):
+                children.append(int(process.name))
+    return children
+
+
+@pytest.fixture
+def private_relay_home(relay_home: Path) -> Iterator[Path]:
+    try:
+        yield relay_home
+    finally:
+        stop_daemon(paths_in(relay_home).socket)
+        # A failed startup may leave a detached process that never bound the socket.
+        remaining = private_children(relay_home)
+        for pid in remaining:
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        wait_until(lambda: not any(pid_running(pid) for pid in remaining), 1)
+        for pid in private_children(relay_home):
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        assert wait_until(lambda: not private_children(relay_home), TIMEOUT), (
+            f"detached processes survived for {relay_home}: {private_children(relay_home)}"
+        )
+
+
 @pytest.mark.parametrize("harness", ["pi", "opencode"])
 def test_wheel_installs_native_adapter_with_working_command(
-    installed_wheel: InstalledWheel, relay_home: Path, harness: str
+    installed_wheel: InstalledWheel, private_relay_home: Path, harness: str
 ) -> None:
     installed = installed_wheel
+    relay_home = private_relay_home
     paths = paths_in(relay_home)
     dest = relay_home / "native adapter" / "index.ts"
     env = {**installed.env, "MZ_RELAY_HOME": str(relay_home)}
@@ -209,40 +292,105 @@ def test_wheel_installs_native_adapter_with_working_command(
     assert dest.read_bytes() == (PLUGIN / "adapters" / harness / "mz_relay.ts").read_bytes()
     record = json.loads(paths.install_record.read_text())
     assert record["version"] == repository_version()
-    assert_runnable(Path(record["bin"]), installed)
+    executable = Path(record["bin"])
+    assert_installed_executable(executable, installed, relay_home)
+    roster = pull_roster(relay_home).replace('harness = "opencode"', f'harness = "{harness}"')
+    paths.roster.write_text(roster, encoding="utf-8")
+    run([str(executable), "daemon", "--ensure"], cwd=installed.cwd, env=env)
+    pid = daemon_pid(paths.socket)
+    assert pid is not None, "recorded bin did not start relayd"
+    run_mcp(
+        [str(executable), "mcp", "--harness", harness],
+        installed,
+        {**env, "MZ_RELAY_NAME": "alice"},
+        agent="alice",
+        peer="bob",
+    )
+    assert daemon_pid(paths.socket) == pid
 
 
 def test_wheel_installs_claude_plugin_with_runnable_manifest_commands(
-    installed_wheel: InstalledWheel,
+    installed_wheel: InstalledWheel, private_relay_home: Path
 ) -> None:
     installed = installed_wheel
-    (manifest,) = installed.venv.glob("lib/python*/site-packages/**/.claude-plugin/plugin.json")
+    manifests = sorted(
+        installed.venv.glob("lib/python*/site-packages/**/.claude-plugin/plugin.json")
+    )
+    assert len(manifests) == 1, f"expected one installed Claude plugin manifest, got {manifests}"
+    (manifest,) = manifests
     plugin = manifest.parents[1]
     metadata = json.loads(manifest.read_text())
     assert metadata["name"] == "mz-relay"
     assert metadata["version"] == repository_version()
     mcp = json.loads((plugin / ".mcp.json").read_text())["mcpServers"]["mz-relay"]
-    assert mcp["args"] == ["mcp", "--harness", "claude"]
     assert (plugin / "bin" / "_mz_relay_run.py").is_file()
-    commands = {mcp["command"]}
+    assert mcp["args"] == ["mcp", "--harness", "claude"]
+    assert mcp["env"]["CLAUDE_PLUGIN_OPTION_RELAY_NAME"] == "${user_config.relay_name}"
+    mcp_bin = Path(mcp["command"].replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
+    assert_installed_executable(mcp_bin, installed)
+    paths = paths_in(private_relay_home)
+    cfg = private_relay_home / "claude"
+    cfg.mkdir()
+    paths.roster.write_text(claude_roster(cfg, tools="read_only"), encoding="utf-8")
+    env = {
+        **installed.env,
+        "MZ_RELAY_HOME": str(private_relay_home),
+        "CLAUDE_CONFIG_DIR": str(cfg),
+        "CLAUDE_PLUGIN_ROOT": str(plugin),
+        **{
+            key: value.replace("${user_config.relay_name}", "cc")
+            for key, value in mcp["env"].items()
+        },
+    }
+    run([str(installed.cli), "daemon", "--ensure"], cwd=installed.cwd, env=env)
+    pid = daemon_pid(paths.socket)
+    assert pid is not None, "Claude fixture daemon did not start"
+    run_mcp([str(mcp_bin), *mcp["args"]], installed, env, agent="cc", peer="sender")
+
     hooks = json.loads((plugin / "hooks" / "hooks.json").read_text())["hooks"]
-    for event in ("SessionStart", "Stop", "PreToolUse"):
+    expected_hooks = {
+        "PreToolUse": ("*", ["hook", "gate"]),
+        "SessionStart": ("startup|resume|clear|compact", ["hook", "wait", "SessionStart"]),
+        "Stop": (None, ["hook", "wait", "Stop"]),
+    }
+    session_id = "wheel-smoke"
+    transcript = cfg / "transcript.jsonl"
+    transcript.touch()
+    paths.marker_dir.mkdir(exist_ok=True)
+    (paths.marker_dir / session_id).write_text("0\n", encoding="utf-8")
+    for event, (matcher, expected_args) in expected_hooks.items():
         (registration,) = hooks[event]
+        assert registration.get("matcher") == matcher
         (hook,) = registration["hooks"]
         assert hook["type"] == "command"
-        executable, subcommand, *_ = shlex.split(hook["command"])
-        assert subcommand == "hook"
-        commands.add(executable)
-    for command in commands:
-        path = Path(command.replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
-        assert_runnable(path, installed)
+        executable, *args = shlex.split(hook["command"])
+        assert args == expected_args
+        command = Path(executable.replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
+        assert_installed_executable(command, installed)
+        payload = {
+            "session_id": session_id,
+            "cwd": str(installed.cwd),
+            "hook_event_name": event,
+            "transcript_path": str(transcript),
+            "tool_name": "Bash",
+        }
+        result = run([str(command), *args], cwd=installed.cwd, env=env, stdin=json.dumps(payload))
+        if event == "PreToolUse":
+            assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        else:
+            assert hook["asyncRewake"] is True
+            assert result.stdout == ""
+            assert result.stderr == ""
+    assert paths.hooks_log.read_text().count("waiter registered as cc") == 2
+    assert daemon_pid(paths.socket) == pid
 
 
 @pytest.fixture
 def wheel_daemon(
-    installed_wheel: InstalledWheel, relay_home: Path
-) -> Iterator[tuple[str, dict[str, str]]]:
+    installed_wheel: InstalledWheel, private_relay_home: Path
+) -> Iterator[tuple[str, dict[str, str], int]]:
     installed = installed_wheel
+    relay_home = private_relay_home
     paths = paths_in(relay_home)
     paths.roster.write_text(pull_roster(relay_home), encoding="utf-8")
     env = {**installed.env, "MZ_RELAY_HOME": str(relay_home), "BROWSER": "/bin/true"}
@@ -271,7 +419,10 @@ def wheel_daemon(
                 assert process.poll() is None, stderr.read_text()
                 match = SIGN_IN_URL.search(handoff.read_text())
                 assert match is not None, "daemon did not publish a loopback sign-in URL"
-                yield match.group(), env
+                assert daemon_pid(paths.socket) == process.pid, stderr.read_text()
+                yield match.group(), env, process.pid
+                assert process.poll() is None, stderr.read_text()
+                assert daemon_pid(paths.socket) == process.pid, "foreground relayd was replaced"
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -289,10 +440,10 @@ def wheel_daemon(
 
 
 def test_installed_daemon_serves_ui_and_mcp_from_outside_source(
-    installed_wheel: InstalledWheel, wheel_daemon: tuple[str, dict[str, str]]
+    installed_wheel: InstalledWheel, wheel_daemon: tuple[str, dict[str, str], int]
 ) -> None:
     installed = installed_wheel
-    address, env = wheel_daemon
+    address, env, pid = wheel_daemon
     url = urlsplit(address)
     assert url.hostname == "127.0.0.1"
     assert url.port is not None
@@ -305,19 +456,40 @@ def test_installed_daemon_serves_ui_and_mcp_from_outside_source(
         assert cookie is not None
         response.read()
         headers = {"Cookie": cookie.split(";", 1)[0]}
-        for page, asset in (
-            ("/", "index.html"),
-            ("/static/app.js", "app.js"),
-            ("/static/managed.css", "managed.css"),
-            ("/static/managed_controls.js", "managed_controls.js"),
-        ):
+        # Every browser asset in the source bundle is part of the installed HTTP smoke check.
+        assets = sorted(
+            path for path in UI.iterdir() if path.suffix in {".html", ".js", ".css", ".svg"}
+        )
+        assert UI / "index.html" in assets
+        for asset in assets:
+            page = "/" if asset.name == "index.html" else f"/static/{asset.name}"
             connection.request("GET", page, headers=headers)
             response = connection.getresponse()
             assert response.status == 200, page
-            assert response.read() == (UI / asset).read_bytes(), page
+            assert response.read() == asset.read_bytes(), page
     finally:
         connection.close()
 
+    socket = paths_in(Path(env["MZ_RELAY_HOME"])).socket
+    assert daemon_pid(socket) == pid
+    run_mcp(
+        [str(installed.cli), "mcp", "--harness", "opencode"],
+        installed,
+        {**env, "MZ_RELAY_NAME": "alice"},
+        agent="alice",
+        peer="bob",
+    )
+    assert daemon_pid(socket) == pid, "MCP connected to a replacement daemon"
+
+
+def run_mcp(
+    command: list[str],
+    installed: InstalledWheel,
+    env: dict[str, str],
+    *,
+    agent: str,
+    peer: str,
+) -> None:
     messages: list[McpRequest] = [
         {
             "id": 1,
@@ -332,17 +504,27 @@ def test_installed_daemon_serves_ui_and_mcp_from_outside_source(
         {"id": 2, "method": "tools/list"},
         {"id": 3, "method": "tools/call", "params": {"name": "peers", "arguments": {}}},
     ]
-    output = run(
-        [str(installed.cli), "mcp", "--harness", "opencode"],
+    result = run(
+        command,
         stdin="".join(json.dumps({"jsonrpc": "2.0", **message}) + "\n" for message in messages),
         cwd=installed.cwd,
-        env={**env, "MZ_RELAY_NAME": "alice"},
+        env=env,
     )
-    initialized, listed, peers = [json.loads(line) for line in output.splitlines()]
-    assert [reply["id"] for reply in (initialized, listed, peers)] == [1, 2, 3]
+    diagnostics = (command, result.stdout, result.stderr)
+    lines = result.stdout.splitlines()
+    assert len(lines) == 3, diagnostics
+    try:
+        initialized, listed, peers = [json.loads(line) for line in lines]
+    except json.JSONDecodeError as exc:
+        pytest.fail(f"invalid MCP response: {exc}; command/stdout/stderr: {diagnostics!r}")
+    for index, reply in enumerate((initialized, listed, peers), start=1):
+        assert isinstance(reply, dict), diagnostics
+        assert reply.get("jsonrpc") == "2.0", diagnostics
+        assert reply.get("id") == index, diagnostics
+        assert isinstance(reply.get("result"), dict), diagnostics
     assert initialized["result"]["protocolVersion"] == "2025-11-25"
     assert initialized["result"]["serverInfo"]["version"] == repository_version()
-    assert 'You are "alice"' in initialized["result"]["instructions"]
+    assert f'You are "{agent}"' in initialized["result"]["instructions"], diagnostics
     assert {"send", "inbox", "ack", "peers"} <= {tool["name"] for tool in listed["result"]["tools"]}
-    assert peers["result"].get("isError", False) is False
-    assert "bob" in peers["result"]["content"][0]["text"]
+    assert peers["result"].get("isError", False) is False, diagnostics
+    assert peer in peers["result"]["content"][0]["text"], diagnostics
