@@ -7,17 +7,17 @@ related_targets: ["plugins/mz-relay/src/mz_relay/ui/managed.js", "plugins/mz-rel
 
 ## Scope
 
-Mode: Operate. Extend the local web UI with a Dashboard for the developer managing their own relay projects. The opening view answers what is happening in the selected project. Board and ticket links retain that project.
+Mode: Operate. Refine the authenticated web UI across Dashboard, Relay, Board and Notes. The developer should be able to spot recent work and ticket progress quickly. Board and ticket links retain the selected project.
 
 ## Direction contract
 
-**THESIS:** Recent work leads. Keep team state and Board context close enough to explain each activity item.
+**THESIS:** Recent work leads. Open with the project’s ticket stages, worker availability, and dispatch outcomes. Place the records that explain them immediately below.
 
-**OWN-WORLD:** Keep the system type, neutral light and dark panels, thin borders, blue focus treatment and written status labels.
+**OWN-WORLD:** A navy masthead anchors the app. A blue-tinted project band holds the status breakdown, with neutral light and dark surfaces for the detailed work.
 
-**STORY:** Pick a project, scan activity, then expand a row for available tool summaries, changed files and its ticket or report. Keep the trigger in place for keyboard use. Older activity remains reachable where supported.
+**STORY:** Pick a project and read reports and dispatch receipts before opening worker tool details. Use ticket cards for progress and the agent graph for the current ticket, last tool, and job state. Keep IDs available for exact reference. Keep the disclosure trigger in place for keyboard use.
 
-**FIRST VIEWPORT:** Put the project picker directly above the content. Lead with activity in the main column. Place team status and Board context alongside on desktop and after activity in the narrow reading order. Reserve space for scoped loading and reconnect feedback.
+**FIRST VIEWPORT:** Put the project heading, picker, and compact status breakdown above the content. Lead with recent activity, with Board context and team status in separate columns on wide desktop, a stacked right column on smaller desktop, and below the activity on narrow screens. In Relay, give messages the center column on desktop and the first position on narrow screens.
 
 **FORM:** Code-led extension. `seed: none (pinned)` “Activity first — recent work leads, with team status and Board context alongside”.
 

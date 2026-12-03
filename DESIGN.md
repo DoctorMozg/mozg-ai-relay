@@ -2,6 +2,11 @@
 name: mz-relay
 description: Incumbent visual system for the local relay web UI
 colors:
+  masthead: "#142741"
+  masthead-text: "#f0f5fd"
+  masthead-muted: "#adbfd7"
+  masthead-accent: "#97bbff"
+  masthead-online: "#93e4bc"
   background-light: "#f6f7f9"
   panel-light: "#ffffff"
   text-light: "#1c2129"
@@ -27,6 +32,9 @@ typography:
     fontFamily: 'system-ui, -apple-system, "Segoe UI", sans-serif'
     fontSize: "14px"
     lineHeight: 1.45
+  project-title:
+    fontSize: "24px"
+    fontWeight: 650
   heading:
     fontSize: "18px"
     fontWeight: 700
@@ -56,15 +64,15 @@ mz-relay is a compact local operator UI. Relay, Board and Notes share the same h
 
 ## Colors
 
-Light and dark palettes follow the browser's preferred color scheme. Panels sit directly on a neutral page background. Blue marks the active view, links and keyboard focus. Green, amber and red indicate state, with muted text used for timestamps and secondary detail. Personal labels use blue and corporate labels use purple.
+The navy masthead anchors navigation in both themes. The page follows the browser's preferred color scheme. The Dashboard project band uses a blue tint for its summary, with distinct colors and labels for ticket stages. Panels sit directly on a neutral page background. Blue marks the active view, links and keyboard focus. Green, amber and red indicate state, with muted text used for timestamps and secondary detail. Personal labels use blue and corporate labels use purple.
 
 ## Typography
 
-The interface uses system sans-serif. The header title is 18 px and section labels are compact uppercase. Use monospace for identifiers and preformatted message bodies.
+The interface uses system sans-serif. The header title and Dashboard's Recent activity heading are 18 px. Panel headings use 14 px, with muted 13 px labels for activity groups. Use monospace for identifiers and preformatted message bodies.
 
 ## Layout
 
-The desktop Relay view puts Messages in the wide center column with Agents and Held on the left, and the composer and inbox on the right. Board uses flexible status columns and a side drawer when a ticket is open. At 960 px and below, Relay and the Board drawer flow in one column. The page uses 16 px side gutters and 12 px panel gaps.
+Dashboard opens with the selected project and a snapshot of recent tickets, workers, and dispatches. It puts recent activity in the wide column, with Board context and team status alongside it. From 1240 px, Board and Team use separate columns so both stay visible when the Board has several tickets. Tickets use compact cards with a title, stage, and assignment. The Team column shows a project-to-worker graph with known work previews and independent process, presence, and job states. Archive controls sit in a disclosure below project actions. The desktop Relay view puts Messages in the wide center column with Agents and Held on the left, and the composer and inbox on the right. Board uses flexible status columns and a side drawer when a ticket is open. At 960 px and below, Dashboard, Relay, and the Board drawer flow in one column, with recent activity or Messages first in their views. The page uses 16 px side gutters and 12 px panel gaps.
 
 ## Elevation & Depth
 
@@ -76,4 +84,4 @@ Panels have 8 px corners. Buttons, inputs and Board cards use 6 px corners. Smal
 
 ## Components
 
-View buttons show a blue outline and text when active. Input controls and buttons share the neutral background and border. The keyboard ring is a 2 px accent outline with a 1 px offset. Message rows pair a timestamp and route with a written status, and reveal detail inline.
+Active view buttons use blue text, a light accent tint, and an outline. Input controls and buttons share the neutral background and border. The keyboard ring is a 2 px accent outline with a 1 px offset. Message rows pair a timestamp and route with a written status, and reveal detail inline.

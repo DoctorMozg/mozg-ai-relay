@@ -35,26 +35,52 @@ Every delivered message starts with a header that names the sender and says the 
 
 ## Quick start
 
-```bash
-git clone https://github.com/DoctorMozg/mozg-ai-relay.git && cd mozg-ai-relay
-ln -s "$PWD/plugins/mz-relay/bin/mz-relay" ~/.local/bin/mz-relay
+Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to connect (Claude Code, Codex, Pi, OpenCode). Each step links to its [Install](#install) subsection.
 
-mkdir -p ~/.config/mz-relay
-cp plugins/mz-relay/data/roster.example.toml ~/.config/mz-relay/roster.toml   # then edit it
-mz-relay roster check
+1. Clone and put the launcher on `PATH`:
 
-claude plugin marketplace add "$PWD"
-CLAUDE_CONFIG_DIR=~/.claude             claude plugin install mz-relay@mz-relay --config relay_name=architect
-CLAUDE_CONFIG_DIR=~/claude-corp/.claude claude plugin install mz-relay@mz-relay --config relay_name=builder
-mz-relay doctor
-```
+   ```bash
+   git clone https://github.com/DoctorMozg/mozg-ai-relay.git && cd mozg-ai-relay
+   ln -s "$PWD/plugins/mz-relay/bin/mz-relay" ~/.local/bin/mz-relay
+   ```
 
-Start both Claude sessions and ask the architect to send the builder a request. The builder wakes with the message. With the hold on, a reply from the corporate builder to the personal architect waits for `mz-relay approve <id>`. Codex, Pi and OpenCode are set up as described in [Install](#install).
+1. Write the [roster](#roster): copy the example, edit it, validate it.
+
+   ```bash
+   mkdir -p ~/.config/mz-relay
+   cp plugins/mz-relay/data/roster.example.toml ~/.config/mz-relay/roster.toml
+   mz-relay roster check
+   ```
+
+1. Connect each harness the roster names, using the agent's roster name:
+
+   ```bash
+   # Claude Code: once per account
+   claude plugin marketplace add "$PWD"
+   CLAUDE_CONFIG_DIR=~/.claude             claude plugin install mz-relay@mz-relay --config relay_name=architect
+   CLAUDE_CONFIG_DIR=~/claude-corp/.claude claude plugin install mz-relay@mz-relay --config relay_name=builder
+
+   # Codex: paste the printed table into <CODEX_HOME>/config.toml, then /rename reviewer in the TUI
+   mz-relay snippet codex --name reviewer
+
+   mz-relay install pi         # Pi
+   mz-relay install opencode   # OpenCode
+   ```
+
+   Pi and OpenCode take their name from `MZ_RELAY_NAME` or the roster's `cwd`. See [Codex](#codex), [Pi](#pi) and [OpenCode](#opencode).
+
+1. Check the setup, then start the sessions:
+
+   ```bash
+   mz-relay doctor
+   ```
+
+1. Ask one agent to send another a request. `mz-relay status` shows each agent as `online` with its message counts, and `mz-relay log` lists the message with its status (`delivered`, then `acked` once handled). With the hold on, a reply from a corporate agent to a personal one waits for `mz-relay approve <id>`. To join a relay that already runs, see [Adding agents to a running relay](#adding-agents-to-a-running-relay).
 
 > [!TIP]
-> `mz-relay doctor` checks paths, the roster, relayd, each agent's config and the harness versions without starting or writing anything. Run it first when a message does not arrive.
+> `mz-relay doctor` checks paths, the roster, relayd, each agent's config and the harness versions without starting or writing anything. Run it first when a message doesn't arrive.
 
-**Contents:** [Architecture](#architecture) · [Tested versions](#tested-versions) · [Install](#install) · [Roster](#roster) · [Messages](#messages-and-etiquette) · [Guards](#guards) · [Hold and approve](#hold-and-approve) · [The user](#messaging-as-the-user) · [Web UI](#web-ui) · [Inspecting](#inspecting-status-log-doctor) · [Read-only roles](#read-only-roles) · [Extensions](#extensions) · [Board](#board) · [Notes](#notes) · [Threat model](#threat-model) · [Demo](#demo) · [Troubleshooting](#troubleshooting) · [UNTESTED](#untested) · [Writing an extension](#writing-an-extension) · [Development](#development)
+**Contents:** [Architecture](#architecture) · [Tested versions](#tested-versions) · [Install](#install) · [Roster](#roster) · [Adding agents](#adding-agents-to-a-running-relay) · [Messages](#messages-and-etiquette) · [Guards](#guards) · [Hold and approve](#hold-and-approve) · [The user](#messaging-as-the-user) · [Web UI](#web-ui) · [Inspecting](#inspecting-status-log-doctor) · [Read-only roles](#read-only-roles) · [Extensions](#extensions) · [Board](#board) · [Notes](#notes) · [Threat model](#threat-model) · [Demo](#demo) · [Troubleshooting](#troubleshooting) · [UNTESTED](#untested) · [Writing an extension](#writing-an-extension) · [Development](#development)
 
 ## Architecture
 
@@ -176,6 +202,26 @@ mz-relay snippet opencode --name helper
 The snippet holds an `mcp.mz-relay` local server entry (with `MZ_RELAY_NAME` in `environment`) and the `agent.mz-relay-peer` entry with `edit`, `bash`, `webfetch` and `task` set to `deny`.
 
 After installing, run `mz-relay doctor`.
+
+## Adding agents to a running relay
+
+`relayd` starts on demand and is only a broker, so sessions can join at any time without a `relayd` restart. To add an agent, add it to `roster.toml` (relayd reloads the file when its mtime changes), then start its session.
+
+| Situation                                                                   | Attaches?                                                       | What to do                                                                                                |
+| --------------------------------------------------------------------------- | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Session started with the plugin or snippet, name not yet in the roster      | Yes, on its next relay tool call                                | Add the agent to the roster. No extension tools (such as `board_*`) until the session restarts or resumes |
+| Session started while relayd was unreachable                                | Yes, on its next relay tool call                                | Same: no extension tools until the session restarts or resumes                                            |
+| relayd stopped, idled out (600 s without connections) or restarted          | Yes, registers again automatically with a new token             | Nothing                                                                                                   |
+| Claude session started without the plugin                                   | No: the MCP server and hooks load only at session start         | Install the plugin, then `claude --resume` or `claude --continue`                                         |
+| Codex session started without the `[mcp_servers.mz-relay]` table            | Receives only (see below). Cannot send, reply or read its inbox | Paste the table, then `codex resume`                                                                      |
+| Pi or OpenCode session started without the adapter                          | No: the adapter loads at session start                          | `mz-relay install pi` or `opencode`, then restart the session                                             |
+| Claude Code `/plugin install` or `/reload-plugins` inside a running session | UNTESTED                                                        | Resume the session instead                                                                                |
+
+If a session's MCP server serves the tools but the session hasn't registered, it tries to register again on each relay tool call until that succeeds (`LateRegistrationBackend`). The tool list is fixed when that MCP server initializes, so the session has the four core tools and no extension tools.
+
+Delivery into Codex goes through `codex queue` to the thread the roster names as `codex_thread`, independent of the session's MCP registration. A running Codex thread therefore receives peer messages once it is `/rename`d to that name and its agent is in the roster.
+
+Changing `[extensions]` is different: it needs `mz-relay stop` and new sessions (see [Extensions](#extensions)).
 
 ## Roster
 
@@ -603,7 +649,7 @@ Logs are `relayd.log` and `hooks.log` in the state directory (`~/.local/state/mz
 > [!NOTE]
 > Every live test and the demo passed on 2026-11-14 against the [tested versions](#tested-versions). On 2026-11-15 every live test passed again with its board step: an agent on each harness read the board from a read-only peer turn.
 
-No claim is open. The last three were closed on 2026-11-15, after the `SessionStart` change in [Claude Code](#claude-code) (`make live-board` then passed 10 runs in a row):
+One claim is open: whether Claude Code's in-session `/plugin install` or `/reload-plugins` brings the MCP server and the three hooks into a running session (see [Adding agents](#adding-agents-to-a-running-relay)). Three earlier claims were closed on 2026-11-15, after the `SessionStart` change in [Claude Code](#claude-code) (`make live-board` then passed 10 runs in a row):
 
 - **Late async `Stop` on Claude.** `make live-claude` replays the first turn's `Stop` with its `prompt_id` after the peer turn has replied, against the real transcript. The recorded turn end stays before the peer line and the gate denies `Write`. The same `Stop` replayed without `prompt_id` opens the gate. The replay sets the order; it does not make Claude Code run a `Stop` late on its own.
 - **Web UI launch and reconnect.** `make live-ui` (see [Development](#development)) drives the page in headless Chrome from the browser launch through a `relayd` restart. Its first run found that sign-in through the launch page never completed, because the redirect lost the `Strict` cookie. Sign-in now refreshes instead (see [Web UI](#web-ui)).

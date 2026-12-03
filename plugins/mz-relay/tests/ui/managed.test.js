@@ -1102,6 +1102,9 @@ test("renders activity first at both widths and opens inline work details from t
   setSnapshot(snapshot("atlas", atlas));
   const browser = await openDashboard(t, url);
   await browser.until(`!!(${activity}) && !!(${team}) && !!(${board})`);
+  await browser.until(hasText("document.querySelector('.managed-overview')", /recent tickets\s+1.*1\s+review.*workers\s+1\s+0\s+online.*recent dispatches\s+1\s+1\s+delivered.*0\s+acknowledged/is));
+  assert.equal(await browser.evaluate("document.querySelector('.managed-tool-preview')?.textContent"), "fixture-read");
+  await browser.until(hasText("document.querySelector('.managed-agent-graph')", /atlas search migration.*review.*last tool.*fixture-read/is));
   const layout = `(() => {
     const first = ${activity};
     const context = [${team}, ${board}];
@@ -1129,6 +1132,9 @@ test("renders activity first at both widths and opens inline work details from t
   await browser.until(hasText(team, /presence\s*:?\s*offline/i));
   await browser.until(hasText(team, /job\s*:?\s*succeeded/i));
   await browser.until(hasText(board, /\breview\b/i));
+  assert.equal(await browser.evaluate(`(${team}).querySelectorAll('.managed-facts svg[aria-hidden="true"]').length`), 3);
+  assert.ok(await browser.evaluate(`!!(${team}).querySelector('.managed-facts .tone-active svg')`));
+  assert.ok(await browser.evaluate(`!!(${activity}).querySelector('.tone-ok svg[aria-hidden="true"]')`));
   await browser.until(hasText(activity, /orchestrator[\s·]*(?:→|->|to:?)[\s·]*mz-worker-a/i));
   await browser.until(hasText(activity, /\bdelivered\b/i));
   const awaitingAcknowledgement = /(?:awaiting|pending|not)\s+ack(?:nowledg\w*)?\b|unacknowledged|ack(?:nowledged|nowledgement)?\s*:\s*(?:no|pending)/i;
@@ -1254,7 +1260,7 @@ test("keeps reports with their ticket and actor and identifies missing inspectio
   assert.equal(await browser.evaluate(hasText(detail(attempt.worker_id), /Prior ticket review/i)), false);
   await browser.until(hasText(activity, /former-reviewer/));
   await browser.until(hasText(activity, /Prior ticket review/));
-  await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /older ticket history/i.test(document.activeElement.textContent)");
+  await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /older ticket history/i.test(document.activeElement.getAttribute('aria-label'))");
   await browser.enter();
   await browser.until(`document.querySelector('aside[aria-label="Task atlas-3"]')?.innerText.includes('Events')`);
 });

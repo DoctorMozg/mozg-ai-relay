@@ -1190,6 +1190,11 @@ def test_checkpoint_export_and_restore_have_distinct_outcomes(
                 "downloadPath": str(download_dir),
             },
         )
+        ui.until("Boolean(document.querySelector('.managed-archive summary'))")
+        assert ui.chrome.evaluate("document.querySelector('.managed-archive').open") is False
+        ui.chrome.evaluate("document.querySelector('.managed-archive summary').focus()")
+        ui.key("Enter", "Enter", 13)
+        ui.until("document.querySelector('.managed-archive').open")
         ui.click(r"^(Save checkpoint|Save project)$", within=".managed")
         ui.text(r"checkpoint.*(saved|created)|(?:saved|created).*checkpoint")
         archive_store = files.paths.state_dir / "archives"
@@ -1214,6 +1219,8 @@ def test_checkpoint_export_and_restore_have_distinct_outcomes(
         signed_in(destination, relay_env, browser_binary) as ui,
     ):
         ui.click("^dashboard$")
+        ui.until("Boolean(document.querySelector('.managed-archive summary'))")
+        ui.chrome.evaluate("document.querySelector('.managed-archive summary').click()")
         invalid = download_dir / "invalid.json"
         invalid.write_text("{}")
         ui.upload(invalid)

@@ -1,6 +1,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
 import { createManagedControls, ManagedActions } from "./managed_controls.js";
-import { statusTone } from "./view.js";
+import { StatusValue } from "./status.js";
+import { BOARD_COLUMNS } from "./view.js";
 
 const ACTIVITY_REFRESH_MS = 5000;
 
@@ -338,6 +339,42 @@ export function projectActivity(snapshot) {
 
 const label = (value) => value?.replaceAll("_", " ") ?? "Unavailable";
 const reportTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const ticketStages = [...BOARD_COLUMNS, "cancelled"];
+
+function ProjectOverview({ data, partialTeam }) {
+  const stages = ticketStages.map((state) => ({
+    state, count: data.tickets.filter((ticket) => ticket.state === state).length,
+  }));
+  const online = data.workers.filter((worker) => worker.presence === "online").length;
+  const stopped = data.workers.filter((worker) => ["lost", "exited"].includes(worker.process)).length;
+  const delivered = data.messages.filter((message) => message.delivered).length;
+  const acknowledged = data.messages.filter((message) => message.acknowledged).length;
+  return html`
+    <dl class="managed-overview">
+      <div class="managed-overview-board">
+        <dt>Recent tickets <span class="managed-overview-count">${data.tickets.length}</span></dt>
+        <dd>
+          ${data.tickets.length > 0 && html`
+            <div class="managed-stage-track" aria-hidden="true">
+              ${stages.filter(({ count }) => count > 0).map(({ state, count }) => html`
+                <span key=${state} data-ticket-state=${state} style=${{ flexGrow: count }}></span>`)}
+            </div>`}
+          <ul class="managed-stage-legend">
+            ${stages.filter(({ state, count }) => state !== "cancelled" || count > 0).map(({ state, count }) => html`
+              <li key=${state} data-ticket-state=${state}><strong>${count}</strong> ${label(state)}</li>`)}
+          </ul>
+        </dd>
+      </div>
+      <div>
+        <dt>${partialTeam ? "Loaded workers" : "Workers"} <span class="managed-overview-count">${data.workers.length}</span></dt>
+        <dd><strong>${online}</strong> online · <strong class=${stopped ? "tone-bad" : ""}>${stopped}</strong> stopped</dd>
+      </div>
+      <div>
+        <dt>Recent dispatches <span class="managed-overview-count">${data.messages.length}</span></dt>
+        <dd><strong>${delivered}</strong> delivered · <strong>${acknowledged}</strong> acknowledged</dd>
+      </div>
+    </dl>`;
+}
 
 function acknowledgementLabel(message) {
   if (message.acknowledged) return "Acknowledged";
@@ -358,18 +395,23 @@ function TicketReports({ reports, tickets, openTicket }) {
   }
   return html`
     <section class="managed-reports" aria-labelledby="managed-reports-heading">
-    <h3 id="managed-reports-heading">Ticket reports</h3>
-    <ul>${[...byTicket].map(([id, group]) => html`
-      <li key=${id}>
-        <p><code>${id}</code> ${tickets.find((ticket) => ticket.id === id)?.title}</p>
-        <ul>${group.map((report) => html`
-          <li key=${`${report.at}:${report.actor}:${report.text}`}>
-            <p>${report.text}</p>
-            <span class="muted">${report.actor} · <time datetime=${new Date(report.at * 1000).toISOString()}>${reportTime.format(report.at * 1000)}</time></span>
-          </li>`)}</ul>
-        ${openTicket && html`<button class="link" aria-label=${`Older ticket history for ${id}`}
-          onClick=${() => openTicket(id)}>Older ticket history in Board</button>`}
-      </li>`)}</ul>
+      <h3 id="managed-reports-heading">Ticket reports</h3>
+      <ul>${[...byTicket].map(([id, group]) => {
+        const title = tickets.find((ticket) => ticket.id === id)?.title;
+        return html`
+        <li key=${id}>
+          <p class="managed-activity-row">
+            ${openTicket ? html`<button class="link managed-ticket" aria-label=${`Older ticket history for ${id}`}
+              onClick=${() => openTicket(id)}>${title ?? id}</button>` : title ?? id}
+            ${title && html`<code class="muted">${id}</code>`}
+          </p>
+          <ul>${group.map((report) => html`
+            <li key=${`${report.at}:${report.actor}:${report.text}`}>
+              <p>${report.text}</p>
+              <span class="muted">${report.actor} · <time datetime=${new Date(report.at * 1000).toISOString()}>${reportTime.format(report.at * 1000)}</time></span>
+            </li>`)}</ul>
+        </li>`;
+      })}</ul>
     </section>`;
 }
 
@@ -379,57 +421,98 @@ function Activity({ data, openTicket }) {
     <section class="panel managed-activity">
       <h2>Recent activity</h2>
       ${!hasActivity && html`<p class="muted">No recent activity.</p>`}
-      <ul>
-        ${data.workers.map((worker) => html`
-            <li key=${worker.worker_id}>
-              <details>
-                <summary><strong>${worker.worker_id}</strong><span class="muted"> Work details</span></summary>
-                <div class="managed-detail">
-                  <h3>Current attempt tool activity</h3>
-                  ${worker.activity.length ? html`<ul>${worker.activity.map((event) =>
-                    html`<li>${event.tool ? html`<code>${event.tool}</code> · ` : null}${event.kind}</li>`)}</ul>`
-                    : html`<p class="muted">${worker.hasAttempt ? "Tool inspection unavailable." : "No worker attempt in this snapshot."}</p>`}
-                  <p class="muted">Changed files: Unavailable</p>
-                </div>
-              </details>
-            </li>`)}
-        ${data.messages.map((message) => html`
-          <li key=${message.id}>
-            <div class="managed-activity-row">
-              <strong>${message.source ?? "Sender unavailable"} → ${message.recipient}</strong>
-              <span class="status tone-${statusTone(message.status)}">${label(message.status ?? message.state)}</span>
-            </div>
-            <p class="muted">${message.ticketId} · ${acknowledgementLabel(message)}</p>
-            ${message.delivered && message.status !== "delivered" && html`<p class="muted">Delivery recorded</p>`}
-            <p class="muted">Pull receipt: ${pullReceiptLabel(message.pullReceived)}</p>
-          </li>`)}
-      </ul>
       ${data.reports.length > 0 && html`
         <${TicketReports} reports=${data.reports} tickets=${data.tickets} openTicket=${openTicket} />`}
+      ${data.messages.length > 0 && html`
+        <section class="managed-activity-group" aria-labelledby="managed-dispatch-heading">
+          <h3 id="managed-dispatch-heading">Dispatches</h3>
+          <ul>
+            ${data.messages.map((message) => html`
+              <li key=${message.id}>
+                <div class="managed-activity-row">
+                  <strong>${message.source ?? "Sender unavailable"} → ${message.recipient}</strong>
+                  <${StatusValue} status=${message.status ?? message.state} />
+                </div>
+                <p class="muted">
+                  ${message.ticketId} · <${StatusValue}
+                    status=${message.acknowledged ? "acked" : message.status === "delivered" ? "queued" : null}
+                    text=${acknowledgementLabel(message)} /> · Pull receipt: ${pullReceiptLabel(message.pullReceived)}
+                  ${message.delivered && message.status !== "delivered" && " · Delivery recorded"}
+                </p>
+              </li>`)}
+          </ul>
+        </section>`}
+      ${data.workers.length > 0 && html`
+        <section class="managed-activity-group" aria-labelledby="managed-worker-activity-heading">
+          <h3 id="managed-worker-activity-heading">Worker activity</h3>
+          <ul>
+            ${data.workers.map((worker) => {
+              const latest = worker.activity.at(-1);
+              return html`<li key=${worker.worker_id}>
+                <details>
+                  <summary>
+                    <strong>${worker.slot_key ?? worker.worker_id}</strong><span class="muted"> Work details</span>
+                    ${latest && html`<code class="managed-tool-preview">${latest.tool ?? latest.kind}</code>`}
+                  </summary>
+                  <div class="managed-detail">
+                    <h3>Current attempt tool activity</h3>
+                    ${worker.activity.length ? html`<ul>${worker.activity.map((event) =>
+                      html`<li>${event.tool ? html`<code>${event.tool}</code> · ` : null}${event.kind}</li>`)}</ul>`
+                      : html`<p class="muted">${worker.hasAttempt ? "Tool inspection unavailable." : "No worker attempt in this snapshot."}</p>`}
+                    <p class="muted">Changed files: Unavailable</p>
+                  </div>
+                </details>
+              </li>`;
+            })}
+          </ul>
+        </section>`}
       ${hasActivity > 0 && html`<p class="muted managed-source-note">Older activity is unavailable.</p>`}
     </section>`;
 }
 
-function Team({ data, state, loadMore, onRestart, actionsPending }) {
+function Team({ data, state, loadMore, openTicket, onRestart, actionsPending }) {
+  const activeTickets = new Map();
+  for (const ticket of data.tickets) {
+    if (ticket.state === "done" || ticket.state === "cancelled") continue;
+    const worker = ticket.assignee ?? ticket.designated_worker;
+    if (worker && !activeTickets.has(worker)) activeTickets.set(worker, ticket);
+  }
   return html`
     <section class="panel managed-team">
       <h2>Team status</h2>
       ${!data.workers.length && html`<p class="muted">No managed workers.</p>`}
-      <ul>
-        ${data.workers.map((worker) => html`
+      ${data.workers.length > 0 && html`<div class="managed-graph-root">${state.snapshot.title ?? state.projectId}</div>`}
+      <ul class="managed-agent-graph" aria-label="Current agents">
+        ${data.workers.map((worker) => {
+          const ticket = activeTickets.get(worker.worker_id);
+          const latest = worker.activity.at(-1);
+          return html`
           <li key=${worker.worker_id}>
-            <strong>${worker.worker_id}</strong>
-            <p class="muted">${worker.harness} · ${worker.role}</p>
+            <div class="managed-activity-row">
+              <strong>${worker.slot_key ?? worker.worker_id}</strong>
+              <span class="managed-harness">${worker.harness}</span>
+            </div>
+            ${ticket && html`<p class="managed-job-preview managed-job-ticket">
+              ${openTicket ? html`<button class="link managed-ticket" onClick=${() => openTicket(ticket.id)}>${ticket.title}</button>` : ticket.title}
+              <${StatusValue} status=${ticket.state} kind="ticket" />
+            </p>`}
+            ${latest && html`<p class="managed-job-preview"><span class="muted">${latest.tool ? "Last tool" : "Last event"}</span> <code>${latest.tool ?? latest.kind}</code></p>`}
             <dl class="managed-facts">
-              <div><dt>Process</dt><dd>${label(worker.process)}</dd></div>
-              <div><dt>Presence</dt><dd>${label(worker.presence)}</dd></div>
-              <div><dt>Job</dt><dd>${label(worker.job)}</dd></div>
+              <div><dt>Process</dt><dd><${StatusValue} status=${worker.process} kind="worker" /></dd></div>
+              <div><dt>Presence</dt><dd><${StatusValue} status=${worker.presence} kind="worker" /></dd></div>
+              <div><dt>Job</dt><dd><${StatusValue} status=${worker.job} kind="worker" /></dd></div>
             </dl>
-            ${worker.workspace && html`<p class="muted">Workspace <code>${worker.workspace}</code></p>`}
+            <details class="managed-agent-details">
+              <summary>Worker details</summary>
+              <p>${worker.role}</p>
+              <code>${worker.worker_id}</code>
+              ${worker.workspace && html`<p>Workspace <code>${worker.workspace}</code></p>`}
+            </details>
             ${onRestart && ["lost", "exited"].includes(worker.process) && html`
               <button type="button" class="managed-restart" disabled=${actionsPending}
                 onClick=${() => onRestart(worker.worker_id)}>Restart worker</button>`}
-          </li>`)}
+          </li>`;
+        })}
       </ul>
       ${state.snapshot.next_cursor && html`
         <button disabled=${!state.canLoadMoreWorkers}
@@ -443,8 +526,11 @@ function BoardContext({ tickets, openBoard, openTicket }) {
       <h2>Board context</h2>
       ${tickets.length ? html`<ul>${tickets.map((ticket) => html`
         <li key=${ticket.id}>
-          <div class="managed-activity-row"><code>${ticket.id}</code><span class="status">${label(ticket.state)}</span></div>
-          ${openTicket ? html`<button class="link managed-ticket" onClick=${() => openTicket(ticket.id)}>${ticket.title}</button>` : ticket.title}
+          <div class="managed-ticket-heading">
+            ${openTicket ? html`<button class="link managed-ticket" onClick=${() => openTicket(ticket.id)}>${ticket.title}</button>` : html`<strong>${ticket.title}</strong>`}
+            <${StatusValue} status=${ticket.state} kind="ticket" />
+          </div>
+          <p class="muted"><code>${ticket.id}</code>${ticket.assignee && html` · ${ticket.assignee}`}</p>
         </li>`)}</ul>` : html`<p class="muted">No tickets in this project.</p>`}
       ${openBoard && html`<button onClick=${openBoard}>Open Board</button>`}
     </section>`;
@@ -526,18 +612,23 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
   const openTicket = onOpenBoard && ((ticketId) => onOpenBoard(projectId, ticketId));
   return html`
     <div class="managed">
-      <div class="managed-toolbar">
-        ${state.projects.length > 0 && html`
-          <label>Project
-            <select ref=${picker} aria-label="Project" value=${projectId ?? ""} onChange=${(event) => dashboard.selectProject(event.target.value)}>
-              ${state.projects.map((project) => html`
-                <option key=${project.project_id} value=${project.project_id}>${project.title} (${project.project_id})${project.archived ? " · archived" : ""}</option>`)}
-            </select>
-          </label>`}
-        ${state.projectCursor && html`
-          <button disabled=${state.loadingProjects} onClick=${dashboard.loadMoreProjects}>Load more projects</button>`}
-        ${renderActions?.({ projectId, snapshot, refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects, selectProject: dashboard.selectProject })}
-      </div>
+      ${(state.projects.length > 0 || state.projectCursor || renderActions || data) && html`
+        <section class="managed-project" aria-label="Project overview">
+          <div class="managed-toolbar">
+            ${data && html`<h2>${snapshot.title ?? projectId}</h2>`}
+            ${state.projects.length > 0 && html`
+              <label>Project
+                <select ref=${picker} aria-label="Project" value=${projectId ?? ""} onChange=${(event) => dashboard.selectProject(event.target.value)}>
+                  ${state.projects.map((project) => html`
+                    <option key=${project.project_id} value=${project.project_id}>${project.title} (${project.project_id})${project.archived ? " · archived" : ""}</option>`)}
+                </select>
+              </label>`}
+            ${state.projectCursor && html`
+              <button disabled=${state.loadingProjects} onClick=${dashboard.loadMoreProjects}>Load more projects</button>`}
+            ${renderActions?.({ projectId, snapshot, refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects, selectProject: dashboard.selectProject })}
+          </div>
+          ${data && html`<${ProjectOverview} data=${data} partialTeam=${Boolean(snapshot.next_cursor)} />`}
+        </section>`}
       ${controls && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
         state=${actionState} projectId=${projectId} snapshot=${snapshot}
         loading=${!snapshot && (status === "idle" || status === "loading")} />`}
@@ -552,10 +643,10 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
         <div class="managed-grid" key=${projectId} ref=${grid}>
           <${Activity} data=${data} openTicket=${openTicket} />
           <div class="managed-context">
-            <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers}
-              onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
             <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
               openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
+            <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
+              onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
           </div>
         </div>`}
     </div>`;

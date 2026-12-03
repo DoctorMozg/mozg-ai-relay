@@ -3,6 +3,7 @@ import { Board } from "./board.js";
 import { createManagedDashboard, ManagedView } from "./managed.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
+import { StatusValue } from "./status.js";
 import {
   USER,
   applyEvent,
@@ -11,7 +12,6 @@ import {
   filterMessages,
   mergeInbox,
   modelFromState,
-  statusTone,
   viewTabs,
 } from "./view.js";
 
@@ -35,10 +35,6 @@ async function api(path, body) {
 }
 
 const messageUrl = (m) => `/api/message?source=${encodeURIComponent(m.source)}&id=${encodeURIComponent(m.id)}`;
-
-function Status({ status }) {
-  return html`<span class="status tone-${statusTone(status)}">${status.replace("_", " ")}</span>`;
-}
 
 function Route({ m }) {
   const name = (who) => (who === USER ? html`<b class="user">you</b>` : who);
@@ -162,7 +158,7 @@ function Timeline({ log, agents }) {
                 <span class="muted time">${clockTime(m.time)}</span>
                 <${Route} m=${m} />
                 <span class="kind">${m.kind}</span>
-                <${Status} status=${m.status} />
+                <${StatusValue} status=${m.status} />
               </button>
               ${open ? html`<${Body} m=${m} />` : html`<p class="preview">${m.preview}</p>`}
             </li>`;
@@ -202,6 +198,7 @@ function Composer({ agents, replyTo, onClearReply }) {
       <form class="composer" onSubmit=${send}>
         <div class="row">
           <select aria-label="To" value=${target} onChange=${(e) => setTo(e.target.value)}>
+            ${!target && html`<option value="">No agents available</option>`}
             ${agents.map((a) => html`<option value=${a.name}>${a.name}</option>`)}
           </select>
           <select aria-label="Kind" value=${kind} onChange=${(e) => setKind(e.target.value)}>
@@ -351,13 +348,13 @@ function App() {
     ${tab === "board" && html`
       <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}
     ${tab === "notes" && html`<main class="wide"><${Notes} api=${api} tick=${extTick} /></main>`}
-    <main hidden=${tab !== "relay"}>
-      <div class="col">
+    <main class="relay-view" hidden=${tab !== "relay"}>
+      <${Timeline} log=${model.log} agents=${model.agents} />
+      <div class="col relay-roster">
         <${Agents} agents=${model.agents} />
         <${Held} held=${model.held} onChange=${reload} />
       </div>
-      <${Timeline} log=${model.log} agents=${model.agents} />
-      <div class="col">
+      <div class="col relay-actions">
         <${Composer} agents=${model.agents} replyTo=${replyTo} onClearReply=${() => setReplyTo(null)} />
         <${Inbox} inbox=${inbox} onAck=${ack} onReply=${setReplyTo} />
       </div>

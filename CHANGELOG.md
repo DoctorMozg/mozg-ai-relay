@@ -4,6 +4,10 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+### Changed
+
+- README: the Quick start walks through all four harnesses, from roster to first message. A new section, "Adding agents to a running relay", says which sessions join a running relay and which need a restart or resume. UNTESTED lists one open claim: whether an in-session `/plugin install` or `/reload-plugins` loads mz-relay into a running Claude session.
+
 ### Fixed
 
 - A queued message whose sender has left the roster is now `undeliverable` at once, with the reason "sender <name> is no longer in the roster". It used to be retried every 2 s until its ttl ran out.

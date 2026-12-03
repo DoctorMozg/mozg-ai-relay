@@ -589,13 +589,16 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
             onClick=${() => controls.start(panel === "team" ? editor?.revision : undefined)}>Start team</button>
           <button type="button" disabled=${state.pending} onClick=${() => open(panel === "notes" ? null : "notes")}>Notes</button>`}
       </div>
-      <div class="managed-action-row managed-archive">
-        <button type="button" disabled=${!projectId || state.pending} onClick=${controls.saveCheckpoint}>Save checkpoint</button>
-        <button type="button" disabled=${!projectId || state.pending} onClick=${() => execute(controls.exportArchive)}>Export archive</button>
-        <input type="file" aria-label="Portable archive" accept=".json,application/json" disabled=${state.pending}
-          onChange=${(event) => setFile(event.currentTarget.files[0] ?? null)} />
-        <button type="button" disabled=${!file || loading || state.pending} onClick=${restore}>Restore archive</button>
-      </div>
+      <details class="managed-archive">
+        <summary>Archive and checkpoints</summary>
+        <div class="managed-action-row">
+          <button type="button" disabled=${!projectId || state.pending} onClick=${controls.saveCheckpoint}>Save checkpoint</button>
+          <button type="button" disabled=${!projectId || state.pending} onClick=${() => execute(controls.exportArchive)}>Export archive</button>
+          <input type="file" aria-label="Portable archive" accept=".json,application/json" disabled=${state.pending}
+            onChange=${(event) => setFile(event.currentTarget.files[0] ?? null)} />
+          <button type="button" disabled=${!file || loading || state.pending} onClick=${restore}>Restore archive</button>
+        </div>
+      </details>
       ${error && html`<p role="alert" class="error">${error.message}
         ${state.canRetry && html`<button type="button" onClick=${() => execute(controls.retry)}>${retryLabel}</button>`}
       </p>`}
