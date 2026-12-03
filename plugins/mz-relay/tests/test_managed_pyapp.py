@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import hashlib
 import io
 import json
 import os
 import re
 import shutil
-import signal
-import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
 from collections.abc import Iterator, Mapping
-from contextlib import closing, suppress
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import cast
 from zipfile import ZipFile
@@ -37,17 +37,6 @@ SHARED_ENV = {
 }
 TOKEN = "u19-fixture-token-76305"
 COOKIE = "u19-fixture-cookie-98403"
-CHECKS = {
-    "isolation",
-    "offline",
-    "cli",
-    "daemon",
-    "ui_login",
-    "stdio_mcp",
-    "seeded_restore",
-    "native_assets",
-    "shutdown",
-}
 
 
 def sha256(path: Path) -> str:
@@ -126,7 +115,8 @@ def record(**event):
 
 if tool == "uname":
     choices = {"-s": os.environ["FIXTURE_OS"], "-m": os.environ["FIXTURE_ARCH"]}
-    print(" ".join(choices[arg] for arg in args if arg in choices) or choices["-s"])
+    flags = "".join(arg[1:] for arg in args if arg.startswith("-"))
+    print(" ".join(choices["-" + flag] for flag in "sm" if flag in flags) or choices["-s"])
 elif tool == "curl":
     (url,) = (arg for arg in args if arg.startswith("https://"))
     parsed = urlsplit(url)
@@ -141,34 +131,65 @@ elif tool == "curl":
         flag = "-o" if "-o" in args else "--output"
         output = Path(args[args.index(flag) + 1])
     else:
-        raise AssertionError(args)
+        destination = Path(os.readlink("/proc/self/fd/1"))
+        assert destination.is_absolute(), "fixture download needs an output file"
+        output = None
     data = (root / (asset + ".tgz")).read_bytes()
     if os.environ["FIXTURE_CORRUPT"] == asset:
         data += b"changed by fixture"
-    output.write_bytes(data)
+    if output is None:
+        sys.stdout.buffer.write(data)
+        output = destination
+    else:
+        output.write_bytes(data)
     record(asset=asset, url=url, file=str(output.resolve()))
 elif tool == "sha256sum":
-    if not any(arg in ("-c", "--check") for arg in args):
-        os.execv("/usr/bin/sha256sum", ["sha256sum", *args])
-    assert args[-1] == "-", args
-    line = sys.stdin.read().rstrip("\n")
-    match = re.fullmatch(r"([0-9a-f]{64}) ([ *])(.+)", line)
-    assert match, line
-    digest, kind, name = match.groups()
-    path = Path(name).resolve()
+    options = {"-c", "--check", "--status", "--quiet", "--strict", "-b", "--binary", "-t", "--text"}
+    operands = [arg for arg in args if arg not in options and arg != "--"]
+    downloaded = {}
     if events.exists():
         for event in map(json.loads, events.read_text().splitlines()):
-            if event["tool"] == "curl" and Path(event["file"]) == path:
-                record(asset=event["asset"], expected=digest)
-                digest = hashlib.sha256((root / (event["asset"] + ".tgz")).read_bytes()).hexdigest()
-                break
-    result = subprocess.run(
-        ["/usr/bin/sha256sum", *args], input=f"{digest} {kind}{name}\n", text=True
-    )
-    raise SystemExit(result.returncode)
+            if event["tool"] == "curl":
+                downloaded[Path(event["file"])] = event["asset"]
+
+    def fixture_digest(asset):
+        return hashlib.sha256((root / (asset + ".tgz")).read_bytes()).hexdigest()
+
+    def observe(path, pinned):
+        asset = downloaded.get(path.resolve())
+        if not asset:
+            return pinned
+        record(asset=asset, expected=pinned)
+        return fixture_digest(asset)
+
+    if "-c" in args or "--check" in args:
+        status = 0
+        for source in operands or ["-"]:
+            lines = sys.stdin.read() if source == "-" else Path(source).read_text()
+            converted = []
+            for line in lines.splitlines():
+                match = re.fullmatch(r"([0-9a-f]{64}) ([ *])(.+)", line)
+                if not match:
+                    converted.append(line)
+                    continue
+                pinned, kind, name = match.groups()
+                digest = observe(Path(name), pinned)
+                converted.append(f"{digest} {kind}{name}")
+            flags = [arg for arg in args if arg in options]
+            rc = subprocess.run(
+                ["/usr/bin/sha256sum", *flags, "-"],
+                input="\n".join(converted) + "\n", text=True,
+            ).returncode
+            status = status or rc
+        raise SystemExit(status)
+
+    os.execv("/usr/bin/sha256sum", ["sha256sum", *args])
 elif tool == "cargo":
     pins = [arg[1:] for arg in args if arg.startswith("+")]
     pin = pins[0] if pins else os.environ.get("RUSTUP_TOOLCHAIN", "")
+    if "--version" in args or "-V" in args:
+        print("cargo " + pin)
+        raise SystemExit(0)
     assert re.fullmatch(r"\d+\.\d+\.\d+", pin), pin
     assert "build" in args and "--locked" in args and "--release" in args, args
     assert Path("Cargo.lock").is_file()
@@ -186,21 +207,30 @@ elif tool == "cargo":
     assert {"--no-index", "--no-deps"} <= set(os.environ["PYAPP_PIP_EXTRA_ARGS"].split())
     for option in ("PYAPP_UV_ENABLED", "PYAPP_PIP_EXTERNAL", "PYAPP_UPGRADE_VIRTUALENV"):
         assert os.environ.get(option, "").lower() in ("", "0", "false"), option
-    target = args[args.index("--target") + 1] if "--target" in args else ""
-    assert target in ("", "x86_64-unknown-linux-gnu"), target
+    target = os.environ.get("CARGO_BUILD_TARGET", "")
+    if "--target" in args:
+        target = args[args.index("--target") + 1]
+    target = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--target=")), target)
+    effective_target = target or "x86_64-unknown-linux-gnu"
+    assert effective_target == "x86_64-unknown-linux-gnu", effective_target
     output = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / target / "release" / "pyapp"
     output.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(root / "fake-elf", output)
-    record(pin=pin, **paths)
+    record(pin=pin, target=effective_target, **paths)
 elif tool == "rustup":
     record(args=args)
+    if args[:1] == ["run"]:
+        _, pin, program, *rest = args
+        assert program == "cargo", program
+        os.environ["RUSTUP_TOOLCHAIN"] = pin
+        os.execvp(program, [program, *rest])
 else:
     raise AssertionError(f"unexpected external tool: {tool}")
 """
 
 
 def executable(path: Path, body: str) -> None:
-    path.write_text(f"#!{sys.executable} -I\n{body}", encoding="utf-8")
+    path.write_text(f"#!{Path(sys.executable).resolve()} -I\n{body}", encoding="utf-8")
     path.chmod(0o700)
 
 
@@ -294,8 +324,9 @@ def build_rig(tmp_path: Path, release_wheel: Path) -> BuildRig:
     return BuildRig(tmp_path, release_wheel)
 
 
-def test_build_embeds_exact_wheel_and_records_pinned_inputs(build_rig: BuildRig) -> None:
-    result = build_rig.invoke()
+def assert_build_provenance(
+    build_rig: BuildRig, result: subprocess.CompletedProcess[str]
+) -> list[dict[str, object]]:
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert os.access(build_rig.output, os.X_OK)
     events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
@@ -304,11 +335,17 @@ def test_build_embeds_exact_wheel_and_records_pinned_inputs(build_rig: BuildRig)
     assert cargo["PYAPP_DISTRIBUTION_PATH"] == sha256(build_rig.root / "distribution.tgz")
     assert build_rig.output.read_bytes() == (build_rig.root / "fake-elf").read_bytes()
 
-    report = json_object(build_rig.output.with_suffix(".json").read_text())
-    assert report["wheel_sha256"] == sha256(build_rig.wheel)
-    assert report["binary_sha256"] == sha256(build_rig.output)
-    assert report["rust_toolchain"] == cargo["pin"]
-    assert report["target"] == "x86_64-unknown-linux-gnu"
+    provenance = (
+        result.stdout
+        + result.stderr
+        + "\n".join(
+            path.read_text(errors="replace")
+            for path in build_rig.output.parent.iterdir()
+            if path.is_file() and path != build_rig.output
+        )
+    )
+    for value in (sha256(build_rig.wheel), sha256(build_rig.output), cargo["pin"], cargo["target"]):
+        assert str(value) in provenance
     for asset in ("source", "distribution"):
         (download,) = [
             item for item in events if item.get("asset") == asset and item["tool"] == "curl"
@@ -317,9 +354,35 @@ def test_build_embeds_exact_wheel_and_records_pinned_inputs(build_rig: BuildRig)
             item for item in events if item.get("asset") == asset and item["tool"] == "sha256sum"
         ]
         assert events.index(download) < events.index(check) < events.index(cargo)
-        assert report[f"{asset}_url"] == download["url"]
-        assert report[f"{asset}_sha256"] == check["expected"]
-        assert report[f"{asset}_sha256"] != BAD_SHA
+        assert str(download["url"]) in provenance
+        assert re.fullmatch(r"[0-9a-f]{64}", pin := str(check["expected"]))
+        assert pin != BAD_SHA
+        assert pin in provenance
+    return events
+
+
+def test_build_uses_same_pins_and_target_under_caller_overrides(build_rig: BuildRig) -> None:
+    control = build_rig.root / "control"
+    control.mkdir()
+    shutil.copytree(build_rig.root / "bin", control / "bin")
+    for name in ("source.tgz", "distribution.tgz", "fake-elf"):
+        shutil.copy2(build_rig.root / name, control / name)
+    baseline = BuildRig(control, build_rig.wheel)
+    expected = assert_build_provenance(baseline, baseline.invoke())
+    poisoned = build_rig.invoke(
+        CARGO_BUILD_TARGET="aarch64-unknown-linux-gnu",
+        RUSTUP_TOOLCHAIN="9.8.7",
+        PYAPP_VERSION="99.99.99",
+        PYAPP_SOURCE_SHA256=BAD_SHA,
+        PYAPP_PYTHON_VERSION="3.13",
+        PYAPP_DISTRIBUTION_SHA256=BAD_SHA,
+    )
+    actual = assert_build_provenance(build_rig, poisoned)
+    keys = ("tool", "asset", "url", "expected", "pin", "target")
+    for key in keys:
+        assert [row.get(key) for row in actual if row["tool"] != "rustup"] == [
+            row.get(key) for row in expected if row["tool"] != "rustup"
+        ]
 
 
 @pytest.mark.parametrize("asset", ["source", "distribution"])
@@ -331,14 +394,14 @@ def test_build_rejects_corrupt_download_before_cargo(build_rig: BuildRig, asset:
     assert any(item["tool"] == "sha256sum" and item.get("asset") == asset for item in events)
     assert not any(item["tool"] == "cargo" for item in events)
     assert not build_rig.output.exists()
-    assert not build_rig.output.with_suffix(".json").exists()
+    assert not list(build_rig.output.parent.iterdir())
 
 
 @pytest.mark.parametrize(
     ("scenario", "diagnostic"),
     [
         ("missing", "wheel"),
-        ("not-wheel", "wheel"),
+        ("not-wheel", r"suffix|extension|\.whl|wheel file"),
         ("invalid-archive", "wheel|zip"),
         ("wrong-digest", "sha|checksum|digest"),
         ("invalid-digest", "sha|checksum|digest"),
@@ -356,7 +419,11 @@ def test_build_rejects_inputs_without_network_or_cargo(
             invalid = build_rig.root / (
                 "relay.txt" if scenario == "not-wheel" else build_rig.wheel.name
             )
-            invalid.write_bytes(b"not a zip file")
+            if scenario == "not-wheel":
+                shutil.copyfile(build_rig.wheel, invalid)
+                assert sha256(invalid) == sha256(build_rig.wheel)
+            else:
+                invalid.write_bytes(b"not a zip file")
             result = build_rig.invoke(wheel=invalid, digest=sha256(invalid))
         case "wrong-digest" | "invalid-digest":
             result = build_rig.invoke(digest=BAD_SHA if scenario == "wrong-digest" else "123")
@@ -370,59 +437,120 @@ def test_build_rejects_inputs_without_network_or_cargo(
     assert re.search(diagnostic, result.stderr, re.IGNORECASE), (result.stdout, result.stderr)
     assert not build_rig.witness.exists()
     assert not build_rig.output.exists()
-    assert not build_rig.output.with_suffix(".json").exists()
+    assert not list(build_rig.output.parent.iterdir())
 
 
-# Simulate PyApp's executable-location handoff, extracting the exact wheel on first launch.
-# The relay CLI, daemon, MCP bridge and native assets all come from the real U18 wheel.
-PYAPP_LAUNCHER = r"""
+# Host state is outside the fixture mount and PID/network namespaces. The supervisor runs
+# outside the traced tree, so its cleanup cannot turn an escaped daemon into a passing run.
+SUPERVISOR = r"""
 import json
 import os
-import re
+import select
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+root, strace, *command = sys.argv[1:]
+root = Path(root)
+trace = root / "syscall"
+tracer = Path(strace).resolve()
+def survivors():
+    children = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        pid = int(entry.name)
+        if pid in (1, os.getpid()):
+            continue
+        try:
+            state, *_ = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
+            if state == "Z":
+                continue
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+            if os.readlink(entry / "exe") == str(tracer) and os.fsencode(trace) in argv:
+                continue
+            fd = os.pidfd_open(pid)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        children[pid] = fd
+    return children
+
+with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
+    process = subprocess.Popen(
+        [strace, "-D", "-ff", "-ttt", "-yy", "-v", "-x", "-s", "65536",
+         "-e", "trace=execve,openat,chdir,connect,bind,listen,sendto,write,dup2,dup3",
+         "-o", str(trace), *command],
+        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+    )
+    try:
+        code = process.wait(timeout=70)
+    except subprocess.TimeoutExpired:
+        code = 124
+    leaked = set()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        children = survivors()
+        leaked.update(children)
+        poller = select.poll()
+        pending = set()
+        for fd in children.values():
+            try:
+                signal.pidfd_send_signal(fd, sig)
+                poller.register(fd, select.POLLIN)
+                pending.add(fd)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + 2
+        while pending and time.monotonic() < deadline:
+            for fd, _ in poller.poll(50):
+                poller.unregister(fd)
+                pending.remove(fd)
+        for fd in children.values():
+            os.close(fd)
+    remaining = survivors()
+    for fd in remaining.values():
+        os.close(fd)
+    if process.poll() is None:
+        process.wait(timeout=2)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        tracing = False
+        for entry in Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                args = entry.read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if args[0] == os.fsencode(strace) and os.fsencode(trace) in args:
+                tracing = True
+                break
+        if not tracing:
+            break
+        time.sleep(0.02)
+    (root / "outcome.json").write_text(json.dumps({
+        "code": code, "leaked": sorted(leaked), "remaining": sorted(remaining),
+    }))
+raise SystemExit(code)
+"""
+
+PYAPP_LAUNCHER = r"""
+import os
 import sys
 from pathlib import Path
 from zipfile import ZipFile
 
-entry = Path(sys.argv[0]).resolve()
-argv = sys.argv[1:]
-env = {key: os.environ.get(key) for key in WATCH_ENV}
-
-def record(path, value):
-    with path.open("a") as witness:
-        print(json.dumps(value), file=witness)
-
-def loopback_only(event, args):
-    if event == "socket.connect":
-        address = args[1]
-        if isinstance(address, tuple) and address[0] not in ("127.0.0.1", "::1"):
-            raise AssertionError("fixture attempted a non-loopback connection")
-
-class McpInput:
-    def __iter__(self):
-        for line in sys.__stdin__:
-            request = json.loads(line)
-            record(MCP_WITNESS, [request["method"], request.get("params", {}).get("name")])
-            yield line
-
-record(WITNESS, {"args": argv, "cwd": os.getcwd(), "env": env})
-sys.addaudithook(loopback_only)
-if argv[:1] == ["stop"]:
-    for page in (Path(os.environ["MZ_RELAY_HOME"]) / "run").glob("ui-*.html"):
-        match = re.search(r"\?token=([\w-]+)", page.read_text())
-        if match:
-            record(UI_WITNESS, [match[1], page.stat().st_mode & 0o777])
 root = Path(os.environ["XDG_CACHE_HOME"]) / "fixture-site"
 if not root.exists():
     with ZipFile(WHEEL) as archive:
-        archive.extractall(root)
-if argv and argv[0] == FAULT:
+        for item in archive.infolist():
+            output = Path(archive.extract(item, root))
+            mode = (item.external_attr >> 16) & 0o777
+            if mode:
+                output.chmod(mode)
+if sys.argv[1:2] == [FAULT]:
     print("GET /?token=" + TOKEN, file=sys.stderr)
     print("Cookie: relay_session=" + COOKIE, file=sys.stderr)
     print("fixture runtime failure", file=sys.stderr)
     raise SystemExit(71)
-if argv[:1] == ["mcp"]:
-    sys.stdin = McpInput()
-os.environ["PYAPP"] = str(entry)
+os.environ["PYAPP"] = str(Path(sys.argv[0]).resolve())
 sys.path.insert(0, str(root))
 from mz_relay.runtime_assets import pyapp_main
 raise SystemExit(pyapp_main())
@@ -437,7 +565,114 @@ PRIVATE_ENV = (
     "XDG_RUNTIME_DIR",
     "MZ_RELAY_HOME",
 )
-FOREIGN_ENV = ("PYTHONPATH", "MZ_RELAY_PYTHON", "OPENAI_API_KEY", "PYAPP")
+PROVIDER_SENTINEL = "u19-fixture-provider-key"
+QUOTED = r'"(?:[^"\\]|\\.)*"'
+WRITE = re.compile(
+    rf"(?P<time>[\d.]+) (?:sendto|write)\((?P<fd>\d+)<(?P<channel>.+?)>, "
+    rf"(?P<data>{QUOTED})(?P<truncated>\.\.\.)?, .*\) = (?P<size>\d+)$"
+)
+OPEN = re.compile(rf"\bopenat\([^,]*, (?P<path>{QUOTED}), .*\) = \d+")
+CONNECT = re.compile(
+    r"\bconnect\([^,]*, \{sa_family=AF_INET6?,.*(?:inet_addr\(|inet_pton\(AF_INET6, )"
+    rf"(?P<address>{QUOTED})"
+)
+UNIX = re.compile(r'UNIX-STREAM:\[(?P<sender>\d+)->(?P<receiver>\d+)(?:,"(?P<path>[^"]+)")?\]')
+TCP = re.compile(r"TCP:\[127\.0\.0\.1:(?P<sender>\d+)->127\.0\.0\.1:(?P<receiver>\d+)\]")
+
+
+@dataclass(frozen=True)
+class Invocation:
+    executable: Path
+    args: list[str]
+    env: dict[str, str]
+
+    def command(self, name: str) -> bool:
+        return name in self.args[1:]
+
+
+@dataclass(frozen=True)
+class Wire:
+    pid: int
+    time: float
+    channel: str
+    fd: int
+    data: bytes
+
+
+@dataclass(frozen=True)
+class Trace:
+    lines: dict[int, list[str]]
+
+    @classmethod
+    def load(cls, root: Path) -> Trace:
+        return cls(
+            {
+                int(path.suffix[1:]): path.read_text().splitlines()
+                for path in root.glob("syscall.[0-9]*")
+            }
+        )
+
+    def invocations(self, pid: int) -> list[Invocation]:
+        result = []
+        for line in self.lines[pid]:
+            if " execve(" not in line or not line.endswith(") = 0"):
+                continue
+            expression = line.split(" execve(", 1)[1].removesuffix(") = 0")
+            executable_name, args, env = ast.literal_eval(f"({expression})")
+            result.append(
+                Invocation(Path(executable_name), args, dict(x.split("=", 1) for x in env))
+            )
+        return result
+
+    def opened(self, pid: int) -> set[Path]:
+        return {
+            Path(ast.literal_eval(match["path"]))
+            for line in self.lines[pid]
+            if (match := OPEN.search(line)) is not None
+        }
+
+    def writes(self) -> list[Wire]:
+        result = []
+        for pid, lines in self.lines.items():
+            for line in lines:
+                match = WRITE.match(line)
+                if match is None or match["truncated"] is not None:
+                    continue
+                channel = match["channel"]
+                if not channel.startswith(("UNIX-STREAM:", "TCP:", "pipe:")):
+                    continue
+                data = cast(bytes, ast.literal_eval("b" + match["data"]))
+                result.append(
+                    Wire(
+                        pid,
+                        float(match["time"]),
+                        channel,
+                        int(match["fd"]),
+                        data[: int(match["size"])],
+                    )
+                )
+        return sorted(result, key=lambda item: item.time)
+
+    def assert_offline(self) -> None:
+        for line in chain.from_iterable(self.lines.values()):
+            if match := CONNECT.search(line):
+                assert ast.literal_eval(match["address"]) in ("127.0.0.1", "::1"), line
+
+    def daemon_pids(self) -> set[int]:
+        return {
+            pid
+            for pid, lines in self.lines.items()
+            if any(
+                " listen(" in line and "relayd.sock" in line and line.endswith(" = 0")
+                for line in lines
+            )
+        }
+
+    def assert_daemons_exited(self, *, expected: bool) -> None:
+        pids = self.daemon_pids()
+        assert bool(pids) is expected, pids
+        for pid in pids:
+            assert "+++ exited with 0 +++" in self.lines[pid][-1], pid
 
 
 @dataclass(frozen=True)
@@ -450,47 +685,120 @@ class SmokeRig:
         return self.root / "cold"
 
     @property
-    def witness(self) -> Path:
-        return self.root / "launcher.jsonl"
-
-    @property
-    def mcp_witness(self) -> Path:
-        return self.root / "mcp.jsonl"
-
-    @property
-    def ui_witness(self) -> Path:
-        return self.root / "ui.jsonl"
-
-    @property
     def report(self) -> Path:
         return self.root / "report.json"
 
     def pyapp(self, fault: str = "") -> Path:
         launcher = self.root / "fixture pyapp"
-        constants = {
-            "WHEEL": str(self.wheel),
-            "TOKEN": TOKEN,
-            "COOKIE": COOKIE,
-            "FAULT": fault,
-            "WATCH_ENV": PRIVATE_ENV + FOREIGN_ENV,
-        }
-        body = "".join(f"{name} = {value!r}\n" for name, value in constants.items())
+        values = {"WHEEL": str(self.wheel), "TOKEN": TOKEN, "COOKIE": COOKIE, "FAULT": fault}
         executable(
             launcher,
-            f"from pathlib import Path\nWITNESS = Path({str(self.witness)!r})\n"
-            f"MCP_WITNESS = Path({str(self.mcp_witness)!r})\n"
-            f"UI_WITNESS = Path({str(self.ui_witness)!r})\n{body}{PYAPP_LAUNCHER}",
+            "".join(f"{name} = {value!r}\n" for name, value in values.items()) + PYAPP_LAUNCHER,
         )
         return launcher
 
-    def invoke(self, kind: str, artifact: Path) -> subprocess.CompletedProcess[str]:
+    def sandbox(self) -> list[str]:
+        bwrap, uv = (shutil.which(name) for name in ("bwrap", "uv"))
+        assert bwrap is not None, "packaged fixture needs bubblewrap"
+        assert uv is not None, "packaged fixture needs uv"
+        passwd_home = self.passwd_home
+        passwd_home.mkdir(mode=0o700, exist_ok=True)
+        passwd = self.root / "passwd"
+        passwd.write_text(f"fixture:x:{os.getuid()}:{os.getgid()}::{passwd_home}:/bin/sh\n")
+        command = [
+            bwrap,
+            "--die-with-parent",
+            "--unshare-pid",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/etc",
+            "/etc",
+            "--ro-bind",
+            str(passwd),
+            "/etc/passwd",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/run",
+            "--bind",
+            str(self.root),
+            str(self.root),
+            "--ro-bind",
+            str(SMOKE),
+            str(SMOKE),
+            "--ro-bind",
+            sys.base_prefix,
+            sys.base_prefix,
+            "--ro-bind",
+            str(Path(uv).resolve()),
+            "/usr/local/bin/uv",
+        ]
+        for name in ("/bin", "/sbin", "/lib", "/lib64"):
+            path = Path(name)
+            if path.is_symlink():
+                command.extend(("--symlink", os.readlink(path), name))
+            elif path.is_dir():
+                command.extend(("--ro-bind", name, name))
+        # xdg-open and browser names may still be present under /usr. They cannot contact a
+        # host display and masking the entry points also prevents a fixture browser from opening.
+        for target in sorted(
+            {
+                str(Path(found).resolve())
+                for name in (
+                    "xdg-open",
+                    "gio",
+                    "sensible-browser",
+                    "x-www-browser",
+                    "firefox",
+                    "chromium",
+                    "chromium-browser",
+                    "google-chrome",
+                    "www-browser",
+                    "w3m",
+                    "lynx",
+                    "links",
+                )
+                if (found := shutil.which(name, path="/usr/bin:/bin")) is not None
+                and Path(found).resolve().is_relative_to("/usr")
+            }
+        ):
+            command.extend(("--ro-bind", "/usr/bin/false", target))
+        return command
+
+    @property
+    def passwd_home(self) -> Path:
+        return self.root / "sandbox-passwd-home"
+
+    def invoke(self, kind: str, artifact: Path) -> tuple[int, Trace, str]:
+        assert SMOKE.is_file(), "missing packaged smoke entry point"
+        supervisor = self.root / "supervise.py"
+        supervisor.write_text(SUPERVISOR)
+        strace = shutil.which("strace")
+        assert strace is not None, "packaged fixture needs strace"
+        interpreter = str(Path(sys.executable).resolve())
         caller = self.root / "caller"
-        caller.mkdir()
-        uv = shutil.which("uv")
-        assert uv is not None
-        return run(
+        caller.mkdir(mode=0o700)
+        result = run(
             [
-                sys.executable,
+                *self.sandbox(),
+                "--chdir",
+                str(caller),
+                "--",
+                interpreter,
+                "-I",
+                str(supervisor),
+                str(self.root),
+                strace,
+                interpreter,
                 "-I",
                 str(SMOKE),
                 kind,
@@ -504,149 +812,435 @@ class SmokeRig:
             caller,
             {
                 **SHARED_ENV,
-                "PATH": f"{Path(uv).parent}:{os.defpath}",
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "BROWSER": "/usr/bin/false",
                 **{key: str(caller) for key in PRIVATE_ENV},
                 "PYTHONPATH": str(PLUGIN / "src"),
                 "MZ_RELAY_PYTHON": "/nonexistent/foreign-interpreter",
                 "PYAPP": "/nonexistent/foreign-pyapp",
-                "OPENAI_API_KEY": "u19-fixture-provider-key",
+                "OPENAI_API_KEY": PROVIDER_SENTINEL,
             },
-            timeout=90,
+            timeout=85,
         )
+        outcome = self.root / "outcome.json"
+        assert outcome.is_file(), f"packaged fixture sandbox unavailable: {result.stderr}"
+        status = json_object(outcome.read_text())
+        assert status["code"] == result.returncode
+        assert not status["leaked"], f"candidate left live namespace PIDs: {status['leaked']}"
+        assert not status["remaining"], f"fixture could not terminate PIDs: {status['remaining']}"
+        assert not list(self.passwd_home.iterdir()), "packaged commands used the passwd home"
+        assert not list(self.work_dir.rglob("relayd.sock")), "relay socket survived shutdown"
+        trace = Trace.load(self.root)
+        trace.assert_offline()
+        return result.returncode, trace, self.diagnostics(result, *ui_cookies(trace.writes()))
 
-    def live_pids(self) -> list[int]:
-        pids = []
-        for environ in Path("/proc").glob("[0-9]*/environ"):
-            with suppress(OSError):
-                for entry in environ.read_bytes().split(b"\0"):
-                    if entry.startswith(b"MZ_RELAY_HOME=" + os.fsencode(self.work_dir) + b"/"):
-                        pids.append(int(environ.parent.name))
-                        break
-        return pids
+    def diagnostics(self, outer: subprocess.CompletedProcess[str], *credentials: str) -> str:
+        # Trace and witness files intentionally see the raw transport. Only candidate output
+        # and retained files in its work directory are required to be redacted.
+        files = [self.root / "stdout", self.root / "stderr", self.report]
+        files.extend(
+            path
+            for folder in (self.work_dir, self.root / "caller")
+            for path in folder.rglob("*")
+            if path.suffix
+            in {".log", ".txt", ".out", ".err", ".json", ".jsonl", ".stderr", ".stdout"}
+            or "diagnostic" in path.name.lower()
+        )
+        secrets = [TOKEN, COOKIE, PROVIDER_SENTINEL]
+        secrets.extend(credential.split("=", 1)[-1] for credential in credentials)
+        retained = []
+        for path in files:
+            if not path.is_file() or path.is_symlink():
+                continue
+            raw = path.read_bytes()
+            for secret in secrets:
+                assert secret.encode() not in raw, (
+                    f"fixture secret in {path.relative_to(self.root)}"
+                )
+            if path in files[:3] or path.suffix in {".log", ".txt"}:
+                retained.append(raw.decode(errors="replace"))
+        assert all(secret not in outer.stdout + outer.stderr for secret in secrets)
+        return "\n".join(retained)
 
 
 @pytest.fixture
 def smoke_rig(release_wheel: Path) -> Iterator[SmokeRig]:
-    # The real daemon uses pathname Unix sockets and the fixture may nest two relay roots.
-    with tempfile.TemporaryDirectory(prefix="u19-", dir="/tmp") as root:
-        rig = SmokeRig(Path(root), release_wheel)
-        try:
-            yield rig
-        finally:
-            for pid in rig.live_pids():
-                with suppress(ProcessLookupError):
-                    fd = os.pidfd_open(pid)
-                    try:
-                        if pid in rig.live_pids():
-                            signal.pidfd_send_signal(fd, signal.SIGKILL)
-                    finally:
-                        os.close(fd)
+    # A short pathname is necessary for the daemon's Unix socket. Each sandbox has loopback only.
+    with tempfile.TemporaryDirectory(prefix="u19-", dir="/tmp") as folder:
+        root = Path(folder)
+        wheel = root / release_wheel.name
+        shutil.copyfile(release_wheel, wheel)
+        assert sha256(wheel) == sha256(release_wheel)
+        yield SmokeRig(root, wheel)
 
 
-def assert_seed_restored(work_dir: Path) -> None:
-    copies: list[list[tuple[str, str, str]]] = []
-    for database in work_dir.rglob("notes.db"):
-        with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as db:
-            notes = db.execute(
-                "SELECT project, title, body FROM notes WHERE project='demo' ORDER BY id"
-            ).fetchall()
-        if notes:
-            copies.append(notes)
-    assert len(copies) >= 2, "expected seeded demo notes in independent source and restore homes"
-    assert all(notes == copies[0] for notes in copies[1:])
+def json_frames(data: bytes) -> Iterator[dict[str, object]]:
+    for line in data.splitlines():
+        if line.startswith(b"{"):
+            try:
+                frame: object = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(frame, dict):
+                yield cast(dict[str, object], frame)
+
+
+@dataclass(frozen=True)
+class Rpc:
+    sender: Wire
+    receiver: Wire
+    socket: Path
+    request: dict[str, object]
+    result: dict[str, object]
+
+    @property
+    def action(self) -> str:
+        return str(as_object(self.request["args"]).get("action", self.request.get("op")))
+
+    @property
+    def args(self) -> dict[str, object]:
+        outer = as_object(self.request["args"])
+        return as_object(outer["args"]) if self.request["op"] == "managed_human" else outer
+
+
+def as_object(value: object) -> dict[str, object]:
+    assert isinstance(value, dict), f"expected an object, got {type(value).__name__}"
+    return cast(dict[str, object], value)
+
+
+def successful_rpc(wires: list[Wire]) -> list[Rpc]:
+    pending: dict[tuple[str, str, int], tuple[Wire, dict[str, object]]] = {}
+    exchanges = []
+    for wire in wires:
+        endpoint = UNIX.fullmatch(wire.channel)
+        if endpoint is None:
+            continue
+        source, dest, sock = endpoint["sender"], endpoint["receiver"], endpoint["path"]
+        for frame in json_frames(wire.data):
+            if not isinstance(rid := frame.get("rid"), int):
+                continue
+            if "op" in frame:
+                pending[source, dest, rid] = wire, frame
+            elif frame.get("ok") is True and sock and (dest, source, rid) in pending:
+                request_wire, request = pending.pop((dest, source, rid))
+                exchanges.append(
+                    Rpc(request_wire, wire, Path(sock), request, as_object(frame["result"]))
+                )
+    return exchanges
+
+
+def tcp_streams(wires: list[Wire]) -> dict[tuple[str, str], bytes]:
+    streams: dict[tuple[str, str], bytearray] = {}
+    for item in wires:
+        if endpoints := TCP.fullmatch(item.channel):
+            key = endpoints["sender"], endpoints["receiver"]
+            streams.setdefault(key, bytearray()).extend(item.data)
+    return {key: bytes(data) for key, data in streams.items()}
+
+
+def ui_cookies(wires: list[Wire]) -> set[str]:
+    cookies = set()
+    streams = tcp_streams(wires)
+    for (client, server), request in streams.items():
+        if not request.startswith(b"GET /?token="):
+            continue
+        response = streams.get((server, client), b"")
+        if response.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 ")):
+            cookie = re.search(rb"(?im)^set-cookie: ([^;\r\n]+)", response)
+            if cookie:
+                cookies.add(cookie[1].decode())
+    return cookies
+
+
+def assert_authenticated_ui(wires: list[Wire]) -> None:
+    cookies = ui_cookies(wires)
+    assert cookies, "no successful UI sign-in response"
+    streams = tcp_streams(wires)
+    for (client, server), request in streams.items():
+        if not request.startswith((b"GET /api/state ", b"GET /api/managed")):
+            continue
+        cookie = re.search(rb"(?im)^cookie: ([^\r\n]+)", request)
+        if cookie is None or cookie[1].decode() not in cookies:
+            continue
+        response = streams.get((server, client), b"")
+        headers, _, body = response.partition(b"\r\n\r\n")
+        if not headers.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 ")):
+            continue
+        state = as_object(json.loads(body))
+        if {"status", "peers"} <= state.keys() or isinstance(state.get("projects"), list):
+            return
+    pytest.fail("no authenticated UI request with a successful state response")
+
+
+def assert_registered_mcp(
+    trace: Trace, wires: list[Wire], rpc: list[Rpc], version: str
+) -> set[int]:
+    observed = set()
+    for exchange in rpc:
+        if exchange.request["op"] != "register":
+            continue
+        pid = exchange.sender.pid
+        agent = as_object(exchange.result["agent"])
+        if not any(item.command("mcp") for item in trace.invocations(pid)):
+            continue
+        channels = re.findall(r"dup[23]\(\d+<(pipe:\[\d+\])>, 0", "\n".join(trace.lines[pid]))
+        if not channels:
+            continue
+        stdin = b"".join(item.data for item in wires if item.channel == channels[-1])
+        stdout = b"".join(item.data for item in wires if item.pid == pid and item.fd == 1)
+        requests = {str(frame.get("method")): frame for frame in json_frames(stdin)}
+        if not {"initialize", "tools/list", "tools/call"} <= requests.keys():
+            continue
+        responses = {str(frame.get("id")): frame for frame in json_frames(stdout)}
+        replies: dict[str, dict[str, object]] = {}
+        for method in ("initialize", "tools/list", "tools/call"):
+            request = requests[method]
+            reply = responses.get(str(request["id"]))
+            assert reply is not None, f"MCP {method} produced no correlated reply"
+            assert reply.get("jsonrpc") == "2.0"
+            assert "error" not in reply, f"MCP {method} returned an error"
+            replies[method] = as_object(reply["result"])
+        initialized = replies["initialize"]
+        assert as_object(initialized["serverInfo"])["version"] == version
+        assert f'You are "{agent["name"]}"' in str(initialized["instructions"])
+        tools = replies["tools/list"]["tools"]
+        assert isinstance(tools, list)
+        assert {"peers", "send", "inbox", "ack"} <= {as_object(row)["name"] for row in tools}
+        assert as_object(requests["tools/call"]["params"])["name"] == "peers"
+        called = replies["tools/call"]
+        assert called.get("isError", False) is False
+        peers = called["content"]
+        assert isinstance(peers, list)
+        assert peers
+        text = as_object(peers[0])["text"]
+        assert isinstance(text, str)
+        assert any(
+            row.request["op"] == "peers"
+            and row.socket == exchange.socket
+            and row.sender.pid == pid
+            and any(
+                isinstance(name := peer.get("name"), str) and name != agent["name"] and name in text
+                for peer in peer_rows(row.result)
+            )
+            for row in rpc
+        ), "no other relay peer in the correlated successful MCP tool result"
+        observed.add(pid)
+    assert observed, "no registered MCP session with initialize/list/call replies"
+    return observed
+
+
+def peer_rows(result: dict[str, object]) -> Iterator[dict[str, object]]:
+    agents = result.get("agents", [])
+    assert isinstance(agents, list)
+    for item in agents:
+        yield as_object(item)
+
+
+def assert_archive_round_trip(rpc: list[Rpc], work_dir: Path) -> None:
+    exports = {row.result["export_id"]: row for row in rpc if row.action == "export"}
+    downloads = [row for row in rpc if row.action == "download"]
+    restores = [row for row in rpc if row.action == "restore"]
+    serving = {row.socket: row.result["daemon_pid"] for row in rpc if row.action == "hello"}
+    assert downloads, "no successful download of an exported archive"
+    assert restores, "no successful archive restore"
+    for target in restores:
+        for download in downloads:
+            archive = download.result["archive"]
+            if not isinstance(archive, str) or target.args["archive"] != archive:
+                continue
+            source = exports[download.result["export_id"]]
+            assert source.socket == download.socket
+            assert download.receiver.time < target.sender.time
+            assert target.socket != source.socket
+            assert source.socket.parent.parent != target.socket.parent.parent
+            assert serving[source.socket] != serving[target.socket]
+            assert source.socket.is_relative_to(work_dir)
+            assert target.socket.is_relative_to(work_dir)
+            raw = base64.b64decode(archive, validate=True)
+            assert hashlib.sha256(raw).hexdigest() == download.result["archive_sha256"]
+            archive_files = work_dir.rglob(f"{download.result['export_id']}.json")
+            assert any(item.read_bytes() == raw for item in archive_files)
+            payload = as_object(json.loads(raw))
+            assert isinstance(notes := payload["notes"], list)
+            assert notes, "archive lacks demo notes"
+            project = target.result["project_id"]
+            assert project == source.result["project_id"] == as_object(payload["project"])["slug"]
+            assert target.result["revision"] == source.result["revision"]
+            assert not any(
+                row.action == "create"
+                and row.socket == target.socket
+                and row.result.get("project_id") == project
+                for row in rpc
+            ), "restore target was seeded independently"
+            assert any(
+                row.action in {"status", "notes_list"}
+                and row.socket == target.socket
+                and row.receiver.time > target.receiver.time
+                and row.args.get("project") == project
+                and (row.result.get("project_id") == project or row.result.get("notes"))
+                for row in rpc
+            ), "smoke did not read restored state from the target daemon"
+            return
+    pytest.fail("no verified restore of the exact exported bytes into an independent daemon")
+
+
+def assert_packaged_processes(rig: SmokeRig, trace: Trace, pids: set[int], kind: str) -> None:
+    base_python = Path(sys.executable).resolve()
+    with ZipFile(rig.wheel) as wheel:
+        for pid in pids:
+            entries = trace.invocations(pid)
+            assert entries, f"no interpreter invocation for PID {pid}"
+            mounts = trace.opened(pid)
+            origins = {path for path in mounts if path.name == "pyvenv.cfg"}
+            packaged = [path for path in mounts if "mz_relay" in path.parts]
+            assert packaged, f"PID {pid} did not import the relay package"
+            for path in packaged:
+                assert path.is_relative_to(rig.work_dir), f"PID {pid} opened {path}"
+            (package_dir,) = {
+                parent for path in packaged for parent in path.parents if parent.name == "mz_relay"
+            }
+            runtime = package_dir / "runtime_assets.py"
+            assert runtime.read_bytes() == wheel.read("mz_relay/runtime_assets.py")
+            if kind == "wheel":
+                assert any(path.is_relative_to(rig.work_dir) for path in origins), pid
+                assert any(entry.executable.is_relative_to(rig.work_dir) for entry in entries), (
+                    f"wheel PID {pid} did not start from its private install"
+                )
+            else:
+                assert any(
+                    entry.executable.is_file()
+                    and entry.executable.read_bytes().startswith(f"#!{base_python} -I\n".encode())
+                    for entry in entries
+                ), f"fixture PyApp PID {pid} did not enter the expected embedded interpreter"
+            env = entries[-1].env
+            for key in PRIVATE_ENV:
+                path = Path(env[key])
+                assert path.is_absolute()
+                assert path.resolve().is_relative_to(rig.work_dir), key
+                assert path.stat().st_mode & 0o077 == 0, key
+            assert not ({"PYTHONPATH", "OPENAI_API_KEY"} & env.keys())
+            if python := env.get("MZ_RELAY_PYTHON"):
+                assert Path(python).is_relative_to(rig.work_dir), python
+            assert env.get("PYAPP") != "/nonexistent/foreign-pyapp"
+            assert not any(" chdir(" in line and str(REPO) in line for line in trace.lines[pid]), (
+                f"packaged PID {pid} used checkout as working directory"
+            )
+
+
+def assert_native_assets(rig: SmokeRig, artifact: Path, kind: str, version: str) -> None:
+    root = rig.work_dir
+    records = [
+        row
+        for path in root.rglob("install.json")
+        if isinstance((row := json_object(path.read_text())).get("bin"), str)
+    ]
+    assert records, "no native install record"
+    commands: dict[Path, dict[str, str]] = {}
+    for record in records:
+        launcher = Path(str(record["bin"]))
+        assert launcher.is_absolute()
+        assert os.access(launcher, os.X_OK)
+        if kind == "wheel":
+            assert launcher.is_relative_to(root)
+        else:
+            assert sha256(launcher) == sha256(artifact)
+        commands[launcher] = {}
+    with ZipFile(rig.wheel) as wheel:
+        for harness in ("pi", "opencode"):
+            expected = wheel.read(f"mz_relay/native/adapters/{harness}/mz_relay.ts")
+            assert any(
+                "site-packages" not in item.parts
+                and "fixture-site" not in item.parts
+                and item.read_bytes() == expected
+                for item in root.rglob("*.ts")
+            ), f"{harness} adapter was not installed"
+        for manifest in root.rglob(".mcp.json"):
+            native = manifest.parent
+            assets = (".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json")
+            if not all((native / path).is_file() for path in assets):
+                continue
+            for path in assets:
+                assert (native / path).read_bytes() == wheel.read(f"mz_relay/native/{path}")
+            server = as_object(
+                as_object(json_object(manifest.read_text())["mcpServers"])["mz-relay"]
+            )
+            assert server["args"] == ["mcp", "--harness", "claude"]
+            launcher = Path(str(server["command"]).replace("${CLAUDE_PLUGIN_ROOT}", str(native)))
+            assert launcher.is_relative_to(root)
+            assert os.access(launcher, os.X_OK)
+            commands[launcher] = {"CLAUDE_PLUGIN_ROOT": str(native)}
+            break
+        else:
+            pytest.fail("no bundled Claude plugin, MCP configuration and hooks")
+    sandbox = rig.sandbox()
+    native_home = root / "native-probe"
+    native_home.mkdir(mode=0o700)
+    native_path = f"{Path(sys.executable).resolve().parent}:{os.defpath}"
+    for launcher, env in commands.items():
+        result = run(
+            [*sandbox, "--chdir", str(native_home), "--", str(launcher), "version"],
+            native_home,
+            {
+                **SHARED_ENV,
+                **dict.fromkeys(PRIVATE_ENV, str(native_home)),
+                "PATH": native_path,
+                **env,
+            },
+            timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == f"mz-relay {version}"
 
 
 @pytest.mark.parametrize("kind", ["wheel", "pyapp"])
 def test_packaged_smoke_runs_full_cold_contract(smoke_rig: SmokeRig, kind: str) -> None:
     artifact = smoke_rig.wheel if kind == "wheel" else smoke_rig.pyapp()
-    result = smoke_rig.invoke(kind, artifact)
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    report = json_object(smoke_rig.report.read_text())
-    assert report["artifact_sha256"] == sha256(artifact)
-    assert report["kind"] == kind
-    assert isinstance(checks := report["checks"], dict)
-    assert {name for name, status in checks.items() if status == "pass"} >= CHECKS
-    assert_seed_restored(smoke_rig.work_dir)
-
-    with ZipFile(smoke_rig.wheel) as wheel:
-        records = list(smoke_rig.work_dir.rglob("install.json"))
-        assert records, "native installation did not create a binding"
-        for record in records:
-            bin_path = json_object(record.read_text())["bin"]
-            assert isinstance(bin_path, str)
-            launcher = Path(bin_path)
-            assert launcher.is_absolute()
-            assert os.access(launcher, os.X_OK)
-            assert not launcher.resolve().is_relative_to(REPO)
-            if kind == "wheel":
-                assert launcher.resolve().is_relative_to(smoke_rig.work_dir)
-            else:
-                assert sha256(launcher) == sha256(artifact)
-                if not launcher.samefile(artifact):
-                    assert launcher.resolve().is_relative_to(smoke_rig.work_dir)
-        for harness in ("pi", "opencode"):
-            expected = wheel.read(f"mz_relay/native/adapters/{harness}/mz_relay.ts")
-            matches = [
-                file
-                for file in smoke_rig.work_dir.rglob("*.ts")
-                if file.read_bytes() == expected
-                and "site-packages" not in file.parts
-                and "fixture-site" not in file.parts
-            ]
-            assert matches, f"{harness} adapter was not installed"
-
-    if kind == "pyapp":
-        invocations = [json_object(line) for line in smoke_rig.witness.read_text().splitlines()]
-        commands = [row["args"] for row in invocations]
-        assert ["version"] in commands
-        for command in ("mcp", "stop"):
-            assert any(isinstance(args, list) and args[:1] == [command] for args in commands)
-        assert any(
-            isinstance(args, list) and args[:1] == ["daemon"] and "--ui" in args
-            for args in commands
-        )
-        mcp = [json.loads(line) for line in smoke_rig.mcp_witness.read_text().splitlines()]
-        assert ["initialize", None] in mcp
-        assert ["tools/list", None] in mcp
-        assert ["tools/call", "peers"] in mcp
-        assert mcp.index(["initialize", None]) < mcp.index(["tools/call", "peers"])
-        for line in smoke_rig.ui_witness.read_text().splitlines():
-            token, mode = json.loads(line)
-            assert mode == 0o600
-            assert token not in (result.stdout + result.stderr + smoke_rig.report.read_text())
-        for row in invocations:
-            assert isinstance(cwd := row["cwd"], str)
-            assert Path(cwd).is_relative_to(smoke_rig.work_dir)
-            assert isinstance(env := row["env"], dict)
-            for key in PRIVATE_ENV:
-                assert isinstance(value := env[key], str), key
-                assert Path(value).resolve().is_relative_to(smoke_rig.work_dir), key
-                assert Path(value).stat().st_mode & 0o077 == 0, key
-            for key in FOREIGN_ENV[:-1]:
-                assert env[key] is None, key
-            assert env["PYAPP"] != "/nonexistent/foreign-pyapp"
-
-    assert not list(smoke_rig.work_dir.rglob("relayd.sock"))
-    assert not smoke_rig.live_pids()
+    code, trace, diagnostics = smoke_rig.invoke(kind, artifact)
+    assert code == 0, diagnostics
+    assert smoke_rig.report.is_file()
+    assert sha256(artifact) in smoke_rig.report.read_text()
+    version = smoke_rig.wheel.name.split("-")[1]
+    wires = trace.writes()
+    rpc = successful_rpc(wires)
+    assert_authenticated_ui(wires)
+    mcp = assert_registered_mcp(trace, wires, rpc, version)
+    assert_archive_round_trip(rpc, smoke_rig.work_dir)
+    trace.assert_daemons_exited(expected=True)
+    cli = {
+        pid
+        for pid in trace.lines
+        if any(item.command("version") for item in trace.invocations(pid))
+        and any("mz_relay" in path.parts for path in trace.opened(pid))
+    }
+    assert cli, "packaged CLI never ran"
+    assert any(
+        item.pid in cli and item.fd == 1 and item.data == f"mz-relay {version}\n".encode()
+        for item in wires
+    ), "expected version output did not come from the packaged CLI"
+    assert_packaged_processes(smoke_rig, trace, cli | mcp | trace.daemon_pids(), kind)
+    assert_native_assets(smoke_rig, artifact, kind, version)
 
 
-@pytest.mark.parametrize(("fault", "phase"), [("version", "cli"), ("mcp", "stdio_mcp")])
-def test_packaged_smoke_redacts_failures_and_cleans_up(
-    smoke_rig: SmokeRig, fault: str, phase: str
-) -> None:
-    result = smoke_rig.invoke("pyapp", smoke_rig.pyapp(fault))
-    assert result.returncode != 0
-    report_text = smoke_rig.report.read_text()
-    report = json_object(report_text)
-    assert isinstance(checks := report["checks"], dict)
-    assert checks[phase] == "fail"
-    diagnostics = result.stdout + result.stderr + report_text
+@pytest.mark.parametrize("fault", ["version", "mcp"])
+def test_packaged_smoke_redacts_failures_and_cleans_up(smoke_rig: SmokeRig, fault: str) -> None:
+    code, trace, diagnostics = smoke_rig.invoke("pyapp", smoke_rig.pyapp(fault))
+    assert code != 0
     assert "fixture runtime failure" in diagnostics
-    for secret in (TOKEN, COOKIE, "u19-fixture-provider-key"):
-        assert secret not in diagnostics
-    invocations = [json_object(line)["args"] for line in smoke_rig.witness.read_text().splitlines()]
+    failed = {
+        pid
+        for pid in trace.lines
+        if any(item.command(fault) for item in trace.invocations(pid))
+        and "+++ exited with 71 +++" in trace.lines[pid][-1]
+    }
+    assert failed, "harness failed before hitting the injected runtime error"
+    trace.assert_daemons_exited(expected=fault == "mcp")
     if fault == "mcp":
-        assert any(isinstance(args, list) and args[:1] == ["daemon"] for args in invocations)
-        assert checks["shutdown"] == "pass"
-    assert not list(smoke_rig.work_dir.rglob("relayd.sock"))
-    assert not smoke_rig.live_pids()
+        ready = [
+            row
+            for row in successful_rpc(trace.writes())
+            if row.request["op"] == "hello" and row.result.get("daemon_pid") in trace.daemon_pids()
+        ]
+        first_fault = min(float(trace.lines[pid][-1].split(" ", 1)[0]) for pid in failed)
+        assert any(row.receiver.time < first_fault for row in ready), (
+            "the daemon never answered before MCP failed"
+        )
