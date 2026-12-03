@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -103,7 +104,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-root = Path(os.environ["FIXTURE_ROOT"])
+root = Path(__file__).resolve().parents[1]
+fixture = json.loads((root / "fixture.json").read_text())
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
 events = root / "tools.jsonl"
@@ -113,7 +115,7 @@ def record(**event):
         print(json.dumps({"tool": tool, **event}), file=out)
 
 if tool == "uname":
-    choices = {"-s": os.environ["FIXTURE_OS"], "-m": os.environ["FIXTURE_ARCH"]}
+    choices = {"-s": fixture["os"], "-m": fixture["arch"]}
     flags = "".join(arg[1:] for arg in args if arg.startswith("-"))
     print(" ".join(choices["-" + flag] for flag in "sm" if flag in flags) or choices["-s"])
 elif tool == "curl":
@@ -147,7 +149,29 @@ elif tool == "cargo":
         print("cargo " + pin)
         raise SystemExit(0)
     assert re.fullmatch(r"\d+\.\d+\.\d+", pin), pin
-    assert "build" in args and "--locked" in args and "--release" in args, args
+    if "fetch" in args:
+        record(tool="cargo-fetch", pin=pin, locked="--locked" in args)
+        if key := fixture.get("change_after_fetch"):
+            path = Path(os.environ[key])
+            path.chmod(0o600)
+            path.write_bytes(b"unexpected bytes after dependency fetch")
+        raise SystemExit(0)
+    assert "build" in args and "--release" in args, args
+    assert "--locked" in args or "--frozen" in args, args
+    record(
+        tool="cargo-boundary",
+        pin=pin,
+        frozen="--frozen" in args,
+        cargo_home=os.environ.get("CARGO_HOME"),
+        cargo_config=any(Path(name).exists() for name in (".cargo/config", ".cargo/config.toml")),
+        overrides_absent=all(
+            "caller-poison" not in os.environ.get(name, "")
+            for name in ("CC", "LD", "LDFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+                         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "RUSTC_WRAPPER", "RUSTC")
+        ),
+        configured_linker=os.environ.get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER"),
+        rustc=os.environ.get("RUSTC"),
+    )
     assert Path("Cargo.lock").is_file()
     paths = {}
     for name in ("PYAPP_PROJECT_PATH", "PYAPP_DISTRIBUTION_PATH"):
@@ -219,9 +243,19 @@ class BuildRig:
         wheel: Path | None = None,
         digest: str | None = None,
         upstream_asset: str | None = None,
+        change_after_fetch: str | None = None,
         **overrides: str,
     ) -> subprocess.CompletedProcess[str]:
         self.output.parent.mkdir(exist_ok=True)
+        (self.root / "fixture.json").write_text(
+            json.dumps(
+                {
+                    "os": overrides.pop("FIXTURE_OS", "Linux"),
+                    "arch": overrides.pop("FIXTURE_ARCH", "x86_64"),
+                    "change_after_fetch": change_after_fetch,
+                }
+            )
+        )
         archives: list[str] = []
         # Use a valid local archive for the other input so its checksum
         # cannot mask the release-default check for the selected download.
@@ -252,9 +286,6 @@ class BuildRig:
                 **SHARED_ENV,
                 "PATH": f"{self.root / 'bin'}:{os.defpath}",
                 "HOME": str(self.root),
-                "FIXTURE_ROOT": str(self.root),
-                "FIXTURE_OS": "Linux",
-                "FIXTURE_ARCH": "x86_64",
                 "RUSTUP_TOOLCHAIN": "stable",
                 "PYAPP_PROJECT_PATH": "/wrong.whl",
                 "PYAPP_EXEC_SPEC": "foreign.module:main",
@@ -352,6 +383,93 @@ def test_build_uses_same_pins_and_target_under_caller_overrides(build_rig: Build
     assert actual == expected
 
 
+def use_test_source(build_rig: BuildRig, extra: Mapping[str, bytes]) -> BuildRig:
+    source = build_rig.root / "source.tgz"
+    make_tar(
+        source,
+        {
+            "fixture/Cargo.toml": b'[package]\nname="pyapp"\nversion="0.0.0"\n',
+            "fixture/Cargo.lock": b"version = 4\n",
+            **extra,
+        },
+    )
+    return BuildRig(
+        build_rig.root, build_rig.wheel, {**build_rig.archive_digests, "source": sha256(source)}
+    )
+
+
+def test_source_archive_cannot_replace_the_verified_wheel(build_rig: BuildRig) -> None:
+    rig = use_test_source(build_rig, {f"fixture/project/{build_rig.wheel.name}": b"impostor"})
+    assert_build_provenance(rig, rig.invoke())
+
+
+@pytest.mark.parametrize("entry", ["/unsafe", "fixture/../../unsafe"])
+def test_build_rejects_unsafe_source_archive_paths(build_rig: BuildRig, entry: str) -> None:
+    rig = use_test_source(build_rig, {entry: b"outside the crate"})
+    result = rig.invoke()
+    assert result.returncode != 0
+    assert re.search(r"unsafe.*archive|archive.*path", result.stderr, re.IGNORECASE)
+    assert not rig.witness.exists()
+    assert not list(rig.output.parent.iterdir())
+
+
+@pytest.mark.parametrize("variable", ["PYAPP_PROJECT_PATH", "PYAPP_DISTRIBUTION_PATH"])
+def test_build_rechecks_staged_inputs_after_dependency_fetch(
+    build_rig: BuildRig, variable: str
+) -> None:
+    result = build_rig.invoke(change_after_fetch=variable)
+    assert_archive_rejected(build_rig, result)
+    events = [json_object(line) for line in build_rig.witness.read_text().splitlines()]
+    assert any(event["tool"] == "cargo-fetch" for event in events)
+
+
+def test_build_uses_clean_cargo_config_and_frozen_pinned_toolchain(build_rig: BuildRig) -> None:
+    rig = use_test_source(
+        build_rig,
+        {
+            "fixture/.cargo/config.toml": b'[build]\nrustc-wrapper = "caller-poison"\n',
+        },
+    )
+    caller_cargo = rig.root / "caller-cargo"
+    caller_cargo.mkdir()
+    (caller_cargo / "config.toml").write_text('[build]\nrustc-wrapper = "caller-poison"\n')
+    result = rig.invoke(
+        CARGO_HOME=str(caller_cargo),
+        RUSTFLAGS="caller-poison",
+        LD="caller-poison",
+        CC="caller-poison",
+        LDFLAGS="caller-poison",
+        RUSTC_WRAPPER="caller-poison",
+        RUSTC="caller-poison",
+        CARGO_ENCODED_RUSTFLAGS="caller-poison",
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="caller-poison",
+    )
+    built = assert_build_provenance(rig, result)
+    events = [json_object(line) for line in rig.witness.read_text().splitlines()]
+    fetch, compile_boundary = [row for row in events if row["tool"] != "cargo"]
+    assert fetch["tool"] == "cargo-fetch"
+    assert fetch["locked"] is True
+    assert compile_boundary["tool"] == "cargo-boundary"
+    assert compile_boundary["frozen"] is True
+    assert compile_boundary["pin"] == fetch["pin"] == built["pin"] == "1.97.1"
+    assert compile_boundary["cargo_home"] != str(caller_cargo)
+    assert Path(str(compile_boundary["cargo_home"])).is_absolute()
+    assert Path(str(compile_boundary["rustc"])).parts[-3:] == (
+        "1.97.1-x86_64-unknown-linux-gnu",
+        "bin",
+        "rustc",
+    )
+    assert compile_boundary["cargo_config"] is False
+    assert compile_boundary["overrides_absent"] is True
+    receipt = json_object(rig.output.with_name(rig.output.name + ".json").read_text())
+    linker = as_object(receipt["host_linker"])
+    assert linker["driver"] == compile_boundary["configured_linker"]
+    for name in ("driver", "linker"):
+        tool = Path(str(linker[name]))
+        assert tool.is_absolute()
+        assert linker[f"{name}_sha256"] == sha256(tool)
+
+
 def assert_archive_rejected(build_rig: BuildRig, result: subprocess.CompletedProcess[str]) -> None:
     assert result.returncode != 0
     assert re.search(
@@ -447,6 +565,10 @@ private_root = None
 if command[:1] == ["--observe-settings"]:
     private_root = Path(command[1]).resolve()
     command = command[2:]
+cancel_signal = None
+if command[:1] == ["--cancel-signal"]:
+    cancel_signal = int(command[1])
+    command = command[2:]
 trace = root / "syscall"
 tracer = Path(strace).resolve()
 
@@ -523,6 +645,13 @@ with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
         deadline = time.monotonic() + timeout
         while process.poll() is None and time.monotonic() < deadline:
             observe_children(private_root, settings)
+            run_dir = private_root / "source" / "run"
+            if (
+                cancel_signal and (run_dir / "relayd.sock").exists()
+                and any(run_dir.glob("ui-*.html"))
+            ):
+                process.send_signal(cancel_signal)
+                cancel_signal = None
             time.sleep(0.01)
         timeout = max(0, deadline - time.monotonic())
     try:
@@ -564,6 +693,8 @@ with (root / "stdout").open("wb") as out, (root / "stderr").open("wb") as err:
         if not tracing or time.monotonic() >= deadline:
             break
         time.sleep(0.02)
+    if code < 0:
+        code = 128 - code
     (root / "outcome.json").write_text(json.dumps({
         "code": code, "leaked": sorted(leaked), "remaining": sorted(remaining),
         "tracers": sorted(tracing),
@@ -829,7 +960,9 @@ class SmokeRig:
     def passwd_home(self) -> Path:
         return self.root / "sandbox-passwd-home"
 
-    def invoke(self, kind: str, artifact: Path) -> tuple[int, Trace, str]:
+    def invoke(
+        self, kind: str, artifact: Path, *, cancel: signal.Signals | None = None
+    ) -> tuple[int, Trace, str]:
         assert SMOKE.is_file(), "missing packaged smoke entry point"
         interpreter = str(Path(sys.executable).resolve())
         caller = self.root / "caller"
@@ -838,6 +971,7 @@ class SmokeRig:
             [
                 "--observe-settings",
                 str(self.work_dir),
+                *(["--cancel-signal", str(cancel.value)] if cancel is not None else []),
                 interpreter,
                 "-I",
                 CANDIDATE_SMOKE,
@@ -864,6 +998,8 @@ class SmokeRig:
         )
         assert not list(self.passwd_home.iterdir()), "packaged commands used the passwd home"
         assert not list(self.work_dir.rglob("relayd.sock")), "relay socket survived shutdown"
+        assert not list(self.work_dir.rglob("ui-*.html")), "login page survived shutdown"
+        assert not list(self.work_dir.rglob("operator.key")), "fixture retained an operator key"
         trace = Trace.load(self.root / "observer")
         trace.assert_offline()
         settings = json_object((self.root / "observer" / "settings.json").read_text())
@@ -1374,3 +1510,13 @@ def test_packaged_smoke_redacts_failures_and_cleans_up(smoke_rig: SmokeRig, faul
         assert any(row.receiver.time < first_fault for row in ready), (
             "the daemon never answered before MCP failed"
         )
+
+
+@pytest.mark.parametrize("cancel", [signal.SIGTERM, signal.SIGINT])
+def test_packaged_smoke_cancellation_stops_serving_daemon(
+    smoke_rig: SmokeRig, cancel: signal.Signals
+) -> None:
+    code, trace, _ = smoke_rig.invoke("pyapp", smoke_rig.pyapp(), cancel=cancel)
+    assert code == 128 + cancel
+    trace.assert_daemons_exited(expected=True)
+    assert smoke_rig.report.is_file()

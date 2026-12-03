@@ -52,7 +52,7 @@ done
 
 [[ $(uname -s) == Linux ]] || fail 'supported platform is Linux'
 [[ $(uname -m) == x86_64 ]] || fail 'unsupported architecture; expected x86_64'
-getconf GNU_LIBC_VERSION >/dev/null || fail 'the target requires glibc'
+glibc=$(getconf GNU_LIBC_VERSION) || fail 'the target requires glibc'
 [[ $wheel == *.whl ]] || fail 'wheel must have a .whl suffix'
 [[ -f $wheel ]] || fail 'wheel file is missing'
 [[ -n $output ]] || fail '--output is required'
@@ -80,12 +80,12 @@ stage_archive() {
 }
 
 workspace=$(mktemp -d)
+workspace=$(realpath -- "$workspace")
 trap 'rm -rf -- "$workspace"' EXIT
 wheel_name=${wheel##*/}
-mkdir -p "$workspace/src/project"
-cp -- "$wheel" "$workspace/src/project/$wheel_name"
-verify_digest "$workspace/src/project/$wheel_name" "$wheel_sha" wheel
-python3 -I - "$workspace/src/project/$wheel_name" <<'PY'
+cp -- "$wheel" "$workspace/$wheel_name"
+verify_digest "$workspace/$wheel_name" "$wheel_sha" wheel
+python3 -I - "$workspace/$wheel_name" <<'PYCODE'
 import sys
 from zipfile import BadZipFile, ZipFile
 
@@ -100,32 +100,151 @@ try:
             raise SystemExit("invalid mz-relay wheel")
 except BadZipFile:
     raise SystemExit("wheel is not a valid ZIP archive") from None
-PY
+PYCODE
 
 stage_archive "$source_archive" "$source_sha" "$source_url" "$source_pin" "$workspace/source.tgz" PyApp-source
 stage_archive "$dist_archive" "$dist_sha" "$dist_url" "$dist_pin" "$workspace/distribution.tar.gz" Python-distribution
-tar --extract --gzip --file "$workspace/source.tgz" --directory "$workspace/src" --strip-components=1 \
-  --no-same-owner --no-same-permissions
-mv -- "$workspace/distribution.tar.gz" "$workspace/src/distribution.tar.gz"
+mkdir "$workspace/src"
+# Accept only the regular files and directories of a single crate root.
+# Cargo settings from the archive are outside the release build policy.
+python3 -I - "$workspace/source.tgz" "$workspace/src" <<'PYCODE'
+import sys
+import tarfile
+from pathlib import PurePosixPath
 
-# These settings control embedded bytes and runtime network behavior. Ignore inherited overrides.
-while read -r name; do
-  case "$name" in
-    PYAPP* | CARGO_* | RUSTUP_TOOLCHAIN | RUSTFLAGS | RUSTC*)
-      case "$name" in CARGO_HOME) continue ;; esac
-      unset "$name"
-      ;;
-  esac
-done < <(compgen -e)
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    members = []
+    roots = set()
+    seen = set()
+    for member in archive.getmembers():
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or not path.parts or ".." in path.parts or not (
+            member.isfile() or member.isdir()
+        ):
+            raise SystemExit("unsafe source archive path or file type")
+        root, *parts = path.parts
+        roots.add(root)
+        if not parts:
+            if not member.isdir():
+                raise SystemExit("unsafe source archive root")
+            continue
+        if parts[0] == ".cargo":
+            continue
+        name = "/".join(parts)
+        if name in seen:
+            raise SystemExit("unsafe duplicate source archive path")
+        seen.add(name)
+        members.append(member.replace(name=name))
+    if len(roots) != 1 or not {"Cargo.toml", "Cargo.lock"} <= seen:
+        raise SystemExit("source archive must contain one locked Cargo project")
+    archive.extractall(sys.argv[2], members=members, filter="data")
+PYCODE
+
+embedded=$(mktemp -d "$workspace/src/.relay-inputs.XXXXXX")
+wheel_input="$embedded/$wheel_name"
+dist_input="$embedded/distribution.tar.gz"
+mv -- "$workspace/$wheel_name" "$wheel_input"
+mv -- "$workspace/distribution.tar.gz" "$dist_input"
+chmod 400 -- "$wheel_input" "$dist_input"
+
+# Cargo searches the crate and each ancestor, even with a private CARGO_HOME.
+directory="$workspace/src"
+while :; do
+  for config in "$directory/.cargo/config" "$directory/.cargo/config.toml"; do
+    [[ ! -e $config && ! -L $config ]] || fail 'unexpected Cargo config above build directory'
+  done
+  [[ $directory != / ]] || break
+  directory=$(dirname -- "$directory")
+done
+
+cargo_exec=$(type -P cargo) || fail 'rustup cargo is required'
+rustup_home=$(realpath -- "${HOME:?HOME is required for the pinned Rust toolchain}/.rustup")
+rust_bin="$rustup_home/toolchains/$rust_version-$target/bin"
+driver=$(realpath -e /usr/bin/gcc) || fail 'the GNU compiler driver is required'
+linker=$(realpath -e /usr/bin/ld.bfd) || fail 'the GNU BFD linker is required'
+[[ -x $driver && -x $linker && $(realpath -e /usr/bin/cc) == "$driver" ]] ||
+  fail 'expected the host GNU compiler and BFD linker'
+case "$(env -i PATH=/usr/bin:/bin LC_ALL=C "$driver" -dumpmachine)" in
+  x86_64-linux-gnu | x86_64-unknown-linux-gnu) ;;
+  *) fail "the host compiler must target $target" ;;
+esac
+driver_hash=$(sha256sum <"$driver")
+linker_hash=$(sha256sum <"$linker")
+lock_hash=$(sha256sum <"$workspace/src/Cargo.lock")
+mkdir "$workspace/cargo-home" "$workspace/home" "$workspace/tmp"
+cargo_env=(
+  PATH=/usr/bin:/bin LC_ALL=C
+  "HOME=$workspace/home" "CARGO_HOME=$workspace/cargo-home"
+  "RUSTUP_HOME=$rustup_home" "TMPDIR=$workspace/tmp"
+  "RUSTC=$rust_bin/rustc" "RUSTDOC=$rust_bin/rustdoc"
+  "CC=$driver" AR=/usr/bin/ar
+  "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$driver"
+  'RUSTFLAGS=-C link-arg=-B/usr/bin/ -C link-arg=-fuse-ld=bfd'
+)
+relative=${embedded##*/}
 (
   cd "$workspace/src"
-  export PYAPP_PROJECT_PATH="project/$wheel_name"
-  export PYAPP_EXEC_SPEC=mz_relay.runtime_assets:pyapp_main PYAPP_PASS_LOCATION=1
-  export PYAPP_DISTRIBUTION_PATH=distribution.tar.gz PYAPP_DISTRIBUTION_PATH_PREFIX=python
-  export PYAPP_DISTRIBUTION_PYTHON_PATH=bin/python3 PYAPP_DISTRIBUTION_PIP_AVAILABLE=1
-  export PYAPP_DISTRIBUTION_ID=3.12 PYAPP_PYTHON_VERSION=3.12 PYAPP_UV_ENABLED=0
-  export PYAPP_PIP_EXTRA_ARGS='--no-index --no-deps --disable-pip-version-check'
-  cargo "+$rust_version" build --locked --release --target "$target"
+  pyapp_env=(
+    "PYAPP_PROJECT_PATH=$relative/$wheel_name"
+    PYAPP_EXEC_SPEC=mz_relay.runtime_assets:pyapp_main PYAPP_PASS_LOCATION=1
+    "PYAPP_DISTRIBUTION_PATH=$relative/distribution.tar.gz" PYAPP_DISTRIBUTION_PATH_PREFIX=python
+    PYAPP_DISTRIBUTION_PYTHON_PATH=bin/python3 PYAPP_DISTRIBUTION_PIP_AVAILABLE=1
+    PYAPP_DISTRIBUTION_ID=3.12 PYAPP_PYTHON_VERSION=3.12 PYAPP_UV_ENABLED=0
+    'PYAPP_PIP_EXTRA_ARGS=--no-index --no-deps --disable-pip-version-check'
+  )
+  python3 -I - "$workspace/expected-crates.json" <<'PYCODE'
+import json
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+with Path("Cargo.lock").open("rb") as lock:
+    packages = tomllib.load(lock).get("package", [])
+expected = {}
+for package in packages:
+    if "source" not in package:
+        continue
+    checksum = package.get("checksum", "")
+    if package["source"] != "registry+https://github.com/rust-lang/crates.io-index" or not re.fullmatch(
+        r"[0-9a-f]{64}", checksum
+    ):
+        raise SystemExit("Cargo.lock contains a dependency without a pinned crates.io checksum")
+    expected[f"{package['name']}-{package['version']}.crate"] = checksum
+Path(sys.argv[1]).write_text(json.dumps(expected, sort_keys=True), encoding="utf-8")
+PYCODE
+  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" "+$rust_version" fetch --locked --target "$target"
+  verify_digest Cargo.lock "${lock_hash%% *}" Cargo.lock
+  python3 -I - "$workspace" <<'PYCODE'
+import hashlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+workspace = Path(sys.argv[1])
+cargo_home = workspace / "cargo-home"
+expected = json.loads((workspace / "expected-crates.json").read_text(encoding="utf-8"))
+verified = {}
+for crate in (cargo_home / "registry" / "cache").glob("*/*.crate"):
+    with crate.open("rb") as stream:
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+    if checksum != expected.get(crate.name):
+        raise SystemExit(f"Cargo dependency checksum mismatch: {crate.name}")
+    verified[crate.name] = checksum
+if expected and not verified:
+    raise SystemExit("Cargo fetch produced no checksum-verified dependency archives")
+# Force any later extraction to use the verified archives, not a pre-extracted tree.
+extracted = cargo_home / "registry" / "src"
+if extracted.exists():
+    shutil.rmtree(extracted)
+(workspace / "dependencies.json").write_text(json.dumps(verified, sort_keys=True), encoding="utf-8")
+PYCODE
+  verify_digest "$driver" "${driver_hash%% *}" host-compiler-driver
+  verify_digest "$linker" "${linker_hash%% *}" host-linker
+  verify_digest "$wheel_input" "$wheel_sha" wheel
+  verify_digest "$dist_input" "${dist_sha:-$dist_pin}" Python-distribution
+  env -i "${cargo_env[@]}" "${pyapp_env[@]}" "$cargo_exec" "+$rust_version" build --frozen --release --target "$target"
 )
 binary="$workspace/src/target/$target/release/pyapp"
 python3 -I - "$binary" <<'PY'
@@ -139,7 +258,9 @@ PY
 
 mkdir -p -- "$(dirname -- "$output")"
 python3 -I - "$output" "$binary" "$target" "$rust_version" "$pyapp_version" "$wheel_name" "${wheel_sha,,}" \
-  "${source_archive:-$source_url}" "${source_sha:-$source_pin}" "${dist_archive:-$dist_url}" "${dist_sha:-$dist_pin}" <<'PY'
+  "${source_archive:-$source_url}" "${source_sha:-$source_pin}" "${dist_archive:-$dist_url}" "${dist_sha:-$dist_pin}" \
+  "$driver" "${driver_hash%% *}" "$linker" "${linker_hash%% *}" "$glibc" "${lock_hash%% *}" \
+  "$workspace/dependencies.json" <<'PY'
 import hashlib
 import json
 import os
@@ -148,7 +269,8 @@ import sys
 from pathlib import Path
 
 output, binary = map(Path, sys.argv[1:3])
-target, rust, pyapp, wheel, wheel_sha, source, source_sha, dist, dist_sha = sys.argv[3:]
+target, rust, pyapp, wheel, wheel_sha, source, source_sha, dist, dist_sha = sys.argv[3:12]
+driver, driver_sha, linker, linker_sha, glibc, lock_sha, dependencies = sys.argv[12:]
 with binary.open("rb") as stream:
     digest = hashlib.file_digest(stream, "sha256").hexdigest()
 report = {
@@ -156,6 +278,12 @@ report = {
     "wheel": wheel, "wheel_sha256": wheel_sha, "binary_sha256": digest,
     "pyapp_source": source, "pyapp_source_sha256": source_sha.lower(),
     "python_distribution": dist, "python_distribution_sha256": dist_sha.lower(),
+    "host_glibc": glibc, "cargo_lock_sha256": lock_sha,
+    "host_linker": {
+        "driver": driver, "driver_sha256": driver_sha, "linker": linker, "linker_sha256": linker_sha,
+    },
+    "cargo": {"fetch": "locked", "build": "frozen",
+              "verified_crates": json.loads(Path(dependencies).read_text(encoding="utf-8"))},
 }
 with output.open("xb") as destination:
     try:
