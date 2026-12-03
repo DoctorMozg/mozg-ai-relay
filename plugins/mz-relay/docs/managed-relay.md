@@ -77,6 +77,8 @@ These profiles illustrate the config format. Check each account, CLI and model o
 
 ## Create, save and start the team
 
+The sample uses dedicated Git worktrees. Before starting the team, create an owner-only `worktrees/` directory in the Relay state directory, outside the source checkout and Git store. With `MZ_RELAY_HOME` set, this is `$MZ_RELAY_HOME/state/worktrees`. Otherwise it is `${XDG_STATE_HOME:-$HOME/.local/state}/mz-relay/worktrees` for the local OS account. Use mode `0700` for the directory.
+
 Start the daemon from a local operator terminal and keep it open. If a relay daemon is already running for this relay home, stop it with `mz-relay stop` before starting the UI. Open the local sign-in page if the browser fails to open. Use `--ui-port PORT` to select a loopback port. The Managed view can create projects, edit teams, start workers and handle recovery and archives.
 
 ```bash
