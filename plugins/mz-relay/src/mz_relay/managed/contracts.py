@@ -34,6 +34,7 @@ class ControlAction(StrEnum):
     DISPATCH = "dispatch"
     SAVE = "save"
     EXPORT = "export"
+    SET_ACCESS = "set_access"
     RESTART = "restart"
 
 

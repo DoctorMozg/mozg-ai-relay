@@ -70,6 +70,12 @@ LIVE_CLAIM = """
         AND a.process_state IN ('starting', 'running'))
 """
 
+_PROJECT_ACCESS = """
+    SELECT CASE WHEN p.archived AND COALESCE(g.access, p.default_access) = 'write'
+        THEN 'read' ELSE COALESCE(g.access, p.default_access) END
+    FROM projects p LEFT JOIN grants g ON g.project = p.name AND g.agent = ?
+"""
+
 
 def board_args(args: Mapping[str, object], allowed: set[str]) -> ExtArgs:
     return ExtArgs(args, allowed, LIMITS)
@@ -91,16 +97,16 @@ def not_found(what: str) -> ExtensionError:
 
 
 def access(db: sqlite3.Connection, project: str, agent: str) -> str:
-    row = db.execute(
-        "SELECT p.default_access, p.archived, g.access FROM projects p "
-        "LEFT JOIN grants g ON g.project = p.name AND g.agent = ? WHERE p.name = ?",
-        (agent, project),
-    ).fetchone()
-    if row is None:
-        return "none"
-    level = str(row["access"] or row["default_access"])
-    # An archived project stays readable for whoever could read it.
-    return "read" if row["archived"] and level == "write" else level
+    row = db.execute(f"{_PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
+    return "none" if row is None else str(row[0])
+
+
+def renew_static_claims(db: sqlite3.Connection, agent: str, now: float) -> None:
+    db.execute(
+        "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
+        f"AND attempt_id IS NULL AND ({_PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
+        (now + LEASE_S, agent, agent),
+    )
 
 
 def require(db: sqlite3.Connection, me: AgentSpec, project: str, need: str) -> None:
@@ -295,7 +301,12 @@ def _reclaim(db: sqlite3.Connection, now: float, attempt: AttemptRef | None) -> 
 
 def can_resume_claim(db: sqlite3.Connection, task: sqlite3.Row) -> bool:
     if task["attempt_id"] is None:
-        return not managed_project(db, task["project"])
+        assignee = task["assignee"]
+        return (
+            assignee is not None
+            and not managed_project(db, task["project"])
+            and access(db, task["project"], assignee) == "write"
+        )
     if not db.execute(
         f"SELECT 1 FROM tasks WHERE id = ? AND {LIVE_CLAIM}", (task["id"],)
     ).fetchone():

@@ -168,6 +168,10 @@ Resolve `guides` relative to the configured guide roots and use skill IDs such a
 
 In the Board view, give the static orchestrator write access to the project. This is separate from its managed project authority. The orchestrator can then call `board_post` with `project`, `title`, `body` and `acceptance`. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
 
+The operator can give an orchestrator `project_set_access` by adding `"set_access"` to its `actions` in `managed.toml` and putting the Board project in its project scope. A Board-only project requires no repository or profile grant. A managed project also requires its repository alias in scope. Changing a managed worker's access requires its profile, and changing the managed project default requires all current team profiles.
+
+Pass `project`, `access` and `operation_id`. Omit `agent` to change the default, or supply a static roster name or current project worker ID to change an override. The levels are `none`, `read` and `write`. Use `inherit` to remove an agent override. Relay records the authenticated actor and applies a retried operation only once. The result includes the managed team revision when applicable.
+
 To require operator approval for an orchestrator's dispatches, set `human_decisions = true` and `dispatch_approval = true` in that orchestrator's `managed.toml` entry. Before dispatching, call `decision_request` with `kind = "approval"`, the Board `ticket`, the same `operation_id` you will use for dispatch, and a `dispatch` object containing `worker_id`. Include `attempt_id` in that object to bind approval to one attempt. The signed-in operator sees the proposed action and inputs in **Held for you**.
 
 After approval, call `project_dispatch` with the matching project, ticket, worker and operation ID. You can also pass the decision's `id` as `decision_id`. An exact retry returns the existing dispatch, and the relay checks current dispatch authority again before delivery.
