@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
+from mz_relay.ext import board_observation
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import (
@@ -34,7 +35,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 4
+    schema_version = 5
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -52,6 +53,8 @@ class Board:
             db.execute("""CREATE TABLE board_access_changes(
                 id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
                 agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
+        if from_version < 5:
+            board_observation.migrate(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [

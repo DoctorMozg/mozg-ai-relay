@@ -8,6 +8,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
 from mz_relay.clock import iso_utc
+from mz_relay.ext import board_observation
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.roster import AgentSpec
@@ -70,10 +71,14 @@ LIVE_CLAIM = """
         AND a.process_state IN ('starting', 'running'))
 """
 
-_PROJECT_ACCESS = """
+PROJECT_ACCESS = """
     SELECT CASE WHEN p.archived AND COALESCE(g.access, p.default_access) = 'write'
         THEN 'read' ELSE COALESCE(g.access, p.default_access) END
     FROM projects p LEFT JOIN grants g ON g.project = p.name AND g.agent = ?
+"""
+UNFINISHED_DEPENDENCIES = """
+    SELECT 1 FROM task_deps d JOIN tasks dependency ON dependency.id = d.depends_on
+    WHERE dependency.state != 'done'
 """
 
 
@@ -86,6 +91,7 @@ def transaction(db: sqlite3.Connection) -> Iterator[None]:
     db.execute("BEGIN IMMEDIATE")
     try:
         yield
+        board_observation.flush(db)
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -97,14 +103,14 @@ def not_found(what: str) -> ExtensionError:
 
 
 def access(db: sqlite3.Connection, project: str, agent: str) -> str:
-    row = db.execute(f"{_PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
+    row = db.execute(f"{PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
     return "none" if row is None else str(row[0])
 
 
 def renew_static_claims(db: sqlite3.Connection, agent: str, now: float) -> None:
     db.execute(
         "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
-        f"AND attempt_id IS NULL AND ({_PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
+        f"AND attempt_id IS NULL AND ({PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
         (now + LEASE_S, agent, agent),
     )
 
@@ -194,8 +200,7 @@ def any_task(db: sqlite3.Connection, task_id: str) -> sqlite3.Row:
 
 def ready(db: sqlite3.Connection, task_id: str) -> bool:
     return not db.execute(
-        "SELECT 1 FROM task_deps d JOIN tasks t ON t.id = d.depends_on "
-        "WHERE d.task = ? AND t.state != 'done'",
+        f"{UNFINISHED_DEPENDENCIES} AND d.task = ?",
         (task_id,),
     ).fetchone()
 
