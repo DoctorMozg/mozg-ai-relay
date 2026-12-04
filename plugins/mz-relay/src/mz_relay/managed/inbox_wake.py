@@ -216,13 +216,10 @@ class ManagedInboxWake:
             self.deps.supervisor.deps.worktree_root,
         )
         request = prepared.request
-        executable = profile.executable.stat()
         if (
             profile != request.profile
             or workspace_request != prepared.workspace_request
             or spec.initial_prompt != request.initial_prompt
-            or not os.path.samestat(executable, prepared.executable_stat)
-            or executable.st_ctime_ns != prepared.executable_stat.st_ctime_ns
             or not os.path.samestat(request.workspace.path.stat(), prepared.checkout_stat)
             or resolve_resources(
                 ResourceRequest(spec, config.guide_roots, config.skill_roots, True)
@@ -231,6 +228,7 @@ class ManagedInboxWake:
         ):
             raise RelayError("conflict", "prepared managed inbox launch inputs changed")
         verify_prepared_workspace(workspace_request, request.workspace)
+        request.check_executable()
 
     def statuses(self) -> dict[str, str]:
         with self.deps.records.connect() as db:

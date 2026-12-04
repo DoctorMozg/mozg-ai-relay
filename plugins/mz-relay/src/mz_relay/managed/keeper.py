@@ -89,6 +89,7 @@ class _Keeper:
             self.status = status
 
     def start(self, driver: HarnessDriver) -> None:
+        self.request.check_executable()
         capabilities = driver.validate(self.request.profile)
         if not capabilities.native_preload and any(
             skill.required and skill.mode is SkillMode.PRELOAD

@@ -21,18 +21,20 @@ import pytest
 from mz_relay import __version__
 from mz_relay.adapters.socket_adapter import SocketAdapter
 from mz_relay.identity import ManagedIdentity
+from mz_relay.managed import pi_driver
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillMode, WorkerSpec
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DeliveryRequest,
+    ExecutableIdentity,
     LaunchRequest,
     NativeSession,
     ProbeRequest,
     ProbeState,
 )
 from mz_relay.managed.keeper import _Keeper
-from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus
 from mz_relay.managed.pi_driver import PiDriver, _PiRpc
 from mz_relay.managed.resources import ResolvedResources, ResolvedSkill
 from mz_relay.managed.workspace import PreparedWorkspace
@@ -218,6 +220,39 @@ def pi_state(**changes: object) -> dict[str, object]:
             **changes,
         },
     }
+
+
+def test_pi_rejects_replacement_after_keeper_handoff(
+    launch_request: LaunchRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = launch_request.profile.executable
+    facts = replace(
+        launch_request,
+        auth_file=None,
+        executable_identity=ExecutableIdentity.from_stat(executable.stat()),
+    )
+    client = KeeperClient(tmp_path / "keeper", facts.attempt)
+    client.prepare(facts)
+    request = client.read_launch(client.directory)
+    assert request.executable_identity == facts.executable_identity
+    replacement = executable.with_name("replacement-pi")
+    replacement.touch(mode=0o700)
+    launch_args = pi_driver._launch_args
+
+    def replace_after_preparation(
+        request: LaunchRequest, capability: Path
+    ) -> tuple[list[str], dict[str, str]]:
+        args = launch_args(request, capability)
+        replacement.replace(executable)
+        return args
+
+    spawn = Mock()
+    monkeypatch.setattr(pi_driver, "_launch_args", replace_after_preparation)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(ValueError, match="prepared managed executable changed"):
+        PiDriver().start(request)
+    assert not replacement.exists()
+    spawn.assert_not_called()
 
 
 def test_pi_rpc_reads_queued_running_and_settled_activity() -> None:

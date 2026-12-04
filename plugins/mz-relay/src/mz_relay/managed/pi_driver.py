@@ -291,6 +291,7 @@ class PiDriver:
         if self._rpc is not None:
             raise ValueError("Pi was already started")
         args, env = _launch_args(request, request.auth_file)
+        request.check_executable()
         process = subprocess.Popen(
             args,
             cwd=request.workspace.path,

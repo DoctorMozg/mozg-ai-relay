@@ -32,7 +32,7 @@ from mz_relay.managed.contracts import (
     ProcessState,
     WorkspaceMode,
 )
-from mz_relay.managed.driver import LaunchRequest, ProbeState, incomplete_usage
+from mz_relay.managed.driver import ExecutableIdentity, LaunchRequest, ProbeState, incomplete_usage
 from mz_relay.managed.keeper_client import (
     KeeperClient,
     KeeperError,
@@ -297,10 +297,17 @@ class ManagedSupervisor:
                 ResourceRequest(spec, config.guide_roots, config.skill_roots, True)
             )
             keeper = self.deps.keeper(ref)
-            launch = LaunchRequest(ref, profile, workspace, resources, spec.initial_prompt, _WAIT_S)
-            identity = PreparedLaunch(
-                launch, workspace_request, executable_stat, workspace.path.stat()
+            launch = LaunchRequest(
+                ref,
+                profile,
+                workspace,
+                resources,
+                spec.initial_prompt,
+                _WAIT_S,
+                executable_identity=ExecutableIdentity.from_stat(executable_stat),
             )
+            identity = PreparedLaunch(launch, workspace_request, workspace.path.stat())
+            launch.check_executable()
             auth = keeper.prepare(launch)
             self.deps.set_credential(ref, auth.credential)
             handed_off = replace(

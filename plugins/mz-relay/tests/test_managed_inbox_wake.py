@@ -14,6 +14,7 @@ from mz_relay.delivery import DeliveryEngine, EngineDeps
 from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
+from mz_relay.managed import inbox_wake
 from mz_relay.managed.attempts import LaunchStage
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
@@ -21,6 +22,11 @@ from mz_relay.managed.driver import LaunchRequest
 from mz_relay.managed.keeper_client import KeeperPhase
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.team_data import current_attempt
+from mz_relay.managed.workspace import (
+    PreparedWorkspace,
+    WorkspaceRequest,
+    verify_prepared_workspace,
+)
 from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness
 from mz_relay.service import RelayService
@@ -68,6 +74,30 @@ def fake_keepers(
 
 def started(fake: OfflineRuntime) -> dict[AttemptRef, OfflineKeeper]:
     return {ref: keeper for ref, keeper in fake.keepers.items() if keeper.starts}
+
+
+def test_inbox_rejects_executable_replaced_during_git_verification(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    cold_worker: str,
+    fake_keepers: OfflineRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enroll(managed_files, cold_worker)
+    send(scenario)
+    executable = managed_files.config.with_name("runner")
+    replacement = executable.with_name("replacement-runner")
+    replacement.touch(mode=0o700)
+
+    def replace_during_verify(request: WorkspaceRequest, workspace: PreparedWorkspace) -> None:
+        replacement.replace(executable)
+        verify_prepared_workspace(request, workspace)
+
+    monkeypatch.setattr(inbox_wake, "verify_prepared_workspace", replace_during_verify)
+    service = scenario.service
+    service.runtime.reconcile(service.rig.service)
+    assert not replacement.exists()
+    assert started(fake_keepers) == {}
 
 
 @pytest.fixture

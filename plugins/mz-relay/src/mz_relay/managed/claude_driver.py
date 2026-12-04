@@ -521,6 +521,7 @@ class ClaudeDriver:
     def start(self, request: LaunchRequest) -> NativeSession:
         if self._stream is not None:
             raise ValueError("Claude attempt has already started")
+        request.check_executable()
         self.validate(request.profile)
         key = os.environ.get(_API_KEY) if _API_KEY in request.profile.environment else None
         if not key:
@@ -538,8 +539,10 @@ class ClaudeDriver:
             "CLAUDE_CONFIG_DIR": str(directory),
             _API_KEY: key,
         }
+        command = [*_managed_command(request, reference), *flags]
+        request.check_executable()
         child = subprocess.Popen(
-            [*_managed_command(request, reference), *flags],
+            command,
             cwd=request.workspace.path,
             env=env,
             stdin=subprocess.PIPE,

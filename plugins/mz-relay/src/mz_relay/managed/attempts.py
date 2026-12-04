@@ -86,7 +86,6 @@ class AttemptStatus:
 class PreparedLaunch:
     request: LaunchRequest
     workspace_request: WorkspaceRequest
-    executable_stat: stat_result
     checkout_stat: stat_result
 
 
