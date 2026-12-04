@@ -391,10 +391,11 @@ function App() {
     };
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
     source.addEventListener("reset", (event) => {
-      const { last_seq: head } = JSON.parse(event.data);
-      if (head < latest.current.head) setRelayRead("loading");
-      latest.current = stateReader.reset(head);
+      const { last_seq: head, stream_id: streamId } = JSON.parse(event.data);
+      latest.current = stateReader.reset(head, streamId);
+      if (latest.current.relay === null) setRelayRead("loading");
       setModel(latest.current);
+      setStream("live");
       reload();
       workReports.refresh();
       refreshDecisions();
@@ -404,8 +405,9 @@ function App() {
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
     // Hello confirms relayd answered. Board reconciles through replay or a reset.
     source.addEventListener("hello", (event) => {
-      const { head, last_seq: cursor } = JSON.parse(event.data);
-      const recreated = stateReader.hello(head ?? cursor);
+      const { head, last_seq: cursor, stream_id: streamId } = JSON.parse(event.data);
+      const { waitForReset, model: recreated } = stateReader.hello(head ?? cursor, streamId, cursor);
+      if (waitForReset) return;
       if (recreated) {
         latest.current = recreated;
         setModel(recreated);

@@ -1653,6 +1653,32 @@ test("failed initial relay read cannot present an empty roster or timeline", bro
   assert.equal(await browser.evaluate(hasText(dashboard, /No messages|0\/0 online/i)), false);
 });
 
+test("hello followed by a known reset refreshes core, Dashboard, work, decisions and Board once", browserOnly, async (t) => {
+  const relayState = { stream_id: "original" };
+  const ui = await serveUi(t, { relayState });
+  const browser = await openDashboard(t, ui.url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  await until(() => ui.boardOverviewReads() > 0, "initial Board overview");
+  await browser.until(`document.querySelector('.stream.live') !== null`);
+  await browser.evaluate(`(() => {
+    const fetch = window.fetch.bind(window);
+    window.streamReads = [];
+    window.fetch = (path, init) => {
+      window.streamReads.push(String(path));
+      return fetch(path, init);
+    };
+  })()`);
+
+  relayState.stream_id = "replacement";
+  ui.emit("hello", 20, { last_seq: 20, head: 2, stream_id: "replacement" });
+  ui.emit("reset", 2, { last_seq: 2, stream_id: "replacement" });
+  const paths = ["/api/state", "/api/managed", "/api/work", "/api/managed/decision_list", "/api/ext/board/overview"];
+  await browser.until(`${JSON.stringify(paths)}.every(path => window.streamReads.includes(path))`);
+  await browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  const reads = await browser.evaluate("window.streamReads");
+  for (const path of paths) assert.equal(reads.filter((read) => read === path).length, 1, path);
+});
+
 test("Board comments preserve the open ticket's priority draft without refreshing overview", browserOnly, async (t) => {
   const second = { ...ticket, id: "atlas-4", title: "Check rollback", priority: 2, project: "atlas", ready: false, creator: "user", acceptance: "", body: "" };
   const ui = await serveUi(t, { extraBoardTasks: [second] });

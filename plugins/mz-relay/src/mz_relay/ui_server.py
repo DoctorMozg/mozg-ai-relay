@@ -86,6 +86,7 @@ ERROR_STATUS = {
     "not_found": HTTPStatus.NOT_FOUND,
     "not_held": HTTPStatus.CONFLICT,
     "not_allowed": HTTPStatus.FORBIDDEN,
+    "state_unstable": HTTPStatus.SERVICE_UNAVAILABLE,
     "archive_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
     "restore_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
 }
@@ -383,17 +384,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # Message transitions and presence events commit with the rows they describe.
             # Retry a mixed read without holding the Store lock during roster lookups.
             for _ in range(STATE_READ_ATTEMPTS):
-                head = relay.call("watch", {})["last_seq"]
+                cursor = relay.call("watch", {})
+                head = cursor["last_seq"]
                 state = {
                     "status": relay.call("status", {}),
                     "peers": {"agents": peer_cards(relay.call)},
                     "held": relay.call("held", {}),
                     "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
                     "head": head,
+                    "stream_id": cursor.get("stream_id"),
                 }
                 if head == relay.call("watch", {})["last_seq"]:
                     return state
-        raise DaemonUnavailable("relay state changed during each snapshot read")
+        raise RelayError("state_unstable", "relay state changed during each snapshot read")
 
     def _agent_usage(self, names: list[str]) -> dict[str, object]:
         call = self.server.cfg.managed
@@ -430,18 +433,23 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _stream(self, since: int | None) -> None:
         # One relayd connection per stream: watch blocks it while nothing happens.
         with closing(self.server.cfg.connect()) as relay:
-            head = int(str(relay.call("watch", {})["last_seq"]))
+            cursor = relay.call("watch", {})
+            head = int(str(cursor["last_seq"]))
+            stream_id = cursor.get("stream_id")
             if since is None:
                 since = head
             # Only now is relayd known to answer; the page shows "live" on this event.
-            self._event("hello", {"last_seq": since, "head": head}, since)
+            self._event("hello", {"last_seq": since, "head": head, "stream_id": stream_id}, since)
+            if since > head:
+                since = head
+                self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
             while not self.server.stopping.is_set():
                 page = relay.call(
                     "watch", {"since": since, "timeout_s": KEEPALIVE_S}, timeout_s=KEEPALIVE_S + 5
                 )
                 if page.get("gap"):
                     since = int(str(page["last_seq"]))
-                    self._event("reset", {"last_seq": since}, since)
+                    self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
                     continue
                 events = page.get("events")
                 if not isinstance(events, list) or not events:

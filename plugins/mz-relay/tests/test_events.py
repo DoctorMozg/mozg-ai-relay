@@ -240,6 +240,8 @@ class TestWatchOp:
         assert result["events"] == []
         assert result["last_seq"] >= 2
         assert result["gap"] is False
+        assert result["stream_id"] == rig.call(rig.hello(client="cli"), "watch")["stream_id"]
+        assert "stream_id" not in rig.call(rig.hello(client="mcp"), "watch")
 
     def test_a_send_wakes_a_parked_watch_with_its_event(self, rig: ServiceRig) -> None:
         conn, token = rig.connect("alice")

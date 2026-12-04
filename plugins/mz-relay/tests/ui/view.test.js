@@ -46,7 +46,11 @@ function stateReadFixture() {
       return result;
     },
     reset: (head) => { current = reader.reset(head); },
-    hello: (head) => { current = reader.hello(head) ?? current; },
+    hello: (head, streamId, cursor = head) => {
+      const result = reader.hello(head, streamId, cursor);
+      current = result?.model ?? current;
+      return result;
+    },
   };
 }
 
@@ -119,19 +123,81 @@ test("overflow abandons an in-flight snapshot and schedules a fresh read", async
 test("a fresh SSE hello can restart core state at a recreated database head", async () => {
   const { reader, requests, current, hello } = stateReadFixture();
   const first = reader.reload();
-  requests[0].resolve(stateRows(90, [row("m1")]));
+  requests[0].resolve({ ...stateRows(90, [row("m1")]), stream_id: "old" });
   await first;
   const old = reader.reload();
-  hello(2);
+  hello(2, "replacement");
   assert.equal(requests[1].signal.aborted, true);
   assert.equal(current().head, 2);
   assert.deepEqual(current().log, []);
   const fresh = reader.reload();
-  requests[2].resolve(stateRows(2, [row("m2")], [], "mzr-new"));
+  requests[2].resolve({ ...stateRows(2, [row("m2")], [], "mzr-new"), stream_id: "replacement" });
   requests[1].resolve(stateRows(91, [row("m1")]));
   await Promise.all([old, fresh]);
   assert.equal(current().head, 2);
   assert.equal(current().agents[0].name, "mzr-new");
+});
+
+test("an older hello from the snapshot's own daemon leaves the newer model intact", async () => {
+  const { reader, requests, current, hello } = stateReadFixture();
+  const first = reader.reload();
+  requests[0].resolve({ ...stateRows(90, [row("m1")]), stream_id: "same" });
+  await first;
+  const newer = current();
+  assert.equal(hello(80, "same").waitForReset, false);
+  assert.equal(current(), newer);
+  assert.equal(hello(2, "replacement", 90).waitForReset, true);
+  assert.equal(current(), newer);
+});
+
+test("snapshot churn retries once even without a core stream event", async () => {
+  const { reader, requests, current, errors, observe } = stateReadFixture();
+  const first = reader.reload();
+  const churn = Object.assign(new Error("busy"), { code: "state_unstable", status: 503 });
+  requests[0].reject(churn);
+  observe({ kind: "ext", ext: "board", seq: 1 });
+  observe({ kind: "ext", ext: "work", seq: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(requests.length, 2);
+  requests[1].resolve(stateRows(2, [row("m1")]));
+  await first;
+  assert.deepEqual(errors, []);
+  assert.equal(current().log[0].id, "m1");
+
+  const exhausted = reader.reload();
+  requests[2].reject(churn);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  requests[3].reject(churn);
+  await exhausted;
+  assert.deepEqual(errors, [churn]);
+  assert.equal(requests.length, 4);
+});
+
+test("authorization and hard state errors are reported without retrying", async () => {
+  const { reader, requests, errors } = stateReadFixture();
+  for (const [index, status] of [401, 403, 503].entries()) {
+    const pending = reader.reload();
+    const hard = Object.assign(new Error("request failed"), { status, code: "daemon_unavailable" });
+    requests[index].reject(hard);
+    await pending;
+    assert.equal(errors[index], hard);
+  }
+  assert.equal(requests.length, 3);
+});
+
+test("a newer state read cancels the pending churn retry", async () => {
+  const { reader, requests, current, errors } = stateReadFixture();
+  const old = reader.reload();
+  requests[0].reject(Object.assign(new Error("busy"), { code: "state_unstable", status: 503 }));
+  await Promise.resolve();
+  await Promise.resolve();
+  const fresh = reader.reload();
+  requests[1].resolve(stateRows(7, [row("m1")]));
+  await Promise.all([old, fresh]);
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(errors, []);
+  assert.equal(current().head, 7);
 });
 
 test("a lower-head reset clears old identity and discards its pending state read", async () => {

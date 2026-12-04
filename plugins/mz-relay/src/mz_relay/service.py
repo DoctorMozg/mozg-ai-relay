@@ -13,7 +13,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from mz_relay import texts
 from mz_relay.adapters.codex_threads import CodexThreadMissing, lookup_thread
@@ -315,6 +315,7 @@ class RelayService:
         if not isinstance(deps, ServiceDeps):
             raise ValueError(f"deps must be ServiceDeps, got {type(deps).__name__}")
         self._deps = deps
+        self._stream_id = uuid4().hex
         self.stop_requested = threading.Event()
         self._conn_lock = threading.Lock()
         self._connections: set[int] = set()
@@ -1411,6 +1412,7 @@ class RelayService:
             "events": [_event_entry(event) for event in page.events],
             "last_seq": page.last_seq,
             "gap": page.gap,
+            **({"stream_id": self._stream_id} if since is None and conn.client == "cli" else {}),
         }
 
     def _wait(self, conn: ConnState, args: _Args) -> dict[str, object]:

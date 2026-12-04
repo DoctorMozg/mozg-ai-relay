@@ -17,7 +17,7 @@ import pytest
 from mz_relay import service
 from mz_relay.cli import Terminal, main
 from mz_relay.client import RelayClient
-from mz_relay.errors import DaemonUnavailable, RelayError
+from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.roster import USER_NAME
@@ -331,15 +331,16 @@ class TestActions:
             assert state["log"] == {"messages": [{"status": "acked", "read_head": 12}]}
             assert samples == [10, 12, 12, 12]
         else:
-            with pytest.raises(DaemonUnavailable):
+            with pytest.raises(RelayError) as raised:
                 handler._state()
+            assert raised.value.code == "state_unstable"
             assert samples == [10, 11, 11, 12, 12, 13]
 
     def test_stream_hello_distinguishes_the_resume_cursor_from_daemon_head(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         relay = Mock()
-        relay.call.return_value = {"last_seq": 2}
+        relay.call.return_value = {"last_seq": 2, "stream_id": "replacement"}
         handler = object.__new__(_Handler)
         handler.server = Mock(spec=UiServer)
         handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
@@ -350,7 +351,10 @@ class TestActions:
         handler._stream(90)
 
         relay.call.assert_called_once_with("watch", {})
-        send.assert_called_once_with("hello", {"last_seq": 90, "head": 2}, 90)
+        assert [call.args for call in send.call_args_list] == [
+            ("hello", {"last_seq": 90, "head": 2, "stream_id": "replacement"}, 90),
+            ("reset", {"last_seq": 2, "stream_id": "replacement"}, 2),
+        ]
 
     @pytest.mark.parametrize("later_batch_fails", [False, True])
     def test_agent_usage_is_batched_only_after_browser_sign_in(

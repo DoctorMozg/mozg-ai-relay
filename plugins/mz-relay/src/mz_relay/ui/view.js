@@ -69,17 +69,38 @@ export function createRelayStateReader(read, current, publish, onError) {
   const replayLimit = 256;
   let pending;
   let snapshotHead = -1;
+  let streamId;
   const invalidate = () => {
     const request = pending;
     pending = undefined;
     request?.controller.abort();
   };
-  const reset = (head) => {
+  const reset = (head, nextStreamId) => {
     invalidate();
     snapshotHead = -1;
     const model = current();
-    if (head < model.head) return { ...emptyModel(), usageEpoch: model.usageEpoch, head };
+    const replaced = nextStreamId && streamId && nextStreamId !== streamId;
+    streamId = nextStreamId ?? streamId;
+    if (replaced || head < model.head) return { ...emptyModel(), usageEpoch: model.usageEpoch, head };
     return { ...invalidateAgentUsage(model), head };
+  };
+  const readWithRetry = async (signal) => {
+    try {
+      return await read(signal);
+    } catch (error) {
+      if (error.code !== "state_unstable" || error.status !== 503 || signal.aborted) throw error;
+      await new Promise((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, 250);
+        signal.addEventListener("abort", done, { once: true });
+      });
+      if (signal.aborted) throw error;
+      return read(signal);
+    }
   };
   return {
     async reload() {
@@ -87,8 +108,10 @@ export function createRelayStateReader(read, current, publish, onError) {
       const request = { head: current().head, events: new Map(), controller: new AbortController() };
       pending = request;
       try {
-        const state = await read(request.controller.signal);
+        const state = await readWithRetry(request.controller.signal);
         if (pending !== request || state.head < request.head) return;
+        if (state.stream_id && streamId && state.stream_id !== streamId) return;
+        streamId ??= state.stream_id;
         let model = modelFromState(state, current());
         for (const event of request.events.values()) {
           if (event.seq > state.head) model = applyEvent(model, event).model;
@@ -120,8 +143,12 @@ export function createRelayStateReader(read, current, publish, onError) {
       }
       return result;
     },
-    hello(head) {
-      return head < current().head ? reset(head) : null;
+    hello(head, nextStreamId, cursor) {
+      if (cursor > head) return { waitForReset: true };
+      const model = nextStreamId && streamId && nextStreamId !== streamId
+        ? reset(head, nextStreamId) : null;
+      streamId = nextStreamId ?? streamId;
+      return { waitForReset: false, model };
     },
     reset,
     invalidate,
