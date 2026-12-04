@@ -451,8 +451,18 @@ def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
         assert dispatch("first-2", rejected_op)["attempt_id"] == replacement.attempt_id
 
 
-@pytest.mark.parametrize("is_error", [False, True])
-def test_claude_activity_requires_replay_and_a_fresh_attributed_result(is_error: bool) -> None:
+@pytest.mark.parametrize(
+    "subtype",
+    [
+        "success",
+        "error_during_execution",
+        "error_max_turns",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    ],
+)
+def test_claude_activity_requires_replay_and_a_fresh_attributed_result(subtype: str) -> None:
+    is_error = subtype != "success"
     with subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
         stdin=subprocess.PIPE,
@@ -470,7 +480,7 @@ def test_claude_activity_requires_replay_and_a_fresh_attributed_result(is_error:
                 "uuid": str(uuid4()),
                 "user_message_uuid": token,
                 "is_error": is_error,
-                "subtype": "error_during_execution" if is_error else "success",
+                "subtype": subtype,
                 **fields,
             }
 
@@ -521,6 +531,15 @@ def test_claude_activity_requires_replay_and_a_fresh_attributed_result(is_error:
             unattributed = result(second.token)
             del unattributed["user_message_uuid"]
             observe(unattributed)
+            observe(result(second.token, subtype="unknown_terminal", result_index=1))
+            observe(
+                result(
+                    second.token,
+                    subtype="error_unknown_terminal",
+                    user_message_uuids=[second.token],
+                    result_index=2,
+                )
+            )
             assert driver.inspect(native).activity == TurnActivity(3, True)
             done = result(second.token, user_message_uuids=[second.token])
             del done["user_message_uuid"]

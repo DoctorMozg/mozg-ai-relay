@@ -41,6 +41,15 @@ from mz_relay.roster import Harness, ToolMode
 log = logging.getLogger(__name__)
 
 _VERSION = "2.1.332"
+_TERMINAL_RESULT_SUBTYPES = frozenset(
+    {
+        "success",
+        "error_during_execution",
+        "error_max_turns",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    }
+)
 _API_KEY = "ANTHROPIC_API_KEY"
 _PLUGIN = "managed-relay"
 _PEERS = "mcp__relay__peers"
@@ -270,7 +279,11 @@ class _Stream:
         elif input_id != turn.token:
             return
         is_error, subtype = frame.get("is_error"), frame.get("subtype")
-        if not isinstance(is_error, bool) or not isinstance(subtype, str):
+        if (
+            not isinstance(is_error, bool)
+            or not isinstance(subtype, str)
+            or subtype not in _TERMINAL_RESULT_SUBTYPES
+        ):
             return
         turn.done = True
         self.turn_generation += 1
