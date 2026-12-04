@@ -728,6 +728,12 @@ class RelayService:
             )
 
         scope = MutationScope(reg.name, permits)
+        if action is ControlAction.SET_ACCESS:
+            project = _Args(action, arguments).text("project")
+            if not NAME_RE.fullmatch(project):
+                raise EnvelopeError("project must be a Board project name", {"field": "project"})
+            # Check the declared project before resolving a potentially hidden Board target.
+            scope.require(ControlSelection(action, project, None))
         selection = control.select(action, arguments)
         scope.require(selection)
         result = control.dispatch(ManagedControlCall(selection, arguments, scope))

@@ -55,11 +55,11 @@ class HarnessProfile:
 
 @dataclass(frozen=True)
 class ControlSelection:
-    """Scope assembled from the project's canonical alias and all affected profile IDs."""
+    """Project scope, with canonical repository and profiles for managed projects."""
 
     action: ControlAction
     project: str
-    repo_alias: str
+    repo_alias: str | None
     profile_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -68,7 +68,15 @@ class ControlSelection:
             or not isinstance(self.profile_ids, frozenset)
             or not all(
                 isinstance(value, str) and NAME_RE.fullmatch(value)
-                for value in (self.project, self.repo_alias, *self.profile_ids)
+                for value in (self.project, *self.profile_ids)
+            )
+            or (
+                self.repo_alias is None
+                and (self.action is not ControlAction.SET_ACCESS or self.profile_ids)
+            )
+            or (
+                self.repo_alias is not None
+                and (not isinstance(self.repo_alias, str) or not NAME_RE.fullmatch(self.repo_alias))
             )
         ):
             raise ValueError("invalid managed control selection")
@@ -126,7 +134,7 @@ class ManagedConfig:
             authority is not None
             and authority.digest is not None
             and selection.action in authority.actions
-            and selection.repo_alias in authority.repositories
+            and (selection.repo_alias is None or selection.repo_alias in authority.repositories)
             and selection.profile_ids <= authority.profiles
             and authority.allows_project(selection.project)
         )
@@ -163,11 +171,12 @@ class ManagedConfig:
             or agent.harness is not registration.harness
             or authority is None
             or not authority.projects
-            or not authority.repositories
             or not _matches(proof, authority.digest)
         ):
             return frozenset()
-        return authority.actions
+        if authority.repositories:
+            return authority.actions
+        return authority.actions & {ControlAction.SET_ACCESS}
 
     def authorize_orchestrator(
         self,

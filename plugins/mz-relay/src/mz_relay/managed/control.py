@@ -12,7 +12,7 @@ from mz_relay.clock import Clock
 from mz_relay.envelope import Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
-from mz_relay.ext.board_admin import designate_worker
+from mz_relay.ext.board_admin import GRANT_LEVELS, BoardGrant, designate_worker
 from mz_relay.extensions import ExtArgs, Extensions, object_schema
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
@@ -35,9 +35,15 @@ from mz_relay.managed.records import (
     project_record,
 )
 from mz_relay.managed.supervisor import ManagedSupervisor
-from mz_relay.managed.team_data import _WORKER_SELECT, _worker, current_attempt, worker_record
+from mz_relay.managed.team_data import (
+    _WORKER_SELECT,
+    _worker,
+    current_attempt,
+    team_records,
+    worker_record,
+)
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
-from mz_relay.roster import NAME_RE, RosterCache
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
 from mz_relay.store import Store, StoredMessage
 
@@ -65,6 +71,12 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
     ControlAction.DISPATCH: {**_PROJECT, **_WRITE, "worker_id": _STRING, "ticket_id": _STRING},
     ControlAction.SAVE: {**_PROJECT, **_WRITE},
     ControlAction.EXPORT: {**_PROJECT, **_WRITE},
+    ControlAction.SET_ACCESS: {
+        **_PROJECT,
+        **_WRITE,
+        "agent": _STRING,
+        "access": {"enum": list(GRANT_LEVELS)},
+    },
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -74,6 +86,14 @@ _DESCRIPTIONS = {
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
     ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
     ControlAction.EXPORT: "Create a portable export and return its opaque artifact ID.",
+    ControlAction.SET_ACCESS: (
+        "Set Board access for an agent or, if agent is omitted, the project default. "
+        "Use inherit to clear an agent override."
+    ),
+}
+_REQUIRED = {
+    ControlAction.STATUS: ("project",),
+    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 
 
@@ -82,9 +102,7 @@ def tool_catalog(actions: frozenset[ControlAction]) -> list[dict[str, object]]:
         {
             "name": f"project_{action.value}",
             "description": _DESCRIPTIONS[action],
-            "inputSchema": object_schema(
-                fields, ("project",) if action is ControlAction.STATUS else tuple(fields)
-            ),
+            "inputSchema": object_schema(fields, _REQUIRED.get(action, tuple(fields))),
         }
         for action, fields in _FIELDS.items()
         if action in actions
@@ -143,6 +161,9 @@ class ProjectControl:
         fields = _FIELDS.get(action)
         if fields is None or arguments.keys() - fields.keys():
             raise RelayError("invalid_args", "unsupported managed action or arguments")
+        if action is ControlAction.SET_ACCESS:
+            with self.records.connect() as db:
+                return self._grant_selection(db, self._grant(arguments))
         args = _Args(action, arguments)
         if action is ControlAction.CREATE:
             try:
@@ -188,7 +209,10 @@ class ProjectControl:
         operation = args.message_id("operation_id")
         if action in {ControlAction.SAVE, ControlAction.EXPORT}:
             return self.deps.archive.save(call, operation)
+        if action is ControlAction.SET_ACCESS:
+            return self._set_access(call, operation)
         if action is ControlAction.CREATE:
+            assert call.selection.repo_alias is not None
             spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
             config.resolve_repository(spec)
             revision = self.records.create_project(spec, scope=call.scope, operation_id=operation)
@@ -216,6 +240,65 @@ class ProjectControl:
         else:
             return self._enqueue_dispatch(call, args, operation)
         return {"project_id": slug, "revision": revision}
+
+    @staticmethod
+    def _grant(arguments: Mapping[str, object]) -> BoardGrant:
+        grant = BoardGrant.parse(
+            {key: value for key, value in arguments.items() if key != "operation_id"}
+        )
+        if not NAME_RE.fullmatch(grant.project) or (
+            grant.agent is not None and not NAME_RE.fullmatch(grant.agent)
+        ):
+            raise RelayError("invalid_args", "invalid project or agent name")
+        return grant
+
+    def _grant_selection(self, db: sqlite3.Connection, grant: BoardGrant) -> ControlSelection:
+        project = project_record(db, grant.project)
+        if (
+            project is None
+            and not db.execute("SELECT 1 FROM projects WHERE name=?", (grant.project,)).fetchone()
+        ):
+            raise board_data.not_found(f"project {grant.project}")
+        agent = grant.agent
+        profiles: frozenset[str] = frozenset()
+        if agent is None:
+            profiles = frozenset(
+                worker.spec.profile_id
+                for worker in team_records(db, grant.project)
+                if worker.spec is not None
+            )
+        elif agent.startswith(MANAGED_PREFIX):
+            worker = worker_record(db, agent)
+            if worker is None or worker.project != grant.project or worker.spec is None:
+                raise RelayError("not_found", "no desired worker in project")
+            profiles = frozenset({worker.spec.profile_id})
+        elif agent not in self.deps.roster.current().agents:
+            raise RelayError("not_found", "no static agent")
+        return ControlSelection(
+            ControlAction.SET_ACCESS,
+            grant.project,
+            None if project is None else project.spec.repo_alias,
+            profiles,
+        )
+
+    def _set_access(self, call: ManagedControlCall, operation: str) -> dict[str, object]:
+        grant = self._grant(call.arguments)
+        payload = (ControlAction.SET_ACCESS, grant.project, grant.agent, grant.access)
+        mutation = _Mutation.from_input(call.scope, operation, payload)
+        with self.records.connect() as db, board_data.transaction(db):
+            selection = self._grant_selection(db, grant)
+            call.scope.require(selection)
+            board_only = selection.repo_alias is None
+            revision = None if board_only else mutation.replay(db)
+            replayed = mutation.replay_board_grant(db) if board_only else revision is not None
+            if not replayed:
+                revision = grant.apply(db, actor=call.scope.principal, now=self.deps.clock.now())
+                if revision is None:
+                    mutation.record_board_grant(db, grant.project)
+                else:
+                    mutation.record(db, selection, revision)
+                log.info("updated Board access on %s for %s", grant.project, call.scope.principal)
+        return {"project_id": grant.project, "revision": revision}
 
     def _enqueue_dispatch(
         self, call: ManagedControlCall, args: _Args, operation: str
@@ -622,7 +705,7 @@ class ProjectControl:
             control = ControlAction(action)
         except ValueError as exc:
             raise RelayError("invalid_args", "unknown managed operator action") from exc
-        if control not in _FIELDS or control is ControlAction.DISPATCH:
+        if control not in _FIELDS or control in {ControlAction.DISPATCH, ControlAction.SET_ACCESS}:
             raise RelayError("invalid_args", "unknown managed operator action")
         if control is ControlAction.STATUS and "definitions" in arguments:
             if arguments["definitions"] is not True:

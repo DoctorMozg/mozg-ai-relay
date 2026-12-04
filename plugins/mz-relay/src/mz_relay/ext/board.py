@@ -33,7 +33,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 3
+    schema_version = 4
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -47,6 +47,10 @@ class Board:
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
         if from_version < 3:
             db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
+        if from_version < 4:
+            db.execute("""CREATE TABLE board_access_changes(
+                id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
+                agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
 
     def tools(self) -> Sequence[ExtTool]:
         return [
