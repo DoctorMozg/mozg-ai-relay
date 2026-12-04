@@ -8,10 +8,10 @@ import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from mz_relay.clock import iso_utc
+from mz_relay.clock import Clock, iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, PolicyViolation, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
@@ -20,12 +20,13 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
 from mz_relay.message_wake import BOARD_WAKE_SCHEMA, WakeRecords
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
-from mz_relay.roster import MANAGED_PREFIX, Harness, Label
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 6
 BUSY_TIMEOUT_MS = 5000
+TTL_REASON = "ttl"
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
 WORK_EVENT_SOURCE = "work"
@@ -109,6 +110,7 @@ OPEN_STATUSES = (
     Status.LEASED,
 )
 PULLABLE = frozenset({Status.QUEUED, Status.FALLBACK})
+BOARD_SIGNAL_PAGE_SIZE = 32
 AWAITING_ACK = frozenset({Status.DELIVERED, Status.HANDED_OFF, Status.LEASED})
 FALLBACK_MODE = "fallback"
 UNREACHABLE_PREFIX = "unreachable:"
@@ -586,6 +588,35 @@ class Store:
         with self._transaction():
             return self._apply(source, msg_id, change, now, allowed, expected_attempt)
 
+    def update_board_signal(
+        self,
+        row: StoredMessage,
+        change: StatusChange,
+        clock: Clock,
+        *,
+        expected: Status,
+        lease_for: float | None = None,
+    ) -> bool:
+        """Settle an exact Board signal against its original deadline under the writer lock."""
+        if row.envelope.source != BOARD_SIGNAL_SOURCE:
+            raise ValueError("update_board_signal requires a Board signal")
+        if expected is Status.HANDED_OFF and change.status not in {
+            Status.HANDED_OFF,
+            Status.DELIVERED,
+            Status.EXPIRED,
+        }:
+            raise ValueError("handed-off Board signals can only be confirmed or expire")
+        allowed = _check_change(change, expected)
+        with self._transaction():
+            now = clock.now()
+            if row.created_at + row.envelope.ttl_s < now:
+                expired = StatusChange(Status.EXPIRED, reason=TTL_REASON)
+                changed = self._apply(BOARD_SIGNAL_SOURCE, row.envelope.id, expired, now, allowed)
+                return changed and change.status is Status.EXPIRED
+            if lease_for is not None:
+                change = replace(change, lease_until=now + lease_for)
+            return self._apply(BOARD_SIGNAL_SOURCE, row.envelope.id, change, now, allowed)
+
     def record_acked_delivery(
         self, source: str, msg_id: str, via: str, now: float, *, attempt_id: str
     ) -> None:
@@ -723,6 +754,7 @@ class Store:
         with self._lock:
             row = self._conn.execute(
                 "SELECT count(*) FROM messages WHERE recipient = ? AND "
+                f"source != '{BOARD_SIGNAL_SOURCE}' AND "
                 f"(status IN ({_placeholders(len(open_values))}) "
                 "OR (status = ? AND ack_required = 1))",
                 (recipient, *open_values, Status.DELIVERED.value),
@@ -831,6 +863,7 @@ class Store:
             keys = conn.execute(
                 "SELECT source, id FROM messages "
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
+                f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "AND created_at + ttl_s >= ? "
                 "ORDER BY created_at, rowid LIMIT ?",
                 (recipient, *pullable, now, limit),
@@ -861,6 +894,7 @@ class Store:
                 return None
             key = conn.execute(
                 "SELECT source, id FROM messages WHERE recipient = ? AND status = ? "
+                f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "ORDER BY created_at, rowid LIMIT 1",
                 (recipient, Status.FALLBACK.value),
             ).fetchone()
@@ -884,6 +918,33 @@ class Store:
             (recipient, *awaiting),
             "ORDER BY created_at, rowid",
         )
+
+    def pullable_board_signals(
+        self,
+        recipient: str,
+        now: float,
+        *,
+        waiter: bool,
+        after: tuple[float, str] = (0, ""),
+    ) -> list[StoredMessage]:
+        statuses = (Status.FALLBACK.value,) if waiter else _status_set(PULLABLE, "pullable")
+        return self._select(
+            f"source=? AND recipient=? AND status IN ({_placeholders(len(statuses))}) "
+            "AND created_at + ttl_s >= ? AND (created_at, id) > (?, ?)",
+            (BOARD_SIGNAL_SOURCE, recipient, *statuses, now, *after, BOARD_SIGNAL_PAGE_SIZE),
+            "ORDER BY created_at, id LIMIT ?",
+        )
+
+    def board_signal_capacity(self, recipient: str, now: float) -> bool:
+        """Bound warm signals separately from ordinary inbox work."""
+        with self._lock:
+            pending = self._conn.execute(
+                "SELECT 1 FROM messages WHERE source=? AND recipient=? AND created_at+ttl_s>=? "
+                "AND status IN ('queued','fallback','leased','delivering','handed_off') "
+                "LIMIT 1 OFFSET ?",
+                (BOARD_SIGNAL_SOURCE, recipient, now, BOARD_SIGNAL_PAGE_SIZE - 1),
+            ).fetchone()
+        return pending is None
 
     def sent_by(self, source: str, limit: int = 20) -> list[StoredMessage]:
         """The sender's newest messages first."""

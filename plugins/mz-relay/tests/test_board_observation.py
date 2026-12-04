@@ -16,8 +16,10 @@ from mz_relay.ext import board_observation
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import transaction
 from mz_relay.ext.board_observation import Observation, PlannerNotice, pending
+from mz_relay.ext.board_planner import Handoff
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.managed.config import load_managed_config
+from mz_relay.managed.records import migrate_managed
 from mz_relay.presence import ORCHESTRATOR_AUTH_FILE, PresenceSession
 from mz_relay.roster import Harness
 from mz_relay.tool_backend import RelayToolBackend, _register_args
@@ -293,6 +295,7 @@ def test_mcp_uses_private_planner_proof_on_the_registered_socket(
         backend = RelayToolBackend(presence, launcher, orchestrator_auth=proof)
         try:
             assert {tool["name"] for tool in backend.extension_tools()} >= PLANNER_TOOLS
+            assert "Check board_planner_notices" in backend.instructions()
             [notice] = notice_page({"text": backend.ext_call("board_planner_notices", {})})
             assert notice["ticket_id"] == ticket
             receipt = {"id": notice["id"], "ticket_id": ticket}
@@ -415,3 +418,167 @@ def test_bounded_feed_requeues_readiness_edges_at_same_revision(
         assert not planner_tool(active, "ack", ticket_id=ticket, id=blocked["id"])["acknowledged"]
         assert not planner_tool(active, "ack", ticket_id=dependency, id=ready["id"])["acknowledged"]
         assert notice_page(planner_tool(active, "notices")) == [ready]
+
+
+def test_planner_edits_are_reasoned_cas_and_do_not_requeue_themselves(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        task, dependency = active.post(), active.post()
+        edit = dict(id=task, expected_version=1, reason="Clarify the acceptance checks")
+        result = planner_tool(active, "edit", **edit, priority=4, depends_on=[dependency])
+        assert result["changed"] is True
+        assert [notice["ticket_id"] for notice in notice_page(planner_tool(active, "notices"))] == [
+            dependency
+        ]
+        with pytest.raises(RelayError, match="revision"):
+            planner_tool(active, "edit", **edit, priority=5)
+        assert (
+            planner_tool(active, "edit", **{**edit, "expected_version": 2}, priority=4)["changed"]
+            is False
+        )
+        with pytest.raises(RelayError, match="cycle"):
+            planner_tool(
+                active,
+                "edit",
+                id=dependency,
+                expected_version=1,
+                reason="Review",
+                depends_on=[task],
+            )
+        active.tool("alice", "claim", id=dependency)
+        with pytest.raises(RelayError, match="unheld"):
+            planner_tool(
+                active, "edit", id=dependency, expected_version=2, reason="Review", priority=9
+            )
+        with closing(sqlite3.connect(db_path(active))) as db:
+            assert db.execute(
+                "SELECT actor,note FROM task_events WHERE task=? AND kind='planner_edited'", (task,)
+            ).fetchall() == [("bob", edit["reason"])]
+
+
+def test_planner_routes_exact_ready_generation_once_across_restart(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        dependency = active.post()
+        ticket = active.post(depends_on=[dependency])
+        handoff = dict(id=ticket, expected_version=1, ready_generation=1, worker="alice")
+        with pytest.raises(RelayError, match="ready generation"):
+            planner_tool(active, "handoff", **handoff)
+        active.human("move", id=dependency, state="done")
+        active.human("move", id=dependency, state="open")
+        active.human("move", id=dependency, state="done")
+        with pytest.raises(RelayError, match="ready generation"):
+            planner_tool(active, "handoff", **handoff)
+        handoff["ready_generation"] = 2
+        original = planner_tool(active, "handoff", **handoff)
+        assert original["replayed"] is False
+
+    with board(relay_home) as active:
+        replay = planner_tool(active, "handoff", **handoff)
+        assert replay["replayed"] is True
+        assert replay["reservation"] == original["reservation"]
+        received = active.tool("alice", "reservation")
+        assert received["reservation"] == original["reservation"]
+        assert active.tool("alice", "claim", id=ticket)["id"] == ticket
+        assert planner_tool(active, "handoff", **handoff)["replayed"] is True
+        with closing(sqlite3.connect(db_path(active))) as db:
+            assert db.execute("SELECT count(*) FROM static_reservations").fetchone() == (1,)
+
+
+def test_planner_handoff_binds_required_human_approval(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        ticket = active.post()
+        config_dir = active.rig.paths.config_dir
+        operator = config_dir / "operator.key"
+        operator.touch(mode=0o600)
+        operator.write_text("test-board-operator\n")
+        (config_dir / "managed.toml").write_text(
+            'operator_capability="operator.key"\n[orchestrators.bob]\ncapability="bob.key"\n'
+            'projects=["web"]\nprofiles=[]\nrepositories=[]\nactions=[]\n'
+            "human_decisions=true\ndispatch_approval=true\n"
+        )
+        arguments = dict(id=ticket, expected_version=1, ready_generation=1, worker="alice")
+        handoff = Handoff.parse(arguments)
+        with pytest.raises(RelayError, match=handoff.approval_id):
+            planner_tool(active, "handoff", **arguments)
+
+        def approve(request: Handoff, *, version: int) -> object:
+            conn, token = active.tokens["bob"]
+            row = active.rig.call(
+                conn,
+                "decision_request",
+                token=token,
+                orchestrator_credential=PLANNER_PROOF,
+                ticket=ticket,
+                operation_id=request.approval_id,
+                kind="approval",
+                question="Reserve the ticket?",
+                context="Planner handoff",
+                dispatch=dict(worker_id=request.worker, ticket_version=version, ready_generation=1),
+            )
+            decision = row["id"]
+            active.rig.call(
+                active.rig.hello(client="cli"),
+                "managed_human",
+                action="decision_answer",
+                operator_credential="test-board-operator",
+                args={"id": decision, "status": "approved"},
+            )
+            return decision
+
+        old = approve(handoff, version=2)
+        with pytest.raises(RelayError, match="matching approval"):
+            planner_tool(active, "handoff", **arguments, decision_id=old)
+        active.human("reprioritize", id=ticket, priority=3)
+        revised = {**arguments, "expected_version": 2}
+        with pytest.raises(RelayError, match="matching approval"):
+            planner_tool(active, "handoff", **revised, decision_id=old)
+        approval = approve(Handoff.parse(revised), version=2)
+        result = planner_tool(active, "handoff", **revised, decision_id=approval)
+        assert result["replayed"] is False
+        assert active.tool("alice", "reservation")["reservation"] == result["reservation"]
+        # A different persisted receipt must not stand in for the exact approval.
+        with closing(sqlite3.connect(db_path(active))) as db, db:
+            db.execute("UPDATE board_handoff_origins SET decision_id=?", (old,))
+        assert active.tool("alice", "reservation")["reservation"] is None
+        with pytest.raises(RelayError, match="already been routed"):
+            planner_tool(active, "handoff", **revised, decision_id=approval)
+        with pytest.raises(RelayError, match="authority changed"):
+            active.tool("alice", "claim", id=ticket)
+
+
+def test_planner_write_admission_checks_grant_scope_and_caller_edge(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="other", default_access="write")
+        local, foreign = active.post(), active.post(project="other")
+        with pytest.raises(RelayError, match="no task"):
+            planner_tool(
+                active, "edit", id=local, expected_version=1, reason="Plan", depends_on=[foreign]
+            )
+        active.human("set_access", project="web", agent="bob", access="read")
+        with pytest.raises(RelayError, match="Board write access"):
+            planner_tool(active, "edit", id=local, expected_version=1, reason="Plan", priority=4)
+        active.human("set_access", project="web", agent="bob", access="write")
+        path = active.rig.roster_path
+        path.write_text(path.read_text() + '\n[inbound]\nalice=["carol"]\n')
+        with pytest.raises(RelayError, match="inbound"):
+            planner_tool(
+                active, "handoff", id=local, expected_version=1, ready_generation=1, worker="alice"
+            )
+        with closing(sqlite3.connect(db_path(active))) as db:
+            assert db.execute("SELECT count(*) FROM static_reservations").fetchone() == (0,)
+
+
+def test_managed_board_notices_do_not_grant_static_planner_writes(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        ticket = active.post()
+        with closing(sqlite3.connect(db_path(active), isolation_level=None)) as db:
+            migrate_managed(db)
+            with transaction(db):
+                db.execute("INSERT INTO managed_projects(project,repo_alias) VALUES('web','repo')")
+        assert notice_page(planner_tool(active, "notices"))[0]["ticket_id"] == ticket
+        with pytest.raises(RelayError, match="static project"):
+            planner_tool(active, "edit", id=ticket, expected_version=1, reason="Plan", priority=1)

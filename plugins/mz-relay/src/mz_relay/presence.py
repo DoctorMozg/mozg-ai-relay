@@ -27,7 +27,9 @@ SLEEP_SLICE_S = 0.05
 NAME_VARIABLES = ("CLAUDE_PLUGIN_OPTION_RELAY_NAME", "MZ_RELAY_NAME")
 MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE"
 ORCHESTRATOR_AUTH_FILE = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
-PLANNER_NOTICE_TOOLS = frozenset({"board_planner_notices", "board_planner_ack"})
+PLANNER_TOOLS = frozenset(
+    {"board_planner_notices", "board_planner_ack", "board_planner_edit", "board_planner_handoff"}
+)
 CODEX_RECONNECT_FILE = "MZ_RELAY_CODEX_RECONNECT_FILE"
 MAX_PROOF = 4096
 
@@ -186,7 +188,7 @@ class RegisterArgs:
             wire["reconnect_credential"] = self.reconnect_credential
         if (
             self.orchestrator_auth is not None
-            and self.client == "mcp"
+            and self.client in {"mcp", "hook"}
             and self.managed_attempt is None
         ):
             try:

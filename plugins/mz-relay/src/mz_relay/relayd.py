@@ -21,14 +21,16 @@ import webbrowser
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import FrameType
 
 from mz_relay import __version__
 from mz_relay.adapters import AdapterContext, build_adapters
 from mz_relay.client import RelayClient
-from mz_relay.clock import Clock, SystemClock
+from mz_relay.clock import Clock, SystemClock, iso_utc
 from mz_relay.delivery import DeliveryEngine, EngineDeps, HarnessAdapter
+from mz_relay.envelope import Envelope, Kind, Status
 from mz_relay.errors import (
     AuthError,
     DaemonUnavailable,
@@ -38,17 +40,29 @@ from mz_relay.errors import (
     RosterError,
     StoreError,
 )
+from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
-from mz_relay.managed.config import _MAX_CONFIG, _read_private
+from mz_relay.managed.config import (
+    _MAX_CONFIG,
+    ManagedConfigError,
+    _read_private,
+    load_managed_config,
+)
 from mz_relay.managed.keeper_client import KeeperClient
-from mz_relay.message_wake import MessageWake, WakeLauncher, launch_static
+from mz_relay.message_wake import (
+    BoardWakeCursor,
+    BoardWakePage,
+    MessageWake,
+    WakeLauncher,
+    launch_static,
+)
 from mz_relay.paths import Paths
 from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
-from mz_relay.roster import AgentSpec, Harness, RosterCache
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, AgentSpec, Harness, PlannerScope, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
-from mz_relay.store import Store
+from mz_relay.store import DuplicateMessage, Store
 from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
 
 log = logging.getLogger(__name__)
@@ -142,6 +156,8 @@ class RelayDaemon:
         self._paths = cfg.paths
         self._clock = cfg.clock
         self._adapters = dict(adapters)
+        self._board_signal_worker = ""
+        self._board_signal_cursors: dict[str, BoardWakeCursor] = {}
         self._stop = threading.Event()
         self._signalled: int | None = None
         self._changed = threading.Condition()
@@ -258,7 +274,7 @@ class RelayDaemon:
         self._store, self._extensions = store, extensions
         self._wake_roster = roster
         launch = self._cfg.wake_launcher or partial(launch_static, self._paths)
-        board_work = extensions.board_wake_page if "board" in extensions.names() else None
+        board_work = self._board_wake_page if "board" in extensions.names() else None
         self._message_wake = MessageWake(
             self._paths,
             store.wakes,
@@ -274,6 +290,7 @@ class RelayDaemon:
                 roster=self._service.effective_roster,
                 adapters=self._adapters,
                 clock=self._clock,
+                board_signal_admission=self._service.board_signal_admission,
             )
         )
         store.mark_all_offline()
@@ -526,13 +543,98 @@ class RelayDaemon:
 
     @contextlib.contextmanager
     def _board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
-        with self._extensions.board_wake_admission(worker, operation_id) as eligible:
-            yield eligible and self._wake_roster.current().agents.get(worker.name) == worker
+        with self._service.project_lock(), self._store.registration_lock:
+            scope = (
+                self._planner_wake_scope(worker)
+                if operation_id.startswith(PLANNER_WAKE_PREFIX)
+                else None
+            )
+            with self._extensions.board_wake_admission(
+                worker,
+                operation_id,
+                planner=scope,
+                permits_handoff=self._service.permits_handoff,
+            ) as eligible:
+                yield (
+                    eligible
+                    and self._wake_roster.current().agents.get(worker.name) == worker
+                    and (scope is None or self._planner_wake_scope(worker) == scope)
+                )
+
+    def _board_wake_page(self, worker: AgentSpec, after: BoardWakeCursor | None) -> BoardWakePage:
+        return self._extensions.board_wake_page(
+            worker,
+            after,
+            planner=self._planner_wake_scope(worker),
+            permits_handoff=self._service.permits_handoff,
+        )
+
+    def _planner_wake_scope(self, worker: AgentSpec) -> PlannerScope | None:
+        roster = self._wake_roster.current()
+        scope = roster.planner
+        if (
+            scope is None
+            or scope.principal != worker.name
+            or roster.agents.get(worker.name) != worker
+        ):
+            return None
+        try:
+            config = load_managed_config(self._paths)
+        except ManagedConfigError:
+            return None
+        return scope if config is not None and config.has_named_capability(worker.name) else None
+
+    def _reconcile_board_signals(self) -> None:
+        if "board" not in self._extensions.names():
+            return
+        roster = self._wake_roster.current()
+        online = self._store.online_names() & roster.agents.keys()
+        candidates = {name for name in online if roster.agents[name].harness in self._adapters}
+        if not candidates:
+            return
+        name = min(candidates, key=lambda worker: (worker <= self._board_signal_worker, worker))
+        self._board_signal_worker = name
+        worker = roster.agents[name]
+        page = self._board_wake_page(worker, self._board_signal_cursors.get(name))
+        if page.after is None:
+            self._board_signal_cursors.pop(name, None)
+        else:
+            self._board_signal_cursors[name] = page.after
+        for operation in page.operations:
+            now = self._clock.now()
+            if not self._store.board_signal_capacity(name, now):
+                return
+            msg_id = sha256(f"{name}:{operation}".encode()).hexdigest()
+            if self._store.get(BOARD_SIGNAL_SOURCE, msg_id) is not None:
+                continue
+            envelope = Envelope(
+                msg_id,
+                BOARD_SIGNAL_SOURCE,
+                name,
+                Kind.INFORM,
+                msg_id,
+                None,
+                0,
+                iso_utc(now),
+                roster.policy.default_ttl_s,
+                worker.label,
+                False,
+                operation,
+            )
+            with self._service.board_signal_admission(envelope) as allowed:
+                if not allowed:
+                    continue
+                try:
+                    self._store.insert_message(envelope, Status.QUEUED, now, next_attempt_at=now)
+                except DuplicateMessage:
+                    continue
+            self._notify()
 
     def _wake_messages(self) -> None:
         while not self._stop.is_set() and not self._service.stop_requested.is_set():
             generation = self._store.generation()
             try:
+                self._reconcile_board_signals()
                 self._message_wake.run_once(
                     self._wake_roster.current(),
                     lambda: self._stop.is_set() or self._service.stop_requested.is_set(),
