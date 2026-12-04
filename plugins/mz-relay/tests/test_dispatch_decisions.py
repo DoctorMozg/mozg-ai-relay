@@ -1,0 +1,465 @@
+"""Managed dispatch approvals through the workflow and operator APIs."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+import pytest
+from mz_relay import __version__
+from mz_relay.errors import RelayError
+from mz_relay.ext.board import Board
+from mz_relay.ext.board_data import transaction
+from mz_relay.ext.notes import Notes
+from mz_relay.managed.compose import ManagedDeps, ManagedRuntime
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.records import ManagedRecords
+from mz_relay.roster import Harness
+from mz_relay.service import ConnState, ProjectDispatch, RelayService, ServiceDeps
+from relay_rig import PROC_WAIT_S, ServiceRig, wait_until
+from test_daemon_managed_ui import launch_ui
+from test_daemon_managed_ui import managed_home as managed_home
+from test_daemon_managed_ui import operator_tty as operator_tty
+from test_managed_control import (
+    OPERATOR,
+    ORCHESTRATOR,
+    TICKET,
+    ManagedFiles,
+    call,
+    post,
+    worker_specs,
+)
+from test_managed_control import managed_files as managed_files
+from test_managed_daemon import OfflineRuntime, boot_team, logical_dispatches
+from test_managed_daemon import runtime as runtime
+from test_relayd_lifecycle import Home
+
+PROJECT = "team"
+OPERATION = "dispatch-ticket"
+
+
+@dataclass(frozen=True)
+class DispatchService:
+    rig: ServiceRig
+    runtime: ManagedRuntime
+    alice: ConnState
+    token: str
+
+    @property
+    def records(self) -> ManagedRecords:
+        return self.runtime.records
+
+    @property
+    def event_head(self) -> int:
+        return self.rig.store.events_after(None, 1).last_seq
+
+    def control(self, action: str, **args: object) -> dict[str, object]:
+        return self.rig.call(
+            self.alice,
+            "managed_control",
+            action=action,
+            args=args,
+            token=self.token,
+            orchestrator_credential=ORCHESTRATOR,
+        )
+
+    def request(self, ticket: str, **changes: object) -> dict[str, object]:
+        args = {
+            "ticket": ticket,
+            "operation_id": OPERATION,
+            "kind": "approval",
+            "question": "Dispatch this ticket?",
+            "context": "The worker is ready.",
+            **changes,
+        }
+        return self.rig.call(
+            self.alice,
+            "decision_request",
+            token=self.token,
+            orchestrator_credential=ORCHESTRATOR,
+            **args,
+        )
+
+    def answer(self, decision_id: object, status: str) -> dict[str, object]:
+        return self.rig.call(
+            self.rig.hello(client="cli"),
+            "managed_human",
+            action="decision_answer",
+            args={"id": decision_id, "status": status},
+            operator_credential=OPERATOR,
+        )
+
+    def post(self) -> str:
+        ticket = self.rig.call(
+            self.alice,
+            "ext_call",
+            token=self.token,
+            tool="board_post",
+            args={"project": PROJECT, **TICKET},
+        )["id"]
+        assert isinstance(ticket, str)
+        return ticket
+
+
+@contextmanager
+def dispatch_service(files: ManagedFiles) -> Iterator[DispatchService]:
+    with ServiceRig(files.paths.config_dir, extensions=(Board(), Notes())) as rig:
+        runtime = ManagedRuntime(
+            ManagedDeps(rig.paths, rig.store, rig.roster, rig.extensions, rig.clock)
+        )
+        rig.service = RelayService(
+            ServiceDeps(
+                rig.store,
+                rig.roster,
+                rig.clock,
+                {Harness.OPENCODE: rig.adapter},
+                rig.paths,
+                rig.changed,
+                __version__,
+                rig.extensions,
+                managed=runtime.identity,
+                managed_control=runtime.control,
+                runtime=runtime,
+            )
+        )
+        alice, token = rig.connect("alice")
+        yield DispatchService(rig, runtime, alice, token)
+
+
+def start_fixture_attempt(records: ManagedRecords, worker_id: str) -> AttemptRef:
+    attempt = AttemptRef.fresh(worker_id)
+    with records.connect() as db, transaction(db):
+        db.execute(
+            "UPDATE managed_attempts SET is_current=0, process_state='exited' WHERE worker_id=?",
+            (worker_id,),
+        )
+        db.execute(
+            "INSERT INTO managed_attempts(attempt_id, worker_id, revision, process_state)"
+            " VALUES (?, ?, 1, 'running')",
+            (attempt.attempt_id, worker_id),
+        )
+    return attempt
+
+
+@dataclass(frozen=True)
+class DispatchScenario:
+    service: DispatchService
+    target: AttemptRef
+    alternate: AttemptRef
+    ticket: str
+    alternate_ticket: str
+
+    def arguments(self, **changes: object) -> dict[str, object]:
+        return {
+            "project": PROJECT,
+            "ticket_id": self.ticket,
+            "worker_id": self.target.worker_id,
+            "operation_id": OPERATION,
+            **changes,
+        }
+
+    def binding(self) -> dict[str, object]:
+        return {"worker_id": self.target.worker_id, "attempt_id": self.target.attempt_id}
+
+
+@pytest.fixture
+def scenario(managed_files: ManagedFiles) -> Iterator[DispatchScenario]:
+    files = managed_files
+    files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
+    with dispatch_service(files) as service:
+        service.control(
+            "create",
+            slug=PROJECT,
+            title="Dispatch fixture",
+            repo_alias="local",
+            operation_id="create-dispatch-team",
+        )
+        service.control(
+            "team_save",
+            project=PROJECT,
+            expected_revision=0,
+            operation_id="save-dispatch-team",
+            workers=worker_specs((Harness.OPENCODE, Harness.PI)),
+        )
+        service.rig.call(
+            service.rig.hello(client="cli"),
+            "ext_human",
+            ext="board",
+            action="set_access",
+            operator_credential=OPERATOR,
+            args={"project": PROJECT, "agent": "alice", "access": "write"},
+        )
+        workers = service.records.team(PROJECT)
+        target, alternate = [
+            start_fixture_attempt(service.records, row.worker_id) for row in workers
+        ]
+        first, second = service.post(), service.post()
+        files.edit_config(
+            "human_decisions = true", "human_decisions = true\ndispatch_approval = true"
+        )
+        yield DispatchScenario(service, target, alternate, first, second)
+
+
+@dataclass(frozen=True)
+class DispatchEffects:
+    tickets: tuple[tuple[str, int, str | None], ...]
+    outbox_count: int
+    mutation_count: int
+
+
+def effects(records: ManagedRecords) -> DispatchEffects:
+    with records.connect() as db:
+        tickets = tuple(
+            (str(row["id"]), int(row["version"]), row["designated_worker"])
+            for row in db.execute("SELECT id, version, designated_worker FROM tasks ORDER BY id")
+        )
+        outbox_count = int(db.execute("SELECT count(*) FROM managed_dispatch_outbox").fetchone()[0])
+        mutation_count = int(
+            db.execute(
+                "SELECT count(*) FROM managed_mutations WHERE action = 'dispatch'"
+            ).fetchone()[0]
+        )
+    return DispatchEffects(tickets, outbox_count, mutation_count)
+
+
+@pytest.mark.parametrize("decision_status", ["missing", "pending", "denied", "unbound"])
+def test_dispatch_gate_leaves_no_effect_without_bound_approval(
+    scenario: DispatchScenario, decision_status: str
+) -> None:
+    service = scenario.service
+    if decision_status in {"pending", "denied"}:
+        row = service.request(scenario.ticket, dispatch=scenario.binding())
+        if decision_status == "denied":
+            service.answer(row["id"], "denied")
+    elif decision_status == "unbound":
+        row = service.request(scenario.ticket)
+        service.answer(row["id"], "approved")
+
+    before, head = effects(service.records), service.event_head
+    with pytest.raises(RelayError) as refused:
+        service.control("dispatch", **scenario.arguments())
+    assert refused.value.code == "not_allowed"
+    assert effects(service.records) == before
+    assert service.event_head == head
+
+
+@pytest.mark.parametrize("mismatch", ["worker", "ticket", "attempt", "decision", "operation"])
+def test_dispatch_gate_rejects_mismatched_approval(
+    scenario: DispatchScenario, mismatch: str
+) -> None:
+    service = scenario.service
+    row = service.request(scenario.ticket, dispatch=scenario.binding())
+    service.answer(row["id"], "approved")
+    args = scenario.arguments()
+    if mismatch == "worker":
+        args["worker_id"] = scenario.alternate.worker_id
+    elif mismatch == "ticket":
+        args["ticket_id"] = scenario.alternate_ticket
+    elif mismatch == "attempt":
+        start_fixture_attempt(service.records, scenario.target.worker_id)
+    elif mismatch == "operation":
+        args.update(operation_id="different-dispatch", decision_id=row["id"])
+    else:
+        other = service.request(
+            scenario.ticket, operation_id="different-dispatch", dispatch=scenario.binding()
+        )
+        service.answer(other["id"], "approved")
+        args["decision_id"] = other["id"]
+
+    before, head = effects(service.records), service.event_head
+    with pytest.raises(RelayError) as refused:
+        service.control("dispatch", **args)
+    assert refused.value.code == "not_allowed"
+    assert effects(service.records) == before
+    assert service.event_head == head
+
+
+def test_approval_cannot_be_used_by_another_authorized_requester(
+    scenario: DispatchScenario, managed_files: ManagedFiles
+) -> None:
+    service = scenario.service
+    row = service.request(scenario.ticket, dispatch=scenario.binding())
+    service.answer(row["id"], "approved")
+    proof = "fixture-bob-orchestrator-proof"
+    proof_file = managed_files.paths.config_dir / "bob.key"
+    proof_file.write_text(proof)
+    proof_file.chmod(0o600)
+    with managed_files.config.open("a") as config:
+        config.write(
+            """
+[orchestrators.bob]
+capability = "bob.key"
+projects = ["team"]
+repositories = ["local"]
+profiles = ["opencode", "pi"]
+actions = ["dispatch"]
+dispatch_approval = true
+human_decisions = true
+"""
+        )
+    bob, bob_token = service.rig.connect("bob")
+    credentials = {"token": bob_token, "orchestrator_credential": proof}
+    tools = service.rig.call(bob, "managed_discover", **credentials)
+    assert "project_dispatch" in {tool["name"] for tool in tools["tools"]}
+    before, head = effects(service.records), service.event_head
+    for args in (scenario.arguments(), scenario.arguments(decision_id=row["id"])):
+        with pytest.raises(RelayError) as refused:
+            service.rig.call(bob, "managed_control", action="dispatch", args=args, **credentials)
+        assert refused.value.code == "not_allowed"
+        assert effects(service.records) == before
+        assert service.event_head == head
+
+    own = service.rig.call(
+        bob,
+        "decision_request",
+        ticket=scenario.ticket,
+        operation_id=OPERATION,
+        kind="approval",
+        question="Dispatch this ticket?",
+        context="The worker is ready.",
+        dispatch=scenario.binding(),
+        **credentials,
+    )
+    service.answer(own["id"], "approved")
+    sent = service.rig.call(
+        bob, "managed_control", action="dispatch", args=scenario.arguments(), **credentials
+    )
+    assert sent["worker_id"] == scenario.target.worker_id
+
+
+def test_approved_dispatch_replays_after_restart_and_current_authority_is_required(
+    scenario: DispatchScenario, managed_files: ManagedFiles
+) -> None:
+    service = scenario.service
+    row = service.request(scenario.ticket, dispatch=scenario.binding())
+    approved = service.answer(row["id"], "approved")
+    assert approved["operator"] == "user"
+    args = scenario.arguments(decision_id=row["id"])
+    submitted = service.control("dispatch", **args)
+    assert submitted["worker_id"] == scenario.target.worker_id
+    assert submitted["attempt_id"] == scenario.target.attempt_id
+    assert submitted["ticket_id"] == scenario.ticket
+    committed = effects(service.records)
+    assert committed.outbox_count == committed.mutation_count == 1
+
+    with dispatch_service(managed_files) as restarted:
+        assert restarted.control("dispatch", **scenario.arguments()) == submitted
+        assert restarted.control("dispatch", **args) == submitted
+        start_fixture_attempt(restarted.records, scenario.target.worker_id)
+        assert restarted.control("dispatch", **args) == submitted
+        assert effects(restarted.records) == committed
+        managed_files.edit_config(', "dispatch"', "")
+        head = restarted.event_head
+        with pytest.raises(RelayError) as revoked:
+            restarted.control("dispatch", **args)
+        assert revoked.value.code == "not_allowed"
+        assert effects(restarted.records) == committed
+        assert restarted.event_head == head
+
+
+def test_slot_approval_without_attempt_allows_new_current_attempt(
+    scenario: DispatchScenario,
+) -> None:
+    service = scenario.service
+    row = service.request(scenario.ticket, dispatch={"worker_id": scenario.target.worker_id})
+    service.answer(row["id"], "approved")
+    newer = start_fixture_attempt(service.records, scenario.target.worker_id)
+    submitted = service.control("dispatch", **scenario.arguments())
+    assert submitted["attempt_id"] == newer.attempt_id
+    assert effects(service.records).outbox_count == 1
+    with service.runtime.project_lock:
+        assert service.runtime.control.drain(service.rig.service.dispatch_to_worker)
+        assert not service.runtime.control.drain(service.rig.service.dispatch_to_worker)
+    message_id = submitted["message_id"]
+    assert isinstance(message_id, str)
+    message = service.rig.store.get("alice", message_id)
+    assert message is not None
+    assert message.envelope.to == scenario.target.worker_id
+    assert message.envelope.body == f"Ticket: {scenario.ticket}"
+    assert service.control("dispatch", **scenario.arguments())["message_id"] == message_id
+
+
+def test_drain_rechecks_gate_before_sending_an_ungated_dispatch(
+    scenario: DispatchScenario, managed_files: ManagedFiles
+) -> None:
+    service = scenario.service
+    managed_files.edit_config("\ndispatch_approval = true", "")
+    submitted = service.control("dispatch", **scenario.arguments())
+    assert submitted["state"] == "pending"
+    managed_files.edit_config(
+        "human_decisions = true", "human_decisions = true\ndispatch_approval = true"
+    )
+
+    def unexpected_send(request: ProjectDispatch) -> dict[str, object]:
+        pytest.fail(f"ungated dispatch reached delivery: {request.message_id}")
+
+    with service.runtime.project_lock:
+        assert service.runtime.control.drain(unexpected_send)
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT state, reason FROM managed_dispatch_outbox WHERE message_id=?",
+            (submitted["message_id"],),
+        ).fetchone()
+        assert row["state"] == "terminal"
+        assert row["reason"] == "dispatch_approval_required"
+        assert (
+            db.execute(
+                "SELECT designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+            ).fetchone()[0]
+            is None
+        )
+
+
+def test_signed_in_browser_approval_allows_exactly_one_dispatch(
+    runtime: OfflineRuntime, managed_home: Home, operator_tty: int, relay_env: dict[str, str]
+) -> None:
+    files = runtime.files
+    files.edit_config(
+        "[orchestrators.alice]",
+        "[orchestrators.alice]\nhuman_decisions = true\ndispatch_approval = true",
+    )
+    records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+    with runtime.daemon():
+        boot_team(runtime, relay_env, (Harness.OPENCODE,))
+        (attempt,) = runtime.keepers
+        ticket = post(files)
+        args = {
+            "project": PROJECT,
+            "ticket_id": ticket,
+            "worker_id": attempt.worker_id,
+            "operation_id": OPERATION,
+        }
+        with (
+            launch_ui(managed_home, operator_tty, standalone=True) as ui,
+            files.mcp(files.orchestrator(relay_env)) as mcp,
+        ):
+            pending = call(
+                mcp,
+                "decision_request",
+                kind="approval",
+                ticket=ticket,
+                operation_id=OPERATION,
+                question="Dispatch this ticket?",
+                context="The offline keeper is ready.",
+                dispatch={"worker_id": attempt.worker_id, "attempt_id": attempt.attempt_id},
+            )
+            assert mcp.tool_result("project_dispatch", **args)["isError"]
+            assert effects(records).outbox_count == 0
+            approve = {"id": pending["id"], "status": "approved"}
+            action = "/api/managed/decision_answer"
+            ui.browser.expect(401, action, approve)
+            ui.sign_in()
+            assert ui.browser.ok("/api/managed/decision_list", {})["decisions"] == [pending]
+            ui.browser.expect(403, action, approve, headers={"Origin": "http://other.example"})
+            answer = ui.browser.ok(action, approve)
+            assert (answer["status"], answer["operator"]) == ("approved", "user")
+            sent = call(mcp, "project_dispatch", **args, decision_id=pending["id"])
+            message_id = sent["message_id"]
+            assert isinstance(message_id, str)
+            expected = [(message_id, attempt.worker_id, "request", f"Ticket: {ticket}")]
+            assert wait_until(lambda: logical_dispatches(files) == expected, PROC_WAIT_S)
+            assert call(mcp, "project_dispatch", **args)["message_id"] == message_id
+            snapshot = effects(records)
+            assert snapshot.outbox_count == snapshot.mutation_count == 1
+            assert logical_dispatches(files) == expected

@@ -265,7 +265,20 @@ def test_held_decision_appears_in_browser_after_requester_disconnects(
                 after = args.get("after", 0)
                 assert isinstance(after, int)
                 page_cursors.append(after)
-                return store.decisions.pending(after, 1)
+                page = store.decisions.pending(after, 1)
+                rows = page["decisions"]
+                assert isinstance(rows, list)
+                # Exercise the projected wire fields independently of dispatch authorization.
+                for row in rows:
+                    if row["operation_id"] == "release":
+                        row["dispatch"] = {
+                            "action": "project_dispatch",
+                            "worker_id": "mz-reviewer",
+                            "attempt_id": "attempt-7",
+                        }
+                    elif row["operation_id"] == "separate-release":
+                        row["dispatch"] = {"action": "project_dispatch", "worker_id": "mz-staging"}
+                return page
             if action in {"decision_answer", "decision_result"}:
                 decision_id = args["id"]
                 assert isinstance(decision_id, int)
@@ -305,6 +318,14 @@ def test_held_decision_appears_in_browser_after_requester_disconnects(
         show_tab(chrome, "relay")
         assert shows(chrome, "alice", ".decision-request")
         assert shows(chrome, "Checks passed on the candidate.", ".decision-request")
+        dispatch = ".decision-request .decision-dispatch"
+        dispatch_count = f"document.querySelectorAll({dispatch!r}).length"
+        assert wait_until(lambda: chrome.evaluate(dispatch_count) == 2, 5)
+        for value in ("project_dispatch", "team", "mz-reviewer", "attempt-7", "release"):
+            assert shows(chrome, value, dispatch)
+        staging = f"{decision_row('Deploy to staging?')}.querySelector('.decision-dispatch')"
+        assert chrome.evaluate(f"{staging}.textContent.includes('mz-staging')") is True
+        assert chrome.evaluate(f"{staging}.textContent.includes('Attempt')") is False
         click_decision_button(chrome, "Deploy this revision?", "team-1")
         assert wait_until(
             lambda: shows(chrome, "Release candidate", 'aside[aria-label="Task team-1"]'), 5

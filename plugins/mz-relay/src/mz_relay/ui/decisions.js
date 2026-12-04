@@ -176,6 +176,15 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
           ? html`<button type="button" class="link" onClick=${() => onOpenBoard(row.project, row.ticket)}>${row.ticket}</button>`
           : html`<code>${row.ticket}</code>`}
       </p>
+      ${row.dispatch && html`
+        <div class="decision-meta decision-dispatch">
+          <div><span class="muted">Action</span> <code>${row.dispatch.action}</code> ·
+            <span class="muted">Project</span> <code>${row.project}</code></div>
+          <div><span class="muted">Worker</span> <code>${row.dispatch.worker_id}</code>
+            ${row.dispatch.attempt_id && html` ·
+              <span class="muted">Attempt</span> <code>${row.dispatch.attempt_id}</code>`}</div>
+          <div><span class="muted">Operation ID</span> <code>${row.operation_id}</code></div>
+        </div>`}
       <p class="decision-context">${row.context}</p>
       ${uncertain ? html`
         <div class="actions"><button type="button" disabled=${busy} onClick=${() => act()}>Check result</button></div>

@@ -17,6 +17,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ext import board, board_data
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import LEASE_S
+from mz_relay.human_decisions import DecisionAnswer, DecisionRequest
 from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.service import ConnState
@@ -247,6 +248,56 @@ class TestLeases:
         b.rig.extensions.pump(b.rig.store, b.rig.clock.now())
 
         assert b.state(task) == "open"
+
+    @pytest.mark.parametrize("action", ["request", "answer"])
+    def test_decision_events_do_not_reclaim_expired_claims(self, b: BoardRig, action: str) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        request = DecisionRequest.parse(
+            {
+                "operation_id": "fixture-approval",
+                "ticket": task,
+                "kind": "approval",
+                "question": "Release the build?",
+                "context": "The build passed local checks.",
+            }
+        )
+        rig = b.rig
+        pending = (
+            rig.store.decisions.submit("alice", request, rig.clock.now())
+            if action == "answer"
+            else None
+        )
+        rig.extensions.pump(rig.store, rig.clock.now())
+        rig.clock.advance(LEASE_S + 1)
+
+        with closing(sqlite3.connect(rig.paths.state_dir / "ext" / "board.db")) as db:
+            claim = "SELECT version, state, assignee, lease_until FROM tasks WHERE id=?"
+            counts = (
+                "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_events), "
+                "(SELECT count(*) FROM notices)"
+            )
+            before = db.execute(claim, (task,)).fetchone()
+            before_counts = db.execute(counts).fetchone()
+            assert before[1:] == ("in_progress", "bob", rig.clock.now() - 1)
+
+            if pending is None:
+                rig.store.decisions.submit("alice", request, rig.clock.now())
+            else:
+                decision_id = pending["id"]
+                assert isinstance(decision_id, int)
+                answer = DecisionAnswer.parse("approved", None, None)
+                rig.store.decisions.answer(decision_id, answer, rig.clock.now(), operator="user")
+            assert rig.extensions.pump(rig.store, rig.clock.now()) == 1
+
+            assert db.execute(claim, (task,)).fetchone() == before
+            assert db.execute(counts).fetchone() == before_counts
+
+            conn, alice = b.tokens["alice"]
+            rig.send(conn, alice, "bob")
+            rig.extensions.pump(rig.store, rig.clock.now())
+
+            assert db.execute(claim, (task,)).fetchone() == (before[0] + 1, "open", None, None)
 
 
 class TestReview:

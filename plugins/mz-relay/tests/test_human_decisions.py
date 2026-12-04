@@ -338,6 +338,28 @@ def test_malformed_or_oversized_requests_are_refused(
     assert caught.value.code == "invalid_args"
 
 
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"dispatch": None},
+        {"dispatch": {"worker_id": "alice"}},
+        {"dispatch": {"worker_id": "mzr-target", "attempt_id": "short"}},
+        {"dispatch": {"worker_id": "mzr-target", "action": "restart"}},
+        {"dispatch": {"worker_id": "mzr-target"}, "kind": "clarification"},
+        {"dispatch": {"worker_id": "mzr-target"}, "operation_id": REQUEST["operation_id"]},
+    ],
+)
+def test_invalid_dispatch_proposals_do_not_create_decisions(
+    rig: ServiceRig, changes: Mapping[str, object]
+) -> None:
+    config(rig)
+    args = {"operation_id": "dispatch-bad", **changes}
+    with pytest.raises(RelayError) as caught:
+        request(rig, **args)
+    assert caught.value.code == "invalid_args"
+    assert operator(rig, "decision_list", {})["decisions"] == []
+
+
 def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:
     with ServiceRig(relay_home) as rig:
         config(rig)

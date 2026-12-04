@@ -81,6 +81,7 @@ class _Authority:
     repositories: frozenset[str]
     actions: frozenset[ControlAction]
     human_decisions: bool
+    dispatch_approval: bool
     digest: bytes | None = field(repr=False)
 
     def allows_project(self, project: str) -> bool:
@@ -150,6 +151,10 @@ class ManagedConfig:
             and (project is None or authority.allows_project(project))
             and _matches(proof, authority.digest)
         )
+
+    def requires_dispatch_approval(self, principal: str) -> bool:
+        authority = self._orchestrators.get(principal)
+        return authority is not None and authority.dispatch_approval
 
     def discover_actions(
         self, registration: Registration, static_roster: Roster, proof: str
@@ -344,7 +349,7 @@ class _ConfigParser:
         table = self.table(
             raw,
             "orchestrators",
-            "capability projects profiles repositories actions human_decisions",
+            "capability projects profiles repositories actions human_decisions dispatch_approval",
         )
         projects = frozenset(self.names(table.get("projects"), "projects"))
         for pattern in projects:
@@ -367,12 +372,16 @@ class _ConfigParser:
         human_decisions = table.get("human_decisions", False)
         if not isinstance(human_decisions, bool):
             raise ManagedConfigError("human_decisions must be a boolean")
+        dispatch_approval = table.get("dispatch_approval", False)
+        if not isinstance(dispatch_approval, bool):
+            raise ManagedConfigError("dispatch_approval must be a boolean")
         return _Authority(
             projects,
             profiles,
             repositories,
             actions,
             human_decisions,
+            dispatch_approval,
             self.capability(table.get("capability")),
         )
 
