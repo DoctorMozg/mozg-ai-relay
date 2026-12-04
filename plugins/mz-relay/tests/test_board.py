@@ -17,6 +17,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ext import board, board_data
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import LEASE_S
+from mz_relay.human_decisions import DecisionAnswer, DecisionRequest
 from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.service import ConnState
@@ -212,6 +213,15 @@ class TestReadyQueue:
 
 
 class TestLeases:
+    def test_default_change_leaves_an_unaffected_operator_assignment(self, b: BoardRig) -> None:
+        task = b.post()
+        b.human("set_access", project="web", agent="bob", access="read")
+        b.human("reassign", id=task, agent="bob")
+
+        b.human("set_access", project="web", access="read")
+
+        assert b.state(task) == "in_progress"
+
     def test_an_expired_claim_goes_back_to_open_and_the_creator_hears_of_it(
         self, b: BoardRig
     ) -> None:
@@ -235,6 +245,31 @@ class TestLeases:
 
         assert "in_progress" in b.text("alice", "get", id=task)
 
+    @pytest.mark.parametrize("access", ["read", "none"])
+    def test_a_stale_claim_renews_only_while_the_holder_can_write(
+        self, b: BoardRig, access: str
+    ) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        b.rig.clock.advance(10)
+        b.tool("bob", "list")
+        renewed = b.rig.clock.now() + LEASE_S
+        path = b.rig.paths.state_dir / "ext" / "board.db"
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
+                renewed,
+            )
+            # Reproduce a stale lease already persisted before grant changes retired claims.
+            db.execute("INSERT INTO grants VALUES ('web', 'bob', ?)", (access,))
+            b.rig.clock.advance(10)
+            b.tool("bob", "list")
+            assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
+                renewed,
+            )
+        b.rig.clock.advance(LEASE_S)
+        b.tool("alice", "list")
+        assert b.state(task) == "open"
+
     def test_relay_activity_alone_sweeps_expired_claims(self, b: BoardRig) -> None:
         task = b.post()
         b.tool("bob", "claim", id=task)
@@ -247,6 +282,56 @@ class TestLeases:
         b.rig.extensions.pump(b.rig.store, b.rig.clock.now())
 
         assert b.state(task) == "open"
+
+    @pytest.mark.parametrize("action", ["request", "answer"])
+    def test_decision_events_do_not_reclaim_expired_claims(self, b: BoardRig, action: str) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        request = DecisionRequest.parse(
+            {
+                "operation_id": "fixture-approval",
+                "ticket": task,
+                "kind": "approval",
+                "question": "Release the build?",
+                "context": "The build passed local checks.",
+            }
+        )
+        rig = b.rig
+        pending = (
+            rig.store.decisions.submit("alice", request, rig.clock.now())
+            if action == "answer"
+            else None
+        )
+        rig.extensions.pump(rig.store, rig.clock.now())
+        rig.clock.advance(LEASE_S + 1)
+
+        with closing(sqlite3.connect(rig.paths.state_dir / "ext" / "board.db")) as db:
+            claim = "SELECT version, state, assignee, lease_until FROM tasks WHERE id=?"
+            counts = (
+                "SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM task_events), "
+                "(SELECT count(*) FROM notices)"
+            )
+            before = db.execute(claim, (task,)).fetchone()
+            before_counts = db.execute(counts).fetchone()
+            assert before[1:] == ("in_progress", "bob", rig.clock.now() - 1)
+
+            if pending is None:
+                rig.store.decisions.submit("alice", request, rig.clock.now())
+            else:
+                decision_id = pending["id"]
+                assert isinstance(decision_id, int)
+                answer = DecisionAnswer.parse("approved", None, None)
+                rig.store.decisions.answer(decision_id, answer, rig.clock.now(), operator="user")
+            assert rig.extensions.pump(rig.store, rig.clock.now()) == 1
+
+            assert db.execute(claim, (task,)).fetchone() == before
+            assert db.execute(counts).fetchone() == before_counts
+
+            conn, alice = b.tokens["alice"]
+            rig.send(conn, alice, "bob")
+            rig.extensions.pump(rig.store, rig.clock.now())
+
+            assert db.execute(claim, (task,)).fetchone() == (before[0] + 1, "open", None, None)
 
 
 class TestReview:
@@ -279,6 +364,15 @@ class TestReview:
 
         assert f"{task} came back from review: no test for the empty form" in b.text("bob", "list")
         assert "in_progress" in b.text("alice", "get", id=task)
+
+    def test_rejection_does_not_restore_a_revoked_static_claim(self, b: BoardRig) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        b.tool("bob", "update", id=task, state="review")
+        b.human("set_access", project="web", agent="bob", access="read")
+
+        b.tool("dave", "review", id=task, decision="reject", note="Needs a test")
+        assert b.state(task) == "open"
 
     def test_only_the_holder_updates_a_task(self, b: BoardRig) -> None:
         task = b.post()

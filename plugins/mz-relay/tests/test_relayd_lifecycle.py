@@ -19,6 +19,7 @@ import pytest
 from conftest import BIN
 from mz_relay.client import RelayClient
 from mz_relay.clock import SystemClock
+from mz_relay.delivery import RETRYABLE_CLAIM
 from mz_relay.envelope import Status
 from mz_relay.errors import DaemonUnavailable
 from mz_relay.launcher import DaemonLauncher
@@ -243,7 +244,9 @@ class TestLifecycle:
         with closing(Store(home.paths.db)) as store:
             msg_id = mid(1)
             store.insert_message(envelope(msg_id, at=now), Status.QUEUED, now, next_attempt_at=now)
-            claim = StatusChange(status=Status.DELIVERING, lease_until=now + 120.0)
+            claim = StatusChange(
+                status=Status.DELIVERING, reason=RETRYABLE_CLAIM, lease_until=now + 120.0
+            )
             assert store.update("alice", msg_id, claim, now, expected=Status.QUEUED)
 
         proc = home.start()

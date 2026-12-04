@@ -5,15 +5,51 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from mz_relay.ext import board_data as data
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 from mz_relay.managed.contracts import ProcessState
+from mz_relay.roster import USER_NAME
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PROJECT_PAGE_SIZE = 100
+GRANT_LEVELS = (*data.ACCESS, "inherit")
+
+
+@dataclass(frozen=True)
+class BoardGrant:
+    project: str
+    agent: str | None
+    access: str
+
+    @classmethod
+    def parse(cls, arguments: Mapping[str, object]) -> BoardGrant:
+        args = board_args(arguments, {"project", "agent", "access"})
+        return cls(
+            args.text("project"), args.optional_text("agent"), args.choice("access", GRANT_LEVELS)
+        )
+
+    def apply(self, db: sqlite3.Connection, *, actor: str, now: float) -> int | None:
+        """Apply and audit a direct grant change in the caller's transaction."""
+        if not db.in_transaction:
+            raise ValueError("setting Board access requires a transaction")
+        write_grant(db, self.project, self.agent, self.access, now=now, actor=actor)
+        db.execute(
+            "INSERT INTO board_access_changes(project, agent, access, actor, at) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (self.project, self.agent, self.access, actor, now),
+        )
+        if not data.managed_project(db, self.project):
+            return None
+        # A stale team save must not overwrite the newer grant decision.
+        row = db.execute(
+            "UPDATE managed_projects SET revision=revision+1 WHERE project=? RETURNING revision",
+            (self.project,),
+        ).fetchone()
+        return int(row[0])
 
 
 def insert_project(
@@ -40,15 +76,25 @@ def write_grant(
     access: str,
     *,
     now: float | None = None,
+    actor: str = USER_NAME,
 ) -> None:
     """Write a board grant in the caller's transaction."""
     args = board_args({"project": project, "agent": agent}, {"project", "agent"})
     args.text("project")
     args.optional_text("agent")
-    if access not in (*data.ACCESS, "inherit"):
+    if access not in GRANT_LEVELS:
         raise ExtensionError("invalid_args", "invalid project access")
-    if not db.execute("SELECT 1 FROM projects WHERE name = ?", (project,)).fetchone():
+    current = db.execute(
+        "SELECT default_access, archived FROM projects WHERE name = ?", (project,)
+    ).fetchone()
+    if current is None:
         raise data.not_found(f"project {project}")
+    if agent is None:
+        static_grant_may_revoke = (
+            not current["archived"] and current["default_access"] == "write" and access != "write"
+        )
+    else:
+        static_grant_may_revoke = access != "write" and data.access(db, project, agent) == "write"
     if agent is None:
         if access == "inherit":
             raise ExtensionError("invalid_args", "the default access cannot inherit")
@@ -62,17 +108,43 @@ def write_grant(
             (project, agent, access),
         )
 
-    _retire_revoked_claims(db, project, time.time() if now is None else now, agent)
+    _retire_revoked_claims(
+        db,
+        project,
+        time.time() if now is None else now,
+        agent,
+        actor=actor,
+        static_grant_may_revoke=static_grant_may_revoke,
+    )
 
 
 def _retire_revoked_claims(
-    db: sqlite3.Connection, project: str, now: float, agent: str | None = None
+    db: sqlite3.Connection,
+    project: str,
+    now: float,
+    agent: str | None = None,
+    *,
+    actor: str = USER_NAME,
+    static_grant_may_revoke: bool = False,
 ) -> None:
-    if not data.managed_project(db, project):
+    managed = data.managed_project(db, project)
+    if not managed and not static_grant_may_revoke:
         return
+
+    def lost_static_write(name: str) -> bool:
+        if not static_grant_may_revoke:
+            return False
+        if agent is not None:
+            return data.access(db, project, name) != "write"
+        # An explicit override is unaffected by a demotion of the project default.
+        override = db.execute(
+            "SELECT 1 FROM grants WHERE project = ? AND agent = ?", (project, name)
+        ).fetchone()
+        return override is None
+
     query = (
         "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
-        "AND (attempt_id IS NOT NULL OR designated_worker IS NOT NULL)"
+        "AND (state = 'in_progress' OR attempt_id IS NOT NULL OR designated_worker IS NOT NULL)"
     )
     params: tuple[str, ...] = (project,)
     if agent is not None:
@@ -80,18 +152,31 @@ def _retire_revoked_claims(
         params += (agent, agent)
     tasks = db.execute(query, params).fetchall()
     for task in tasks:
-        if task["attempt_id"] and not data.may_claim(db, project, task["assignee"]):
-            in_review = task["state"] == "review"
-            data.set_state(
-                db,
-                task["id"],
-                "review" if in_review else "open",
-                now,
-                keep_assignee=in_review,
-            )
-            data.add_event(db, task["id"], now, "user", "claim_revoked")
+        assignee = task["assignee"]
+        if assignee is not None and (agent is None or assignee == agent):
+            if task["attempt_id"] is not None:
+                revoke = managed and not data.may_claim(db, project, assignee)
+            else:
+                revoke = task["state"] == "in_progress" and lost_static_write(assignee)
+            if revoke:
+                in_review = task["state"] == "review"
+                data.set_state(
+                    db,
+                    task["id"],
+                    "review" if in_review else "open",
+                    now,
+                    keep_assignee=in_review,
+                )
+                data.add_event(db, task["id"], now, actor, "claim_revoked")
         designated = task["designated_worker"]
-        if designated and not data.may_claim(db, project, designated):
+        if designated is None or (agent is not None and designated != agent):
+            continue
+        revoke_designation = (
+            not data.may_claim(db, project, designated)
+            if managed
+            else lost_static_write(designated)
+        )
+        if revoke_designation:
             db.execute(
                 "UPDATE tasks SET designated_worker = NULL, version = version + 1 WHERE id = ?",
                 (task["id"],),
@@ -164,20 +249,10 @@ class BoardAdmin:
         return {"text": f"archived project {name}; agents can still read it"}
 
     def set_access(self, call: HumanCall) -> dict[str, object]:
-        args = board_args(call.args, {"project", "agent", "access"})
-        project, agent = args.text("project"), args.optional_text("agent")
-        access = args.choice("access", [*data.ACCESS, "inherit"])
-        db = call.db
-        with data.transaction(db):
-            write_grant(db, project, agent, access, now=call.now)
-            # A stale team save must not overwrite the owner's newer grant decision.
-            managed_schema = db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_projects'"
-            ).fetchone()
-            if managed_schema is not None:
-                db.execute(
-                    "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (project,)
-                )
+        grant = BoardGrant.parse(call.args)
+        project, agent, access = grant.project, grant.agent, grant.access
+        with data.transaction(call.db):
+            grant.apply(call.db, actor=USER_NAME, now=call.now)
         if agent is None:
             return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}

@@ -54,6 +54,7 @@ class _Target:
     codex_home: Path
     codex_thread: str
     codex_bin: str
+    native_id: str | None
 
 
 class CodexAdapter:
@@ -121,20 +122,25 @@ class CodexAdapter:
         if "\0" in job.text:
             # An argv entry cannot hold NUL, and the OS error would say nothing useful.
             return DeliveryResult(Outcome.PULL_ONLY, "message text holds a NUL byte")
-        try:
-            found = lookup_thread(target.codex_home, target.codex_thread)
-        except CodexThreadMissing as exc:
-            return DeliveryResult(Outcome.PULL_ONLY, str(exc))
-        except OSError as exc:
-            return DeliveryResult(Outcome.PULL_ONLY, f"cannot read Codex session index: {exc}")
-        if found.count != 1:
-            return DeliveryResult(
-                Outcome.PULL_ONLY, f"multiple Codex threads named {target.codex_thread}"
-            )
-        thread_id = found.thread.id
+        thread_id = target.native_id
+        if thread_id is None:
+            try:
+                found = lookup_thread(target.codex_home, target.codex_thread)
+            except CodexThreadMissing as exc:
+                return DeliveryResult(Outcome.PULL_ONLY, str(exc))
+            except OSError as exc:
+                return DeliveryResult(Outcome.PULL_ONLY, f"cannot read Codex session index: {exc}")
+            if found.count != 1:
+                return DeliveryResult(
+                    Outcome.PULL_ONLY, f"multiple Codex threads named {target.codex_thread}"
+                )
+            thread_id = found.thread.id
         # Codex interprets a non-UUID argument as an active session name.
         if _THREAD_ID_RE.fullmatch(thread_id) is None:
             return DeliveryResult(Outcome.PULL_ONLY, "invalid UUID in Codex session index")
+        owner = None if job.codex_thread_owner is None else job.codex_thread_owner(thread_id)
+        if owner is not None and owner != env.to:
+            return DeliveryResult(Outcome.PULL_ONLY, "Codex UUID is bound to another identity")
         # Taken before queuing, so confirm never rereads the history before this message.
         watch = _rollout_end(target.codex_home, thread_id)
         result = self._queue(target, thread_id, job.text)
@@ -149,13 +155,16 @@ class CodexAdapter:
         key = (env.source, env.id)
         watch = self._watched.get(key)
         if watch is None:
-            try:
-                found = lookup_thread(target.codex_home, target.codex_thread)
-            except (CodexThreadMissing, OSError):
-                return DeliveryResult(Outcome.HANDED_OFF)
-            if found.count != 1 or _THREAD_ID_RE.fullmatch(found.thread.id) is None:
-                return DeliveryResult(Outcome.HANDED_OFF)
-            watch = _Watch(target.codex_home, found.thread.id, None, 0)
+            thread_id = target.native_id
+            if thread_id is None:
+                try:
+                    found = lookup_thread(target.codex_home, target.codex_thread)
+                except (CodexThreadMissing, OSError):
+                    return DeliveryResult(Outcome.HANDED_OFF)
+                if found.count != 1 or _THREAD_ID_RE.fullmatch(found.thread.id) is None:
+                    return DeliveryResult(Outcome.HANDED_OFF)
+                thread_id = found.thread.id
+            watch = _Watch(target.codex_home, thread_id, None, 0)
         rollout = find_rollout(watch.codex_home, watch.thread_id)
         if rollout is None:
             return DeliveryResult(Outcome.HANDED_OFF)
@@ -249,4 +258,11 @@ def _target(binding: DeliveryBinding) -> _Target:
     codex_bin = binding.data.get("codex_bin")
     if not (isinstance(home, str) and isinstance(thread, str) and isinstance(codex_bin, str)):
         raise BindingError("codex delivery needs codex_home, codex_thread and codex_bin strings")
-    return _Target(codex_home=Path(home), codex_thread=thread, codex_bin=codex_bin)
+    native_id = binding.data.get("native_id")
+    if native_id is not None and (
+        not isinstance(native_id, str) or _THREAD_ID_RE.fullmatch(native_id) is None
+    ):
+        raise BindingError("invalid bound Codex UUID")
+    return _Target(
+        codex_home=Path(home), codex_thread=thread, codex_bin=codex_bin, native_id=native_id
+    )

@@ -55,11 +55,11 @@ class HarnessProfile:
 
 @dataclass(frozen=True)
 class ControlSelection:
-    """Scope assembled from the project's canonical alias and all affected profile IDs."""
+    """Project scope, with canonical repository and profiles for managed projects."""
 
     action: ControlAction
     project: str
-    repo_alias: str
+    repo_alias: str | None
     profile_ids: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -68,7 +68,15 @@ class ControlSelection:
             or not isinstance(self.profile_ids, frozenset)
             or not all(
                 isinstance(value, str) and NAME_RE.fullmatch(value)
-                for value in (self.project, self.repo_alias, *self.profile_ids)
+                for value in (self.project, *self.profile_ids)
+            )
+            or (
+                self.repo_alias is None
+                and (self.action is not ControlAction.SET_ACCESS or self.profile_ids)
+            )
+            or (
+                self.repo_alias is not None
+                and (not isinstance(self.repo_alias, str) or not NAME_RE.fullmatch(self.repo_alias))
             )
         ):
             raise ValueError("invalid managed control selection")
@@ -81,6 +89,7 @@ class _Authority:
     repositories: frozenset[str]
     actions: frozenset[ControlAction]
     human_decisions: bool
+    dispatch_approval: bool
     digest: bytes | None = field(repr=False)
 
     def allows_project(self, project: str) -> bool:
@@ -126,7 +135,7 @@ class ManagedConfig:
             authority is not None
             and authority.digest is not None
             and selection.action in authority.actions
-            and selection.repo_alias in authority.repositories
+            and (selection.repo_alias is None or selection.repo_alias in authority.repositories)
             and selection.profile_ids <= authority.profiles
             and authority.allows_project(selection.project)
         )
@@ -151,6 +160,10 @@ class ManagedConfig:
             and _matches(proof, authority.digest)
         )
 
+    def requires_dispatch_approval(self, principal: str) -> bool:
+        authority = self._orchestrators.get(principal)
+        return authority is not None and authority.dispatch_approval
+
     def discover_actions(
         self, registration: Registration, static_roster: Roster, proof: str
     ) -> frozenset[ControlAction]:
@@ -163,11 +176,17 @@ class ManagedConfig:
             or agent.harness is not registration.harness
             or authority is None
             or not authority.projects
-            or not authority.repositories
             or not _matches(proof, authority.digest)
         ):
             return frozenset()
-        return authority.actions
+        if authority.repositories:
+            return authority.actions
+        return authority.actions & {ControlAction.SET_ACCESS}
+
+    def authenticates_orchestrator(self, principal: str, proof: str) -> bool:
+        """Check identity without granting a project action."""
+        authority = self._orchestrators.get(principal)
+        return authority is not None and _matches(proof, authority.digest)
 
     def authorize_orchestrator(
         self,
@@ -344,7 +363,7 @@ class _ConfigParser:
         table = self.table(
             raw,
             "orchestrators",
-            "capability projects profiles repositories actions human_decisions",
+            "capability projects profiles repositories actions human_decisions dispatch_approval",
         )
         projects = frozenset(self.names(table.get("projects"), "projects"))
         for pattern in projects:
@@ -367,12 +386,16 @@ class _ConfigParser:
         human_decisions = table.get("human_decisions", False)
         if not isinstance(human_decisions, bool):
             raise ManagedConfigError("human_decisions must be a boolean")
+        dispatch_approval = table.get("dispatch_approval", False)
+        if not isinstance(dispatch_approval, bool):
+            raise ManagedConfigError("dispatch_approval must be a boolean")
         return _Authority(
             projects,
             profiles,
             repositories,
             actions,
             human_decisions,
+            dispatch_approval,
             self.capability(table.get("capability")),
         )
 

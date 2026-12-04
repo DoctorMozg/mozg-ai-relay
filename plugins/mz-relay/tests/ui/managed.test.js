@@ -894,18 +894,24 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [] } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
   const boards = [
     { ...ticket, project: "atlas", ready: false, creator: "user", acceptance: "Atlas criterion", body: "Atlas ticket fixture" },
     { ...harborTicket, project: "harbor", ready: false, creator: "user", acceptance: "Harbor criterion", body: "Harbor ticket fixture" },
+    ...extraBoardTasks,
   ];
   let boardProjects = ["atlas", "harbor"];
   const hiddenDetails = new Set();
-  const boardEvents = [];
+  const boardEvents = new Map();
   let boardOverviewReads = 0;
+  function emit(type, seq, data = { last_seq: seq }) {
+    assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
+    head = seq;
+    for (const stream of streams) stream.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
   const atlas = {
     workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
     reports: [report], dispatches: [dispatch("delivered", true)],
@@ -980,12 +986,19 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       boardOverviewReads++;
       return json({ projects: boardProjects.map(boardProject), tasks: boards });
     }
-    if (url.pathname === "/api/ext/board/task") {
+    if (["/api/ext/board/task", "/api/ext/board/reprioritize"].includes(url.pathname)) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const { id } = JSON.parse(Buffer.concat(chunks));
+      const { id, priority } = JSON.parse(Buffer.concat(chunks));
       if (hiddenDetails.has(id)) return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
-      return json({ task: boards.find((item) => item.id === id), deps: [], events: boardEvents });
+      const task = boards.find((item) => item.id === id);
+      if (url.pathname.endsWith("/reprioritize")) {
+        task.priority = priority;
+        const seq = head + 1;
+        emit("ext", seq, { kind: "ext", ext: "board", action: "reprioritize", seq });
+        return json({ text: `${id} priority is now ${priority}` });
+      }
+      return json({ task, deps: [], events: boardEvents.get(id) ?? [] });
     }
     if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
     const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
@@ -1011,7 +1024,12 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
     boardOverviewReads: () => boardOverviewReads,
-    boardEvents,
+    commentOnBoard: (id, note) => {
+      const seq = head + 1;
+      const events = boardEvents.get(id) ?? [];
+      boardEvents.set(id, [...events, { at: seq, actor: "reviewer", kind: "comment", note }]);
+      emit("ext", seq, { kind: "ext", ext: "board", action: "comment", seq });
+    },
     setSnapshot: (value) => snapshots.set(value.project_id, value),
     setWorkerPage: (cursor, page) => workerPages.set(cursor, page),
     holdSnapshot() {
@@ -1022,11 +1040,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
         gate.resolve();
       };
     },
-    emit(type, seq, data = { last_seq: seq }) {
-      assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
-      head = seq;
-      for (const stream of streams) stream.write(`id: ${seq}\nevent: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-    },
+    emit,
   };
 }
 
@@ -1448,16 +1462,48 @@ test("failed initial relay read cannot present an empty roster or timeline", bro
   assert.equal(await browser.evaluate(hasText(dashboard, /No messages|0\/0 online/i)), false);
 });
 
-test("a Board comment refreshes the open ticket without refreshing overview", browserOnly, async (t) => {
-  const ui = await serveUi(t);
+test("Board comments preserve the open ticket's priority draft without refreshing overview", browserOnly, async (t) => {
+  const second = { ...ticket, id: "atlas-4", title: "Check rollback", priority: 2, project: "atlas", ready: false, creator: "user", acceptance: "", body: "" };
+  const ui = await serveUi(t, { extraBoardTasks: [second] });
   const browser = await openDashboard(t, ui.url);
   await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /Review index migration/.test(document.activeElement.textContent)");
   await browser.enter();
-  const drawer = "document.querySelector('aside[aria-label=\"Task atlas-3\"]')";
+  const drawer = "document.querySelector('aside.drawer')";
+  const priority = `${drawer}?.querySelector('[aria-label="Priority"]')`;
+  const editPriority = (value) => browser.evaluate(`(() => {
+    const input = ${priority};
+    input.value = ${JSON.stringify(value)};
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const card = (id) => `document.querySelector('button[data-ticket="${id}"]')`;
   await browser.until(hasText(drawer, /Events/));
+  assert.equal(await browser.evaluate(`${priority}.value`), "4");
+  await editPriority("9");
   const priorReads = ui.boardOverviewReads();
-  ui.boardEvents.push({ at: 30, actor: "reviewer", kind: "comment", note: "Reviewed the schema." });
-  ui.emit("ext", 21, { kind: "ext", ext: "board", action: "comment", seq: 21 });
+  ui.commentOnBoard(ticket.id, "Reviewed the schema.");
   await browser.until(hasText(drawer, /Reviewed the schema/));
+  assert.equal(await browser.evaluate(`${priority}.value`), "9");
+
+  const detailReads = "performance.getEntriesByType('resource').filter(entry => entry.name.endsWith('/api/ext/board/task')).length";
+  const priorDetails = await browser.evaluate(detailReads);
+  ui.commentOnBoard(second.id, "Reviewed the rollback.");
+  await browser.until(`${detailReads} > ${priorDetails}`);
+  await browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  assert.equal(await browser.evaluate(`${priority}.value`), "9");
+  assert.equal(await browser.evaluate(hasText(drawer, /Reviewed the rollback/)), false);
   assert.equal(ui.boardOverviewReads(), priorReads);
+
+  await browser.evaluate(`${card(second.id)}.click()`);
+  await browser.until(`${priority}?.value === '2'`);
+  await browser.until(hasText(drawer, /Reviewed the rollback/));
+  await browser.evaluate(`${card(ticket.id)}.click()`);
+  await browser.until(`${priority}?.value === '4'`);
+  await editPriority("07");
+  await browser.evaluate(`[...${drawer}.querySelectorAll('button')].find(button => button.textContent === 'Set priority').click()`);
+  await browser.until(hasText(card(ticket.id), /p7/));
+  await browser.until(`${priority}?.value === '7'`);
+  await browser.evaluate(`${card(second.id)}.click()`);
+  await browser.until(`${priority}?.value === '2'`);
+  await browser.evaluate(`${card(ticket.id)}.click()`);
+  await browser.until(`${priority}?.value === '7'`);
 });
