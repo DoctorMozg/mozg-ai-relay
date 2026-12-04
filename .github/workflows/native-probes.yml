@@ -33,3 +33,6 @@ jobs:
         with:
           persist-credentials: false
       - run: ${{ matrix.python }} tools/assert_runner.py ${{ matrix.target }}
+      - name: Probe Darwin peer credentials
+        if: runner.os == 'macOS'
+        run: python3 tools/probe_darwin_peers.py
