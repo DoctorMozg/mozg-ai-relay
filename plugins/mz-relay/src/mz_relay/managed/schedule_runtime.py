@@ -152,7 +152,7 @@ class ScheduleRuntime:
         return desired, member.spec
 
     def reconcile(self) -> bool:
-        """Reserve a bounded page and resume exact durable work from that queue."""
+        """Reconcile a bounded page under the project fence shared with MCP attestation."""
         if not self.has_background_work():
             return False
         due = self.records.scan_due(limit=_BATCH)
@@ -177,7 +177,7 @@ class ScheduleRuntime:
         with self.deps.records.connect() as db, board_data.transaction(db):
             row = db.execute(
                 """SELECT l.attempt_id, s.worker_id, s.project, d.run_id AS receipt,
-                          d.acceptance, coalesce(d.tries, 0) AS tries, j.job
+                          d.acceptance, coalesce(d.tries, 0) AS tries, j.job, j.reason
                    FROM managed_schedule_tickets l JOIN managed_schedule_runs r USING(run_id)
                    JOIN managed_schedules s USING(schedule_id)
                    LEFT JOIN managed_schedule_deliveries d USING(run_id, generation)
@@ -209,7 +209,14 @@ class ScheduleRuntime:
                 ready = self.deps.supervisor.ready_for_handoff(
                     row["project"], desired.revision, ref
                 )
-                if not ready and (not tries or row["job"] != JobState.FAILED):
+                if not ready and (
+                    not tries
+                    or row["job"] != JobState.FAILED
+                    or (
+                        row["reason"] in _TERMINAL_READINESS_FAILURES
+                        and not self.deps.supervisor.observed_readiness_failure(ref, row["reason"])
+                    )
+                ):
                     return False
             except RelayError as error:
                 log.debug("scheduled handoff %s unavailable: %s", run.run_id, error.code)
@@ -386,8 +393,10 @@ class ScheduleRuntime:
 
     def _settle(self, db: sqlite3.Connection, run: ScheduleRun) -> bool:
         link = db.execute(
-            """SELECT l.*, t.state AS ticket_state, t.designated_worker, t.assignee,
-                      t.attempt_id AS claim_attempt, t.lease_until,
+            f"""SELECT l.*, t.state AS ticket_state, t.designated_worker, t.assignee,
+                       t.attempt_id AS claim_attempt, t.lease_until, t.version AS ticket_version,
+                       {schedule_board.REASSIGNED} AS reassigned,
+                       {schedule_board.ORIGINAL_VERSION} AS original_version,
                       a.is_current, a.process_state, a.worker_id AS attempt_worker,
                       j.job, j.reason,
                       d.run_id AS delivery_receipt, d.acceptance, d.retry_at
@@ -411,6 +420,7 @@ class ScheduleRuntime:
         )
         if (
             state == "review"
+            and not link["reassigned"]
             and from_worker
             and link["claim_attempt"] == link["attempt_id"]
             and link["outcome"] == "submitted"
@@ -430,7 +440,9 @@ class ScheduleRuntime:
             reason = link["report"] or "The assigned worker released the scheduled ticket."
         elif (
             state in {"done", "cancelled", "review"}
+            or link["reassigned"]
             or link["designated_worker"] != run.worker_id
+            or (run.state is RunState.STARTING and not link["original_version"])
             or (state == "open" and run.state is RunState.RUNNING)
             or (state == "in_progress" and link["claim_attempt"] != link["attempt_id"])
         ):
@@ -456,6 +468,9 @@ class ScheduleRuntime:
                 and link["process_state"] == ProcessState.RUNNING
                 and link["job"] == JobState.FAILED
                 and link["reason"] in _TERMINAL_READINESS_FAILURES
+                and self.deps.supervisor.observed_readiness_failure(
+                    AttemptRef(run.worker_id, link["attempt_id"]), link["reason"]
+                )
             ):
                 reason = f"The assigned managed attempt did not become ready ({link['reason']})."
             else:
@@ -463,7 +478,20 @@ class ScheduleRuntime:
         else:
             return False
         advance_run(db, run.ref, failure, now, detail=reason)
-        if state not in {"done", "cancelled"} and link["designated_worker"] == run.worker_id:
+        if (
+            state not in {"done", "cancelled"}
+            and link["designated_worker"] == run.worker_id
+            and not link["reassigned"]
+            and (
+                link["ticket_version"] == link["designation_version"]
+                or (run.state is RunState.STARTING and link["original_version"])
+                or (
+                    run.state is RunState.RUNNING
+                    and from_worker
+                    and link["claim_attempt"] == link["attempt_id"]
+                )
+            )
+        ):
             board_data.set_state(db, link["ticket_id"], "cancelled", now, keep_assignee=False)
         board_data.add_event(db, link["ticket_id"], now, "user", "schedule_failed", reason)
         return True

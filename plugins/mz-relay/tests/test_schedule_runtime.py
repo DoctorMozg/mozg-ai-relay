@@ -19,7 +19,7 @@ from mz_relay.managed.driver import DeliveryAcceptance, ProbeState
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperUnavailable
 from mz_relay.managed.schedules import RunState
 from mz_relay.relayd import DaemonConfig, RelayDaemon, _managed_ui
-from mz_relay.service import ConnState
+from mz_relay.service import ConnState, RelayService
 from mz_relay.ui_server import UiConfig, UiServer, _Handler, bundled_static, new_token
 from test_dispatch_decisions import DispatchScenario
 from test_dispatch_decisions import scenario as scenario
@@ -128,6 +128,14 @@ def test_schedule_starts_once_and_records_exact_reviewed_result(
         ticket,
         run_id,
         1,
+    )
+    rig.call(
+        rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reprioritize",
+        args={"id": ticket, "priority": 50},
+        operator_credential=OPERATOR,
     )
     rig.call(conn, "ext_call", token=token, tool="board_claim", args={"id": assignment["id"]})
     rig.call(
@@ -827,3 +835,160 @@ def test_first_delivery_settles_only_definitive_readiness_failures(
         else:
             retry = operator(scenario, "schedule_retry", run_id=run.ref.run_id, generation=1)
             assert retry["ref"] == {"run_id": run.ref.run_id, "generation": 2}
+
+
+@pytest.fixture
+def terminal_before_first_delivery(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[AttemptRef, OfflineKeeper]:
+    runtime, rig = scenario.service.runtime, scenario.service.rig
+    fake = OfflineRuntime(managed_files)
+    monkeypatch.setattr(runtime, "_deps", replace(runtime._deps, keeper_factory=fake.keeper))
+    monkeypatch.setattr(
+        runtime.supervisor, "deps", replace(runtime.supervisor.deps, monotonic=rig.clock.now)
+    )
+    worker = scenario.target.worker_id
+    with scenario.service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    configure(scenario)
+    rig.clock.advance(60)
+    runtime.reconcile(rig.service)
+    runtime.reconcile(rig.service)
+    ref, keeper = next(item for item in fake.keepers.items() if item[0].worker_id == worker)
+    rig.clock.advance(31)
+    runtime.supervisor.reconcile("team")
+    project = scenario.service.records.project("team")
+    assert project is not None
+    attempt = runtime.attempts.exact("team", project.revision, ref)
+    assert attempt.reason == "registration_timeout"
+    assert attempt.attempt.process_state is ProcessState.RUNNING
+    assert keeper.deliveries == []
+    return ref, keeper
+
+
+@pytest.mark.parametrize("mode", ["fresh-epoch", "reopened", "reopened-fresh-epoch"])
+def test_stale_readiness_cannot_settle_before_current_probe(
+    scenario: DispatchScenario,
+    terminal_before_first_delivery: tuple[AttemptRef, OfflineKeeper],
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, rig = scenario.service.runtime, scenario.service.rig
+    ref, keeper = terminal_before_first_delivery
+    (initial,) = runtime.schedules.records.list_runs(SCHEDULE)
+    if mode != "fresh-epoch":
+        runtime = ManagedRuntime(runtime._deps)
+        rig.service = RelayService(
+            replace(
+                rig.service._deps,
+                runtime=runtime,
+                managed=runtime.identity,
+                managed_control=runtime.control,
+            )
+        )
+        monkeypatch.setattr(
+            runtime.supervisor, "deps", replace(runtime.supervisor.deps, monotonic=rig.clock.now)
+        )
+
+    def register_ready() -> None:
+        conn = rig.hello()
+        launch = keeper.read_launch(keeper.directory)
+        token = rig.register(
+            conn,
+            ref.worker_id,
+            cwd=str(launch.workspace.path),
+            managed_attempt=ref.attempt_id,
+            managed_credential=keeper.read_auth(keeper.directory).credential,
+        )["token"]
+        rig.call(conn, "peers", token=token)
+        rig.call(conn, "mcp_ready", token=token)
+
+    if mode != "reopened":
+        register_ready()
+    runtime.reconcile(rig.service)
+    (waiting,) = runtime.schedules.records.list_runs(SCHEDULE)
+    assert waiting.ref == initial.ref
+    assert waiting.state is RunState.STARTING
+    assert keeper.deliveries == []
+
+    keeper.state = replace(keeper.state, probe=ProbeState.SUCCEEDED)
+    register_ready()
+    runtime.reconcile(rig.service)
+    runtime.reconcile(rig.service)
+    ((_, delivery_id, _),) = keeper.deliveries
+    assert delivery_id == f"{initial.ref.run_id}-1"
+    assert keeper.starts == 1
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["before-pickup", "after-pickup"])
+def test_same_worker_reassignment_retires_run_without_changing_replacement(
+    scenario: DispatchScenario,
+    terminal_before_first_delivery: tuple[AttemptRef, OfflineKeeper],
+    claimed: bool,
+) -> None:
+    runtime, rig = scenario.service.runtime, scenario.service.rig
+    ref, keeper = terminal_before_first_delivery
+    (initial,) = runtime.schedules.records.list_runs(SCHEDULE)
+    with scenario.service.records.connect() as db:
+        ticket = db.execute("SELECT ticket_id FROM managed_schedule_tickets").fetchone()[0]
+    conn = rig.hello()
+    launch = keeper.read_launch(keeper.directory)
+    token = rig.register(
+        conn,
+        ref.worker_id,
+        cwd=str(launch.workspace.path),
+        managed_attempt=ref.attempt_id,
+        managed_credential=keeper.read_auth(keeper.directory).credential,
+    )["token"]
+    if claimed:
+        rig.call(conn, "ext_call", token=token, tool="board_claim", args={"id": ticket})
+    operator_conn = rig.hello(client="cli")
+    rig.call(
+        operator_conn,
+        "ext_human",
+        ext="board",
+        action="reassign",
+        args={"id": ticket, "agent": ref.worker_id},
+        operator_credential=OPERATOR,
+    )
+    if claimed:
+        rig.call(conn, "ext_call", token=token, tool="board_claim", args={"id": ticket})
+        rig.call(
+            conn,
+            "ext_call",
+            token=token,
+            tool="board_update",
+            args={"id": ticket, "state": "review", "note": "Replacement work."},
+        )
+    with scenario.service.records.connect() as db:
+        before = db.execute(
+            "SELECT state, designated_worker, version FROM tasks WHERE id=?", (ticket,)
+        ).fetchone()
+    assert before["state"] == ("review" if claimed else "open")
+    assert before["designated_worker"] == ref.worker_id
+
+    runtime.reconcile(rig.service)
+    assert keeper.deliveries == []
+    failed = runtime.schedules.records.get_run(initial.ref.run_id)
+    assert failed is not None
+    assert failed.state is (RunState.FAILED if claimed else RunState.START_FAILED)
+    with scenario.service.records.connect() as db:
+        after = db.execute(
+            "SELECT state, designated_worker, version FROM tasks WHERE id=?", (ticket,)
+        ).fetchone()
+    assert tuple(after) == tuple(before)
+    if claimed:
+        rig.call(
+            operator_conn,
+            "ext_human",
+            ext="board",
+            action="approve",
+            args={"id": ticket},
+            operator_credential=OPERATOR,
+        )
+    else:
+        claim = rig.call(conn, "ext_call", token=token, tool="board_claim", args={"id": ticket})
+        assert claim["id"] == ticket
+    assert runtime.schedules.records.get_run(initial.ref.run_id) == failed
