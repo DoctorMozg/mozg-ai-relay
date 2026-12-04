@@ -19,14 +19,17 @@ from mz_relay.extensions import Extensions
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
-from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
+from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, PreparedLaunch, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
+from mz_relay.managed.inbox_wake import ManagedInboxWake
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
+from mz_relay.managed.schedule_runtime import ScheduleRuntime
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.managed.team_data import CurrentAttempt
 from mz_relay.managed.usage_view import UsageCard, UsageObservation, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
@@ -155,18 +158,37 @@ class _CoordinatedRecords(ManagedRecords):
 
 
 class _CoordinatedAttempts(AttemptRecords):
-    def __init__(self, records: ManagedRecords, lock: _ProjectGate, store: Store) -> None:
+    def __init__(
+        self,
+        records: ManagedRecords,
+        lock: _ProjectGate,
+        store: Store,
+        handoff: Callable[[sqlite3.Connection, AttemptRef, PreparedLaunch | None], None],
+    ) -> None:
         super().__init__(records)
         self._lock = lock
         self._store = store
+        self._handoff = handoff
 
-    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+    def _check_handoff(
+        self, db: sqlite3.Connection, attempt: CurrentAttempt, prepared: PreparedLaunch | None
+    ) -> None:
+        self._handoff(db, attempt.ref, prepared)
+
+    def transition(
+        self,
+        previous: AttemptStatus,
+        update: AttemptStatus,
+        now: float,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
         with self._lock:
             if update.job is JobState.RELEASED:
                 close = self._store.managed_close(update.attempt.ref)
                 if close is not None and close.generation is None:
                     update = replace(update, job=JobState.STOPPED, reason=JobState.STOPPED.value)
-            return super().transition(previous, update, now)
+            return super().transition(previous, update, now, prepared=prepared)
 
 
 @dataclass(frozen=True)
@@ -211,7 +233,12 @@ class ManagedRuntime:
         )
         self.records = _CoordinatedRecords(raw_records.board_db, self.archive)
         self.identity = ManagedIdentity(self.records, self._load)
-        self.attempts = _CoordinatedAttempts(self.records, self.project_lock, deps.store)
+        self.attempts = _CoordinatedAttempts(
+            self.records,
+            self.project_lock,
+            deps.store,
+            self._check_handoff,
+        )
         self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
@@ -232,6 +259,7 @@ class ManagedRuntime:
                 online=self._online,
                 inspect=self._inspect_keeper,
                 closing=deps.store.managed_closing,
+                launch_gate=lambda: self.project_lock,
             ),
         )
         self.control = ProjectControl(
@@ -249,6 +277,18 @@ class ManagedRuntime:
                 self._usage_cards,
             )
         )
+        self.schedules = ScheduleRuntime(self.control.deps)
+        self.inbox_wake = ManagedInboxWake(
+            self.control.deps,
+            lambda config: self.identity.roster(self._deps.roster.current(), config=config),
+        )
+
+    def _check_handoff(
+        self, db: sqlite3.Connection, ref: AttemptRef, prepared: PreparedLaunch | None
+    ) -> None:
+        self.control.board_wakes.check_handoff(db, ref)
+        self.schedules.check_handoff(db, ref)
+        self.inbox_wake.check_handoff(db, ref, prepared)
 
     def _archive_stage(self, stage: str, boundary: str) -> None:
         """Fault boundary around a durable archive operation."""
@@ -348,7 +388,11 @@ class ManagedRuntime:
         return keeper.inspect_drained(drained)
 
     def _board_work_pending(self, ref: AttemptRef, now: float) -> bool:
-        return self.attempts.has_live_claim(ref, now) or self.control.has_pending_handoff(ref)
+        return (
+            self.attempts.has_live_claim(ref, now)
+            or self.control.has_pending_handoff(ref)
+            or self.schedules.has_pending(ref)
+        )
 
     def _notify(self, actor: str) -> None:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
@@ -368,6 +412,8 @@ class ManagedRuntime:
             config = self.authorize_operator(proof)
             if action == "stop":
                 return self._stop(arguments)
+            if action.startswith("schedule_"):
+                return self.schedules.operator(action, arguments)
 
             def restart(approval: RestartApproval) -> str:
                 self.authorize_operator(proof)
@@ -418,8 +464,14 @@ class ManagedRuntime:
 
     def reconcile(self, service: RelayService) -> None:
         with self.project_lock:
+            if self.control.board_wakes.drain():
+                self._notify("board")
+            if self.schedules.reconcile():
+                self._notify("schedule")
             if self.control.drain(service.dispatch_to_worker):
                 self._notify("outbox")
+            if self.inbox_wake.reconcile():
+                self._notify("inbox")
         with self.records.connect() as db:
             projects = db.execute(
                 "SELECT project FROM managed_projects WHERE project>? ORDER BY project LIMIT ?",

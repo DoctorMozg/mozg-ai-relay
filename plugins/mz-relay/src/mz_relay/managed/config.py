@@ -18,9 +18,10 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 from mz_relay.errors import PathError, RelayError
+from mz_relay.ids import valid_id
 from mz_relay.managed.contracts import ControlAction, ProjectSpec, WorkerSpec
 from mz_relay.paths import Paths
-from mz_relay.roster import NAME_RE, USER_NAME, Harness, Label, Roster, ToolMode
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, USER_NAME, Harness, Label, Roster, ToolMode
 
 if TYPE_CHECKING:
     from mz_relay.store import Registration
@@ -113,6 +114,7 @@ class ManagedConfig:
     executable_roots: tuple[Path, ...]
     guide_roots: tuple[Path, ...]
     skill_roots: tuple[Path, ...]
+    inbox_wake_workers: frozenset[str]
     _paths: Paths = field(repr=False)
     _orchestrators: Mapping[str, _Authority] = field(repr=False)
     _operator_digest: bytes | None = field(repr=False)
@@ -224,6 +226,10 @@ class ManagedConfig:
         if current is not None and _matches(proof, current._operator_digest):
             return current
         return None
+
+    @property
+    def operator_configured(self) -> bool:
+        return self._operator_digest is not None
 
 
 def _require_available(path: Path, *, executable: bool) -> None:
@@ -424,7 +430,7 @@ class _ConfigParser:
             doc,
             "managed.toml",
             "repositories profiles orchestrators "
-            "executable_roots guide_roots skill_roots operator_capability",
+            "executable_roots guide_roots skill_roots operator_capability inbox_wake_workers",
         )
         roots = {
             key: tuple(self.canonical(path, key) for path in self.names(table.get(key, []), key))
@@ -437,6 +443,16 @@ class _ConfigParser:
             raise ManagedConfigError("managed aliases and principals must be relay names")
         if any(name == USER_NAME or name.startswith("mzr-") for name in orchestrators):
             raise ManagedConfigError("orchestrators must use static agent names")
+        wake_workers = frozenset(
+            self.names(table.get("inbox_wake_workers", []), "inbox_wake_workers")
+        )
+        if any(
+            not name.startswith(MANAGED_PREFIX)
+            or not NAME_RE.fullmatch(name)
+            or not valid_id(name.removeprefix(MANAGED_PREFIX).upper())
+            for name in wake_workers
+        ):
+            raise ManagedConfigError("inbox_wake_workers must contain exact managed worker IDs")
         operator = table.get("operator_capability")
         return ManagedConfig(
             repositories=MappingProxyType(
@@ -448,6 +464,7 @@ class _ConfigParser:
             executable_roots=roots["executable_roots"],
             guide_roots=roots["guide_roots"],
             skill_roots=roots["skill_roots"],
+            inbox_wake_workers=wake_workers,
             _paths=self.paths,
             _orchestrators=MappingProxyType(
                 {

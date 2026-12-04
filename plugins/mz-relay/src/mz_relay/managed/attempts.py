@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
+from os import stat_result
 from typing import cast
 
 from mz_relay.errors import RelayError
@@ -20,7 +22,7 @@ from mz_relay.managed.contracts import (
     PresenceState,
     ProcessState,
 )
-from mz_relay.managed.driver import ProbeState
+from mz_relay.managed.driver import LaunchRequest, ProbeState
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -29,6 +31,7 @@ from mz_relay.managed.records import (
     project_record,
 )
 from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.managed.workspace import WorkspaceRequest
 from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
@@ -77,6 +80,14 @@ class AttemptStatus:
     ready_epoch: str | None
     ready: bool = False
     presence: PresenceState = PresenceState.OFFLINE
+
+
+@dataclass(frozen=True)
+class PreparedLaunch:
+    request: LaunchRequest
+    workspace_request: WorkspaceRequest
+    executable_stat: stat_result
+    checkout_stat: stat_result
 
 
 def _validate(project: str, revision: int) -> None:
@@ -144,12 +155,21 @@ class AttemptRecords:
         operation_id: str,
         scope: MutationScope,
         owner: str,
+        connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> StartResult:
         """Queue one exact worker under the same revision and operation fence as a team start."""
         if not isinstance(worker_id, str) or not NAME_RE.fullmatch(worker_id):
             raise RelayError("invalid_args", "invalid managed worker identity")
         return self._start(
-            project, revision, worker_id, operation_id=operation_id, scope=scope, owner=owner
+            project,
+            revision,
+            worker_id,
+            operation_id=operation_id,
+            scope=scope,
+            owner=owner,
+            connection=connection,
+            retry_unspawned=retry_unspawned,
         )
 
     def _start(
@@ -161,13 +181,20 @@ class AttemptRecords:
         operation_id: str,
         scope: MutationScope,
         owner: str,
+        connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> StartResult:
         _validate(project, revision)
         payload = (ControlAction.START, project, revision)
         mutation = _Mutation.from_input(
             scope, operation_id, payload if worker_id is None else (*payload, worker_id)
         )
-        with self.records.connect() as db, transaction(db):
+        if connection is not None and not connection.in_transaction:
+            raise ValueError("exact start admission requires a Board write transaction")
+        with (
+            self.records.connect() if connection is None else nullcontext(connection) as db,
+            transaction(db) if connection is None else nullcontext(),
+        ):
             if mutation.replay(db) is not None:
                 row = db.execute(
                     "SELECT jobs FROM managed_start_results WHERE principal=? AND operation_id=?",
@@ -199,9 +226,19 @@ class AttemptRecords:
             jobs = []
             for worker in team:
                 attempt = current_attempt(db, worker.worker_id)
-                if attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED:
-                    continue
-                if worker_id is not None and not self._exact_start_eligible(db, worker_id, attempt):
+                if worker_id is not None:
+                    if not (
+                        self.can_start_worker(db, worker_id, attempt)
+                        or (
+                            attempt is not None
+                            and attempt.ref == retry_unspawned
+                            and self.failed_before_spawn(db, attempt)
+                        )
+                    ):
+                        continue
+                elif (
+                    attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED
+                ):
                     continue
                 if attempt is not None:
                     db.execute(
@@ -223,9 +260,8 @@ class AttemptRecords:
         log.info("queued %d managed starts for %s at revision %d", len(jobs), project, revision)
         return StartResult(tuple(jobs), True)
 
-    @staticmethod
-    def _exact_start_eligible(
-        db: sqlite3.Connection, worker_id: str, attempt: CurrentAttempt | None
+    def can_start_worker(
+        self, db: sqlite3.Connection, worker_id: str, attempt: CurrentAttempt | None
     ) -> bool:
         if attempt is None:
             return (
@@ -234,7 +270,10 @@ class AttemptRecords:
                 ).fetchone()
                 is None
             )
-        if attempt.process_state is not ProcessState.EXITED:
+        if (
+            attempt.process_state is not ProcessState.EXITED
+            or self._hydrate(db, attempt).job is not JobState.RELEASED
+        ):
             return False
         # A normal idle release settles these claims in the same transaction as its receipt.
         return (
@@ -242,6 +281,24 @@ class AttemptRecords:
                 "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
                 "AND state='in_progress' LIMIT 1",
                 (attempt.ref.attempt_id, worker_id),
+            ).fetchone()
+            is None
+        )
+
+    def failed_before_spawn(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> bool:
+        row = self._hydrate(db, attempt)
+        return (
+            attempt.process_state is ProcessState.EXITED
+            and row.job is JobState.FAILED
+            and (
+                row.stage is LaunchStage.PREPARING
+                or (row.stage is LaunchStage.QUEUED and attempt.workspace_path is None)
+            )
+            and row.reason == "launch_preparation_failed"
+            and db.execute(
+                "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
+                "AND state='in_progress' LIMIT 1",
+                (attempt.ref.attempt_id, attempt.ref.worker_id),
             ).fetchone()
             is None
         )
@@ -359,7 +416,19 @@ class AttemptRecords:
                 is not None
             )
 
-    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+    def _check_handoff(
+        self, db: sqlite3.Connection, attempt: CurrentAttempt, prepared: PreparedLaunch | None
+    ) -> None:
+        """Runtime hook for checking the durable source of a queued start."""
+
+    def transition(
+        self,
+        previous: AttemptStatus,
+        update: AttemptStatus,
+        now: float,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
         """Share the board's BEGIN IMMEDIATE fence with identity and delivery settlement."""
         ref = previous.attempt.ref
         with self.records.connect() as db, transaction(db):
@@ -373,6 +442,7 @@ class AttemptRecords:
                 worker = worker_record(db, ref.worker_id)
                 assert worker is not None
                 _project(db, worker.project, attempt.revision)
+                self._check_handoff(db, attempt, prepared)
             if update != previous:
                 db.execute(
                     "UPDATE managed_attempts SET process_state=?, native_state=?, "

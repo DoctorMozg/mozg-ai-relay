@@ -810,6 +810,10 @@ class RelayService:
             "start",
             "restart",
             "stop",
+            "schedule_create",
+            "schedule_pause",
+            "schedule_resume",
+            "schedule_retry",
             "notes_add",
             "notes_delete",
         }:
@@ -1531,6 +1535,8 @@ class RelayService:
         ready = store.ready_names(roster.attempts)
         stored = store.counts()
         wakes = store.wakes.states(self._deps.clock.now())
+        if self._deps.runtime is not None:
+            wakes.update(self._deps.runtime.inbox_wake.statuses())
         with self._conn_lock:
             connections = len(self._connections)
         return {

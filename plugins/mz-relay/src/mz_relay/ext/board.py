@@ -20,8 +20,9 @@ from mz_relay.extensions import (
     object_schema,
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
+from mz_relay.managed import schedule_board
 from mz_relay.managed.contracts import WorkerAction
-from mz_relay.roster import AgentSpec, PlannerScope, ToolMode
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
 
 log = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 8
+    schema_version = 9
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -50,8 +51,9 @@ class Board:
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
         if from_version < 3:
             db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
-        if from_version < 8:
-            # The branches reused Board versions, so look for each schema before installing it.
+        if from_version < 9:
+            # Historical branches reused version numbers. Preserve the installed tables,
+            # observation generations and planner receipts when converging on one version.
             db.execute("""CREATE TABLE IF NOT EXISTS board_access_changes(
                 id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
                 agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
@@ -75,12 +77,14 @@ class Board:
             ExtTool(
                 "list",
                 "Without project: the board projects you can see. With project: its tasks, "
-                "ready ones marked; filter by state or your own.",
+                "ready ones marked; filter by state or your own. A managed worker can pass "
+                "assignment=true to read its exact startup ticket.",
                 object_schema(
                     {
                         "project": _PROJECT,
                         "state": {"enum": list(data.STATES)},
                         "mine": {"type": "boolean"},
+                        "assignment": {"type": "boolean"},
                     }
                 ),
                 mutates=False,
@@ -197,6 +201,8 @@ class Board:
         )
         if caller.role == REVIEWER_ROLE:
             line += " As reviewer, approve or reject tasks in review with board_review."
+        if caller.name.startswith(MANAGED_PREFIX):
+            line += " First check board_list with assignment=true for your exact assigned ticket."
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
@@ -211,7 +217,27 @@ class Board:
             data.reclaim(db, now)
 
     def list_tasks(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"project", "state", "mine"})
+        args = board_args(call.args, {"project", "state", "mine", "assignment"})
+        if args.flag("assignment"):
+            if set(call.args) != {"assignment"}:
+                raise ExtensionError("invalid_args", "assignment takes no other Board filters")
+            scope = call.managed
+            if scope is None:
+                raise ExtensionError("not_allowed", "assignment requires a managed attempt")
+            data.require_managed(call, scope.project, WorkerAction.CLAIM)
+            task = data.live_wake_ticket(call.db, scope.attempt)
+            if task is not None:
+                return {"text": f"Assigned ticket: {task['id']}", "id": task["id"]}
+            scheduled = schedule_board.assignment(call.db, scope.attempt)
+            if scheduled is None:
+                return {"text": "No pending Board assignment.", "id": None}
+            return {
+                "text": f"Scheduled ticket: {scheduled['id']} (run {scheduled['run_id']}, "
+                f"generation {scheduled['generation']})",
+                "id": scheduled["id"],
+                "run_id": scheduled["run_id"],
+                "generation": scheduled["generation"],
+            }
         project = args.optional_text("project")
         with data.transaction(call.db):
             self._tick(call)
@@ -325,7 +351,8 @@ class Board:
             self._tick(call, WorkerAction.CLAIM)
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
-                if data.retire_ineligible_reservations(
+                static = call.managed is None and not data.managed_project(db, task["project"])
+                if static and data.retire_ineligible_reservations(
                     db, call.static_agents, call.now, ticket_id=task_id
                 ):
                     task = data.any_task(db, task_id)
@@ -340,13 +367,27 @@ class Board:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")
                 data.require(db, me, str(project), "write")
-                data.retire_ineligible_reservations(
-                    db, call.static_agents, call.now, project=project
+                static = call.managed is None and not data.managed_project(db, str(project))
+                if static:
+                    data.retire_ineligible_reservations(
+                        db, call.static_agents, call.now, project=project
+                    )
+                top = (
+                    data.live_wake_ticket(db, call.managed.attempt)
+                    if call.managed is not None
+                    else None
                 )
-                top = data.top_ready(db, str(project), me.name)
+                if top is None and call.managed is not None:
+                    top = schedule_board.assignment(db, call.managed.attempt)
+                if top is None:
+                    top = data.top_ready(db, str(project), me.name)
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
+            reservation = data.require_wake_claim(
+                db, task["id"], call.managed.attempt if call.managed is not None else None
+            )
+            schedule_board.claim(db, task, me.name, self._attempt_id(call), call.now)
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "
@@ -364,7 +405,10 @@ class Board:
             ).rowcount
             if not claimed:
                 raise ExtensionError("conflict", f"{task['id']} changed while claiming; try again")
-            data.retire_static_reservation(db, task["id"])
+            if reservation is not None:
+                data.record_wake_claim(db, reservation)
+            if static:
+                data.retire_static_reservation(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, "claimed")
             log.info("%s claimed %s", me.name, task["id"])
             text = f"claimed {task['id']}: {task['title']}\nacceptance: {task['acceptance']}"
@@ -387,6 +431,7 @@ class Board:
                 or task["attempt_id"] != attempt_id
             ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
+            schedule_board.report(db, task["id"], me.name, attempt_id, state, note)
             if state is not None or attempt_id is not None:
                 data.set_state(
                     db,
@@ -443,6 +488,7 @@ class Board:
                 if contribution is not None:
                     raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
+                schedule_board.approve(db, task, me.name, call.now)
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
             elif data.can_resume_claim(db, task):
                 db.execute(
@@ -458,6 +504,8 @@ class Board:
                 )
             else:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
+            if decision == "reject":
+                schedule_board.reject(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, decision, note)
             log.info("%s %sd %s", me.name, decision, task["id"])
             return self._answer(call, f"{decision}d {task['id']}")

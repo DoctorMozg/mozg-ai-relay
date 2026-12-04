@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
@@ -18,6 +20,7 @@ from mz_relay.managed.attempts import (
     AttemptRecords,
     AttemptStatus,
     LaunchStage,
+    PreparedLaunch,
     RestartApproval,
 )
 from mz_relay.managed.config import ManagedConfig
@@ -75,6 +78,7 @@ class SupervisorDeps:
         keeper.inspect()
     )
     closing: Callable[[AttemptRef], bool] = lambda _: False
+    launch_gate: Callable[[], AbstractContextManager[object]] = nullcontext
 
 
 @dataclass
@@ -142,6 +146,8 @@ class ManagedSupervisor:
         worker_id: str,
         operation_id: str,
         scope: MutationScope,
+        connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> str:
         result = self.attempts.start_worker(
             project,
@@ -150,11 +156,23 @@ class ManagedSupervisor:
             operation_id=operation_id,
             scope=scope,
             owner=self._owner,
+            connection=connection,
+            retry_unspawned=retry_unspawned,
         )
-        if result.created:
+        if result.created and connection is None:
             self.deps.notify(project)
         (job,) = result.jobs
         return job
+
+    def adopt_inbox_queue(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
+        # QUEUED is before preparation or any Keeper call. Do not adopt later stages.
+        db.execute(
+            """UPDATE managed_launch_jobs SET owner=? WHERE attempt_id=? AND stage='queued'
+               AND job='pending' AND owner!=?
+               AND EXISTS (SELECT 1 FROM managed_attempts a WHERE a.attempt_id=?
+                           AND a.worker_id=? AND a.is_current=1 AND a.process_state='starting')""",
+            (self._owner, ref.attempt_id, self._owner, ref.attempt_id, ref.worker_id),
+        )
 
     def restart_attempt(self, approval: RestartApproval) -> str:
         if not isinstance(approval, RestartApproval) or not self.deps.authorize_restart(approval):
@@ -176,6 +194,10 @@ class ManagedSupervisor:
             )
             for row in self.attempts.status(project, after=after, limit=limit)
         )
+
+    def ready_for_handoff(self, project: str, revision: int, ref: AttemptRef) -> bool:
+        row = self.attempts.exact(project, revision, ref)
+        return row.attempt.process_state is ProcessState.RUNNING and self._ready(row)
 
     def _ready(self, row: AttemptStatus) -> bool:
         ref = row.attempt.ref
@@ -209,8 +231,15 @@ class ManagedSupervisor:
                 else:
                     self._fail(project, row, "interrupted_before_launch", ProcessState.LOST)
 
-    def _save(self, project: str, old: AttemptStatus, new: AttemptStatus) -> bool:
-        if not self.attempts.transition(old, new, self.deps.now()):
+    def _save(
+        self,
+        project: str,
+        old: AttemptStatus,
+        new: AttemptStatus,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
+        if not self.attempts.transition(old, new, self.deps.now(), prepared=prepared):
             return False
         if old.reason != new.reason and new.reason is not None:
             log.info("managed attempt %s: %s", old.attempt.ref.attempt_id, new.reason)
@@ -244,6 +273,7 @@ class ManagedSupervisor:
             spec = worker.spec
             repository = config.resolve_repository(desired.spec)
             profile = config.resolve_profile(spec)
+            executable_stat = profile.executable.stat()
             path = repository
             if spec.workspace.mode is WorkspaceMode.WORKTREE:
                 path = self.deps.worktree_root / f"{ref.worker_id}.{ref.attempt_id}"
@@ -256,9 +286,10 @@ class ManagedSupervisor:
             if not self._save(project, row, prepared):
                 return
             row = prepared
-            workspace = self.deps.prepare(
-                WorkspaceRequest(repository, spec.workspace, ref, self.deps.worktree_root)
+            workspace_request = WorkspaceRequest(
+                repository, spec.workspace, ref, self.deps.worktree_root
             )
+            workspace = self.deps.prepare(workspace_request)
             if workspace.path != path:
                 raise RelayError("conflict", "prepared workspace does not match attempt")
             # The keeper validates actual native preload support before calling the driver.
@@ -266,17 +297,20 @@ class ManagedSupervisor:
                 ResourceRequest(spec, config.guide_roots, config.skill_roots, True)
             )
             keeper = self.deps.keeper(ref)
-            auth = keeper.prepare(
-                LaunchRequest(ref, profile, workspace, resources, spec.initial_prompt, _WAIT_S)
+            launch = LaunchRequest(ref, profile, workspace, resources, spec.initial_prompt, _WAIT_S)
+            identity = PreparedLaunch(
+                launch, workspace_request, executable_stat, workspace.path.stat()
             )
+            auth = keeper.prepare(launch)
             self.deps.set_credential(ref, auth.credential)
             handed_off = replace(
                 row, stage=LaunchStage.HANDED_OFF, deadline=self.deps.now() + _WAIT_S
             )
-            if not self._save(project, row, handed_off):
-                return
-            row = handed_off
-            keeper.start()
+            with self.deps.launch_gate():
+                if not self._save(project, row, handed_off, prepared=identity):
+                    return
+                row = handed_off
+                keeper.start()
         except (RelayError, OSError, ValueError):
             if row.stage is LaunchStage.HANDED_OFF:
                 self._observe(project, row)

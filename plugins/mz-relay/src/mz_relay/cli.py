@@ -249,6 +249,18 @@ def build_parser() -> argparse.ArgumentParser:
     check = roster_commands.add_parser("check", help="validate a roster file")
     check.add_argument("path", nargs="?", default=None, help="roster file (default: configured)")
     commands.add_parser("status", help="show the running relayd, its agents and message counts")
+    schedule = commands.add_parser("schedule", help="manage operator-enabled recurring Board work")
+    schedule_commands = schedule.add_subparsers(dest="schedule_action", required=True)
+    create_schedule = schedule_commands.add_parser("create", help="configure and enable a schedule")
+    for field in ("schedule_id", "project", "worker_id"):
+        create_schedule.add_argument(field)
+    create_schedule.add_argument("interval_s", type=int, help="seconds between due slots")
+    create_schedule.add_argument("intent", help="task description for the Board ticket")
+    for action in ("pause", "resume", "runs"):
+        schedule_commands.add_parser(action).add_argument("schedule_id")
+    retry_schedule = schedule_commands.add_parser("retry", help="retry a recorded failed run")
+    retry_schedule.add_argument("run_id")
+    retry_schedule.add_argument("generation", type=int)
     commands.add_parser("peers", help="list the roster agents and whether they are online")
     commands.add_parser("held", help="list messages held for your approval")
     log_cmd = commands.add_parser("log", help="list recent messages, oldest first")
@@ -410,6 +422,13 @@ def main(
         return user.roster_check(args.path)
     if args.command == "status":
         return user.status()
+    if args.command == "schedule":
+        schedule_arguments = {
+            field: value
+            for field, value in vars(args).items()
+            if field not in {"command", "schedule_action"}
+        }
+        return user.schedule(args.schedule_action, schedule_arguments, terminal or user_terminal())
     if args.command == "peers":
         return user.peers()
     if args.command == "held":
@@ -599,6 +618,27 @@ class UserCommands:
             return _fail(exc, EXIT_USAGE)
         names = sorted(roster.agents)
         sys.stdout.write(f"ok: {len(names)} agents: {', '.join(names)}\n")
+        return EXIT_OK
+
+    def schedule(self, action: str, arguments: Mapping[str, object], terminal: Terminal) -> int:
+        if _refused(terminal, f"schedule {action}", EXT_REFUSAL):
+            return EXIT_USAGE
+        running = _connect_running(self._paths)
+        if isinstance(running, int):
+            return running
+        with closing(running[0]) as client:
+            try:
+                result = client.call(
+                    "managed_human",
+                    {
+                        "action": f"schedule_{action}",
+                        "args": dict(arguments),
+                        "operator_credential": read_operator_proof(self._paths),
+                    },
+                )
+            except RelayError as exc:
+                return _fail(exc, EXIT_ERROR)
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
         return EXIT_OK
 
     def status(self) -> int:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import getpid
 
 import pytest
@@ -13,9 +13,11 @@ from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import transaction
 from mz_relay.ext.notes import Notes
+from mz_relay.managed.attempts import LaunchStage
 from mz_relay.managed.compose import ManagedDeps, ManagedRuntime
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
 from mz_relay.managed.records import ManagedRecords
+from mz_relay.managed.team_data import current_attempt
 from mz_relay.roster import Harness
 from mz_relay.service import ConnState, ProjectDispatch, RelayService, ServiceDeps
 from relay_rig import PROC_WAIT_S, ServiceRig, wait_until
@@ -28,7 +30,9 @@ from test_managed_control import (
     ManagedFiles,
     call,
     catalog,
+    create,
     post,
+    team,
     worker_specs,
 )
 from test_managed_control import managed_files as managed_files
@@ -273,6 +277,483 @@ def test_dispatch_gate_rejects_mismatched_approval(
     assert refused.value.code == "not_allowed"
     assert effects(service.records) == before
     assert service.event_head == head
+
+
+def test_offline_assignment_reserves_exact_ticket_then_admits_once(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = scenario.service
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reprioritize",
+        args={"id": scenario.alternate_ticket, "priority": 50},
+        operator_credential=OPERATOR,
+    )
+    fake = OfflineRuntime(managed_files)
+    monkeypatch.setattr(
+        service.runtime, "_deps", replace(service.runtime._deps, keeper_factory=fake.keeper)
+    )
+    worker = scenario.target.worker_id
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    before = effects(service.records)
+    with pytest.raises(RelayError, match="matching approved decision"):
+        service.control("dispatch", **scenario.arguments())
+    assert effects(service.records) == before
+    decision = service.request(scenario.ticket, dispatch={"worker_id": worker})
+    service.answer(decision["id"], "approved")
+
+    reservation = service.control("dispatch", **scenario.arguments())
+    assert reservation["state"] == "pending"
+    assert reservation["attempt_id"] is None
+    assert service.control("dispatch", **scenario.arguments()) == reservation
+    service.runtime.reconcile(service.rig.service)
+    service.runtime.reconcile(service.rig.service)
+    admitted = service.control("dispatch", **scenario.arguments())
+    assert admitted["state"] == "admitted"
+    assert admitted["reservation_id"] == reservation["reservation_id"]
+    with service.records.connect() as db:
+        assert db.execute("SELECT count(*) FROM managed_launch_jobs").fetchone()[0] == 1
+        task = db.execute(
+            "SELECT state, designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(task) == ("open", worker)
+    assert effects(service.records).outbox_count == before.outbox_count
+    ref, keeper = next(item for item in fake.keepers.items() if item[0].worker_id == worker)
+    assert ref.worker_id == worker
+    assert sum(item.starts for item in fake.keepers.values()) == 1
+    launch = keeper.read_launch(keeper.directory)
+    assert launch.initial_prompt == ""
+    conn = service.rig.hello()
+    token = service.rig.register(
+        conn,
+        worker,
+        managed_attempt=ref.attempt_id,
+        managed_credential=keeper.read_auth(keeper.directory).credential,
+        cwd=str(launch.workspace.path),
+    )["token"]
+    listing = service.rig.call(
+        conn, "ext_call", token=token, tool="board_list", args={"assignment": True}
+    )
+    assigned = listing["id"]
+    assert assigned == scenario.ticket
+    assert scenario.alternate_ticket not in str(listing["text"])
+    with pytest.raises(RelayError, match="requires a managed attempt"):
+        service.rig.call(
+            service.alice,
+            "ext_call",
+            token=service.token,
+            tool="board_list",
+            args={"assignment": True},
+        )
+    alternate = scenario.alternate
+    with service.records.connect() as db:
+        db.execute(
+            "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
+            (str(service.rig.home), alternate.attempt_id),
+        )
+    service.runtime.identity.set_credential(alternate, "fixture-alternate-assignment")
+    other_conn = service.rig.hello()
+    other_token = service.rig.register(
+        other_conn,
+        alternate.worker_id,
+        harness="pi",
+        managed_attempt=alternate.attempt_id,
+        managed_credential="fixture-alternate-assignment",
+    )["token"]
+    assert (
+        service.rig.call(
+            other_conn, "ext_call", token=other_token, tool="board_list", args={"assignment": True}
+        )["id"]
+        is None
+    )
+    claimed = service.rig.call(
+        conn, "ext_call", token=token, tool="board_claim", args={"project": PROJECT}
+    )
+    assert claimed["id"] == assigned
+    with service.records.connect() as db:
+        decoy = db.execute(
+            "SELECT state, assignee FROM tasks WHERE id=?", (scenario.alternate_ticket,)
+        ).fetchone()
+        assert tuple(decoy) == ("open", None)
+    assert (
+        service.rig.call(
+            conn, "ext_call", token=token, tool="board_list", args={"assignment": True}
+        )["id"]
+        is None
+    )
+    service.rig.call(
+        conn,
+        "ext_call",
+        token=token,
+        tool="board_update",
+        args={"id": assigned, "state": "review", "note": "Work completed."},
+    )
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="approve",
+        args={"id": assigned},
+        operator_credential=OPERATOR,
+    )
+    with service.records.connect() as db:
+        task = db.execute("SELECT state, attempt_id FROM tasks WHERE id=?", (assigned,)).fetchone()
+        assert tuple(task) == ("done", None)
+    assert service.control("dispatch", **scenario.arguments())["state"] == "claimed"
+    service.runtime.reconcile(service.rig.service)
+    assert service.control("dispatch", **scenario.arguments())["state"] == "claimed"
+    assert keeper.starts == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["pending", "admitted", "legacy-pending", "legacy-failed", "legacy-operator"],
+)
+def test_reprioritized_reservation_releases_its_own_designation(
+    scenario: DispatchScenario,
+    mode: str,
+) -> None:
+    service = scenario.service
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (scenario.target.worker_id,))
+    decision = service.request(scenario.ticket, dispatch={"worker_id": scenario.target.worker_id})
+    service.answer(decision["id"], "approved")
+    reservation = service.control("dispatch", **scenario.arguments())
+    runtime = service.runtime
+    if mode == "admitted":
+        assert runtime.control.board_wakes.drain()
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reprioritize",
+        args={"id": scenario.ticket, "priority": 50},
+        operator_credential=OPERATOR,
+    )
+    failed = mode in {"legacy-failed", "legacy-operator"}
+    if mode.startswith("legacy-"):
+        with service.records.connect() as db, transaction(db):
+            if failed:
+                db.execute("DELETE FROM managed_board_wake_owners")
+                db.execute(
+                    "UPDATE managed_board_wakes SET state='failed', "
+                    "reason='board_start_ticket_changed'"
+                )
+            else:
+                db.execute("DROP TRIGGER managed_board_wake_replaced")
+                db.execute("DROP TABLE managed_board_wake_owners")
+        if mode == "legacy-operator":
+            result = service.rig.call(
+                service.rig.hello(client="cli"),
+                "ext_human",
+                ext="board",
+                action="repair_managed_reservation",
+                operator_credential=OPERATOR,
+                args={"id": scenario.ticket, "reservation_id": reservation["reservation_id"]},
+            )
+            assert result["cleared"] is True
+            assert result["retryable"] is True
+        else:
+            runtime = ManagedRuntime(service.runtime._deps)
+    assert runtime.control.board_wakes.drain() is not failed
+    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker, priority FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(row) == ("open", None, 50)
+
+
+@pytest.mark.parametrize(
+    ("same_worker", "audited"),
+    [(False, True), (True, True), (True, False)],
+    ids=["different-worker", "same-worker", "unexplained-version"],
+)
+def test_old_reservation_never_clears_replacement_designation(
+    scenario: DispatchScenario,
+    same_worker: bool,
+    audited: bool,
+) -> None:
+    service = scenario.service
+    target = scenario.target.worker_id
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (target,))
+    decision = service.request(scenario.ticket, dispatch={"worker_id": target})
+    service.answer(decision["id"], "approved")
+    reservation = service.control("dispatch", **scenario.arguments())
+    assert service.runtime.control.board_wakes.drain()
+    replacement = target if same_worker else scenario.alternate.worker_id
+    if audited:
+        service.rig.call(
+            service.rig.hello(client="cli"),
+            "ext_human",
+            ext="board",
+            action="reassign",
+            args={"id": scenario.ticket, "agent": replacement},
+            operator_credential=OPERATOR,
+        )
+    else:
+        with service.records.connect() as db:
+            db.execute(
+                "UPDATE tasks SET designated_worker=?, version=version+1 WHERE id=?",
+                (replacement, scenario.ticket),
+            )
+    with service.records.connect() as db:
+        assert (
+            db.execute(
+                "SELECT 1 FROM managed_board_wake_owners WHERE ticket_id=?", (scenario.ticket,)
+            ).fetchone()
+            is None
+        )
+    reopened = ManagedRuntime(service.runtime._deps)
+    assert reopened.control.board_wakes.drain()
+    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    operator = service.rig.hello(client="cli")
+    repair = {
+        "ext": "board",
+        "action": "repair_managed_reservation",
+        "args": {"id": scenario.ticket, "reservation_id": reservation["reservation_id"]},
+    }
+    with pytest.raises(RelayError) as denied:
+        service.rig.call(operator, "ext_human", **repair)
+    assert denied.value.code == "bad_token"
+    with pytest.raises(RelayError, match="managed reservation"):
+        service.rig.call(
+            operator,
+            "ext_human",
+            ext="board",
+            action="repair_managed_reservation",
+            operator_credential=OPERATOR,
+            args={"id": scenario.alternate_ticket, "reservation_id": reservation["reservation_id"]},
+        )
+    result = service.rig.call(operator, "ext_human", **repair, operator_credential=OPERATOR)
+    assert result["cleared"] is False
+    assert result["retryable"] is False
+    assert result["designated_worker"] == replacement
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(row) == ("open", replacement)
+
+
+@pytest.mark.parametrize("change", ["blocked", "revision", "grant", "approval", "authority"])
+def test_pending_offline_assignment_rechecks_current_facts(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    change: str,
+) -> None:
+    service = scenario.service
+    worker = scenario.target.worker_id
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    managed_files.edit_config("dispatch_approval = true", "dispatch_approval = false")
+    service.control("dispatch", **scenario.arguments())
+    with service.records.connect() as db:
+        if change == "blocked":
+            db.execute(
+                "INSERT INTO task_deps(task, depends_on) VALUES (?,?)",
+                (scenario.ticket, scenario.alternate_ticket),
+            )
+        elif change == "revision":
+            db.execute(
+                "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (PROJECT,)
+            )
+        elif change == "grant":
+            db.execute(
+                "UPDATE grants SET access='read' WHERE project=? AND agent=?", (PROJECT, worker)
+            )
+    if change == "approval":
+        managed_files.edit_config("dispatch_approval = false", "dispatch_approval = true")
+    elif change == "authority":
+        managed_files.edit_config('"start", ', "")
+    assert service.runtime.control.board_wakes.drain()
+    with service.records.connect() as db:
+        assert db.execute("SELECT count(*) FROM managed_launch_jobs").fetchone()[0] == 0
+        wake = db.execute("SELECT state, reason FROM managed_board_wakes").fetchone()
+        assert wake["state"] == "failed"
+        assert wake["reason"].startswith("board_start_")
+        assert (
+            db.execute(
+                "SELECT designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+            ).fetchone()[0]
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    ("job", "process"),
+    [
+        (JobState.RELEASED, ProcessState.EXITED),
+        (JobState.STOPPED, ProcessState.EXITED),
+        (JobState.FAILED, ProcessState.EXITED),
+        (JobState.FAILED, ProcessState.LOST),
+    ],
+)
+def test_offline_dispatch_requires_slot_approval_and_confirmed_idle_release(
+    scenario: DispatchScenario,
+    job: JobState,
+    process: ProcessState,
+) -> None:
+    service = scenario.service
+    ref = scenario.target
+    with service.records.connect() as db:
+        db.execute(
+            "UPDATE managed_attempts SET process_state=? WHERE attempt_id=?",
+            (process, ref.attempt_id),
+        )
+        db.execute(
+            "INSERT INTO managed_launch_jobs(attempt_id, job_id, owner, stage, job) "
+            "VALUES (?, 'previous-job', 'previous-daemon', 'handed_off', ?)",
+            (ref.attempt_id, job),
+        )
+    old_approval = service.request(scenario.ticket, dispatch=scenario.binding())
+    service.answer(old_approval["id"], "approved")
+    before = effects(service.records)
+    with pytest.raises(RelayError, match="matching approved decision"):
+        service.control("dispatch", **scenario.arguments())
+    assert effects(service.records) == before
+
+    operation = "slot-approved"
+    decision = service.request(
+        scenario.ticket,
+        operation_id=operation,
+        dispatch={"worker_id": ref.worker_id},
+    )
+    service.answer(decision["id"], "approved")
+    args = scenario.arguments(operation_id=operation)
+    if job is JobState.RELEASED:
+        assert service.control("dispatch", **args)["state"] == "pending"
+        reopened = ManagedRuntime(service.runtime._deps)
+        assert reopened.control.board_wakes.drain()
+        assert not service.runtime.control.board_wakes.drain()
+        assert service.control("dispatch", **args)["attempt_id"] != ref.attempt_id
+    else:
+        with pytest.raises(RelayError, match="not eligible for a Board start"):
+            service.control("dispatch", **args)
+        assert effects(service.records) == before
+        assert not service.runtime.control.board_wakes.drain()
+
+
+def test_admitted_board_start_rechecks_authority_at_keeper_handoff(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = scenario.service
+    fake = OfflineRuntime(managed_files)
+    monkeypatch.setattr(
+        service.runtime, "_deps", replace(service.runtime._deps, keeper_factory=fake.keeper)
+    )
+    worker = scenario.target.worker_id
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    managed_files.edit_config("dispatch_approval = true", "dispatch_approval = false")
+    service.control("dispatch", **scenario.arguments())
+    assert service.runtime.control.board_wakes.drain()
+    queued = next(row for row in service.runtime.attempts.status(PROJECT) if row.job_id)
+    managed_files.edit_config('"start", ', "")
+    service.runtime.reconcile(service.rig.service)
+    attempted = service.runtime.attempts.exact(PROJECT, queued.attempt.revision, queued.attempt.ref)
+    assert attempted.job is JobState.FAILED
+    assert attempted.stage is LaunchStage.PREPARING
+    assert fake.keepers[queued.attempt.ref].starts == 0
+    service.runtime.reconcile(service.rig.service)
+    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    with service.records.connect() as db:
+        task = db.execute(
+            "SELECT state, designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(task) == ("open", None)
+
+
+def test_board_assignment_starts_and_claims_over_the_daemon_socket(
+    runtime: OfflineRuntime,
+    relay_env: dict[str, str],
+) -> None:
+    files = runtime.files
+    records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+    with runtime.daemon():
+        with files.mcp(files.orchestrator(relay_env)) as planner:
+            catalog(planner)
+            create(planner)
+            team(planner)
+        (worker,) = records.team(PROJECT)
+        ticket = post(files)
+        decoy = post(files, grant=False)
+        with files.client() as operator:
+            operator.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "reprioritize",
+                    "operator_credential": OPERATOR,
+                    "args": {"id": decoy, "priority": 50},
+                },
+            )
+        with files.mcp(files.orchestrator(relay_env)) as planner:
+            assert "project_dispatch" in catalog(planner)
+            args = dict(
+                project=PROJECT,
+                ticket_id=ticket,
+                worker_id=worker.worker_id,
+                operation_id=OPERATION,
+            )
+            reservation = call(planner, "project_dispatch", **args)
+            assert reservation["state"] == "pending"
+
+            def running() -> bool:
+                with records.connect() as db:
+                    active = current_attempt(db, worker.worker_id)
+                    return active is not None and active.process_state is ProcessState.RUNNING
+
+            assert wait_until(running, PROC_WAIT_S)
+            ((ref, keeper),) = runtime.keepers.items()
+            retry = call(planner, "project_dispatch", **args)
+            assert retry["reservation_id"] == reservation["reservation_id"]
+            assert retry["attempt_id"] == ref.attempt_id
+        launch = keeper.read_launch(keeper.directory)
+        assert launch.initial_prompt == ""
+        with files.client("mcp") as client:
+            register = client.call(
+                "register",
+                {
+                    "name": ref.worker_id,
+                    "harness": "opencode",
+                    "pid": getpid(),
+                    "cwd": str(launch.workspace.path),
+                    "managed_attempt": ref.attempt_id,
+                    "managed_credential": keeper.read_auth(keeper.directory).credential,
+                },
+            )
+            listing = client.call(
+                "ext_call",
+                {
+                    "token": register["token"],
+                    "tool": "board_list",
+                    "args": {"assignment": True},
+                },
+            )
+            assert listing["id"] == ticket
+            assert decoy not in str(listing["text"])
+            client.call(
+                "ext_call",
+                {
+                    "token": register["token"],
+                    "tool": "board_claim",
+                    "args": {"id": listing["id"]},
+                },
+            )
+        with records.connect() as db:
+            row = db.execute("SELECT state, assignee FROM tasks WHERE id=?", (decoy,)).fetchone()
+            assert tuple(row) == ("open", None)
+        assert keeper.starts == 1
+        assert logical_dispatches(files) == []
 
 
 def test_approval_cannot_be_used_by_another_authorized_requester(
