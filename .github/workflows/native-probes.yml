@@ -1,38 +1,43 @@
-name: Native host probes
+name: Native CI baseline
 
 on:
   push:
-    branches: ["probe/native-*"]
+    branches: ["probe/native-*", "native/**"]
 
 permissions:
   contents: read
 
 jobs:
   host:
-    name: Host identity (${{ matrix.target }})
+    name: Native baseline (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             target: linux-x64
-            python: python3
           - runner: macos-15
             target: macos15-arm64
-            python: python3
           - runner: macos-15-intel
             target: macos15-x64
-            python: python3
           - runner: windows-2025
             target: windows-server-x64
-            python: python
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - run: ${{ matrix.python }} tools/assert_runner.py ${{ matrix.target }}
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
+          python-version: "3.12"
+      - name: Verify host identity
+        run: uv run --no-project python tools/assert_runner.py ${{ matrix.target }}
+      - name: Run portable repository tests
+        run: uv run --locked pytest -q tests
+      - name: Build wheel
+        run: uv build --python 3.12 --wheel --out-dir wheelhouse plugins/mz-relay
       - name: Probe Darwin peer credentials
         if: runner.os == 'macOS'
-        run: python3 tools/probe_darwin_peers.py
+        run: uv run --no-project python tools/probe_darwin_peers.py

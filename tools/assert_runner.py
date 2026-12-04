@@ -27,7 +27,7 @@ def check_runner(target: str, host: tuple[str, str, str, int | None]) -> None:
         build = release.split(".")[-1]
         matches = matches and product_type == 1 and build.isdecimal() and int(build) >= 22000
     elif target == "windows-server-x64":
-        matches = matches and product_type in (2, 3)
+        matches = matches and product_type in (2, 3) and release == "10.0.26100"
     if not matches:
         raise ValueError(f"{target} does not match {system} {machine} {release} ({product_type})")
 

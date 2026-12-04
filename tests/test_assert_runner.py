@@ -21,6 +21,8 @@ def test_runner_matches_target(
 @pytest.mark.parametrize(
     ("target", "host"),
     [
+        ("windows-server-x64", ("Windows", "AMD64", "10.0.20348", 3)),
+        ("windows-server-x64", ("Windows", "AMD64", "10.0.26100", 1)),
         ("windows11-x64", ("Windows", "AMD64", "10.0.26100", 3)),
         ("windows11-x64", ("Windows", "ARM64", "10.0.26100", 1)),
         ("windows11-x64", ("Windows", "AMD64", "10.0.19045", 1)),
