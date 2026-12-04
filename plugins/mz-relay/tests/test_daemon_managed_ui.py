@@ -549,6 +549,52 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     browser.expect(404, f"{MANAGED}/unlisted", {})
 
 
+@pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])
+def test_signed_in_schedule_actions(
+    managed_home: Home,
+    operator_tty: int,
+    standalone: bool,
+) -> None:
+    if standalone:
+        managed_home.connect(managed_home.start()).close()
+    with launch_ui(managed_home, operator_tty, standalone=standalone) as ui:
+        browser = ui.browser
+        runs = f"{MANAGED}/schedule_runs"
+        selector = {"schedule_id": "nightly"}
+        browser.expect(401, runs, selector)
+        ui.sign_in()
+        browser.expect(403, runs, selector, headers={"Origin": "http://other.example"})
+        browser.expect(400, runs, {**selector, "operator_credential": FORGED_OPERATOR_PROOF})
+        assert wire_object(browser.expect(404, runs, selector)["error"])["code"] == "not_found"
+
+        browser.ok(f"{MANAGED}/create", CREATE)
+        browser.ok(
+            f"{MANAGED}/team_save",
+            {
+                "project": "team",
+                "expected_revision": 0,
+                "operation_id": "schedule-team",
+                "workers": worker_specs((Harness.OPENCODE,)),
+            },
+        )
+        (worker,) = rows(browser.ok(f"{MANAGED}?project=team"), "workers")
+        created = browser.ok(
+            f"{MANAGED}/schedule_create",
+            {
+                **selector,
+                "project": "team",
+                "worker_id": worker["worker_id"],
+                "interval_s": 3600,
+                "intent": "Check the nightly build.",
+            },
+        )
+        assert created["enabled"] is True
+        assert browser.ok(runs, selector)["runs"] == []
+        assert browser.ok(f"{MANAGED}/schedule_pause", selector)["enabled"] is False
+        assert browser.ok(f"{MANAGED}/schedule_resume", selector)["enabled"] is True
+    ui.assert_clean_logs(standalone=standalone)
+
+
 def test_dashboard_board_catalog_contains_only_project_summaries(signed_in_ui: DaemonUi) -> None:
     browser = signed_in_ui.browser
     route = "/api/ext/board/projects"

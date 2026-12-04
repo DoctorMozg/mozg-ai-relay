@@ -179,6 +179,10 @@ class ManagedSupervisor:
             for row in self.attempts.status(project, after=after, limit=limit)
         )
 
+    def ready_for_handoff(self, project: str, revision: int, ref: AttemptRef) -> bool:
+        row = self.attempts.exact(project, revision, ref)
+        return row.attempt.process_state is ProcessState.RUNNING and self._ready(row)
+
     def _ready(self, row: AttemptStatus) -> bool:
         ref = row.attempt.ref
         observed = self._probes.get(ref)

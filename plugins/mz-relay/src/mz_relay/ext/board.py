@@ -20,6 +20,7 @@ from mz_relay.extensions import (
     object_schema,
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
+from mz_relay.managed import schedule_board
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
@@ -201,7 +202,7 @@ class Board:
         if caller.role == REVIEWER_ROLE:
             line += " As reviewer, approve or reject tasks in review with board_review."
         if caller.name.startswith(MANAGED_PREFIX):
-            line += " First check board_list with assignment=true for your exact startup ticket."
+            line += " First check board_list with assignment=true for your exact assigned ticket."
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
@@ -225,9 +226,18 @@ class Board:
                 raise ExtensionError("not_allowed", "assignment requires a managed attempt")
             data.require_managed(call, scope.project, WorkerAction.CLAIM)
             task = data.live_wake_ticket(call.db, scope.attempt)
-            if task is None:
+            if task is not None:
+                return {"text": f"Assigned ticket: {task['id']}", "id": task["id"]}
+            scheduled = schedule_board.assignment(call.db, scope.attempt)
+            if scheduled is None:
                 return {"text": "No pending Board assignment.", "id": None}
-            return {"text": f"Assigned ticket: {task['id']}", "id": task["id"]}
+            return {
+                "text": f"Scheduled ticket: {scheduled['id']} (run {scheduled['run_id']}, "
+                f"generation {scheduled['generation']})",
+                "id": scheduled["id"],
+                "run_id": scheduled["run_id"],
+                "generation": scheduled["generation"],
+            }
         project = args.optional_text("project")
         with data.transaction(call.db):
             self._tick(call)
@@ -367,6 +377,8 @@ class Board:
                     if call.managed is not None
                     else None
                 )
+                if top is None and call.managed is not None:
+                    top = schedule_board.assignment(db, call.managed.attempt)
                 if top is None:
                     top = data.top_ready(db, str(project), me.name)
                 if top is None:
@@ -375,6 +387,7 @@ class Board:
             reservation = data.require_wake_claim(
                 db, task["id"], call.managed.attempt if call.managed is not None else None
             )
+            schedule_board.claim(db, task, me.name, self._attempt_id(call), call.now)
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "
@@ -418,6 +431,7 @@ class Board:
                 or task["attempt_id"] != attempt_id
             ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
+            schedule_board.report(db, task["id"], me.name, attempt_id, state, note)
             if state is not None or attempt_id is not None:
                 data.set_state(
                     db,
@@ -474,6 +488,7 @@ class Board:
                 if contribution is not None:
                     raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
+                schedule_board.approve(db, task, me.name, call.now)
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
             elif data.can_resume_claim(db, task):
                 db.execute(
@@ -489,6 +504,8 @@ class Board:
                 )
             else:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
+            if decision == "reject":
+                schedule_board.reject(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, decision, note)
             log.info("%s %sd %s", me.name, decision, task["id"])
             return self._answer(call, f"{decision}d {task['id']}")

@@ -490,11 +490,14 @@ class BoardAdmin:
         return {"text": f"{task['id']} is now with {agent or 'nobody'}"}
 
     def approve(self, call: HumanCall) -> dict[str, object]:
+        from mz_relay.managed import schedule_board
+
         task_id = board_args(call.args, {"id"}).text("id")
         with data.transaction(call.db):
             task = data.any_task(call.db, task_id)
             if task["state"] != "review":
                 raise ExtensionError("conflict", f"{task_id} is {task['state']}, not in review")
+            schedule_board.approve(call.db, task, "user", call.now)
             data.set_state(call.db, task_id, "done", call.now, keep_assignee=True)
             data.add_event(call.db, task_id, call.now, "user", "approve")
         return {"text": f"approved {task_id}"}
