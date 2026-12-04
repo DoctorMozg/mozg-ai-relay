@@ -1,0 +1,35 @@
+name: Native host probes
+
+on:
+  push:
+    branches: ["probe/native-*"]
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host identity (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+            python: python3
+          - runner: macos-15
+            target: macos15-arm64
+            python: python3
+          - runner: macos-15-intel
+            target: macos15-x64
+            python: python3
+          - runner: windows-2025
+            target: windows-server-x64
+            python: python
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: ${{ matrix.python }} tools/assert_runner.py ${{ matrix.target }}
