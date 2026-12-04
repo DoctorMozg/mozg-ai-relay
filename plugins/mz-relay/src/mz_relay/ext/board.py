@@ -17,6 +17,7 @@ from mz_relay.extensions import (
     ToolCall,
     object_schema,
 )
+from mz_relay.human_decisions import DECISION_EVENT_SOURCE
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
@@ -159,9 +160,9 @@ class Board:
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
-        # Report and comment updates leave Board leases alone.
+        # Decision, report, and comment updates leave Board leases alone.
         if event.kind == "ext" and (
-            event.source == WORK_EVENT_SOURCE
+            event.source in (DECISION_EVENT_SOURCE, WORK_EVENT_SOURCE)
             or (event.source == self.name and event.status == "comment")
         ):
             return

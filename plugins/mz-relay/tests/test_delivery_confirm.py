@@ -8,7 +8,13 @@ from collections.abc import Callable
 from typing import cast
 
 import pytest
-from mz_relay.delivery import DeliveryJob, DeliveryResult, Outcome
+from mz_relay.delivery import (
+    CODEX_NATIVE_CLAIM,
+    RETRYABLE_CLAIM,
+    DeliveryJob,
+    DeliveryResult,
+    Outcome,
+)
 from mz_relay.envelope import Status
 from mz_relay.errors import BindingError
 from mz_relay.roster import Harness
@@ -241,9 +247,11 @@ class TestSweep:
         assert leased.envelope.id == msg_id
         return msg_id
 
-    def delivering(self, rig: EngineRig) -> str:
+    def delivering(self, rig: EngineRig, reason: str | None = None) -> str:
         msg_id = rig.queue()
-        claim = StatusChange(status=Status.DELIVERING, lease_until=rig.clock.now() + 120.0)
+        claim = StatusChange(
+            status=Status.DELIVERING, reason=reason, lease_until=rig.clock.now() + 120.0
+        )
         rig.move(msg_id, claim, Status.QUEUED)
         return msg_id
 
@@ -264,7 +272,7 @@ class TestSweep:
     ) -> None:
         caplog.set_level(logging.INFO, logger="mz_relay")
         rig = make_rig(FakeAdapter())
-        msg_id = self.delivering(rig)
+        msg_id = self.delivering(rig, RETRYABLE_CLAIM)
 
         rig.at(119)
         assert rig.engine.sweep() == 0
@@ -278,13 +286,39 @@ class TestSweep:
 
     def test_recover_requeues_delivering_rows_due_now(self, make_rig: MakeRig) -> None:
         rig = make_rig(FakeAdapter())
-        msg_id = self.delivering(rig)
+        msg_id = self.delivering(rig, RETRYABLE_CLAIM)
         rig.at(5)
 
         assert rig.engine.recover() == 1
 
         row = rig.row(msg_id)
         assert (row.status, row.next_attempt_at) == (Status.QUEUED, rig.t0 + 5)
+
+    @pytest.mark.parametrize("reason", [None, CODEX_NATIVE_CLAIM])
+    def test_recovery_fences_a_claim_after_its_harness_changes(
+        self, make_rig: MakeRig, reason: str | None
+    ) -> None:
+        adapter = FakeAdapter()
+        rig = make_rig(adapter)
+        startup_roster = rig.roster
+        old_bob = dataclasses.replace(startup_roster.get("bob"), harness=Harness.CODEX)
+        rig.roster = dataclasses.replace(
+            startup_roster, agents={**startup_roster.agents, "bob": old_bob}
+        )
+        msg_id = self.delivering(rig, reason)
+        rig.roster = startup_roster
+        rig.register("bob", BOB_SOCKET)
+
+        assert rig.engine.recover() == 0
+        rig.engine.run_once(OPENCODE)
+        row = rig.row(msg_id)
+        assert row.status is Status.HANDED_OFF
+        assert rig.store.pull_for("bob", 1, rig.t0) == []
+        assert adapter.delivered == []
+        assert adapter.confirmed == []
+        rig.at(row.envelope.ttl_s + 1)
+        assert rig.engine.sweep() == 1
+        assert rig.row(msg_id).status is Status.EXPIRED
 
     def test_leased_row_acked_before_sweep_stays_acked(self, make_rig: MakeRig) -> None:
         rig = make_rig(FakeAdapter())

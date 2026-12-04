@@ -10,11 +10,12 @@ import threading
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import cast
+from typing import Final, Literal, NotRequired, TypedDict, cast
 
 from mz_relay.clock import iso_utc
 from mz_relay.errors import EnvelopeError, NotFound, RelayError
-from mz_relay.roster import NAME_RE
+from mz_relay.ids import valid_id
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, USER_NAME
 
 log = logging.getLogger(__name__)
 
@@ -24,10 +25,12 @@ KINDS = ("approval", "choice", "clarification")
 FINAL_STATUSES = frozenset({"approved", "denied", "answered"})
 REQUEST_FIELDS = {"ticket": 96, "operation_id": 128, "question": 1024, "context": 4096}
 WORKFLOW_OPS = frozenset({"decision_request", "decision_result"})
+DECISION_EVENT_SOURCE = "decisions"
 OPERATOR_ACTIONS = frozenset({"decision_list", "decision_answer", "decision_result"})
 ANSWER_TEXT_LIMIT = 4096
 _OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
+DISPATCH_ACTION: Final = "project_dispatch"
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS human_decisions (
@@ -52,11 +55,21 @@ def tool_catalog() -> list[dict[str, object]]:
     return [
         {
             "name": "decision_request",
-            "description": "Ask the operator in Held for you. Reuse the operation ID on retry.",
+            "description": (
+                "Ask the operator in Held for you. For dispatch approval, include the dispatch "
+                "proposal and reuse its operation ID."
+            ),
             "inputSchema": object_schema(
                 {
                     **fields,
                     "kind": {"type": "string", "enum": list(KINDS)},
+                    "dispatch": object_schema(
+                        {
+                            "worker_id": {"type": "string", "minLength": 1, "maxLength": 32},
+                            "attempt_id": {"type": "string", "minLength": 8, "maxLength": 64},
+                        },
+                        ["worker_id"],
+                    ),
                     "choices": {
                         "type": "array",
                         "maxItems": 8,
@@ -69,7 +82,7 @@ def tool_catalog() -> list[dict[str, object]]:
         },
         {
             "name": "decision_result",
-            "description": "Read your decision. Only an approved approval grants permission.",
+            "description": "Read your stored decision by project and operation ID.",
             "inputSchema": object_schema(
                 {"project": {"type": "string"}, "operation_id": fields["operation_id"]},
                 ["project", "operation_id"],
@@ -101,6 +114,41 @@ def operation_id(value: object) -> str:
     return key
 
 
+class _DispatchProposal(TypedDict):
+    action: Literal["project_dispatch"]
+    worker_id: str
+    attempt_id: NotRequired[str]
+
+
+def _dispatch_proposal(value: object) -> _DispatchProposal:
+    if not isinstance(value, Mapping) or value.keys() - {"worker_id", "attempt_id"}:
+        raise _invalid("dispatch", "must contain worker_id and optionally attempt_id")
+    worker = value.get("worker_id")
+    if (
+        not isinstance(worker, str)
+        or not worker.startswith(MANAGED_PREFIX)
+        or not NAME_RE.fullmatch(worker)
+    ):
+        raise _invalid("worker_id", "must be a managed worker ID")
+    proposal: _DispatchProposal = {"action": DISPATCH_ACTION, "worker_id": worker}
+    if "attempt_id" in value:
+        attempt = value["attempt_id"]
+        if not isinstance(attempt, str) or not valid_id(attempt):
+            raise _invalid("attempt_id", "must be a valid attempt ID")
+        proposal["attempt_id"] = attempt
+    return proposal
+
+
+@dataclass(frozen=True)
+class DispatchApproval:
+    requester: str
+    project: str
+    ticket: str
+    operation_id: str
+    worker_id: str
+    attempt_id: str | None
+
+
 @dataclass(frozen=True)
 class DecisionRequest:
     operation_id: str
@@ -123,16 +171,18 @@ class DecisionRequest:
         options = [_text("choices", option, 128) for option in choices]
         if (kind == "choice") != bool(options) or len(set(options)) != len(options):
             raise _invalid("choices", "must contain distinct options for a choice request only")
-        payload = json.dumps(
-            {
-                "ticket": ticket,
-                "kind": kind,
-                "question": _text("question", fields.get("question"), REQUEST_FIELDS["question"]),
-                "context": _text("context", fields.get("context"), REQUEST_FIELDS["context"]),
-                "choices": options,
-            }
-        )
-        return cls(key, project, payload)
+        payload: dict[str, object] = {
+            "ticket": ticket,
+            "kind": kind,
+            "question": _text("question", fields.get("question"), REQUEST_FIELDS["question"]),
+            "context": _text("context", fields.get("context"), REQUEST_FIELDS["context"]),
+            "choices": options,
+        }
+        if "dispatch" in fields:
+            if kind != "approval" or not valid_id(key):
+                raise _invalid("dispatch", "requires an approval and a valid dispatch operation ID")
+            payload["dispatch"] = _dispatch_proposal(fields["dispatch"])
+        return cls(key, project, json.dumps(payload))
 
 
 @dataclass(frozen=True)
@@ -183,8 +233,8 @@ def _entry(row: sqlite3.Row) -> dict[str, object]:
 
 def _event(db: sqlite3.Connection, actor: str, now: float) -> None:
     db.execute(
-        "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', 'decisions', ?)",
-        (now, actor),
+        "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', ?, ?)",
+        (now, DECISION_EVENT_SOURCE, actor),
     )
 
 
@@ -230,6 +280,26 @@ class DecisionQueue:
         if row is None:
             raise NotFound("not_found", "decision request not found")
         return _entry(row)
+
+    def approves_dispatch(
+        self, approval: DispatchApproval, *, decision_id: int | None = None
+    ) -> bool:
+        try:
+            record = self.result(approval.requester, approval.project, approval.operation_id)
+        except NotFound:
+            return False
+        proposal = record.get("dispatch")
+        return (
+            record["kind"] == "approval"
+            and record["status"] == "approved"
+            and record["operator"] == USER_NAME
+            and record["ticket"] == approval.ticket
+            and (decision_id is None or record["id"] == decision_id)
+            and isinstance(proposal, Mapping)
+            and proposal.get("action") == DISPATCH_ACTION
+            and proposal.get("worker_id") == approval.worker_id
+            and ("attempt_id" not in proposal or proposal["attempt_id"] == approval.attempt_id)
+        )
 
     @staticmethod
     def _by_id(db: sqlite3.Connection, id_: int) -> sqlite3.Row:

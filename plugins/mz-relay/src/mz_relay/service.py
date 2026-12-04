@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import secrets
@@ -12,8 +13,10 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
+from uuid import UUID
 
 from mz_relay import texts
+from mz_relay.adapters.codex_threads import CodexThreadMissing, lookup_thread
 from mz_relay.clock import Clock, iso_utc
 from mz_relay.delivery import LEASE_S, HarnessAdapter
 from mz_relay.envelope import Envelope, Kind, Status, render_text
@@ -46,6 +49,7 @@ from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
+from mz_relay.presence import _credential
 from mz_relay.protocol import (
     PROTOCOL_VERSION,
     WORK_REFERENCE_MAX_CHARS,
@@ -64,6 +68,7 @@ from mz_relay.roster import (
     ToolMode,
 )
 from mz_relay.store import (
+    CodexCutover,
     DuplicateMessage,
     Event,
     Registration,
@@ -316,6 +321,7 @@ class RelayService:
         self._ops: dict[str, Callable[[ConnState, _Args], dict[str, object]]] = {
             "hello": self._hello,
             "register": self._register,
+            "codex_cutover": self._codex_cutover,
             "mcp_ready": self._mcp_ready,
             "managed_control": self._managed_control,
             "managed_discover": self._managed_discover,
@@ -354,16 +360,35 @@ class RelayService:
         if req.op not in NO_HELLO_OPS and not conn.hello_done:
             raise ProtocolError("invalid_request", f"{req.op}: hello first")
         args = _Args(req.op, req.args)
-        if req.op in {"send", "peers", "inbox", "ack", "confirm"}:
+        store = self._deps.store
+        if req.op == "codex_cutover":
+            with store.codex_cutover_lock, store.registration_lock:
+                return handler(conn, args)
+        # A registered action that has passed authorization must finish before token retirement.
+        if req.op == "register" or (
+            req.op not in {"wait", "watch"} and args.raw("token") is not None
+        ):
+            with store.registration_lock:
+                return self._dispatch(conn, req.op, handler, args)
+        return self._dispatch(conn, req.op, handler, args)
+
+    def _dispatch(
+        self,
+        conn: ConnState,
+        op: str,
+        handler: Callable[[ConnState, _Args], dict[str, object]],
+        args: _Args,
+    ) -> dict[str, object]:
+        if op in {"send", "peers", "inbox", "ack", "confirm"}:
             with self._token_fence(args):
                 result = handler(conn, args)
-            if req.op in {"send", "ack"}:
+            if op in {"send", "ack"}:
                 self._notify()
             return result
-        if req.op == "work_report":
+        if op == "work_report":
             with self.project_lock(), self._token_fence(args):
                 return handler(conn, args)
-        if req.op in {
+        if op in {
             "ext_call",
             "ext_human",
             "managed_control",
@@ -432,7 +457,11 @@ class RelayService:
         return self._brief(roster, spec)
 
     def _brief(self, roster: Roster, spec: AgentSpec) -> str:
-        peers = [roster.agents[name] for name in sorted(spec.may_send_to) if name in roster.agents]
+        peers = [
+            roster.agents[name]
+            for name in sorted(spec.may_send_to)
+            if name in roster.agents and roster.allows_inbound(name, spec.name)
+        ]
         omitted = bool(roster.projects) and len(peers) > BRIEF_PEER_LIMIT
         if roster.projects:
             peers = [_peer_preview(peer) for peer in peers[:BRIEF_PEER_LIMIT]]
@@ -497,6 +526,7 @@ class RelayService:
             if access is None
             else roster.get(access.attempt.worker_id)
         )
+        self._authorize_codex_registration(conn, args, spec)
         adapter = self._deps.adapters.get(spec.harness)
         if access is not None and self._deps.runtime is not None:
             # Only the authenticated MCP connection gets the daemon-owned keeper route.
@@ -550,6 +580,62 @@ class RelayService:
             result["ext_tools"] = self._deps.extensions.tools_for(spec, access)
         return result
 
+    def _authorize_codex_registration(self, conn: ConnState, args: _Args, spec: AgentSpec) -> None:
+        store = self._deps.store
+        route = store.codex_cutover_for(spec.name)
+        native_id = args.raw("native_id")
+        proof = args.raw("reconnect_credential")
+        if route is None:
+            if proof is not None or (
+                isinstance(native_id, str) and store.codex_thread_owner(native_id) is not None
+            ):
+                raise AuthError("Codex reconnect identity does not match the cutover")
+            return
+        if (
+            spec.name != route.destination
+            or spec.harness is not Harness.CODEX
+            or conn.client != "mcp"
+            or native_id != route.native_id
+            or not secrets.compare_digest(_codex_proof_digest(proof), route.proof_digest)
+        ):
+            raise AuthError("Codex registration requires the destination session proof")
+
+    def _codex_cutover(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "codex_cutover")
+        config = load_managed_config(self._deps.paths)
+        operator_proof = args.optional_text("operator_credential")
+        if (
+            config is None
+            or operator_proof is None
+            or config.authorize_operator(operator_proof) is None
+        ):
+            raise AuthError("managed operator capability required")
+
+        source, destination = args.text("source"), args.text("destination")
+        native_id = args.text("native_id")
+        try:
+            canonical = str(UUID(native_id)) == native_id
+        except ValueError:
+            canonical = False
+        if not canonical or source == destination:
+            raise EnvelopeError("Codex cutover requires distinct identities and a canonical UUID")
+        proof = _credential(args.raw("reconnect_credential"))
+        if secrets.compare_digest(proof.encode(), operator_proof.encode()):
+            raise AuthError("Codex reconnect proof must be separate from the operator capability")
+        route = CodexCutover(source, destination, native_id, _codex_proof_digest(proof))
+        store = self._deps.store
+        if store.codex_cutover_for(source) != route:
+            roster = self._deps.roster.current()
+            old, new = roster.get(source), roster.get(destination)
+            if old.codex_home != new.codex_home:
+                raise PolicyViolation("not_allowed", "Codex cutover requires the same Codex home")
+            for spec in (old, new):
+                _check_cutover_route(spec, native_id)
+            if store.cutover_codex(route, self._deps.clock.now()):
+                log.info("cut over static Codex identity %s to %s", source, destination)
+                self._notify()
+        return {"source": source, "destination": destination, "native_id": native_id}
+
     def _registration_access(
         self, conn: ConnState, args: _Args, query: IdentityQuery, *, native: bool
     ) -> ManagedAccess | None:
@@ -594,7 +680,9 @@ class RelayService:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
         self._notify()
 
-    def _static_mcp(self, conn: ConnState, args: _Args) -> Registration:
+    def _static_mcp(
+        self, conn: ConnState, args: _Args, *, action: str = "managed control"
+    ) -> Registration:
         reg = self._registration(args)
         if (
             conn.client != "mcp"
@@ -603,7 +691,7 @@ class RelayService:
             or reg.name.startswith(MANAGED_PREFIX)
             or not reg.online
         ):
-            raise AuthError("managed control requires the registered static MCP connection")
+            raise AuthError(f"{action} requires the registered static MCP connection")
         return reg
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
@@ -743,11 +831,36 @@ class RelayService:
 
     def _send(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
-        return self._send_from(roster, self._caller(roster, args), args)
+        source = self._caller(roster, args)
+        to = args.text("to")
+        roster.require_inbound(to, source.name)
+        if to in roster.inbound and not source.name.startswith(MANAGED_PREFIX):
+            reg = self._static_mcp(conn, args, action="restricted peer send")
+            proof = args.optional_text("orchestrator_credential")
+            config = None if proof is None else load_managed_config(self._deps.paths)
+            if (
+                config is None
+                or proof is None
+                or reg.harness is not source.harness
+                or not config.authenticates_orchestrator(source.name, proof)
+            ):
+                log.info("inbound capability check refused %s -> %s", source.name, to)
+                raise AuthError(
+                    "restricted peer send requires the caller's orchestrator capability"
+                )
+        return self._send_from(roster, source, args)
+
+    def _require_operator_proof(self, args: _Args) -> None:
+        proof = args.optional_text("operator_credential")
+        config = None if proof is None else load_managed_config(self._deps.paths)
+        if config is None or proof is None or config.authorize_operator(proof) is None:
+            raise AuthError("restricted route requires the operator capability")
 
     def _send_as_user(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "send_as_user")
         roster = self.effective_roster()
+        if args.text("to") in roster.inbound:
+            self._require_operator_proof(args)
         result = self._send_from(roster, UserSender(may_send_to=frozenset(roster.agents)), args)
         self._notify()
         return result
@@ -763,6 +876,7 @@ class RelayService:
             source = self._deps.roster.current().agents.get(dispatch.source)
             if source is None:
                 raise AuthError("project dispatch requires a static orchestrator")
+            roster.require_inbound(dispatch.worker, source.name)
             args = _Args(
                 "project_dispatch",
                 {
@@ -851,7 +965,10 @@ class RelayService:
     ) -> dict[str, object]:
         env = row.envelope
         requested = args.raw("to")
-        if any(
+        restricted = env.to in roster.inbound
+        if restricted and requested != env.to:
+            raise PolicyViolation("not_allowed", "inbound policy requires the original recipient")
+        if restricted or any(
             isinstance(name, str) and name.startswith(MANAGED_PREFIX)
             for name in (env.source, env.to, requested)
         ):
@@ -873,7 +990,7 @@ class RelayService:
                     )
                 )
             ):
-                raise EnvelopeError("managed send id belongs to a different message")
+                raise EnvelopeError("send id belongs to a different message")
         log.info("send %s from %s repeats a stored message", env.id, env.source)
         return self._send_result(roster, row, dedupe=True)
 
@@ -927,7 +1044,11 @@ class RelayService:
                 {
                     **spec.card(),
                     "online": name in online,
-                    "may_receive_from_me": me is not None and name in me.may_send_to,
+                    "may_receive_from_me": (
+                        me is not None
+                        and name in me.may_send_to
+                        and roster.allows_inbound(name, me.name)
+                    ),
                 }
             )
         result: dict[str, object] = {"agents": agents}
@@ -1172,6 +1293,8 @@ class RelayService:
             raise NotFound("not_found", f"no message {msg_id} from {source}")
         now = self._deps.clock.now()
         if decision == "approve":
+            if row.envelope.to in self._deps.roster.current().inbound:
+                self._require_operator_proof(args)
             change = StatusChange(Status.QUEUED, next_attempt_at=now)
         else:
             change = StatusChange(Status.DENIED, reason=reason)
@@ -1293,7 +1416,7 @@ class RelayService:
         deadline = clock.now() + timeout_s
         while True:
             with ExitStack() as waiter:
-                with self.project_lock():
+                with store.registration_lock, self.project_lock():
                     # Keep the condition until wait releases it, so a commit cannot lose a wakeup.
                     waiter.enter_context(changed)
                     if self.stop_requested.is_set():
@@ -1303,6 +1426,7 @@ class RelayService:
                             session_id,
                         )
                         return {"timeout": True}
+                    self._registration(args)
                     with self._token_fence(args) as attempt:
                         leased = store.lease_fallback(
                             me.name, clock.now(), LEASE_S, attempt_id=attempt
@@ -1428,6 +1552,29 @@ class RelayService:
     def _notify(self) -> None:
         with self._deps.changed:
             self._deps.changed.notify_all()
+
+
+def _codex_proof_digest(proof: object) -> bytes:
+    return hashlib.sha256(_credential(proof).encode()).digest()
+
+
+def _check_cutover_route(spec: AgentSpec, native_id: str) -> None:
+    if (
+        spec.harness is not Harness.CODEX
+        or spec.name.startswith(MANAGED_PREFIX)
+        or spec.codex_home is None
+        or spec.codex_thread is None
+    ):
+        raise PolicyViolation("not_allowed", "Codex cutover requires two static Codex identities")
+    try:
+        indexed = lookup_thread(spec.codex_home, spec.codex_thread)
+    except CodexThreadMissing:
+        # The operator can bind a host thread that has no matching /rename entry.
+        return
+    except OSError:
+        raise BindingError("cannot verify the configured Codex route") from None
+    if indexed.count != 1 or indexed.thread.id != native_id:
+        raise PolicyViolation("not_allowed", "configured Codex route conflicts with the cutover")
 
 
 def _object(args: _Args, name: str) -> dict[str, object]:

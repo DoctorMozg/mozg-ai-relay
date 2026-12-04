@@ -91,6 +91,18 @@ These profiles illustrate the config format. Check each account, CLI and model o
 | Pi          | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                       |
 | OpenCode    | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                 |
 
+### Restrict who can send to an agent
+
+In `roster.toml`, add an `[inbound]` table and set `advisor = ["system-designer"]` in it to restrict `advisor` to the registered caller `system-designer`. Use exact roster names or stable managed worker IDs.
+
+An empty list blocks every peer. A recipient with no entry keeps its existing routing rules. The caller still needs its ordinary outbound permission. Replies use the same rules in their own direction, including the inbound list if the reply recipient has one.
+
+- Static callers must send through their registered MCP connection with the matching `[orchestrators.<name>]` capability from `managed.toml`. A caller that needs only messaging can use empty `projects`, `profiles`, `repositories` and `actions` arrays. A static Pi caller using the native send tool cannot prove this capability. Managed callers use their current authenticated worker attempt.
+- Managed ticket dispatch requires the caller's existing dispatch grant and also checks the recipient's inbound list before creating the outbox entry and again when draining it.
+- To send a message to a restricted recipient or approve a held message for that recipient, sign in to the local web UI or use `mz-relay send --operator NAME 'message'` or `mz-relay approve --operator ID`. Both require a local operator capability configured in `managed.toml`. The UI reads the proof on the server and passes it to the daemon for validation.
+
+The list governs new sends and dispatch retries. Messages already in Relay's queue retain their status. A malformed roster edit leaves the last valid roster active. A local process that claims a static recipient's name can still register an inbox or delivery route for it. Managed recipients authenticate their registration. The policy assumes peer processes cannot read the operator's or another caller's credentials or modify Relay's local data.
+
 ## Create, save and start the team
 
 The sample uses dedicated Git worktrees. Before starting the team, create an owner-only `worktrees/` directory in the Relay state directory, outside the source checkout and Git store. With `MZ_RELAY_HOME` set, this is `$MZ_RELAY_HOME/state/worktrees`. Otherwise it is `${XDG_STATE_HOME:-$HOME/.local/state}/mz-relay/worktrees` for the local OS account. Use mode `0700` for the directory.
@@ -159,6 +171,10 @@ In the Board view, give the static orchestrator write access to the project. Thi
 The operator can give an orchestrator `project_set_access` by adding `"set_access"` to its `actions` in `managed.toml` and putting the Board project in its project scope. A Board-only project requires no repository or profile grant. A managed project also requires its repository alias in scope. Changing a managed worker's access requires its profile, and changing the managed project default requires all current team profiles.
 
 Pass `project`, `access` and `operation_id`. Omit `agent` to change the default, or supply a static roster name or current project worker ID to change an override. The levels are `none`, `read` and `write`. Use `inherit` to remove an agent override. Relay records the authenticated actor and applies a retried operation only once. The result includes the managed team revision when applicable.
+
+To require operator approval for an orchestrator's dispatches, set `human_decisions = true` and `dispatch_approval = true` in that orchestrator's `managed.toml` entry. Before dispatching, call `decision_request` with `kind = "approval"`, the Board `ticket`, the same `operation_id` you will use for dispatch, and a `dispatch` object containing `worker_id`. Include `attempt_id` in that object to bind approval to one attempt. The signed-in operator sees the proposed action and inputs in **Held for you**.
+
+After approval, call `project_dispatch` with the matching project, ticket, worker and operation ID. You can also pass the decision's `id` as `decision_id`. An exact retry returns the existing dispatch, and the relay checks current dispatch authority again before delivery.
 
 - For a designated handoff, call `project_dispatch` with `project`, `ticket_id`, the ready worker's relay `worker_id` from status, and `operation_id`. The receipt returns the designated worker, attempt and handoff message ID. The target claims that exact ticket with `board_claim` and `id`. Other workers cannot claim the reservation. Inspect delivery and recipient ACK separately from the ticket state.
 - For queue work, post a separate unreserved ticket and wait for the Pi `queue-worker` to be ready. Set `queue_worker_id` to its relay worker ID from status, then send an operator request such as `mz-relay send "$queue_worker_id" 'Claim one ticket from demo-team using mcp__relay__board_claim with only the project argument.'` Confirm `mcp__relay__board_claim` appears in the managed Pi worker's direct MCP catalog. With no ticket ID, the Board selects the highest-priority eligible ready ticket. Call the read-only `board_get` tool with the independent ticket's `id`. Check for `in_progress` and `held by` the Pi worker, with no `designated for` line. Call `board_get` on the other ticket to confirm it still names the designated worker.

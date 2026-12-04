@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
 from relay_rig import ServiceRig, running_daemon
-from test_daemon_managed_ui import Browser, DaemonUi
+from test_daemon_managed_ui import Browser, DaemonUi, launch_ui
 from test_daemon_managed_ui import managed_home as managed_home
 from test_daemon_managed_ui import operator_tty as operator_tty
-from test_daemon_managed_ui import signed_in_ui as signed_in_ui
+from test_managed_control import OPERATOR as UI_OPERATOR_PROOF
 from test_managed_control import ManagedFiles, call, catalog, human
 from test_managed_control import managed_files as managed_files
+from test_relayd_lifecycle import Home
 
 REQUEST: Mapping[str, object] = {
     "operation_id": "build-7:release",
@@ -52,15 +54,52 @@ def test_authorized_workflow_can_request_and_poll_over_mcp(
             assert result["reason"] is None
 
 
+@pytest.fixture(params=[False, True], ids=["daemon-ui", "standalone-ui"])
+def decision_ui(
+    request: pytest.FixtureRequest, managed_home: Home, operator_tty: int
+) -> Iterator[DaemonUi]:
+    standalone = request.param is True
+    if standalone:
+        managed_home.connect(managed_home.start()).close()
+    with launch_ui(managed_home, operator_tty, standalone=standalone) as ui:
+        ui.sign_in()
+        yield ui
+    if standalone:
+        assert UI_OPERATOR_PROOF not in ui.stdout.read_text()
+        stderr = ui.stderr.read_text()
+        assert UI_OPERATOR_PROOF not in stderr
+        assert ui.token not in stderr
+    else:
+        ui.assert_clean_logs()
+
+
 def test_browser_decision_actions_require_sign_in_and_same_origin(
-    signed_in_ui: DaemonUi, managed_files: ManagedFiles, relay_env: dict[str, str]
+    decision_ui: DaemonUi, managed_files: ManagedFiles, relay_env: dict[str, str]
 ) -> None:
     files = managed_files
     files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
     with files.mcp(files.orchestrator(relay_env)) as mcp:
         assert "decision_request" in catalog(mcp)
         pending = call(mcp, "decision_request", **REQUEST)
-    browser = signed_in_ui.browser
+        later = call(mcp, "decision_request", **{**REQUEST, "operation_id": "another-request"})
+    held_id = new_id()
+    with files.client("mcp") as agent:
+        registration = agent.call(
+            "register",
+            {"name": "carol", "harness": "opencode", "cwd": str(files.repo), "pid": 1},
+        )
+        held = agent.call(
+            "send",
+            {
+                "id": held_id,
+                "token": registration["token"],
+                "to": "alice",
+                "kind": "request",
+                "body": "Legacy hold",
+            },
+        )
+        assert held["status"] == "held"
+    browser = decision_ui.browser
     listed, answer = "/api/managed/decision_list", "/api/managed/decision_answer"
     lookup = "/api/managed/decision_result"
     target = {"id": pending["id"]}
@@ -68,9 +107,16 @@ def test_browser_decision_actions_require_sign_in_and_same_origin(
     browser.expect(401, listed, {}, headers={"Cookie": ""})
     browser.expect(401, answer, args, headers={"Cookie": ""})
     browser.expect(401, lookup, target, headers={"Cookie": ""})
-    browser.expect(403, answer, args, headers={"Origin": "http://other.example"})
-    browser.expect(403, lookup, target, headers={"Origin": "http://other.example"})
-    assert browser.ok(listed, {}) == {"decisions": [pending], "next_after": None}
+    foreign = {"Origin": "http://other.example"}
+    browser.expect(403, listed, {}, headers=foreign)
+    browser.expect(403, answer, args, headers=foreign)
+    browser.expect(403, lookup, target, headers=foreign)
+    first = browser.ok(listed, {"limit": 1})
+    assert first == {"decisions": [pending], "next_after": pending["id"]}
+    assert browser.ok(listed, {"after": first["next_after"], "limit": 1}) == {
+        "decisions": [later],
+        "next_after": None,
+    }
     assert browser.ok(lookup, target) == pending
     browser.expect(400, answer, {**args, "operator_credential": OPERATOR})
     denied = browser.ok(answer, {**args, "operator": "alice"})
@@ -83,7 +129,10 @@ def test_browser_decision_actions_require_sign_in_and_same_origin(
     recovery.expect(400, lookup, {"id": True})
     assert browser.ok(answer, args) == denied
     browser.expect(409, answer, {**args, "reason": "Changed."})
-    assert browser.ok(listed, {})["decisions"] == []
+    assert browser.ok(listed, {}) == {"decisions": [later], "next_after": None}
+    release = browser.ok("/api/decide", {"source": "carol", "id": held_id, "decision": "approve"})
+    assert release["status"] == "queued"
+    assert browser.ok(listed, {}) == {"decisions": [later], "next_after": None}
 
 
 def config(rig: ServiceRig, *, grant: bool = True) -> Path:
@@ -287,6 +336,28 @@ def test_malformed_or_oversized_requests_are_refused(
     with pytest.raises(RelayError) as caught:
         request(rig, **changes)
     assert caught.value.code == "invalid_args"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"dispatch": None},
+        {"dispatch": {"worker_id": "alice"}},
+        {"dispatch": {"worker_id": "mzr-target", "attempt_id": "short"}},
+        {"dispatch": {"worker_id": "mzr-target", "action": "restart"}},
+        {"dispatch": {"worker_id": "mzr-target"}, "kind": "clarification"},
+        {"dispatch": {"worker_id": "mzr-target"}, "operation_id": REQUEST["operation_id"]},
+    ],
+)
+def test_invalid_dispatch_proposals_do_not_create_decisions(
+    rig: ServiceRig, changes: Mapping[str, object]
+) -> None:
+    config(rig)
+    args = {"operation_id": "dispatch-bad", **changes}
+    with pytest.raises(RelayError) as caught:
+        request(rig, **args)
+    assert caught.value.code == "invalid_args"
+    assert operator(rig, "decision_list", {})["decisions"] == []
 
 
 def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:

@@ -14,6 +14,7 @@ from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ext.board_admin import GRANT_LEVELS, BoardGrant, designate_worker
 from mz_relay.extensions import ExtArgs, Extensions, object_schema
+from mz_relay.human_decisions import DispatchApproval
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
 from mz_relay.managed.archive_data import decode_worker, worker_definition
@@ -68,7 +69,13 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
     },
     ControlAction.START: {**_PROJECT, **_REVISION, **_WRITE},
     ControlAction.STATUS: {**_PROJECT, **_PAGE_FIELDS},
-    ControlAction.DISPATCH: {**_PROJECT, **_WRITE, "worker_id": _STRING, "ticket_id": _STRING},
+    ControlAction.DISPATCH: {
+        **_PROJECT,
+        **_WRITE,
+        "worker_id": _STRING,
+        "ticket_id": _STRING,
+        "decision_id": {"type": "integer", "minimum": 1},
+    },
     ControlAction.SAVE: {**_PROJECT, **_WRITE},
     ControlAction.EXPORT: {**_PROJECT, **_WRITE},
     ControlAction.SET_ACCESS: {
@@ -77,6 +84,10 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
         "agent": _STRING,
         "access": {"enum": list(GRANT_LEVELS)},
     },
+}
+_REQUIRED = {
+    ControlAction.STATUS: ("project",),
+    ControlAction.DISPATCH: ("project", "operation_id", "worker_id", "ticket_id"),
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -306,18 +317,32 @@ class ProjectControl:
         selection = call.selection
         slug = selection.project
         ticket, worker = args.text("ticket_id"), args.text("worker_id")
+        decision_id = args.optional_integer("decision_id", 1, _MAX_REVISION)
+        principal = call.scope.principal
         mutation = _Mutation.from_input(
             call.scope, operation, (selection.action, slug, ticket, worker)
         )
         with self.records.connect() as db, board_data.transaction(db):
-            if mutation.replay(db) is not None:
-                row = db.execute(
-                    "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
-                    (call.scope.principal, operation),
-                ).fetchone()
+            self.deps.roster.current().require_inbound(worker, principal)
+            row = db.execute(
+                "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
+                (principal, operation),
+            ).fetchone()
+            if decision_id is not None or self.deps.config().requires_dispatch_approval(principal):
+                # Replay uses the already committed attempt even after that attempt exits.
                 if row is None:
-                    raise RelayError("conflict", "operation ID already used")
-            else:
+                    current = current_attempt(db, worker)
+                    attempt = None if current is None else current.ref.attempt_id
+                else:
+                    attempt = row["attempt_id"]
+                approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
+                if not self.deps.store.decisions.approves_dispatch(
+                    approval, decision_id=decision_id
+                ):
+                    raise RelayError(
+                        "not_allowed", "dispatch requires a matching approved decision"
+                    )
+            if mutation.replay(db) is None:
                 call.scope.require(selection)
                 previous = board_data.any_task(db, ticket)
                 if previous["project"] == slug and previous["designated_worker"] is not None:
@@ -350,6 +375,8 @@ class ProjectControl:
                     ),
                 ).fetchone()
                 log.info("queued managed dispatch %s for %s", msg_id, ticket)
+            elif row is None:
+                raise RelayError("conflict", "operation ID already used")
         return self._dispatch_card(row)
 
     def _committed_dispatch(self, row: sqlite3.Row) -> StoredMessage | None:
@@ -404,6 +431,17 @@ class ProjectControl:
             principal, selection
         ):
             return "dispatch_authority_revoked"
+        if config.requires_dispatch_approval(principal):
+            approval = DispatchApproval(
+                principal,
+                project,
+                row["ticket_id"],
+                row["operation_id"],
+                worker,
+                row["attempt_id"],
+            )
+            if not self.deps.store.decisions.approves_dispatch(approval):
+                return "dispatch_approval_required"
         desired = project_record(db, project)
         if desired is None or desired.spec.repo_alias != selection.repo_alias:
             return "dispatch_project_changed"
