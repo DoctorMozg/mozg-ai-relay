@@ -450,6 +450,57 @@ def test_opencode_defers_inputs_at_capacity_until_exact_history_frees_space(
     assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
 
 
+@pytest.mark.parametrize("fully_proven", [False, True])
+def test_opencode_reconnect_at_full_prompt_ledger(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    fully_proven: bool,
+) -> None:
+    driver, keeper, native, _, _ = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    capacity = opencode_driver._MAX_PENDING_PROMPTS
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    for _ in range(capacity):
+        assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    pending = tuple(native.prompts)
+    native.settle(*(pending if fully_proven else pending[1:]))
+    reconnect_calls: list[str] = []
+
+    def api(
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+        deadline: float | None = None,
+        require_no_content: bool = False,
+        include_cursor: bool = False,
+    ) -> object:
+        if path.startswith("/api/experimental/mcp/"):
+            assert method == "POST"
+            reconnect_calls.append(path.rsplit("/", 1)[-1])
+            return None
+        if path == "/api/mcp":
+            return [{"name": "mz_relay", "status": {"status": "connected"}}]
+        return native(
+            method,
+            path,
+            body=body,
+            deadline=deadline,
+            require_no_content=require_no_content,
+            include_cursor=include_cursor,
+        )
+
+    monkeypatch.setattr(driver, "_api", api)
+    event = DriverEvent("tool.completed", opencode_driver._PEERS)
+    monkeypatch.setattr(driver, "_tools", Mock(side_effect=[[], [("bootstrap-tool", event)]]))
+    assert driver.probe(ProbeRequest(session, time.monotonic() + 2, refresh=True)) is fully_proven
+    assert reconnect_calls == (["disconnect", "connect"] if fully_proven else [])
+    assert len(native.history_queries) > 1
+    assert native.prompts[:capacity] == list(pending)
+    assert len(native.prompts) == capacity + int(fully_proven)
+
+
 def test_opencode_accounts_for_a_settled_burst_across_history_pages(
     idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
 ) -> None:

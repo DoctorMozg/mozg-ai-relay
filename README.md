@@ -193,8 +193,8 @@ If the result of the initial cutover is uncertain, retry only the exact same com
 
 1. In the configuration used by the process that owns the MCP server, set `MZ_RELAY_NAME` to `DESTINATION`. Ensure the fresh `mz-relay` MCP process receives `CODEX_THREAD_ID` for the approved thread and `MZ_RELAY_CODEX_RECONNECT_FILE` pointing to the same proof file. With a shared app-server, configure the app-server's MCP settings and environment. An export in the operator shell only reaches children of that shell.
 1. Refresh MCP through the host that owns the thread.
-   - **T3:** Update the MCP configuration for that project. Wait for the thread to become idle, settle it in T3, then send a new turn in the same T3 thread without starting a fresh context.
-   - **Direct app-server:** Call `config/mcpServer/reload` and confirm that the host started a fresh MCP process for the thread. If the host starts MCP locally, restart the MCP server through that host.
+   - In T3, update the MCP configuration for that project. Wait for the thread to become idle, settle it in T3, then send a new turn in the same T3 thread without starting a fresh context.
+   - With direct app-server access, call `config/mcpServer/reload` and confirm that the host started a fresh MCP process for the thread. If the host starts MCP locally, restart the MCP server through that host.
 1. Check that the fresh MCP initialization identifies `DESTINATION` and its expected role. Check the refreshed tool catalog through the host, using `mcpServerStatus/list` when you have direct app-server access. Send a test Relay message to `DESTINATION` and verify it reaches the original native session. Operator authority still requires the separate local Relay operator capability.
 
 On integration `e22cda1`, a disposable T3 thread resumed with the same Codex UUID and received the test delivery under the new identity. A separate Codex 0.173.0 Unix app-server test verified the refreshed tool catalog and acknowledgement on the same UUID. The operator's active conversation was untouched.

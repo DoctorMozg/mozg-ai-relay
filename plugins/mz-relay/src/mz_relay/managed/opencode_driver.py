@@ -531,11 +531,14 @@ class OpenCodeDriver:
         running = self._owns(reference)
         return DriverInspection(running, events, activity if running else None)
 
-    def _activity(self, reference: NativeSession) -> TurnActivity | None:
+    def _activity(
+        self, reference: NativeSession, *, deadline: float | None = None
+    ) -> TurnActivity | None:
         latest = self._latest_prompt
         if not self._owns(reference) or latest is None:
             return None
-        deadline = time.monotonic() + _IDLE_IO_S
+        idle_deadline = time.monotonic() + _IDLE_IO_S
+        deadline = idle_deadline if deadline is None else min(deadline, idle_deadline)
         path = self._path(reference)
         try:
             session = wire_object(self._api("GET", path, deadline=deadline))
@@ -609,6 +612,14 @@ class OpenCodeDriver:
     def _probe(self, request: ProbeRequest) -> bool:
         session, deadline = request.session, request.deadline
         if not self._owns(session):
+            return False
+        # Reconnect needs a bootstrap prompt. Reclaim space before touching MCP.
+        if (
+            request.refresh
+            and len(self._pending_prompts) >= _MAX_PENDING_PROMPTS
+            and self._activity(session, deadline=deadline) != TurnActivity(self._generation, False)
+        ):
+            log.debug("OpenCode MCP reconnect deferred until pending prompts settle")
             return False
         wait = self._wait_path(session)
         self._api("POST", wait, deadline=deadline)
