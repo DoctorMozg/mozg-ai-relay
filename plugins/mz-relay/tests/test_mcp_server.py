@@ -11,7 +11,7 @@ import pytest
 from mz_relay import __version__
 from mz_relay.envelope import Kind
 from mz_relay.errors import RelayError
-from mz_relay.mcp_server import DEFAULT_PROTOCOL, SUPPORTED_PROTOCOLS, McpServer, SendArgs
+from mz_relay.mcp_server import DEFAULT_PROTOCOL, SUPPORTED_PROTOCOLS, McpServer, SendArgs, WorkOp
 
 BRIEF = 'You are "alice" on mz-relay, role planner: Plans the work.'
 BOARD_LIST: dict[str, object] = {
@@ -57,6 +57,9 @@ class FakeBackend:
 
     def peers(self, after: str | None = None) -> str:
         return self._answer("peers", after)
+
+    def work(self, op: WorkOp, arguments: Mapping[str, object]) -> str:
+        return self._answer(op, dict(arguments))
 
     def extension_tools(self) -> list[dict[str, object]]:
         return self.ext_tools
@@ -158,7 +161,14 @@ class TestTools:
     def test_tools_list_names_and_schemas(self) -> None:
         tools = exchange(make_server(), request("tools/list"))["result"]["tools"]
 
-        assert [t["name"] for t in tools] == ["send", "inbox", "ack", "peers"]
+        assert [t["name"] for t in tools] == [
+            "send",
+            "inbox",
+            "ack",
+            "peers",
+            "work_report",
+            "work_get",
+        ]
         for tool in tools:
             assert tool["inputSchema"]["type"] == "object"
             assert tool["inputSchema"]["additionalProperties"] is False
@@ -178,6 +188,9 @@ class TestTools:
         assert (limit["type"], limit["minimum"], limit["maximum"]) == ("integer", 1, 50)
         assert by_name["ack"]["required"] == ["id"]
         assert by_name["peers"]["properties"]["after"]["type"] == "string"
+        assert by_name["work_report"]["required"] == ["summary"]
+        assert by_name["work_report"]["properties"]["summary"]["maxLength"] == 512
+        assert by_name["work_report"]["properties"]["reference"]["maxLength"] == 128
 
     @pytest.mark.parametrize("text", ["queued m1 for bob", HELD_TEXT])
     def test_send_returns_the_backend_text_verbatim(self, text: str) -> None:
@@ -293,7 +306,7 @@ class TestExtensionTools:
 
         names = [t["name"] for t in exchange(server, request("tools/list"))["result"]["tools"]]
 
-        assert names == ["send", "inbox", "ack", "peers", "board_list"]
+        assert names == ["send", "inbox", "ack", "peers", "work_report", "work_get", "board_list"]
 
     def test_an_extension_tool_call_goes_to_the_backend_with_its_arguments(self) -> None:
         backend = FakeBackend(text="2 open tasks", ext_tools=[BOARD_LIST])

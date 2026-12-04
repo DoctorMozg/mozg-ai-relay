@@ -221,7 +221,14 @@ def test_pi_accepts_stdio_discovery(relay_home: Path, relay_env: dict[str, str])
             try:
                 assert 'You are "alice"' in mcp.initialize()["instructions"]
                 tools = mcp.request("tools/list", {})["result"]["tools"]
-                assert [tool["name"] for tool in tools] == ["send", "inbox", "ack", "peers"]
+                assert [tool["name"] for tool in tools] == [
+                    "send",
+                    "inbox",
+                    "ack",
+                    "peers",
+                    "work_report",
+                    "work_get",
+                ]
                 assert mcp.finish() == 0
                 mcp.drain()
                 assert_json_rpc_lines(mcp.seen)

@@ -7,11 +7,13 @@ import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
-from typing import Protocol, TextIO
+from typing import Literal, Protocol, TextIO
 
 from mz_relay.envelope import Kind
 from mz_relay.errors import RelayError, RelayUnavailable
 from mz_relay.policy import MAX_BODY_CHARS
+from mz_relay.protocol import WORK_REFERENCE_MAX_CHARS, WORK_SUMMARY_MAX_CHARS, valid_work_text
+from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+type WorkOp = Literal["work_report", "work_get"]
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class ToolBackend(Protocol):
     def inbox(self, limit: int) -> str: ...
     def ack(self, msg_id: str) -> str: ...
     def peers(self, after: str | None = None) -> str: ...
+    def work(self, op: WorkOp, arguments: Mapping[str, object]) -> str: ...
     def extension_tools(self) -> list[dict[str, object]]: ...
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str: ...
 
@@ -130,6 +134,37 @@ TOOLS: list[dict[str, object]] = [
             {"after": {"type": "string", "description": "The next_cursor from the previous page."}}
         ),
     },
+    {
+        "name": "work_report",
+        "description": "Replace your current work report. This leaves Board and jobs unchanged.",
+        "inputSchema": _schema(
+            {
+                "summary": {"type": "string", "maxLength": WORK_SUMMARY_MAX_CHARS},
+                "project": {
+                    "type": "string",
+                    "description": (
+                        "Board project to share with peers who can read it. "
+                        "Managed workers use their assigned project. "
+                        "Without a project, static reports are visible to you and the operator."
+                    ),
+                },
+                "reference": {
+                    "type": "string",
+                    "maxLength": WORK_REFERENCE_MAX_CHARS,
+                    "description": "Optional active ticket or job ID.",
+                },
+            },
+            ["summary"],
+        ),
+    },
+    {
+        "name": "work_get",
+        "description": "Read your latest report or a peer's report you have access to.",
+        "annotations": {"readOnlyHint": True},
+        "inputSchema": _schema(
+            {"agent": {"type": "string", "description": "Roster name. Defaults to you."}}
+        ),
+    },
 ]
 
 
@@ -196,6 +231,8 @@ class McpServer:
             "inbox": self._inbox,
             "ack": self._ack,
             "peers": self._peers,
+            "work_report": self._work_report,
+            "work_get": self._work_get,
         }
         self._ext_tools: list[dict[str, object]] = []
         self._dynamic_tools: list[dict[str, object]] = []
@@ -348,6 +385,25 @@ class McpServer:
     def _peers(self, arguments: Mapping[str, object]) -> str:
         after = _Arguments("peers", arguments, {"after"}).optional_string("after")
         return self._active_backend.peers(after)
+
+    def _work_report(self, arguments: Mapping[str, object]) -> str:
+        args = _Arguments("work_report", arguments, {"summary", "project", "reference"})
+        summary = args.required_string("summary")
+        reference = args.optional_string("reference")
+        project = args.optional_string("project")
+        if not valid_work_text(summary, WORK_SUMMARY_MAX_CHARS):
+            raise _RpcError(INVALID_PARAMS, "work_report: invalid summary")
+        if reference is not None and not valid_work_text(reference, WORK_REFERENCE_MAX_CHARS):
+            raise _RpcError(INVALID_PARAMS, "work_report: invalid reference")
+        if project is not None and not NAME_RE.fullmatch(project):
+            raise _RpcError(INVALID_PARAMS, "work_report: invalid project name")
+        return self._active_backend.work("work_report", arguments)
+
+    def _work_get(self, arguments: Mapping[str, object]) -> str:
+        agent = _Arguments("work_get", arguments, {"agent"}).optional_string("agent")
+        if agent is not None and not NAME_RE.fullmatch(agent):
+            raise _RpcError(INVALID_PARAMS, "work_get: invalid agent name")
+        return self._active_backend.work("work_get", arguments)
 
     def _error(self, rid: object, code: int, message: str) -> str:
         return self._encode(

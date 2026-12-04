@@ -27,6 +27,7 @@ from mz_relay.errors import (
     ProtocolMismatch,
     RelayError,
 )
+from mz_relay.ext.board_admin import PROJECT_RE
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
@@ -36,7 +37,13 @@ from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
-from mz_relay.protocol import PROTOCOL_VERSION, Request
+from mz_relay.protocol import (
+    PROTOCOL_VERSION,
+    WORK_REFERENCE_MAX_CHARS,
+    WORK_SUMMARY_MAX_CHARS,
+    Request,
+    valid_work_text,
+)
 from mz_relay.roster import (
     MANAGED_PREFIX,
     NAME_RE,
@@ -54,6 +61,7 @@ from mz_relay.store import (
     StatusChange,
     Store,
     StoredMessage,
+    WorkReport,
 )
 
 if TYPE_CHECKING:
@@ -181,6 +189,10 @@ class _Args:
     def raw(self, name: str) -> object:
         return self._args.get(name)
 
+    def only(self, allowed: set[str]) -> None:
+        if self._args.keys() - allowed:
+            raise EnvelopeError(f"{self._op}: unexpected arguments")
+
     def string(self, name: str) -> str:
         value = self._args.get(name)
         if not isinstance(value, str):
@@ -195,6 +207,12 @@ class _Args:
 
     def optional_text(self, name: str) -> str | None:
         return None if self._args.get(name) is None else self.text(name)
+
+    def work_text(self, name: str, limit: int) -> str:
+        value = self.text(name)
+        if not valid_work_text(value, limit):
+            raise self._fail(name, f"must be printable, non-blank text up to {limit} characters")
+        return value
 
     def message_id(self, name: str) -> str:
         value = self.text(name)
@@ -252,6 +270,18 @@ def _event_entry(event: Event) -> dict[str, object]:
     return entry
 
 
+def _work_entry(report: WorkReport, roster: Roster, online: bool) -> dict[str, object]:
+    return {
+        "agent": report.agent,
+        "summary": report.summary,
+        "project": report.project,
+        "reference": report.reference,
+        "updated_at": iso_utc(report.updated_at),
+        "online": online,
+        "previous_attempt": report.attempt_id != roster.attempts.get(report.agent),
+    }
+
+
 def _preview(body: str) -> str:
     if len(body) <= PREVIEW_CHARS:
         return body
@@ -280,6 +310,9 @@ class RelayService:
             "user_inbox": self._user_inbox,
             "user_ack": self._user_ack,
             "peers": self._peers,
+            "work_report": self._work_report,
+            "work_get": self._work_get,
+            "work_list": self._work_list,
             "inbox": self._inbox,
             "ack": self._ack,
             "held": self._held,
@@ -310,7 +343,18 @@ class RelayService:
             if req.op in {"send", "ack"}:
                 self._notify()
             return result
-        if req.op in {"ext_call", "ext_human", "managed_control", "managed_human", "mcp_ready"}:
+        if req.op == "work_report":
+            with self.project_lock(), self._token_fence(args):
+                return handler(conn, args)
+        if req.op in {
+            "ext_call",
+            "ext_human",
+            "managed_control",
+            "managed_human",
+            "mcp_ready",
+            "work_get",
+            "work_list",
+        }:
             with self.project_lock():
                 return handler(conn, args)
         return handler(conn, args)
@@ -824,6 +868,100 @@ class RelayService:
             token = args.text("token")
             if me.name.startswith(MANAGED_PREFIX) and conn.client == "mcp" and token in conn.tokens:
                 self._deps.store.record_mcp_probe(token)
+        return result
+
+    def _work_actor(self, conn: ConnState, args: _Args, roster: Roster) -> Registration:
+        reg = self._registration(args)
+        if not reg.online or reg.harness is not self._caller(roster, args).harness:
+            raise AuthError("work reports require an online registration")
+        # Static MCP uses its presence token on short connections. Managed MCP owns its socket.
+        if (
+            conn.client != "mcp"
+            or reg.client != "mcp"
+            or (reg.attempt_id is not None and reg.token not in conn.tokens)
+        ):
+            raise AuthError("work reports require the authenticated MCP session")
+        return reg
+
+    def _work_report(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        args.only({"token", "summary", "project", "reference"})
+        roster = self.effective_roster()
+        actor = self._work_actor(conn, args, roster)
+        project = args.optional_text("project")
+        if project is not None and not PROJECT_RE.fullmatch(project):
+            raise EnvelopeError("work_report: invalid project name", {"field": "project"})
+        if actor.name in roster.projects:
+            assigned_project = roster.projects[actor.name]
+            if project is not None and project != assigned_project:
+                raise NotFound("not_found", "project not found")
+            project = assigned_project
+        elif project is not None and not self._deps.extensions.can_read_board_project(
+            project, actor.name
+        ):
+            raise NotFound("not_found", "project not found")
+        report = WorkReport(
+            agent=actor.name,
+            summary=args.work_text("summary", WORK_SUMMARY_MAX_CHARS),
+            project=project,
+            reference=None
+            if args.raw("reference") is None
+            else args.work_text("reference", WORK_REFERENCE_MAX_CHARS),
+            attempt_id=actor.attempt_id,
+            updated_at=self._deps.clock.now(),
+        )
+        self._deps.store.replace_work_report(report)
+        log.info("%s updated current work", actor.name)
+        return {"report": _work_entry(report, roster, online=True)}
+
+    def _work_get(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        args.only({"token", "agent"})
+        roster = self.effective_roster()
+        actor = self._work_actor(conn, args, roster)
+        name = args.optional_text("agent") or actor.name
+        if not NAME_RE.fullmatch(name):
+            raise EnvelopeError("work_get: invalid agent name", {"field": "agent"})
+        report = self._deps.store.work_report(name) if name in roster.agents else None
+        if report is None or not self._work_visible(report, actor, roster):
+            return {"report": None}
+        online = self._deps.store.online_names(roster.attempts)
+        return {"report": _work_entry(report, roster, name in online)}
+
+    def _work_visible(self, report: WorkReport, actor: Registration, roster: Roster) -> bool:
+        project = report.project
+        owner_project = roster.projects.get(report.agent)
+        if report.attempt_id is not None and (owner_project is None or owner_project != project):
+            return False
+        if report.agent == actor.name:
+            return True
+        if project is None:
+            return False
+        access = self._managed_access(actor)
+        if access is not None and (access.project != project or not access.permits(None)):
+            return False
+        readers = (actor.name,) if owner_project is not None else (actor.name, report.agent)
+        return self._deps.extensions.can_read_board_project(project, *readers)
+
+    def _work_list(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "work_list")
+        args.only({"after"})
+        after = args.optional_text("after")
+        if after is not None and not NAME_RE.fullmatch(after):
+            raise EnvelopeError("work_list: invalid cursor", {"field": "after"})
+        roster = self.effective_roster()
+        names = sorted(name for name in roster.agents if after is None or name > after)
+        page = names[:PEER_PAGE_SIZE]
+        store = self._deps.store
+        reports = store.work_reports(page)
+        online = store.online_names(roster.attempts)
+        result: dict[str, object] = {
+            "reports": [
+                _work_entry(reports[name], roster, name in online)
+                for name in page
+                if name in reports
+            ],
+        }
+        if len(names) > len(page):
+            result["next_cursor"] = page[-1]
         return result
 
     def _inbox(self, conn: ConnState, args: _Args) -> dict[str, object]:

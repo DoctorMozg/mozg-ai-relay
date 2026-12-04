@@ -30,7 +30,7 @@ from mz_relay.errors import (
 )
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.managed.contracts import ControlAction
-from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs
+from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs, WorkOp
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import (
     MANAGED_AUTH_FILE,
@@ -140,6 +140,9 @@ class RelayToolBackend:
     def tools_listed(self) -> None:
         self._listed = self._discovery is not None
 
+    def work(self, op: WorkOp, arguments: Mapping[str, object]) -> str:
+        return json.dumps(self._result(op, arguments), ensure_ascii=False)
+
     def extension_tools(self) -> list[dict[str, object]]:
         return list(self._presence.current().ext_tools)
 
@@ -202,6 +205,11 @@ class RelayToolBackend:
         try:
             return self._attempt(op, args)
         except DaemonUnavailable as exc:
+            if op == "work_report":
+                log.warning("work report reply unavailable")
+                raise DaemonUnavailable(
+                    "work report outcome is unknown; check with work_get"
+                ) from None
             if op == "ext_call" and self._discovery is not None:
                 log.warning("managed extension reply unavailable; operation was not replayed")
                 raise DaemonUnavailable(
@@ -257,6 +265,9 @@ class LateRegistrationBackend:
 
     def peers(self, after: str | None = None) -> str:
         return self._call(lambda backend: backend.peers(after))
+
+    def work(self, op: WorkOp, arguments: Mapping[str, object]) -> str:
+        return self._ensure_registered().work(op, arguments)
 
     def extension_tools(self) -> list[dict[str, object]]:
         # Unregistered at initialize means no extension tools this session; the list is fixed then.

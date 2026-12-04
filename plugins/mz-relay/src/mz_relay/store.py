@@ -22,6 +22,12 @@ SCHEMA_VERSION = 3
 BUSY_TIMEOUT_MS = 5000
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
+WORK_EVENT_SOURCE = "work"
+WORK_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS work_reports("
+    "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
+    "attempt_id TEXT, updated_at REAL NOT NULL)"
+)
 
 SCHEMA = f"""
 CREATE TABLE messages(source TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT NULL,
@@ -89,6 +95,16 @@ FALLBACK_MODE = "fallback"
 UNREACHABLE_PREFIX = "unreachable:"
 # Terminal statuses a sender hears about once; unreachable parked rows are notices too.
 NOTICE_STATUSES = frozenset({Status.UNDELIVERABLE, Status.EXPIRED, Status.DENIED})
+
+
+@dataclass(frozen=True)
+class WorkReport:
+    agent: str
+    summary: str
+    project: str | None
+    reference: str | None
+    attempt_id: str | None
+    updated_at: float
 
 
 @dataclass(frozen=True)
@@ -318,6 +334,7 @@ class Store:
                     if statement.strip():
                         conn.execute(statement)
                 self._migrate_managed_columns(conn)
+                conn.execute(WORK_SCHEMA)
                 for statement in EVENT_STATEMENTS:
                     conn.execute(statement)
                 conn.execute(
@@ -339,6 +356,7 @@ class Store:
             if version < 2:
                 conn.execute(CONTEXT_INDEX)
             self._migrate_managed_columns(conn)
+            conn.execute(WORK_SCHEMA)
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
             if version < SCHEMA_VERSION:
@@ -905,6 +923,52 @@ class Store:
                 "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', ?, ?)",
                 (now, ext, actor),
             )
+
+    def replace_work_report(self, report: WorkReport) -> None:
+        """Replace the identity's report and publish an anonymous invalidation atomically."""
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO work_reports VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(agent) DO UPDATE SET summary=excluded.summary, "
+                "project=excluded.project, reference=excluded.reference, "
+                "attempt_id=excluded.attempt_id, updated_at=excluded.updated_at",
+                (
+                    report.agent,
+                    report.summary,
+                    report.project,
+                    report.reference,
+                    report.attempt_id,
+                    report.updated_at,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO events(at, kind, source) VALUES(?, 'ext', ?)",
+                (report.updated_at, WORK_EVENT_SOURCE),
+            )
+
+    def work_report(self, agent: str) -> WorkReport | None:
+        return self.work_reports((agent,)).get(agent)
+
+    def work_reports(self, agents: Sequence[str]) -> dict[str, WorkReport]:
+        if not agents:
+            return {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT agent, summary, project, reference, attempt_id, updated_at "
+                f"FROM work_reports WHERE agent IN ({_placeholders(len(agents))})",
+                tuple(agents),
+            ).fetchall()
+        return {
+            row["agent"]: WorkReport(
+                row["agent"],
+                row["summary"],
+                row["project"],
+                row["reference"],
+                row["attempt_id"],
+                row["updated_at"],
+            )
+            for row in rows
+        }
 
     def mark_all_offline(self) -> None:
         with self._transaction() as conn:

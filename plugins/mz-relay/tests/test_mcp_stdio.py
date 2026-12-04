@@ -78,7 +78,14 @@ class TestStdioHandshake:
         # The notification got no reply, so the next line answers tools/list.
         tools = pipes.read()
         assert tools["id"] == 2
-        assert [t["name"] for t in tools["result"]["tools"]] == ["send", "inbox", "ack", "peers"]
+        assert [t["name"] for t in tools["result"]["tools"]] == [
+            "send",
+            "inbox",
+            "ack",
+            "peers",
+            "work_report",
+            "work_get",
+        ]
 
         assert pipes.finish() == 0
         pipes.drain()
@@ -94,6 +101,19 @@ class TestStdioHandshake:
         pipes.proc.wait(timeout=PROC_WAIT_S)
         pipes.drain()
         assert_json_rpc_lines(pipes.seen)
+
+    def test_current_work_round_trip(self, pipes: McpProc) -> None:
+        pipes.initialize()
+        for name, arguments in (
+            ("work_report", {"summary": "Checking résumé", "reference": "job-7"}),
+            ("work_get", {}),
+        ):
+            result = pipes.request("tools/call", {"name": name, "arguments": arguments})["result"]
+            assert result["isError"] is False
+            report = json.loads(result["content"][0]["text"])["report"]
+            assert report["agent"] == "alice"
+            assert report["summary"] == "Checking résumé"
+            assert report["reference"] == "job-7"
 
 
 class TestSigtermDuringToolCall:
