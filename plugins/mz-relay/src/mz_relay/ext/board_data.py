@@ -225,6 +225,12 @@ def can_reserve_for(db: sqlite3.Connection, project: str, worker: AgentSpec) -> 
 def next_static_reservation(
     db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
 ) -> StaticReservation | None:
+    return next(static_reservations(db, worker, operation_id=operation_id), None)
+
+
+def static_reservations(
+    db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
+) -> Iterator[StaticReservation]:
     """Read durable Board work for a current static roster entry, without touching leases."""
     sql = (
         "SELECT r.operation_id, r.ticket_id, t.project FROM static_reservations r "
@@ -239,13 +245,12 @@ def next_static_reservation(
     for row in db.execute(sql + " ORDER BY t.priority DESC, t.project, t.n", params):
         project, ticket = row["project"], row["ticket_id"]
         if can_reserve_for(db, project, worker) and ready(db, ticket):
-            return StaticReservation(
+            yield StaticReservation(
                 operation_id=row["operation_id"],
                 project=project,
                 ticket_id=ticket,
                 worker=worker.name,
             )
-    return None
 
 
 def retire_static_reservation(

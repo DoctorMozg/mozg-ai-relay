@@ -338,6 +338,11 @@ class Store:
             conn.execute(WAKE_SCHEMA)
             conn.execute(WAKE_BATCH_SCHEMA)
             conn.execute(BOARD_WAKE_SCHEMA)
+            wake_columns = {row["name"] for row in conn.execute("PRAGMA table_info(message_wakes)")}
+            if "message_changed_at" not in wake_columns:
+                conn.execute("ALTER TABLE message_wakes ADD COLUMN message_changed_at REAL")
+            if "board_operation_id" not in wake_columns:
+                conn.execute("ALTER TABLE message_wakes ADD COLUMN board_operation_id TEXT")
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if row is None:
                 for statement in SCHEMA.split(";"):

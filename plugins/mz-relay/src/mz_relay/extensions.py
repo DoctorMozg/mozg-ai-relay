@@ -281,16 +281,18 @@ class Extensions:
         with board.lock:
             return all(access(board.db, project, agent) != "none" for agent in agents)
 
-    def board_wake_operation(self, worker: AgentSpec, operation_id: str | None) -> str | None:
-        """Return the current eligible reservation operation without running Board tools."""
-        from mz_relay.ext.board_data import next_static_reservation
+    def board_wake_operations(self, worker: AgentSpec, operation_id: str | None) -> tuple[str, ...]:
+        """Read eligible operations in Board priority order, without running tools."""
+        from mz_relay.ext.board_data import static_reservations
 
         board = self._loaded.get("board")
         if board is None:
-            return None
+            return ()
         with board.lock:
-            reserved = next_static_reservation(board.db, worker, operation_id=operation_id)
-        return None if reserved is None else reserved["operation_id"]
+            return tuple(
+                row["operation_id"]
+                for row in static_reservations(board.db, worker, operation_id=operation_id)
+            )
 
     def brief_lines(self, caller: AgentSpec) -> list[str]:
         """Each extension's brief line for this agent, in name order; empty ones are left out."""

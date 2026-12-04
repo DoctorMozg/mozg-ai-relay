@@ -31,7 +31,8 @@ CODEX_QUEUE_RECEIPT = "Codex confirmed native enqueue"
 SCHEMA = """CREATE TABLE IF NOT EXISTS message_wakes (
     agent TEXT PRIMARY KEY, state TEXT NOT NULL,
     tries INTEGER NOT NULL, changed_at REAL NOT NULL,
-    pid INTEGER, birth_ticks INTEGER, boot_id TEXT
+    pid INTEGER, birth_ticks INTEGER, boot_id TEXT,
+    message_changed_at REAL, board_operation_id TEXT
 )"""
 BATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS message_wake_batch (
     agent TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -130,7 +131,8 @@ class WakeRecords:
             ).rowcount
             # A host reboot proves that an unrecorded process from the old boot is gone.
             db.execute(
-                "UPDATE message_wakes SET state = 'failed', tries = 0 "
+                "UPDATE message_wakes SET state = 'failed', "
+                "tries = CASE WHEN board_operation_id IS NULL THEN 0 ELSE tries END "
                 "WHERE state = 'uncertain' AND boot_id <> ?",
                 (boot_id,),
             )
@@ -153,12 +155,15 @@ class WakeRecords:
                     ((name, msg.source, msg.id, msg.sequence) for msg in claim.batch),
                 )
             db.execute(
-                """INSERT INTO message_wakes(agent, state, tries, changed_at, boot_id)
-                    VALUES (?, 'dispatching', ?, ?, ?)
+                """INSERT INTO message_wakes
+                    (agent, state, tries, changed_at, boot_id, message_changed_at)
+                    VALUES (?, 'dispatching', ?, ?, ?, ?)
                     ON CONFLICT(agent) DO UPDATE SET state = 'dispatching',
                         tries = excluded.tries, changed_at = excluded.changed_at,
-                        boot_id = excluded.boot_id""",
-                (name, claim.tries + 1, now, boot_id),
+                        boot_id = excluded.boot_id,
+                        message_changed_at = excluded.message_changed_at,
+                        board_operation_id = NULL""",
+                (name, claim.tries + 1, now, boot_id, now),
             )
             return True
 
@@ -177,10 +182,15 @@ class WakeRecords:
                 (operation_id, now),
             )
             db.execute(
-                "INSERT INTO message_wakes(agent,state,tries,changed_at,boot_id) "
-                "VALUES(?,'dispatching',0,?,?) ON CONFLICT(agent) DO UPDATE SET "
-                "state=excluded.state, changed_at=excluded.changed_at, boot_id=excluded.boot_id",
-                (name, now, boot_id),
+                "INSERT INTO message_wakes "
+                "(agent,state,tries,changed_at,boot_id,board_operation_id) "
+                "VALUES(?,'dispatching',0,?,?,?) ON CONFLICT(agent) DO UPDATE SET "
+                "state=excluded.state, changed_at=excluded.changed_at, boot_id=excluded.boot_id, "
+                "message_changed_at=CASE WHEN message_wakes.board_operation_id IS NULL "
+                "THEN coalesce(message_wakes.message_changed_at,message_wakes.changed_at) "
+                "ELSE message_wakes.message_changed_at END, "
+                "board_operation_id=excluded.board_operation_id",
+                (name, now, boot_id, operation_id),
             )
             return True
 
@@ -202,8 +212,9 @@ class WakeRecords:
     def cancel_board_before_spawn(self, name: str, operation_id: str) -> None:
         with self._transaction() as db:
             changed = db.execute(
-                "UPDATE message_wakes SET state='failed' WHERE agent=? AND state='dispatching'",
-                (name,),
+                "UPDATE message_wakes SET state='failed' WHERE agent=? AND state='dispatching' "
+                "AND board_operation_id=?",
+                (name, operation_id),
             ).rowcount
             if changed:
                 db.execute(
@@ -215,7 +226,9 @@ class WakeRecords:
     @staticmethod
     def _plan_claim(db: sqlite3.Connection, name: str, now: float) -> _Claim | None:
         record = db.execute(
-            "SELECT state, tries, changed_at FROM message_wakes WHERE agent = ?", (name,)
+            "SELECT state, tries, changed_at, message_changed_at, board_operation_id "
+            "FROM message_wakes WHERE agent = ?",
+            (name,),
         ).fetchone()
         if record is not None and record["state"] != "failed":
             return None
@@ -229,6 +242,12 @@ class WakeRecords:
             return None
         if record is None:
             return _Claim(0, pending)
+        message_changed_at = record["message_changed_at"]
+        if message_changed_at is None:
+            if record["board_operation_id"] is not None:
+                return _Claim(0, pending)
+            # Rows from before the clocks split stored message timing in changed_at.
+            message_changed_at = record["changed_at"]
         batch = db.execute(
             "SELECT source, id, sequence FROM message_wake_batch WHERE agent = ?", (name,)
         ).fetchall()
@@ -241,13 +260,13 @@ class WakeRecords:
             has_newer = any(msg.sequence > cutoff for msg in pending)
         else:
             # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
-            legacy_batch = tuple(msg for msg in pending if msg.created_at <= record["changed_at"])
+            legacy_batch = tuple(msg for msg in pending if msg.created_at <= message_changed_at)
             old_remains = bool(legacy_batch)
             has_newer = len(legacy_batch) < len(pending)
         if has_newer and not old_remains:
             return _Claim(0, pending)
         tries = int(record["tries"])
-        if tries >= MAX_ATTEMPTS or (tries and record["changed_at"] + RETRY_S > now):
+        if tries >= MAX_ATTEMPTS or (tries and message_changed_at + RETRY_S > now):
             return None
         return _Claim(tries, legacy_batch)
 
@@ -268,14 +287,17 @@ class WakeRecords:
         with self._transaction() as db:
             db.execute(
                 "UPDATE message_wakes SET state = ?, changed_at = ?, pid = ?, birth_ticks = ?, "
-                "boot_id = coalesce(?, boot_id) WHERE agent = ? AND state = ?",
-                (state, now, *receipt, name, previous),
+                "boot_id = coalesce(?, boot_id), message_changed_at = "
+                "CASE WHEN board_operation_id IS NULL THEN ? ELSE message_changed_at END "
+                "WHERE agent = ? AND state = ?",
+                (state, now, *receipt, now, name, previous),
             )
 
     def clear_drained(self, name: str, now: float) -> bool:
         with self._transaction() as db:
             removed = db.execute(
                 f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
+                f"AND (board_operation_id IS NULL OR tries = 0) "
                 f"AND NOT EXISTS ({_PENDING})",
                 (name, name, now),
             ).rowcount
@@ -287,8 +309,10 @@ class WakeRecords:
         with self._transaction() as db:
             db.execute(
                 "UPDATE message_wakes SET state = 'failed', tries = tries - 1, "
-                "changed_at = changed_at - ? WHERE agent = ? AND state = 'dispatching'",
-                (RETRY_S, name),
+                "changed_at = changed_at - ?, "
+                "message_changed_at = coalesce(message_changed_at, changed_at) - ? "
+                "WHERE agent = ? AND state = 'dispatching' AND board_operation_id IS NULL",
+                (RETRY_S, RETRY_S, name),
             )
 
 
@@ -377,7 +401,7 @@ class MessageWake:
         clock: Clock,
         launch: WakeLauncher,
         *,
-        board_work: Callable[[AgentSpec, str | None], str | None] | None = None,
+        board_work: Callable[[AgentSpec, str | None], tuple[str, ...]] | None = None,
     ) -> None:
         self._path = paths.config_dir / "wake.toml"
         self._records = records
@@ -441,14 +465,14 @@ class MessageWake:
         read_work = self._board_work
         if read_work is None:
             return
-        operation = read_work(spec, None)
-        if operation is None or not self._records.claim_board(
-            spec.name, operation, now, self._boot_id
-        ):
+        for operation in read_work(spec, None):
+            if self._records.claim_board(spec.name, operation, now, self._boot_id):
+                break
+        else:
             return
         try:
             allowed = (
-                read_work(spec, operation) == operation
+                read_work(spec, operation) == (operation,)
                 and self._config().get(spec.name) == enrollment
                 and not stopping()
                 and not self._records.online(spec.name)

@@ -10,6 +10,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 
 import pytest
 from mz_relay.delivery import Outcome
@@ -346,6 +347,114 @@ def test_message_and_board_share_one_launch_when_both_are_ready(rig: Rig) -> Non
         assert rig.parked(message)
 
 
+def test_exhausted_board_reservation_does_not_hide_later_ready_work(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll()
+    rig.launcher.error = OSError("launch failed")
+    with rig.daemon(board=True) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        first, second = rig.board_ticket(priority=10), rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=first, agent="bob", operation_id="first"
+        )
+
+        def failed(expected: int) -> bool:
+            record = rig.running._store.wakes.get("bob")
+            return (
+                len(rig.launcher.calls) == expected
+                and record is not None
+                and record.state == "failed"
+            )
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            assert wait_until(partial(failed, attempt), 3)
+            if attempt < MAX_ATTEMPTS:
+                rig.clock.advance(RETRY_S)
+        rig.launcher.error = None
+        rechecked: list[str] = []
+        read_operations = rig.running._board_wake_operations
+
+        def track_exact_recheck(spec: AgentSpec, operation: str | None) -> tuple[str, ...]:
+            if operation is not None:
+                rechecked.append(operation)
+            return read_operations(spec, operation)
+
+        monkeypatch.setattr(rig.running._message_wake, "_board_work", track_exact_recheck)
+        rig.board_action(
+            client, "reserve", project="work", id=second, agent="bob", operation_id="second"
+        )
+        assert wait_until(lambda: len(rig.launcher.calls) == MAX_ATTEMPTS + 1, 3)
+        assert rechecked == ["second"]
+        with closing(sqlite3.connect(rig.paths.db)) as db:
+            assert dict(db.execute("SELECT operation_id, tries FROM board_wake_attempts")) == {
+                "first": MAX_ATTEMPTS,
+                "second": 1,
+            }
+
+
+def test_board_failure_does_not_delay_message_retry(rig: Rig) -> None:
+    rig.enroll()
+    rig.launcher.error = OSError("launch failed")
+    with rig.daemon(board=True) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        message = new_id()
+        now = rig.clock.now()
+        with closing(Store(rig.paths.db)) as store:
+            store.insert_message(
+                envelope(message, source="user", label="local", at=now),
+                Status.QUEUED,
+                now,
+                next_attempt_at=None,
+            )
+        assert wait_until(lambda: rig.wake_state(client) == "failed", 3)
+        assert rig.parked(message)
+        rig.clock.advance(RETRY_S / 2)
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        assert wait_until(lambda: len(rig.launcher.calls) == 2, 3)
+        assert wait_until(lambda: rig.wake_state(client) == "failed", 3)
+        rig.clock.advance(RETRY_S / 2)
+        assert wait_until(lambda: len(rig.launcher.calls) == 3, 3)
+        with closing(sqlite3.connect(rig.paths.db)) as db:
+            assert db.execute("SELECT tries FROM board_wake_attempts").fetchone() == (1,)
+
+
+def test_board_process_lifecycle_preserves_message_retry_clock(relay_paths: Paths) -> None:
+    with closing(Store(relay_paths.db)) as store:
+        now = FakeClock().now()
+        key = new_id()
+        store.insert_message(
+            envelope(key, source="user", label="local", at=now),
+            Status.QUEUED,
+            now,
+            next_attempt_at=None,
+        )
+        assert store.wakes.claim("bob", now, None)
+        store.wakes.transition("bob", "dispatching", "failed", now)
+        assert store.wakes.claim_board("bob", "reservation-1", now + 5, None)
+        process = ProcessIdentity.capture(os.getpid())
+        assert process is not None
+        store.wakes.transition("bob", "dispatching", "started", now + 6, process=process)
+        store.wakes.transition("bob", "started", "registered", now + 7, process=process)
+        assert store.update(
+            "user",
+            key,
+            StatusChange(Status.QUEUED, next_attempt_at=now + 7),
+            now + 7,
+            expected=Status.QUEUED,
+        )
+        assert not store.wakes.clear_drained("bob", now + 8)
+        assert store.update(
+            "user", key, StatusChange(Status.QUEUED), now + 8, expected=Status.QUEUED
+        )
+        store.wakes.transition("bob", "registered", "failed", now + 8)
+        assert not store.wakes.claim("bob", now + RETRY_S - 1, None)
+        assert store.wakes.claim("bob", now + RETRY_S, None)
+
+
 @pytest.mark.parametrize("change", ["revoke", "dependency", "grant", "roster", "stop"])
 def test_board_wake_rechecks_before_launch(
     rig: Rig, change: str, monkeypatch: pytest.MonkeyPatch
@@ -359,10 +468,10 @@ def test_board_wake_rechecks_before_launch(
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
         )
-        read_work = rig.running._board_wake_operation
+        read_work = rig.running._board_wake_operations
         rechecked = threading.Event()
 
-        def change_before_start(spec: AgentSpec, operation: str | None) -> str | None:
+        def change_before_start(spec: AgentSpec, operation: str | None) -> tuple[str, ...]:
             if operation is not None:
                 if change == "revoke":
                     rig.board_action(client, "revoke_reservation", operation_id=operation)
@@ -585,7 +694,8 @@ def test_only_newer_messages_open_a_new_bounded_budget(rig: Rig) -> None:
         rig.running.reconcile_wake()
         assert len(rig.launcher.calls) == MAX_ATTEMPTS * 2
         with rig.client("mcp") as worker:
-            assert rig.inbox(worker, count=2) == [old_held, new]
+            # A native delivery lease can hide the older row from the first inbox pull.
+            assert sorted(rig.inbox(worker, count=2)) == sorted((old_held, new))
 
 
 def test_preupgrade_exhaustion_keeps_its_cap_until_newer_work(rig: Rig) -> None:
