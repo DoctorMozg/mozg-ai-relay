@@ -12,8 +12,8 @@ import tempfile
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,6 +30,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    TurnActivity,
     safe_identifier,
     wire_object,
     wire_text,
@@ -43,6 +44,7 @@ log = logging.getLogger(__name__)
 _PEERS = "mcp__relay__peers"
 _BOOTSTRAP = f"Call `{_PEERS}` now with empty arguments to check relay connectivity, then stop."
 _RPC_TIMEOUT = 10.0
+_ACTIVITY_TIMEOUT = 0.25
 _MAX_FRAME = 16 * 1024 * 1024
 _TOOL_EVENTS = frozenset({"tool_execution_start", "tool_execution_end"})
 
@@ -257,6 +259,7 @@ class PiDriver:
         self._session: NativeSession | None = None
         self._initial_prompt = ""
         self._operations = threading.Lock()
+        self._generation = 0
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         if profile.harness is not Harness.PI:
@@ -274,7 +277,11 @@ class PiDriver:
         ):
             raise ValueError("Pi profile requires a provider ID and exact model ID")
         return DriverCapabilities(
-            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+            native_preload=True,
+            delivery=True,
+            inspection=True,
+            readiness_probe=True,
+            turn_activity=True,
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -322,8 +329,53 @@ class PiDriver:
         rpc = self._rpc
         if reference != self._session or rpc is None:
             return DriverInspection(False)
+        activity = None
+        if self._operations.acquire(blocking=False):
+            try:
+                activity = self._activity(rpc, reference)
+            finally:
+                self._operations.release()
         with rpc.changed:
-            return DriverInspection(self.attach(reference), tuple(rpc.events))
+            running = self.attach(reference)
+            return DriverInspection(running, tuple(rpc.events), activity if running else None)
+
+    def _activity(self, rpc: _PiRpc, reference: NativeSession) -> TurnActivity | None:
+        if not self.attach(reference):
+            return None
+        try:
+            state = _state(rpc.command("get_state", time.monotonic() + _ACTIVITY_TIMEOUT))
+        except (OSError, ValueError):
+            log.debug("Pi activity could not be verified")
+            return None
+        streaming = state.get("isStreaming")
+        compacting = state.get("isCompacting")
+        pending = state.get("pendingMessageCount")
+        if (
+            state.get("sessionId") != reference.reference
+            or type(streaming) is not bool
+            or type(compacting) is not bool
+            or type(pending) is not int
+            or pending < 0
+        ):
+            return None
+        return TurnActivity(self._generation, streaming or compacting or pending > 0)
+
+    @contextmanager
+    def idle_release(self, reference: NativeSession, generation: int) -> Iterator[bool]:
+        if not self._operations.acquire(blocking=False):
+            yield False
+            return
+        try:
+            rpc = self._rpc
+            activity = self._activity(rpc, reference) if rpc is not None else None
+            yield activity == TurnActivity(generation, False)
+        finally:
+            self._operations.release()
+
+    def _prompt(self, rpc: _PiRpc, deadline: float, **fields: object) -> dict[str, object]:
+        # Invalidate idle evidence before Pi can consume any input, even on a lost reply.
+        self._generation += 1
+        return rpc.command("prompt", deadline, **fields)
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         if not self._operations.acquire(blocking=False):
@@ -335,8 +387,8 @@ class PiDriver:
             # A relay body can start with a Pi slash command. Keep it plain model input.
             message = f"Relay message {request.message_id} from {request.source}\n\n{request.body}"
             try:
-                response = rpc.command(
-                    "prompt",
+                response = self._prompt(
+                    rpc,
                     time.monotonic() + _RPC_TIMEOUT,
                     message=message,
                     streamingBehavior="followUp",
@@ -373,14 +425,14 @@ class PiDriver:
                     raise TimeoutError("Pi session did not become idle before relay probe")
                 time.sleep(min(0.05, remaining))
             if request.refresh:
-                reply = rpc.command("prompt", request.deadline, message="/mcp reconnect relay")
+                reply = self._prompt(rpc, request.deadline, message="/mcp reconnect relay")
                 if reply.get("success") is not True:
                     return False
                 if wire_object(reply.get("data")).get("disposition") != "handled":
                     return False
             rpc.begin_probe()
             try:
-                reply = rpc.command("prompt", request.deadline, message=_BOOTSTRAP)
+                reply = self._prompt(rpc, request.deadline, message=_BOOTSTRAP)
                 if reply.get("success") is not True or not rpc.wait_for_probe(request.deadline):
                     return False
             finally:
@@ -390,7 +442,7 @@ class PiDriver:
                 message = initial
                 if message.lstrip().startswith("/"):
                     message = f"Worker task\n\n{message}"
-                reply = rpc.command("prompt", request.deadline, message=message)
+                reply = self._prompt(rpc, request.deadline, message=message)
                 if reply.get("success") is not True:
                     if reply.get("success") is False:
                         self._initial_prompt = initial

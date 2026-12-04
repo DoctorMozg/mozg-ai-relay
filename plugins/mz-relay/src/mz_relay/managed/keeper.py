@@ -24,6 +24,7 @@ from mz_relay.managed.driver import (
     DriverInspection,
     DriverRegistry,
     HarnessDriver,
+    IdleReleaseGuard,
     LaunchRequest,
     NativeSession,
     ProbeRequest,
@@ -260,8 +261,19 @@ class _Keeper:
 
     def release(self, driver: HarnessDriver, generation: int) -> None:
         state = self.inspect(driver)
-        if state.phase is KeeperPhase.RUNNING and state.idle_generation == generation:
-            self._close(driver, idle=True)
+        if state.phase is not KeeperPhase.RUNNING or state.idle_generation != generation:
+            return
+        if isinstance(driver, IdleReleaseGuard):
+            if state.native is None:
+                return
+            with driver.idle_release(state.native, generation) as verified:
+                if verified:
+                    self._close(driver, idle=True)
+                else:
+                    self._idle = None
+                    self.update(replace(self.status, idle_generation=None))
+            return
+        self._close(driver, idle=True)
 
     def _close(self, driver: HarnessDriver, *, idle: bool) -> None:
         phase = self.status.phase
