@@ -125,7 +125,8 @@ class _Keeper:
         result: Future[tuple[ProbeState, float]] = Future()
         request = ProbeRequest(native, deadline, refresh)
         self.probe = _Probe(deadline, result)
-        self.update(replace(self.status, probe=ProbeState.PENDING))
+        self._idle = None
+        self.update(replace(self.status, probe=ProbeState.PENDING, idle_generation=None))
 
         def run() -> None:
             try:
@@ -178,7 +179,14 @@ class _Keeper:
                 if self.safe(event.kind) and (event.tool is None or self.safe(event.tool))
             )
             phase = KeeperPhase.RUNNING if view.running else KeeperPhase.EXITED
-            activity = view.activity if view.running and drained else None
+            probe_ready = (
+                not state.capabilities.readiness_probe or state.probe is ProbeState.SUCCEEDED
+            )
+            activity = (
+                view.activity
+                if view.running and drained and state.capabilities.turn_activity and probe_ready
+                else None
+            )
             generation = self._observe_idle(activity)
             self.update(replace(state, phase=phase, events=events, idle_generation=generation))
         return self.status
@@ -186,8 +194,6 @@ class _Keeper:
     def _observe_idle(self, activity: TurnActivity | None) -> int | None:
         if activity is None or activity.busy:
             self._idle = None
-            return None
-        if self.probe is not None and not self.probe.result.done():
             return None
         now = self._now()
         if self._idle is None or self._idle[0] != activity.generation:
@@ -292,8 +298,6 @@ class _Keeper:
                 return {"delivery": self.deliver(driver, message).value}
             case "probe":
                 state = self.schedule_probe(driver, self.native(), refresh=True)
-                if state is ProbeState.PENDING:
-                    self.update(replace(self.status, idle_generation=None))
                 return {"probe": state.value}
             case "defer_idle":
                 self._idle = None
