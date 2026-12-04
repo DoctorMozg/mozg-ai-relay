@@ -31,6 +31,7 @@ ANSWER_TEXT_LIMIT = 4096
 _OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
 DISPATCH_ACTION: Final = "project_dispatch"
+STATIC_RESERVATION_ACTION: Final = "static_reservation"
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS human_decisions (
@@ -67,6 +68,8 @@ def tool_catalog() -> list[dict[str, object]]:
                         {
                             "worker_id": {"type": "string", "minLength": 1, "maxLength": 32},
                             "attempt_id": {"type": "string", "minLength": 8, "maxLength": 64},
+                            "ready_generation": {"type": "integer", "minimum": 1},
+                            "ticket_version": {"type": "integer", "minimum": 1},
                         },
                         ["worker_id"],
                     ),
@@ -115,21 +118,46 @@ def operation_id(value: object) -> str:
 
 
 class _DispatchProposal(TypedDict):
-    action: Literal["project_dispatch"]
+    action: Literal["project_dispatch", "static_reservation"]
     worker_id: str
     attempt_id: NotRequired[str]
+    ready_generation: NotRequired[int]
+    ticket_version: NotRequired[int]
 
 
 def _dispatch_proposal(value: object) -> _DispatchProposal:
-    if not isinstance(value, Mapping) or value.keys() - {"worker_id", "attempt_id"}:
-        raise _invalid("dispatch", "must contain worker_id and optionally attempt_id")
+    if not isinstance(value, Mapping) or value.keys() - {
+        "worker_id",
+        "attempt_id",
+        "ready_generation",
+        "ticket_version",
+    }:
+        raise _invalid("dispatch", "must contain a worker and the exact dispatch target fields")
     worker = value.get("worker_id")
-    if (
-        not isinstance(worker, str)
-        or not worker.startswith(MANAGED_PREFIX)
-        or not NAME_RE.fullmatch(worker)
-    ):
-        raise _invalid("worker_id", "must be a managed worker ID")
+    if not isinstance(worker, str) or not NAME_RE.fullmatch(worker) or worker == USER_NAME:
+        raise _invalid("worker_id", "must be a roster identity")
+    if not worker.startswith(MANAGED_PREFIX):
+        generation, version = value.get("ready_generation"), value.get("ticket_version")
+        if (
+            "attempt_id" in value
+            or not isinstance(generation, int)
+            or isinstance(generation, bool)
+            or not 1 <= generation < 2**63
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+            or not 1 <= version < 2**63
+        ):
+            raise _invalid(
+                "dispatch", "a static reservation requires a ready generation and ticket version"
+            )
+        return {
+            "action": STATIC_RESERVATION_ACTION,
+            "worker_id": worker,
+            "ready_generation": generation,
+            "ticket_version": version,
+        }
+    if "ready_generation" in value or "ticket_version" in value:
+        raise _invalid("dispatch", "a managed dispatch uses an optional exact attempt ID")
     proposal: _DispatchProposal = {"action": DISPATCH_ACTION, "worker_id": worker}
     if "attempt_id" in value:
         attempt = value["attempt_id"]
@@ -147,6 +175,8 @@ class DispatchApproval:
     operation_id: str
     worker_id: str
     attempt_id: str | None
+    ready_generation: int | None = None
+    ticket_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -289,6 +319,7 @@ class DecisionQueue:
         except NotFound:
             return False
         proposal = record.get("dispatch")
+        static = approval.ready_generation is not None
         return (
             record["kind"] == "approval"
             and record["status"] == "approved"
@@ -296,9 +327,16 @@ class DecisionQueue:
             and record["ticket"] == approval.ticket
             and (decision_id is None or record["id"] == decision_id)
             and isinstance(proposal, Mapping)
-            and proposal.get("action") == DISPATCH_ACTION
+            and proposal.get("action") == (STATIC_RESERVATION_ACTION if static else DISPATCH_ACTION)
             and proposal.get("worker_id") == approval.worker_id
             and ("attempt_id" not in proposal or proposal["attempt_id"] == approval.attempt_id)
+            and (
+                not static
+                or (
+                    proposal.get("ready_generation") == approval.ready_generation
+                    and proposal.get("ticket_version") == approval.ticket_version
+                )
+            )
         )
 
     @staticmethod

@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
-from mz_relay.ext import board_observation
+from mz_relay.ext import board_observation, board_planner
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import (
@@ -32,6 +32,7 @@ REVIEWER_ROLE = "reviewer"
 _STR = {"type": "string"}
 _TASK_ID = {"type": "string", "description": "Task id such as web-3."}
 _PROJECT = {"type": "string", "description": "Project name such as web."}
+_POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 
 class Board:
@@ -138,6 +139,52 @@ class Board:
                 object_schema({"ticket_id": _TASK_ID, "id": _STR}, ["ticket_id", "id"]),
                 mutates=False,
                 handler=self.planner_ack,
+                planner_only=True,
+            ),
+            ExtTool(
+                "planner_edit",
+                "Revise an open, unheld ticket in your planner project and record the reason.",
+                object_schema(
+                    {
+                        "id": _TASK_ID,
+                        "expected_version": _POSITIVE_INT,
+                        "reason": _STR,
+                        "title": _STR,
+                        "body": _STR,
+                        "acceptance": _STR,
+                        "priority": {
+                            "type": "integer",
+                            "minimum": data.PRIORITY_MIN,
+                            "maximum": data.PRIORITY_MAX,
+                        },
+                        "depends_on": {
+                            "type": "array",
+                            "items": _TASK_ID,
+                            "maxItems": board_planner.EDIT_DEP_LIMIT,
+                        },
+                    },
+                    ["id", "expected_version", "reason"],
+                ),
+                mutates=True,
+                handler=board_planner.edit,
+                planner_only=True,
+            ),
+            ExtTool(
+                "planner_handoff",
+                "Reserve a ready ticket for an exact static worker. Uses the revision and "
+                "generation from your notice or edit. Supply the bound approval when required.",
+                object_schema(
+                    {
+                        "id": _TASK_ID,
+                        "expected_version": _POSITIVE_INT,
+                        "ready_generation": _POSITIVE_INT,
+                        "worker": _STR,
+                        "decision_id": _POSITIVE_INT,
+                    },
+                    ["id", "expected_version", "ready_generation", "worker"],
+                ),
+                mutates=True,
+                handler=board_planner.handoff,
                 planner_only=True,
             ),
             ExtTool(

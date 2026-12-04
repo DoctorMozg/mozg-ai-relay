@@ -183,6 +183,9 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
           <div><span class="muted">Worker</span> <code>${row.dispatch.worker_id}</code>
             ${row.dispatch.attempt_id && html` ·
               <span class="muted">Attempt</span> <code>${row.dispatch.attempt_id}</code>`}</div>
+          ${row.dispatch.action === "static_reservation" && html`
+            <div><span class="muted">Ticket revision</span> <code>${row.dispatch.ticket_version}</code> ·
+              <span class="muted">Ready generation</span> <code>${row.dispatch.ready_generation}</code></div>`}
           <div><span class="muted">Operation ID</span> <code>${row.operation_id}</code></div>
         </div>`}
       <p class="decision-context">${row.context}</p>

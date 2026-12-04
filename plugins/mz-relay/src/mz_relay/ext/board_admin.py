@@ -246,6 +246,36 @@ def designate_worker(
     return current.ref
 
 
+def commit_static_reservation(
+    db: sqlite3.Connection,
+    task: sqlite3.Row,
+    reservation: data.StaticReservation,
+    *,
+    actor: str,
+    now: float,
+) -> None:
+    if not db.in_transaction:
+        raise ValueError("reserving a worker requires a Board transaction")
+    ticket, worker = reservation["ticket_id"], reservation["worker"]
+    if task["state"] != "open" or any(
+        task[field] is not None for field in ("assignee", "attempt_id", "lease_until")
+    ):
+        raise ExtensionError("conflict", f"{ticket} must be open and unheld")
+    if task["designated_worker"] is not None:
+        raise ExtensionError("conflict", f"{ticket} is already designated")
+    if not data.ready(db, ticket):
+        raise ExtensionError("conflict", f"{ticket} waits on unfinished dependencies")
+    db.execute(
+        "UPDATE tasks SET designated_worker=?, version=version+1, updated_at=? WHERE id=?",
+        (worker, now, ticket),
+    )
+    db.execute(
+        "INSERT INTO static_reservations(operation_id,ticket_id,worker) VALUES(?,?,?)",
+        (reservation["operation_id"], ticket, worker),
+    )
+    data.add_event(db, ticket, now, actor, "reserved", worker)
+
+
 class BoardAdmin:
     def actions(self) -> Sequence[HumanAction]:
         return [
@@ -317,9 +347,13 @@ class BoardAdmin:
         return {"text": f"{task['id']} priority is now {priority}"}
 
     def reserve(self, call: HumanCall) -> dict[str, object]:
+        from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
+
         args = board_args(call.args, {"project", "id", "agent", "operation_id"})
         project, ticket = args.text("project"), args.text("id")
         agent, operation = args.text("agent"), args.text("operation_id")
+        if operation.startswith(PLANNER_WAKE_PREFIX):
+            raise ExtensionError("invalid_args", "reservation operation ID uses a reserved prefix")
         db = call.db
         worker = None if call.static_agents is None else call.static_agents.get(agent)
         with data.transaction(db):
@@ -349,30 +383,12 @@ class BoardAdmin:
                 db, call.static_agents, call.now, ticket_id=ticket
             ):
                 task = data.any_task(db, ticket)
-            if task["state"] != "open" or any(
-                task[field] is not None for field in ("assignee", "attempt_id", "lease_until")
-            ):
-                raise ExtensionError("conflict", f"{ticket} must be open and unheld")
-            if task["designated_worker"] is not None:
-                raise ExtensionError("conflict", f"{ticket} is already designated")
-            if not data.ready(db, ticket):
-                raise ExtensionError("conflict", f"{ticket} waits on unfinished dependencies")
-            db.execute(
-                "UPDATE tasks SET designated_worker=?, version=version+1, updated_at=? WHERE id=?",
-                (agent, call.now, ticket),
-            )
-            db.execute(
-                "INSERT INTO static_reservations(operation_id,ticket_id,worker) VALUES(?,?,?)",
-                (operation, ticket, agent),
-            )
-            data.add_event(db, ticket, call.now, "user", "reserved", agent)
-            log.info("operator reserved Board ticket %s for %s", ticket, agent)
-        return {
-            "text": f"reserved {ticket} for {agent}",
-            "reservation": data.StaticReservation(
+            reservation = data.StaticReservation(
                 operation_id=operation, project=project, ticket_id=ticket, worker=agent
-            ),
-        }
+            )
+            commit_static_reservation(db, task, reservation, actor=USER_NAME, now=call.now)
+            log.info("operator reserved Board ticket %s for %s", ticket, agent)
+        return {"text": f"reserved {ticket} for {agent}", "reservation": reservation}
 
     def revoke_reservation(self, call: HumanCall) -> dict[str, object]:
         operation = board_args(call.args, {"operation_id"}).text("operation_id")

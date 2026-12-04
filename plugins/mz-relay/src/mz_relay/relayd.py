@@ -38,15 +38,27 @@ from mz_relay.errors import (
     RosterError,
     StoreError,
 )
+from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
-from mz_relay.managed.config import _MAX_CONFIG, _read_private
+from mz_relay.managed.config import (
+    _MAX_CONFIG,
+    ManagedConfigError,
+    _read_private,
+    load_managed_config,
+)
 from mz_relay.managed.keeper_client import KeeperClient
-from mz_relay.message_wake import MessageWake, WakeLauncher, launch_static
+from mz_relay.message_wake import (
+    BoardWakeCursor,
+    BoardWakePage,
+    MessageWake,
+    WakeLauncher,
+    launch_static,
+)
 from mz_relay.paths import Paths
 from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
-from mz_relay.roster import AgentSpec, Harness, RosterCache
+from mz_relay.roster import AgentSpec, Harness, PlannerScope, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
 from mz_relay.store import Store
 from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
@@ -258,7 +270,7 @@ class RelayDaemon:
         self._store, self._extensions = store, extensions
         self._wake_roster = roster
         launch = self._cfg.wake_launcher or partial(launch_static, self._paths)
-        board_work = extensions.board_wake_page if "board" in extensions.names() else None
+        board_work = self._board_wake_page if "board" in extensions.names() else None
         self._message_wake = MessageWake(
             self._paths,
             store.wakes,
@@ -517,8 +529,36 @@ class RelayDaemon:
 
     @contextlib.contextmanager
     def _board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
-        with self._extensions.board_wake_admission(worker, operation_id) as eligible:
-            yield eligible and self._wake_roster.current().agents.get(worker.name) == worker
+        if operation_id.startswith(PLANNER_WAKE_PREFIX):
+            with self._service.project_lock():
+                scope = self._planner_wake_scope(worker)
+                with self._extensions.board_wake_admission(
+                    worker, operation_id, planner=scope
+                ) as eligible:
+                    yield eligible and self._planner_wake_scope(worker) == scope
+        else:
+            with self._extensions.board_wake_admission(worker, operation_id) as eligible:
+                yield eligible and self._wake_roster.current().agents.get(worker.name) == worker
+
+    def _board_wake_page(self, worker: AgentSpec, after: BoardWakeCursor | None) -> BoardWakePage:
+        return self._extensions.board_wake_page(
+            worker, after, planner=self._planner_wake_scope(worker)
+        )
+
+    def _planner_wake_scope(self, worker: AgentSpec) -> PlannerScope | None:
+        roster = self._wake_roster.current()
+        scope = roster.planner
+        if (
+            scope is None
+            or scope.principal != worker.name
+            or roster.agents.get(worker.name) != worker
+        ):
+            return None
+        try:
+            config = load_managed_config(self._paths)
+        except ManagedConfigError:
+            return None
+        return scope if config is not None and config.has_named_capability(worker.name) else None
 
     def _wake_messages(self) -> None:
         while not self._stop.is_set() and not self._service.stop_requested.is_set():

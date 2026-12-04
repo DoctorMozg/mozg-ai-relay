@@ -31,6 +31,7 @@ from mz_relay.errors import (
     RelayError,
 )
 from mz_relay.ext.board_admin import PROJECT_RE
+from mz_relay.ext.board_planner import Handoff
 from mz_relay.extensions import BOARD_RESERVATION_ACTIONS, Extensions, ManagedAccess
 from mz_relay.human_decisions import (
     FINAL_STATUSES,
@@ -38,6 +39,7 @@ from mz_relay.human_decisions import (
     PAGE_LIMIT,
     DecisionAnswer,
     DecisionRequest,
+    DispatchApproval,
     operation_id,
 )
 from mz_relay.human_decisions import tool_catalog as decision_tools
@@ -49,7 +51,7 @@ from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
-from mz_relay.presence import PLANNER_NOTICE_TOOLS, _credential
+from mz_relay.presence import PLANNER_TOOLS, _credential
 from mz_relay.protocol import (
     PROTOCOL_VERSION,
     WORK_REFERENCE_MAX_CHARS,
@@ -563,19 +565,26 @@ class RelayService:
         conn.tokens.add(token)
         store.wake_recipient(spec.name, now)
         self._notify()
+        brief = self._brief(roster, spec)
         result: dict[str, object] = {
             "token": token,
             "agent": spec.card(),
             "delivery_mode": None if binding is None else binding.mode,
-            "brief": self._brief(roster, spec),
+            "brief": brief,
         }
         if access is not None:
             result["managed_attempt"] = access.attempt.attempt_id
         # Harnesses fix their tool list at connect, so the extension tools come with register.
         if self._deps.extensions.names():
-            result["ext_tools"] = self._deps.extensions.tools_for(
+            tools = self._deps.extensions.tools_for(
                 spec, access, planner=self._planner_scope(conn, args, reg, roster)
             )
+            result["ext_tools"] = tools
+            if any(tool["name"] == "board_planner_notices" for tool in tools):
+                result["brief"] = (
+                    f"{brief}\n\nCheck board_planner_notices for pending Board changes. "
+                    "Use board_get to read tickets and board_planner_ack to acknowledge notices."
+                )
         return result
 
     def _authorize_codex_registration(self, conn: ConnState, args: _Args, spec: AgentSpec) -> None:
@@ -1392,24 +1401,61 @@ class RelayService:
             and self._deps.store.managed_closing(access.attempt)
         ):
             raise AuthError("managed session is closing")
-        static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
-        planner = (
-            self._planner_scope(conn, args, reg, roster) if tool in PLANNER_NOTICE_TOOLS else None
+        planner = self._planner_scope(conn, args, reg, roster) if tool in PLANNER_TOOLS else None
+        arguments = _object(args, "args")
+        if tool == "board_planner_handoff" and planner is not None:
+            self._authorize_planner_handoff(roster, planner, Handoff.parse(arguments))
+        static_agents = (
+            self._deps.roster.current().agents
+            if tool in {"board_claim", "board_planner_handoff"}
+            else None
         )
         result = extensions.call(
             me,
             tool,
-            _object(args, "args"),
+            arguments,
             now,
             access,
             static_agents=static_agents,
             planner=planner,
         )
         log.info("%s called %s", me.name, tool)
-        if extensions.mutates(tool):
+        no_change = (tool == "board_planner_edit" and result.get("changed") is False) or (
+            tool == "board_planner_handoff" and result.get("replayed") is True
+        )
+        if extensions.mutates(tool) and not no_change:
             ext, _, action = tool.partition("_")
             self._deps.store.record_ext_change(ext, me.name, now, action=action)
         return result
+
+    def _authorize_planner_handoff(
+        self, roster: Roster, scope: PlannerScope, handoff: Handoff
+    ) -> None:
+        sender = roster.get(scope.principal)
+        if handoff.worker == sender.name or handoff.worker not in sender.may_send_to:
+            raise PolicyViolation("not_allowed", "planner route is not allowed")
+        roster.require_inbound(handoff.worker, sender.name)
+        config = load_managed_config(self._deps.paths)
+        if config is None:
+            raise AuthError("planner route capability is unavailable")
+        if handoff.decision_id is None and not config.requires_dispatch_approval(sender.name):
+            return
+        approval = DispatchApproval(
+            sender.name,
+            scope.project,
+            handoff.ticket,
+            handoff.approval_id,
+            handoff.worker,
+            None,
+            ready_generation=handoff.generation,
+            ticket_version=handoff.version,
+        )
+        if not self._deps.store.decisions.approves_dispatch(
+            approval, decision_id=handoff.decision_id
+        ):
+            raise AuthError(
+                f"planner handoff requires matching approval for operation {handoff.approval_id}"
+            )
 
     def _ext_human(self, conn: ConnState, args: _Args) -> dict[str, object]:
         # Human actions can mean approval, so only the user's CLI or UI reaches them.

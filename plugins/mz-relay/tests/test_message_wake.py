@@ -34,6 +34,7 @@ from mz_relay.store import StatusChange, Store
 from relay_rig import FakeAdapter, FakeClock, InThread, envelope, result, wait_until
 
 OPERATOR = "fixture-board-wake-proof"
+PLANNER_PROOF = "fixture-planner-wake-proof"
 
 
 @dataclass
@@ -111,14 +112,26 @@ class Rig:
         detail: str = "",
         production: bool = False,
         board: bool = False,
+        planner: str | None = None,
         run_delivery: bool = True,
         run_wake: bool = True,
     ) -> Iterator[Client]:
         if board:
-            for name, contents in (
+            files = [
                 ("operator.key", f"{OPERATOR}\n"),
                 ("managed.toml", 'operator_capability = "operator.key"\n'),
-            ):
+            ]
+            if planner is not None:
+                files[1] = (
+                    "managed.toml",
+                    files[1][1]
+                    + (
+                        f'\n[orchestrators.{planner}]\ncapability="planner.key"\n'
+                        "projects=[]\nprofiles=[]\nrepositories=[]\nactions=[]\n"
+                    ),
+                )
+                files.append(("planner.key", PLANNER_PROOF + "\n"))
+            for name, contents in files:
                 path = self.paths.config_dir / name
                 path.touch(mode=0o600)
                 path.write_text(contents)
@@ -144,7 +157,8 @@ role = "auditor"
 description = "Audits changes."
 may_send_to = ["bob"]
 """
-            + ('\n[extensions]\nenabled = ["board", "notes"]\n' if board else ""),
+            + ('\n[extensions]\nenabled = ["board", "notes"]\n' if board else "")
+            + (f'\n[planner]\nprincipal="{planner}"\nproject="work"\n' if planner else ""),
             encoding="utf-8",
         )
         adapter = FakeAdapter(
@@ -183,7 +197,7 @@ may_send_to = ["bob"]
         finally:
             self.running._service.connection_closed(conn)
 
-    def register(self, client: Client, name: str = "bob") -> object:
+    def register(self, client: Client, name: str = "bob", **extra: object) -> object:
         args: dict[str, object] = {
             "name": name,
             "harness": self.harness if name == "bob" else "opencode",
@@ -192,6 +206,7 @@ may_send_to = ["bob"]
         }
         if name == "bob" and self.harness is Harness.CLAUDE:
             args["config_dir"] = str(self.paths.config_dir)
+        args.update(extra)
         return client.call("register", args)["token"]
 
     def send(self) -> str:
@@ -676,6 +691,107 @@ def test_board_spawn_serializes_with_revocation_without_holding_store(
             assert db.execute("SELECT active FROM static_reservations").fetchone() == (0,)
         rig.running.reconcile_wake()
         assert len(rig.launcher.calls) == 1
+
+
+def test_planner_notice_wakes_after_restart_and_stays_private(rig: Rig) -> None:
+    rig.enroll()
+    with rig.daemon(board=True, planner="bob", run_wake=False) as operator:
+        rig.board_action(operator, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(operator, "reprioritize", id=ticket, priority=4)
+
+    with rig.daemon(board=True, planner="bob", run_wake=False) as operator:
+        proof = rig.paths.config_dir / "planner.key"
+        proof.unlink()
+        rig.running.reconcile_wake()
+        assert not rig.launcher.calls
+        proof.touch(mode=0o600)
+        proof.write_text(PLANNER_PROOF + "\n")
+        rig.board_action(operator, "set_access", project="work", agent="bob", access="none")
+        rig.running.reconcile_wake()
+        assert not rig.launcher.calls
+        rig.board_action(operator, "set_access", project="work", agent="bob", access="read")
+        rig.running.reconcile_wake()
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
+        assert sum(rig.running._store.counts().values()) == 0
+
+    with rig.daemon(board=True, planner="bob", run_wake=False), rig.client("mcp") as planner:
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == 1
+        token = rig.register(planner, orchestrator_credential=PLANNER_PROOF)
+        result = planner.call(
+            "ext_call",
+            {
+                "token": token,
+                "tool": "board_planner_notices",
+                "orchestrator_credential": PLANNER_PROOF,
+            },
+        )
+        page = result["notices"]
+        assert isinstance(page, list)
+        [notice] = page
+        assert notice["ticket_id"] == ticket
+        assert notice["version"] == 2
+        assert "Ticket text" not in str(result)
+
+
+def test_planner_handoff_wakes_exact_offline_builder_after_restart(rig: Rig) -> None:
+    rig.enroll()
+    with rig.daemon(board=True, planner="carol", run_wake=False) as operator:
+        rig.board_action(operator, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        with rig.client("mcp") as planner:
+            token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
+            result = planner.call(
+                "ext_call",
+                {
+                    "token": token,
+                    "tool": "board_planner_handoff",
+                    "orchestrator_credential": PLANNER_PROOF,
+                    "args": {
+                        "id": ticket,
+                        "expected_version": 1,
+                        "ready_generation": 1,
+                        "worker": "bob",
+                    },
+                },
+            )
+            assert result["replayed"] is False
+        assert not rig.running._store.wakes.online("bob")
+
+    with rig.daemon(board=True, planner="carol", run_wake=False), rig.client("mcp") as builder:
+        rig.running.reconcile_wake()
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
+        token = rig.register(builder)
+        reply = builder.call("ext_call", {"token": token, "tool": "board_reservation"})
+        assert reply["reservation"] == result["reservation"]
+        claim = builder.call(
+            "ext_call", {"token": token, "tool": "board_claim", "args": {"id": ticket}}
+        )
+        assert claim["id"] == ticket
+
+
+def test_superseded_planner_notice_is_rechecked_at_spawn(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll()
+    with rig.daemon(board=True, planner="bob", run_wake=False) as operator:
+        rig.board_action(operator, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        admit = rig.running._board_wake_admission
+
+        @contextmanager
+        def supersede(worker: AgentSpec, operation: str) -> Iterator[bool]:
+            rig.board_action(operator, "reprioritize", id=ticket, priority=7)
+            with admit(worker, operation) as allowed:
+                yield allowed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.running._message_wake, "_board_admission", supersede)
+            rig.running.reconcile_wake()
+        assert not rig.launcher.calls
+        rig.running.reconcile_wake()
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
 
 
 def test_offline_wake_deduplicates_and_survives_relay_restart(rig: Rig) -> None:
