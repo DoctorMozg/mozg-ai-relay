@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
@@ -29,7 +29,9 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    UsageSnapshot,
     safe_identifier,
+    usage_count,
     wire_object,
 )
 from mz_relay.managed.keeper_client import private_directory, write_record
@@ -45,6 +47,14 @@ _PLUGIN = "managed-relay"
 _PEERS = "mcp__relay__peers"
 _READ_TOOLS = ("Read", "Glob", "Grep")
 _FRAME_BYTES = 1024 * 1024
+_RESULT_ID_LIMIT = 4096
+_RESULT_SUBTYPES = (
+    "success",
+    "error_during_execution",
+    "error_max_turns",
+    "error_max_budget_usd",
+    "error_max_structured_output_retries",
+)
 _INPUT_S = 2.0  # Less than the keeper's control response timeout.
 _BOOTSTRAP = (
     "Call the mcp__relay__peers tool once with no arguments to check the relay connection. "
@@ -87,6 +97,8 @@ class _Stream:
         self.control_reply: dict[str, object] | None = None
         self.model: str | None = None
         self.identity_verified = False
+        self.usage: UsageSnapshot | None = None
+        self.result_ids: set[UUID] = set()
         assert process.stdin is not None
         os.set_blocking(process.stdin.fileno(), False)
         threading.Thread(target=self._read, daemon=True, name="claude-native-reader").start()
@@ -235,12 +247,74 @@ class _Stream:
         if turn.done:
             return
         if kind == "result":
+            if (
+                frame.get("isReplay", False) is not False
+                or frame.get("user_message_uuid", turn.token) != turn.token
+            ):
+                return
+            result_id = frame.get("uuid")
+            identity = None
+            if isinstance(result_id, str) and len(result_id) == 36:
+                try:
+                    parsed = UUID(result_id)
+                    if str(parsed) == result_id.lower():
+                        identity = parsed
+                except ValueError:
+                    log.debug("Claude returned a malformed result UUID")
+            if identity in self.result_ids:
+                return
+            # Eviction would let an old result contribute again on a later turn.
+            if len(self.result_ids) < _RESULT_ID_LIMIT:
+                if identity is not None:
+                    self.result_ids.add(identity)
+                if turn.replayed and self.identity_verified:
+                    valid = (
+                        identity is not None
+                        and type(frame.get("is_error")) is bool
+                        and frame.get("subtype") in _RESULT_SUBTYPES
+                    )
+                    self._observe_usage(
+                        frame.get("model_usage_since_last_result") if valid else None
+                    )
             turn.done = True
             turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
             if not turn.success:
                 self.events.append(DriverEvent("native_turn_failed"))
         elif kind in ("user", "assistant"):
             self._observe_content(wire_object(frame.get("message")), turn)
+
+    def _observe_usage(self, raw: object) -> None:
+        # In 2.1.332 the result writer drains this delta from the headless cost
+        # ledger. Both result.usage and modelUsage are running totals.
+        if isinstance(raw, dict) and not raw:
+            return
+        if not isinstance(raw, dict):
+            self.usage = UsageSnapshot()
+            return
+        # A gap cannot be repaired by a later delta. Keep each counter disabled
+        # independently once its session total becomes unknown.
+        previous = self.usage or UsageSnapshot(0, 0)
+        input_tokens = previous.input_tokens
+        output_tokens = previous.output_tokens
+        capacity = None
+        for model, entry in wire_object(raw).items():
+            counts = wire_object(entry) if isinstance(entry, dict) else {}
+            uncached = usage_count(counts.get("inputTokens"))
+            cached = usage_count(counts.get("cacheReadInputTokens"))
+            written = usage_count(counts.get("cacheCreationInputTokens"))
+            output = usage_count(counts.get("outputTokens"))
+            if input_tokens is None or uncached is None or cached is None or written is None:
+                input_tokens = None
+            else:
+                input_tokens = usage_count(input_tokens + uncached + cached + written)
+            output_tokens = (
+                usage_count(output_tokens + output)
+                if output_tokens is not None and output is not None
+                else None
+            )
+            if model == self.model:
+                capacity = usage_count(counts.get("contextWindow")) or None
+        self.usage = UsageSnapshot(input_tokens, output_tokens, context_capacity=capacity)
 
     def _observe_content(self, message: dict[str, object], turn: _Turn) -> None:
         for block in _objects(message.get("content")):
@@ -433,7 +507,12 @@ class ClaudeDriver:
         if stream is None or stream.reference != reference:
             return DriverInspection(False)
         with stream.state:
-            return DriverInspection(self.attach(reference), tuple(stream.events))
+            return DriverInspection(
+                self.attach(reference),
+                tuple(stream.events),
+                usage=stream.usage if stream.identity_verified else None,
+                model=stream.model if stream.identity_verified else None,
+            )
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream

@@ -31,7 +31,9 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    UsageSnapshot,
     safe_identifier,
+    usage_count,
     wire_items,
     wire_object,
     wire_text,
@@ -73,6 +75,13 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _cumulative_count(value: object, previous: int | None) -> int | None:
+    count = usage_count(value)
+    if count is None:
+        return previous
+    return count if previous is None else max(count, previous)
+
+
 class _AppServer:
     def __init__(self, request: LaunchRequest, env: dict[str, str]) -> None:
         try:
@@ -100,6 +109,8 @@ class _AppServer:
         self._shutdown_started = False
         self.thread_id: str | None = None
         self._events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
+        self._usage: UsageSnapshot | None = None
+        self._model: str | None = None
         threading.Thread(
             target=self._read, args=(self.process.stdout,), name="codex-app-server", daemon=True
         ).start()
@@ -132,6 +143,12 @@ class _AppServer:
         with self._lock:
             self._events.append(event)
 
+    def register_thread(self, thread_id: str, model: str) -> None:
+        with self._lock:
+            self._model = model
+            self.thread_id = thread_id
+            self._events.append(DriverEvent("thread/configured"))
+
     def _running(self) -> bool:
         return not self._closed and self._input_usable and self.process.poll() is None
 
@@ -141,7 +158,28 @@ class _AppServer:
 
     def inspect(self) -> DriverInspection:
         with self._lock:
-            return DriverInspection(self._running(), tuple(self._events))
+            return DriverInspection(
+                self._running(), tuple(self._events), usage=self._usage, model=self._model
+            )
+
+    def _observe_usage(self, value: object) -> None:
+        if not isinstance(value, dict):
+            return
+        usage = wire_object(value)
+        raw_total = usage.get("total")
+        raw_last = usage.get("last")
+        total = wire_object(raw_total) if isinstance(raw_total, dict) else {}
+        last = wire_object(raw_last) if isinstance(raw_last, dict) else {}
+        with self._lock:
+            previous = self._usage or UsageSnapshot()
+            # Thread totals can arrive out of order, while context is a reading from this frame.
+            observed = UsageSnapshot(
+                input_tokens=_cumulative_count(total.get("inputTokens"), previous.input_tokens),
+                output_tokens=_cumulative_count(total.get("outputTokens"), previous.output_tokens),
+                context_tokens=usage_count(last.get("totalTokens")),
+                context_capacity=usage_count(usage.get("modelContextWindow")),
+            )
+            self._usage = observed if observed != UsageSnapshot() else None
 
     def _close_input(self) -> None:
         with self._lock:
@@ -246,10 +284,20 @@ class _AppServer:
                     pending.set_result(frame)
             return
         method = frame.get("method")
-        if method not in ("item/completed", "turn/completed") or self.thread_id is None:
+        thread_id = self.thread_id
+        if (
+            method not in ("item/completed", "turn/completed", "thread/tokenUsage/updated")
+            or thread_id is None
+        ):
             return
-        params = wire_object(frame.get("params"))
-        if params.get("threadId") != self.thread_id:
+        raw_params = frame.get("params")
+        if not isinstance(raw_params, dict):
+            return
+        params = wire_object(raw_params)
+        if params.get("threadId") != thread_id:
+            return
+        if method == "thread/tokenUsage/updated":
+            self._observe_usage(params.get("tokenUsage"))
             return
         if method == "turn/completed":
             status = wire_object(params.get("turn")).get("status")
@@ -535,12 +583,12 @@ class CodexDriver:
             response = app.call("thread/start", params, deadline)
             _verify_policy(response, params, request.profile.scope)
             thread_id = wire_text(wire_object(response.get("thread")).get("id"))
+            model = wire_text(response.get("model"))
             native = NativeSession(thread_id, app.process.pid)
         except BaseException:
             app.close()
             raise
-        app.thread_id = thread_id
-        app.note(DriverEvent("thread/configured"))
+        app.register_thread(thread_id, model)
         self._session = _Session(
             app, native, params, request.profile.scope, request.auth_file.with_name(_PROCESS_RECORD)
         )

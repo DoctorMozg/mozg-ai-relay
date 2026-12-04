@@ -34,7 +34,10 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeState,
+    UsageSnapshot,
     load_launch_request,
+    safe_identifier,
+    usage_count,
     wire_items,
     wire_object,
     wire_text,
@@ -117,6 +120,8 @@ class KeeperStatus:
     probe: ProbeState = ProbeState.UNSUPPORTED
     capabilities: DriverCapabilities | None = None
     events: tuple[DriverEvent, ...] = ()
+    usage: UsageSnapshot | None = None
+    model: str | None = None
 
 
 def _construct[T](constructor: Callable[..., T], raw: object) -> T:
@@ -125,6 +130,17 @@ def _construct[T](constructor: Callable[..., T], raw: object) -> T:
 
 def _decode_status(raw: object) -> KeeperStatus:
     data = wire_object(raw)
+    raw_usage = data.get("usage")
+    usage = None
+    if isinstance(raw_usage, dict):
+        fields = wire_object(raw_usage)
+        usage = UsageSnapshot(
+            input_tokens=usage_count(fields.get("input_tokens")),
+            output_tokens=usage_count(fields.get("output_tokens")),
+            context_tokens=usage_count(fields.get("context_tokens")),
+            context_capacity=usage_count(fields.get("context_capacity")),
+        )
+    model = data.get("model")
     try:
         return KeeperStatus(
             _construct(AttemptRef, data["attempt"]),
@@ -142,6 +158,8 @@ def _decode_status(raw: object) -> KeeperStatus:
                 _construct(DriverEvent, event)
                 for event in wire_items(data["events"])[:OBSERVATION_LIMIT]
             ),
+            usage=usage,
+            model=model if isinstance(model, str) and safe_identifier(model, 80) else None,
         )
     except (KeyError, TypeError, ValueError):
         raise KeeperError("invalid keeper status") from None

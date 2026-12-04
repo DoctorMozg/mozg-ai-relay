@@ -308,6 +308,7 @@ class ManagedSupervisor:
             state = None
         if state is not None:
             if state.phase in _STOPPED:
+                self._record_usage(row, state)
                 process = state.native_process
                 if process is not None and not _confirmed_dead(process):
                     self._probes.pop(ref, None)
@@ -329,7 +330,8 @@ class ManagedSupervisor:
                         native_session_id=native.reference,
                     ),
                 )
-                self._save(project, row, self._readiness(keeper, running, state))
+                if self._save(project, row, self._readiness(keeper, running, state)):
+                    self._record_usage(running, state)
                 return
         self._probes.pop(ref, None)
         if state is not None and state.phase is KeeperPhase.START_UNKNOWN:
@@ -339,6 +341,22 @@ class ManagedSupervisor:
         ):
             reason = row.reason if row.reason == "native_start_unknown" else "keeper_unverified"
             self._fail(project, row, reason, row.attempt.process_state)
+
+    def _record_usage(self, row: AttemptStatus, state: KeeperStatus) -> None:
+        native, usage = state.native, state.usage
+        ref = row.attempt.ref
+        if (
+            native is None
+            or usage is None
+            or (usage.input_tokens is None and usage.output_tokens is None)
+            or ref != state.attempt
+            or row.attempt.native_session_id != native.reference
+        ):
+            return
+        try:
+            self.records.record_usage(ref, native, usage)
+        except RelayError as exc:
+            log.warning("could not record token usage for %s: %s", ref.worker_id, exc.code)
 
     def _readiness(
         self, keeper: KeeperClient, row: AttemptStatus, state: KeeperStatus

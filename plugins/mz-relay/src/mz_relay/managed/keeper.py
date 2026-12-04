@@ -169,7 +169,8 @@ class _Keeper:
                 if self.safe(event.kind) and (event.tool is None or self.safe(event.tool))
             )
             phase = KeeperPhase.RUNNING if view.running else KeeperPhase.EXITED
-            self.update(replace(state, phase=phase, events=events))
+            model = view.model if view.model is not None and self.safe(view.model) else None
+            self.update(replace(state, phase=phase, events=events, usage=view.usage, model=model))
         return self.status
 
     def safe(self, value: str) -> bool:

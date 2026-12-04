@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,13 +17,15 @@ from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.config import ManagedConfig, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, JobState, PresenceState, ProcessState
-from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState
+from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState, UsageSnapshot
 from mz_relay.managed.keeper_client import (
     KeeperClient,
     KeeperError,
     KeeperPhase,
     KeeperStatus,
     ProcessIdentity,
+    encode,
+    write_record,
 )
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest
 from mz_relay.presence import AttemptAuth
@@ -127,6 +129,57 @@ def runtime(managed_rig: tuple[ServiceRig, ManagedIdentity]) -> Runtime:
         keepers,
         epochs,
         notified,
+    )
+
+
+def test_keeper_status_decodes_usage_fields_independently(tmp_path: Path) -> None:
+    state = KeeperStatus(AttemptRef.fresh("mzr-worker"), KeeperPhase.INTENT)
+    raw = asdict(state)
+    path = tmp_path / "status.json"
+    raw.pop("usage")
+    raw.pop("model")
+    write_record(path, encode(raw))
+    assert KeeperClient.read_status(path) == state
+
+    raw["model"] = "model-v1"
+    raw["usage"] = {
+        "input_tokens": 0,
+        "output_tokens": True,
+        "context_tokens": 2**63,
+        "context_capacity": 100,
+        "unknown": "ignored",
+    }
+    write_record(path, encode(raw))
+    observed = KeeperClient.read_status(path)
+    assert observed == replace(
+        state, model="model-v1", usage=UsageSnapshot(input_tokens=0, context_capacity=100)
+    )
+
+
+def test_reconcile_records_usage_from_the_bound_keeper_session(runtime: Runtime) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    snapshot = UsageSnapshot(input_tokens=12, output_tokens=4, context_tokens=6)
+    keeper.state = replace(keeper.state, usage=snapshot)
+
+    supervisor.reconcile("first")
+    recovered = make()
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot(
+        input_tokens=12, output_tokens=4
+    )
+
+    keeper.state = replace(
+        keeper.state,
+        native=NativeSession("different-session"),
+        usage=UsageSnapshot(input_tokens=100),
+    )
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot(
+        input_tokens=12, output_tokens=4
     )
 
 

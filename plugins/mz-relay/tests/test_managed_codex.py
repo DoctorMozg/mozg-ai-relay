@@ -26,6 +26,7 @@ from mz_relay.managed.driver import (
     NativeSession,
     ProbeRequest,
     ProbeState,
+    UsageSnapshot,
     wire_items,
     wire_object,
     wire_text,
@@ -890,6 +891,97 @@ def test_unconfirmed_initial_turn_stays_fenced(
         assert wait_until(lambda: client.inspect().probe is ProbeState.FAILED, WAIT)
         assert _observed(request).splitlines().count("initial-turn-reply-lost") == 1
         assert client.stop().phase is KeeperPhase.STOPPED
+
+
+def test_token_usage_observes_only_registered_thread(request_for: LaunchRequest) -> None:
+    from mz_relay.managed.codex_driver import _AppServer
+
+    app = _AppServer(request_for, {"CODEX_HOME": request_for.profile.account})
+    method = "thread/tokenUsage/updated"
+
+    def breakdown(input_tokens: int, output_tokens: int) -> dict[str, int]:
+        return {
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "totalTokens": input_tokens + output_tokens,
+            "cachedInputTokens": 0,
+            "reasoningOutputTokens": 0,
+        }
+
+    def dispatch(thread_id: str, usage: object) -> None:
+        app._dispatch(
+            {
+                "method": method,
+                "params": {"threadId": thread_id, "turnId": "turn-1", "tokenUsage": usage},
+            }
+        )
+
+    first = {"total": breakdown(100, 20), "last": breakdown(40, 10), "modelContextWindow": 200}
+    try:
+        dispatch(THREAD, first)
+        assert app.inspect().usage is None
+        app.thread_id = THREAD
+        dispatch(f"{THREAD}-foreign", first)
+        dispatch(THREAD, None)
+        app._dispatch({"method": method, "params": {"threadId": THREAD, "usage": first}})
+        assert app.inspect().usage is None
+
+        dispatch(THREAD, first)
+        dispatch(THREAD, first)
+        assert app.inspect().usage == UsageSnapshot(100, 20, 50, 200)
+
+        # Each cumulative field can lag independently, while the current reading can shrink.
+        dispatch(
+            THREAD,
+            {"total": breakdown(90, 25), "last": breakdown(20, 5), "modelContextWindow": 150},
+        )
+        assert app.inspect().usage == UsageSnapshot(100, 25, 25, 150)
+        dispatch(
+            THREAD,
+            {"total": breakdown(110, 22), "last": breakdown(10, 5), "modelContextWindow": None},
+        )
+        assert app.inspect().usage == UsageSnapshot(110, 25, 15, None)
+
+        dispatch(
+            THREAD,
+            {
+                "total": {"inputTokens": True, "outputTokens": 2**63},
+                "last": {"totalTokens": -1},
+                "modelContextWindow": 0,
+                "model": "unverified-model",
+            },
+        )
+        assert app.inspect().usage == UsageSnapshot(110, 25, None, 0)
+        dispatch(THREAD, {"total": {"outputTokens": 30}, "last": {"totalTokens": "15"}})
+        dispatch(THREAD, None)
+        assert app.inspect().usage == UsageSnapshot(110, 30, None, None)
+
+        for input_tokens, invalid in enumerate((None, "invalid"), start=110):
+            app._dispatch({"method": method, "params": invalid})
+            assert app.inspect().usage == UsageSnapshot(input_tokens, 30, None, None)
+            dispatch(THREAD, {"total": invalid, "last": breakdown(2, 1)})
+            assert app.inspect().usage == UsageSnapshot(input_tokens, 30, 3, None)
+            dispatch(THREAD, {"total": breakdown(input_tokens + 1, 30), "last": invalid})
+            assert app.inspect().usage == UsageSnapshot(input_tokens + 1, 30, None, None)
+
+        assert app.inspect().events == ()
+        assert app.inspect().model is None
+    finally:
+        app.close()
+
+
+def test_inspect_reports_model_from_validated_thread_start(request_for: LaunchRequest) -> None:
+    from mz_relay.managed.codex_driver import CodexDriver
+
+    driver = CodexDriver()
+    session = driver.start(request_for)
+    try:
+        inspection = driver.inspect(session)
+        assert inspection.model == MODEL
+        assert inspection.usage is None
+        assert driver.inspect(NativeSession(f"{THREAD}-foreign")).model is None
+    finally:
+        driver.stop(session)
 
 
 @pytest.mark.parametrize("partial", [False, True])

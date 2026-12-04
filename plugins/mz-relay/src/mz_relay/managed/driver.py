@@ -28,6 +28,11 @@ DELIVERY_BYTES = 256 * 1024  # Includes a formatted relay envelope and multibyte
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@/-]+")
 
 
+def usage_count(value: object) -> int | None:
+    """Parse one optional native counter without coercing invalid data to zero."""
+    return value if type(value) is int and 0 <= value < 2**63 else None
+
+
 def safe_identifier(value: str, limit: int) -> bool:
     return (
         isinstance(value, str)
@@ -116,7 +121,7 @@ class UsageSnapshot:
             self.context_tokens,
             self.context_capacity,
         ):
-            if count is not None and (type(count) is not int or not 0 <= count < 2**63):
+            if count is not None and usage_count(count) is None:
                 raise ValueError("usage counts must be nonnegative signed 64-bit integers")
 
 
@@ -125,6 +130,7 @@ class DriverInspection:
     running: bool
     events: tuple[DriverEvent, ...] = ()
     usage: UsageSnapshot | None = None
+    model: str | None = None
 
 
 class DeliveryAcceptance(StrEnum):
