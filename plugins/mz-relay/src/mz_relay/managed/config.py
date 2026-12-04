@@ -147,6 +147,11 @@ class ManagedConfig:
             return frozenset()
         return authority.actions
 
+    def authenticates_orchestrator(self, principal: str, proof: str) -> bool:
+        """Check identity without granting a project action."""
+        authority = self._orchestrators.get(principal)
+        return authority is not None and _matches(proof, authority.digest)
+
     def authorize_orchestrator(
         self,
         registration: Registration,

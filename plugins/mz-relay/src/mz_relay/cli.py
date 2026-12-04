@@ -38,7 +38,7 @@ from mz_relay.managed.keeper_client import KEEPER_COMMAND, KeeperError
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths, user_home
 from mz_relay.procs import run_in_group
-from mz_relay.relayd import DEFAULT_IDLE_EXIT_S, run_daemon
+from mz_relay.relayd import DEFAULT_IDLE_EXIT_S, read_operator_proof, run_daemon
 from mz_relay.roster import Harness, load_roster
 from mz_relay.service import CONTEXT_EXTEND_MAX, LOG_LIMIT_DEFAULT, LOG_LIMIT_MAX
 from mz_relay.tool_backend import MCP_HARNESSES, run_mcp
@@ -100,6 +100,7 @@ class Decision:
     msg_id: str
     reason: str | None = None
     source: str | None = None
+    operator: bool = False
 
     def __post_init__(self) -> None:
         if self.command not in ("approve", "deny"):
@@ -114,6 +115,7 @@ class UserMessage:
     body: str
     kind: str = "request"
     reply_to: str | None = None
+    operator: bool = False
 
 
 def _ask_on_tty(prompt: str) -> str:
@@ -243,6 +245,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve = commands.add_parser("approve", help="release a held message after confirming")
     approve.add_argument("id")
     approve.add_argument("--source", default=None, metavar="NAME", help=SOURCE_HELP)
+    approve.add_argument("--operator", action="store_true", help="use the local operator proof")
     deny = commands.add_parser("deny", help="refuse a held message after confirming")
     deny.add_argument("id")
     deny.add_argument("--source", default=None, metavar="NAME", help=SOURCE_HELP)
@@ -252,6 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("body")
     send.add_argument("--kind", choices=SEND_KINDS, default="request", help="default request")
     send.add_argument("--reply-to", default=None, metavar="ID", help="answer this message")
+    send.add_argument("--operator", action="store_true", help="use the local operator proof")
     inbox = commands.add_parser("inbox", help="read the messages agents sent to the user")
     inbox.add_argument(
         "--limit",
@@ -376,12 +380,18 @@ def main(
         return user.log(args.context, args.limit)
     if args.command in ("approve", "deny"):
         reason = args.reason if args.command == "deny" else None
-        decision = Decision(args.command, args.id, reason, args.source)
+        decision = Decision(
+            args.command,
+            args.id,
+            reason,
+            args.source,
+            operator=args.command == "approve" and args.operator,
+        )
         return user.decide(decision, terminal or user_terminal())
     if args.command == "context":
         return user.context_extend(args.context_id, args.by, terminal or user_terminal())
     if args.command == "send":
-        message = UserMessage(args.to, args.body, args.kind, args.reply_to)
+        message = UserMessage(args.to, args.body, args.kind, args.reply_to, operator=args.operator)
         return user.send(message, terminal or user_terminal())
     if args.command == "inbox":
         return user.inbox(args.limit, terminal or user_terminal())
@@ -609,6 +619,8 @@ class UserCommands:
         if message.reply_to is not None:
             args["in_reply_to"] = message.reply_to
         try:
+            if message.operator:
+                args["operator_credential"] = read_operator_proof(self._paths)
             with closing(
                 DaemonLauncher(self._paths, clock=SystemClock()).connect(client="cli")
             ) as client:
@@ -771,6 +783,8 @@ class UserCommands:
         args: dict[str, object] = {"id": msg_id, "source": msg.get("source"), "decision": command}
         if decision.reason is not None:
             args["reason"] = decision.reason
+        if decision.operator:
+            args["operator_credential"] = read_operator_proof(self._paths)
         client.call("decide", args)
         log.info("user confirmed %s of %s", command, msg_id)
         sys.stdout.write(f"{done} {msg_id}\n")

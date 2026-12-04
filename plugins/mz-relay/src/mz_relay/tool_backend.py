@@ -111,6 +111,12 @@ class RelayToolBackend:
             wire["context_id"] = args.context_id
         if args.in_reply_to is not None:
             wire["in_reply_to"] = args.in_reply_to
+        if self._orchestrator_auth is not None and self._discovery is None:
+            try:
+                wire["orchestrator_credential"] = read_orchestrator_proof(self._orchestrator_auth)
+            except RelayError as exc:
+                # Unrestricted sends still work while a capability is missing or unavailable.
+                log.debug("peer send capability unavailable: %s", exc.code)
         return self._call("send", wire)
 
     def inbox(self, limit: int) -> str:

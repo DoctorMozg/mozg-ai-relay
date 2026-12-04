@@ -319,7 +319,7 @@ class RelayDaemon:
         return client
 
     def _managed_ui(self, action: str, args: Mapping[str, object]) -> dict[str, object]:
-        proof = _operator_proof(self._paths)
+        proof = read_operator_proof(self._paths)
         request = {"action": action, "args": dict(args), "operator_credential": proof}
         with contextlib.closing(self._connect_ui()) as client:
             if action not in {"save", "export", "restore"}:
@@ -532,7 +532,8 @@ def _peer_uid(sock: socket.socket) -> int:
     return int(uid)
 
 
-def _operator_proof(paths: Paths) -> str:
+def read_operator_proof(paths: Paths) -> str:
+    """Read the configured operator capability from its private local file."""
     config = _read_private(paths.config_dir / "managed.toml", "managed.toml", _MAX_CONFIG)
     if config is None:
         raise RelayError("not_found", "managed UI is unavailable")
