@@ -23,6 +23,7 @@ from mz_relay.errors import BindingError
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import DeliveryAcceptance
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.message_wake import CODEX_QUEUE_RECEIPT
 from mz_relay.procs import Runner, run_in_group
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness
 
@@ -218,7 +219,7 @@ class CodexAdapter:
         receipt = QUEUED_RE.search(done.stdout or "")
         if receipt is not None:
             if receipt.group(2).removesuffix(".") == thread_id:
-                return DeliveryResult(Outcome.HANDED_OFF)
+                return DeliveryResult(Outcome.HANDED_OFF, CODEX_QUEUE_RECEIPT)
             return DeliveryResult(Outcome.HANDED_OFF, "unexpected Codex thread in queue receipt")
         # Codex 0.169 rejects an unknown ID before enqueue. Other failures can occur after enqueue.
         missing = (

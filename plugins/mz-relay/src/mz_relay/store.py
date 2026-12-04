@@ -16,6 +16,9 @@ from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
 from mz_relay.human_decisions import DecisionQueue
+from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
+from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
+from mz_relay.message_wake import WakeRecords
 from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
@@ -319,6 +322,7 @@ class Store:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._migrate()
             self.decisions = DecisionQueue(self._conn, self._lock, self._transaction)
+            self.wakes = WakeRecords(self._conn, self._lock, self._transaction)
         except StoreError:
             self._conn.close()
             raise
@@ -331,6 +335,8 @@ class Store:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
+            conn.execute(WAKE_SCHEMA)
+            conn.execute(WAKE_BATCH_SCHEMA)
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if row is None:
                 for statement in SCHEMA.split(";"):

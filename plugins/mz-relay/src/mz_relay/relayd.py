@@ -42,6 +42,7 @@ from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
 from mz_relay.managed.config import _MAX_CONFIG, _read_private
 from mz_relay.managed.keeper_client import KeeperClient
+from mz_relay.message_wake import MessageWake, WakeLauncher, launch_static
 from mz_relay.paths import Paths
 from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
@@ -87,6 +88,7 @@ class DaemonConfig:
     version: str = __version__
     keeper_factory: KeeperFactory = KeeperClient
     ui_port: int | None = None
+    wake_launcher: WakeLauncher | None = None
 
     def __post_init__(self) -> None:
         if not self.idle_exit_s > 0:
@@ -254,6 +256,9 @@ class RelayDaemon:
             )
         )
         self._store, self._extensions = store, extensions
+        self._wake_roster = roster
+        launch = self._cfg.wake_launcher or partial(launch_static, self._paths)
+        self._message_wake = MessageWake(self._paths, store.wakes, self._clock, launch)
         self._engine = DeliveryEngine(
             EngineDeps(
                 store=store,
@@ -263,6 +268,7 @@ class RelayDaemon:
             )
         )
         store.mark_all_offline()
+        self._message_wake.recover()
         requeued = self._engine.recover()
         if requeued:
             log.info("requeued %d messages a previous relayd left in delivery", requeued)
@@ -328,12 +334,13 @@ class RelayDaemon:
             for harness in self._adapters
         ]
         sweep = threading.Thread(target=self._sweep, name="relayd-sweep")
+        wake = threading.Thread(target=self._wake_messages, name="relayd-message-wake")
         pumps = []
         if self._extensions.names():
             pumps.append(threading.Thread(target=self._pump, name="relayd-extensions"))
         if self._managed is not None:
             pumps.append(threading.Thread(target=self._reconcile, name="relayd-managed"))
-        return [accept, *workers, sweep, *pumps]
+        return [accept, *workers, sweep, wake, *pumps]
 
     @contextlib.contextmanager
     def _signals_stop(self) -> Iterator[None]:
@@ -499,6 +506,18 @@ class RelayDaemon:
             except Exception:
                 log.exception("managed reconciliation pass failed")
             self._stop.wait(POLL_S)
+
+    def _wake_messages(self) -> None:
+        while not self._stop.is_set() and not self._service.stop_requested.is_set():
+            generation = self._store.generation()
+            try:
+                self._message_wake.run_once(
+                    self._wake_roster.current(),
+                    lambda: self._stop.is_set() or self._service.stop_requested.is_set(),
+                )
+            except Exception:
+                log.exception("message wake reconciliation failed")
+            self._store.wait_commit(generation, 0.5)
 
     def _notify(self) -> None:
         with self._changed:
