@@ -10,6 +10,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -215,6 +216,15 @@ def test_enrollment_resumes_exact_session_through_shared_fence(
     if local.harness is Harness.CODEX:
         assert argv[1:3] == ("exec", "resume")
         assert f'MZ_RELAY_NAME = "{NAME}"' in " ".join(argv)
+        overrides = [value for flag, value in pairwise(argv) if flag == "-c"]
+        prefix = "mcp_servers.mz-relay.tools."
+        assert [value for value in overrides if "approval_mode" in value] == [
+            f'{prefix}{tool}.approval_mode="approve"'
+            for tool in ("board_reservation", "board_get", "board_claim", "inbox", "ack")
+        ]
+        assert [value for value in overrides if value.startswith("approval_policy=")] == [
+            'approval_policy="never"'
+        ]
     else:
         assert argv[argv.index("--resume") + 1] == SESSION
         mcp = json.loads(argv[argv.index("--mcp-config") + 1])

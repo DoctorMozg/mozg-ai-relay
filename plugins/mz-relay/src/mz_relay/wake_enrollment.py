@@ -27,6 +27,7 @@ CODEX_WAKE_VERSION = "0.173.0"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 SESSION_LINE_LIMIT = 256 * 1024
 WAKE_PROMPT = "Check your Relay Board reservation and inbox. Claim reserved work by exact ID."
+CODEX_WAKE_APPROVED_TOOLS = ("board_reservation", "board_get", "board_claim", "inbox", "ack")
 
 
 @dataclass(frozen=True)
@@ -422,6 +423,9 @@ def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tupl
             "approval_policy": '"never"',
             "shell_environment_policy.inherit": '"none"',
         }
+        # An unattended turn can use these tools while Relay still checks every call.
+        for tool in CODEX_WAKE_APPROVED_TOOLS:
+            settings[f"{server}.tools.{tool}.approval_mode"] = '"approve"'
         overrides = tuple(
             value for key, setting in settings.items() for value in ("-c", f"{key}={setting}")
         )
