@@ -91,6 +91,18 @@ These profiles illustrate the config format. Check each account, CLI and model o
 | Pi          | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                       |
 | OpenCode    | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                 |
 
+### Restrict who can send to an agent
+
+In `roster.toml`, add an `[inbound]` table and set `advisor = ["system-designer"]` in it to restrict `advisor` to the registered caller `system-designer`. Use exact roster names or stable managed worker IDs.
+
+An empty list blocks every peer. A recipient with no entry keeps its existing routing rules. The caller still needs its ordinary outbound permission. Replies use the same rules in their own direction, including the inbound list if the reply recipient has one.
+
+- Static callers must send through their registered MCP connection with the matching `[orchestrators.<name>]` capability from `managed.toml`. A caller that needs only messaging can use empty `projects`, `profiles`, `repositories` and `actions` arrays. A static Pi caller using the native send tool cannot prove this capability. Managed callers use their current authenticated worker attempt.
+- Managed ticket dispatch requires the caller's existing dispatch grant and also checks the recipient's inbound list before creating the outbox entry and again when draining it.
+- To send or approve a held message to a restricted recipient as the operator, use `mz-relay send --operator NAME 'message'` or `mz-relay approve --operator ID`. The general web inbox send and approval controls cannot supply this proof.
+
+The list governs new sends and dispatch retries. Messages already in Relay's queue retain their status. A malformed roster edit leaves the last valid roster active. A local process that claims a static recipient's name can still register an inbox or delivery route for it. Managed recipients authenticate their registration. The policy assumes peer processes cannot read the operator's or another caller's credentials or modify Relay's local data.
+
 ## Create, save and start the team
 
 The sample uses dedicated Git worktrees. Before starting the team, create an owner-only `worktrees/` directory in the Relay state directory, outside the source checkout and Git store. With `MZ_RELAY_HOME` set, this is `$MZ_RELAY_HOME/state/worktrees`. Otherwise it is `${XDG_STATE_HOME:-$HOME/.local/state}/mz-relay/worktrees` for the local OS account. Use mode `0700` for the directory.
