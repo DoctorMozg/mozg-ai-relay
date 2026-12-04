@@ -435,6 +435,19 @@ class ProjectControl:
             return None
         return stored
 
+    def dispatch_is_admitted(self, row: sqlite3.Row) -> bool:
+        # Processing the outbox also succeeds for a message still awaiting human approval.
+        stored = self._committed_dispatch(row)
+        return stored is not None and stored.status in {
+            Status.QUEUED,
+            Status.DELIVERING,
+            Status.HANDED_OFF,
+            Status.DELIVERED,
+            Status.FALLBACK,
+            Status.LEASED,
+            Status.ACKED,
+        }
+
     def _dispatch_card(self, row: sqlite3.Row, *, operator: bool = False) -> dict[str, object]:
         stored = self._committed_dispatch(row)
         status = None if stored is None else stored.status

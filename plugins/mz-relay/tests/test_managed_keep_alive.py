@@ -318,11 +318,17 @@ def test_live_claim_defers_release_and_broker_restart_reads_admission_receipt(
             assert keeper.releases == [8]
 
 
+@pytest.mark.parametrize("dispatch_gate", ["queued", "held", "approved"])
 def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
     relay_home: Path,
     monkeypatch: pytest.MonkeyPatch,
+    dispatch_gate: str,
 ) -> None:
     with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        if dispatch_gate != "queued":
+            rig.roster_path.write_text(
+                rig.roster_path.read_text().replace('label = "personal"', 'label = "corporate"', 1)
+            )
         configure_dispatch(rig)
         config_path = rig.paths.config_dir / "managed.toml"
         operator_key = rig.paths.config_dir / "operator.key"
@@ -500,6 +506,23 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 "operation_id": new_id(),
             },
         )
+        dispatch_id = str(admitted["message_id"])
+        if dispatch_gate != "queued":
+            with runtime.project_lock:
+                assert runtime.control.drain(rig.service.dispatch_to_worker)
+            with runtime.records.connect() as db:
+                row = db.execute(
+                    "SELECT state FROM managed_dispatch_outbox WHERE message_id=?", (dispatch_id,)
+                ).fetchone()
+                assert row["state"] == "processed"
+            delivery = rig.store.get("alice", dispatch_id)
+            assert delivery is not None
+            assert delivery.status is Status.HELD
+            if dispatch_gate == "approved":
+                approval = rig.call(
+                    cli, "decide", id=dispatch_id, source="alice", decision="approve"
+                )
+                assert approval["status"] == Status.QUEUED
         disabled = {**settings, "enabled": False, "expected_revision": 1, "operation_id": new_id()}
         rig.call(
             cli,
@@ -557,17 +580,33 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             rig.call(
                 conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-2"}
             )
-        with runtime.project_lock:
-            assert runtime.control.drain(rig.service.dispatch_to_worker)
-        assert (
-            rig.call(
-                conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
-            )["id"]
-            == "first-3"
-        )
-        assert rig.store.update(
-            "alice", admitted["message_id"], StatusChange(Status.ACKED), now, expected=Status.QUEUED
-        )
+        if dispatch_gate == "queued":
+            with runtime.project_lock:
+                assert runtime.control.drain(rig.service.dispatch_to_worker)
+        if dispatch_gate == "held":
+            with pytest.raises(RelayError, match="draining"):
+                rig.call(cli, "decide", id=dispatch_id, source="alice", decision="approve")
+            with pytest.raises(RelayError, match="draining"):
+                rig.call(
+                    conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
+                )
+            with runtime.records.connect() as db:
+                task = db.execute("SELECT state,assignee FROM tasks WHERE id='first-3'").fetchone()
+                assert tuple(task) == ("open", None)
+            assert (
+                rig.call(cli, "decide", id=dispatch_id, source="alice", decision="deny")["status"]
+                == Status.DENIED
+            )
+        else:
+            assert (
+                rig.call(
+                    conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
+                )["id"]
+                == "first-3"
+            )
+            assert rig.store.update(
+                "alice", dispatch_id, StatusChange(Status.ACKED), now, expected=Status.QUEUED
+            )
         rig.call(
             conn,
             "ext_call",

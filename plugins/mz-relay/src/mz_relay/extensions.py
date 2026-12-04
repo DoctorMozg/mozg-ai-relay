@@ -54,6 +54,7 @@ class ManagedAccess:
     project: str
     attempt: AttemptRef
     grants: GrantSet
+    dispatch_is_admitted: Callable[[sqlite3.Row], bool] | None = None
 
     def permits(self, action: WorkerAction | None, *, write: bool = False) -> bool:
         if action is None:

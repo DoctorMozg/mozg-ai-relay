@@ -502,23 +502,24 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
 def has_admitted_dispatch(
     db: sqlite3.Connection, task: sqlite3.Row, access: ManagedAccess | None
 ) -> bool:
-    if access is None or task["designated_worker"] != access.attempt.worker_id:
+    if (
+        access is None
+        or access.dispatch_is_admitted is None
+        or task["designated_worker"] != access.attempt.worker_id
+    ):
         return False
-    return (
-        db.execute(
-            "SELECT 1 FROM managed_dispatch_outbox WHERE project=? AND ticket_id=? "
-            "AND worker_id=? AND attempt_id=? AND designation_version=? "
-            "AND state='processed' LIMIT 1",
-            (
-                access.project,
-                task["id"],
-                access.attempt.worker_id,
-                access.attempt.attempt_id,
-                task["version"],
-            ),
-        ).fetchone()
-        is not None
+    outbox = db.execute(
+        "SELECT * FROM managed_dispatch_outbox WHERE project=? AND ticket_id=? "
+        "AND worker_id=? AND attempt_id=? AND designation_version=? AND state='processed'",
+        (
+            access.project,
+            task["id"],
+            access.attempt.worker_id,
+            access.attempt.attempt_id,
+            task["version"],
+        ),
     )
+    return any(map(access.dispatch_is_admitted, outbox))
 
 
 def task_text(

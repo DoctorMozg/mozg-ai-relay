@@ -1434,6 +1434,9 @@ class RelayService:
             and self._deps.store.managed_closing(access.attempt)
         ):
             raise AuthError("managed session is closing")
+        runtime = self._deps.runtime
+        if tool == "board_claim" and access is not None and runtime is not None:
+            access = replace(access, dispatch_is_admitted=runtime.control.dispatch_is_admitted)
         static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
         planner = (
             self._planner_scope(conn, args, reg, roster) if tool in PLANNER_NOTICE_TOOLS else None
