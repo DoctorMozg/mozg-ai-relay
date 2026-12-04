@@ -18,8 +18,8 @@ from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
 from mz_relay.human_decisions import DecisionQueue
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
+from mz_relay.message_wake import BOARD_WAKE_SCHEMA, WakeRecords
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
-from mz_relay.message_wake import WakeRecords
 from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
@@ -368,6 +368,12 @@ class Store:
             )
             conn.execute(WAKE_SCHEMA)
             conn.execute(WAKE_BATCH_SCHEMA)
+            conn.execute(BOARD_WAKE_SCHEMA)
+            wake_columns = {row["name"] for row in conn.execute("PRAGMA table_info(message_wakes)")}
+            if "message_changed_at" not in wake_columns:
+                conn.execute("ALTER TABLE message_wakes ADD COLUMN message_changed_at REAL")
+            if "board_operation_id" not in wake_columns:
+                conn.execute("ALTER TABLE message_wakes ADD COLUMN board_operation_id TEXT")
             conn.execute(CODEX_CUTOVER_SCHEMA)
             conn.execute(MANAGED_CLOSE_SCHEMA)
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()

@@ -31,6 +31,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    ProbeState,
     TurnActivity,
 )
 from mz_relay.managed.keeper import _Keeper
@@ -49,6 +50,7 @@ from test_managed_routing import configure_dispatch
 class Driver:
     def __init__(self) -> None:
         self.activity = TurnActivity(0, False)
+        self.probe_state = ProbeState.SUCCEEDED
         self.stops = 0
 
     def inspect(self, reference: NativeSession) -> DriverInspection:
@@ -70,7 +72,9 @@ class Driver:
         raise AssertionError
 
     def probe(self, request: ProbeRequest) -> bool:
-        raise AssertionError
+        if self.probe_state is ProbeState.TIMED_OUT:
+            raise TimeoutError
+        return self.probe_state is ProbeState.SUCCEEDED
 
 
 def make_keeper(path: Path, clock: FakeClock, seconds: float = 300) -> _Keeper:
@@ -96,9 +100,59 @@ def make_keeper(path: Path, clock: FakeClock, seconds: float = 300) -> _Keeper:
         attempt,
         KeeperPhase.RUNNING,
         native=NativeSession("session"),
-        capabilities=DriverCapabilities(inspection=True),
+        capabilities=DriverCapabilities(inspection=True, turn_activity=True),
     )
     return _Keeper(path, state, request, AttemptAuth(attempt, "test-proof"), now=clock.now)
+
+
+@pytest.mark.parametrize("outcome", [ProbeState.FAILED, ProbeState.TIMED_OUT])
+def test_failed_bootstrap_never_arms_idle_release(tmp_path: Path, outcome: ProbeState) -> None:
+    clock = FakeClock()
+    keeper, driver = make_keeper(tmp_path, clock), Driver()
+    keeper.update(
+        replace(
+            keeper.status,
+            capabilities=DriverCapabilities(
+                inspection=True, readiness_probe=True, turn_activity=True
+            ),
+        )
+    )
+
+    def bootstrap(expected: ProbeState) -> None:
+        driver.probe_state = expected
+        assert keeper.schedule_probe(driver, keeper.native(), refresh=False) is ProbeState.PENDING
+        assert keeper.probe is not None
+        keeper.probe.result.result(timeout=2)
+        keeper.settle_probe()
+        assert keeper.status.probe is expected
+
+    assert keeper.inspect(driver).idle_generation is None
+    bootstrap(outcome)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(300)
+    assert keeper.inspect(driver).idle_generation is None
+    keeper.release(driver, 0)
+    assert keeper.status.phase is KeeperPhase.RUNNING
+    assert driver.stops == 0
+
+    bootstrap(ProbeState.SUCCEEDED)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(299)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(1)
+    keeper.release(driver, 0)
+    assert keeper.inspect(driver).phase is KeeperPhase.RELEASED
+
+
+def test_driver_without_turn_activity_cannot_offer_idle_release(tmp_path: Path) -> None:
+    clock = FakeClock()
+    keeper, driver = make_keeper(tmp_path, clock), Driver()
+    keeper.update(replace(keeper.status, capabilities=DriverCapabilities(inspection=True)))
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(300)
+    assert keeper.inspect(driver).idle_generation is None
+    keeper.release(driver, 0)
+    assert driver.stops == 0
 
 
 def test_idle_release_rechecks_generation_and_keeps_full_interval(tmp_path: Path) -> None:
@@ -461,7 +515,9 @@ def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
         "error_max_structured_output_retries",
     ],
 )
-def test_claude_activity_requires_replay_and_a_fresh_attributed_result(subtype: str) -> None:
+def test_claude_activity_requires_replay_and_a_fresh_attributed_result(
+    tmp_path: Path, subtype: str
+) -> None:
     is_error = subtype != "success"
     with subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
@@ -500,6 +556,22 @@ def test_claude_activity_requires_replay_and_a_fresh_attributed_result(subtype: 
             )
 
         try:
+            assert driver.inspect(native).activity is None
+            with stream.state:
+                stream.model = "claude-test"
+            init: dict[str, object] = {
+                "type": "system",
+                "subtype": "init",
+                "session_id": native.reference,
+                "model": "claude-test",
+                "apiKeySource": "ANTHROPIC_API_KEY",
+                "permissionMode": "dontAsk",
+            }
+            observe({**init, "session_id": "different"})
+            observe({**init, "model": "other-model"})
+            assert driver.inspect(native).activity is None
+            observe(init)
+
             accepted: list[str] = []
             first = stream.submit(
                 "fixture work", time.monotonic() + 2, on_accept=lambda: accepted.append("first")
@@ -547,5 +619,24 @@ def test_claude_activity_requires_replay_and_a_fresh_attributed_result(subtype: 
             observe(done)
             assert driver.inspect(native).activity == TurnActivity(4, False)
             assert second.success is not is_error
+
+            clock = FakeClock()
+            keeper = make_keeper(tmp_path, clock)
+            keeper.update(
+                replace(
+                    keeper.status,
+                    native=native,
+                    probe=ProbeState.SUCCEEDED,
+                    capabilities=DriverCapabilities(
+                        inspection=True, readiness_probe=True, turn_activity=True
+                    ),
+                )
+            )
+            assert keeper.inspect(driver).idle_generation is None
+            clock.advance(299)
+            assert keeper.inspect(driver).idle_generation is None
+            clock.advance(1)
+            keeper.release(driver, 4)
+            assert keeper.status.phase is KeeperPhase.RELEASED
         finally:
             process.terminate()

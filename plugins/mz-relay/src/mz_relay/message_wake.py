@@ -8,8 +8,8 @@ import sqlite3
 import subprocess
 import threading
 import tomllib
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -27,15 +27,20 @@ MAX_ATTEMPTS = 3
 RETRY_S = 30.0
 REGISTRATION_S = 60.0
 CONFIG_LIMIT = 64 * 1024
+BOARD_WAKE_PAGE_SIZE = 32
 CODEX_QUEUE_RECEIPT = "Codex confirmed native enqueue"
 SCHEMA = """CREATE TABLE IF NOT EXISTS message_wakes (
     agent TEXT PRIMARY KEY, state TEXT NOT NULL,
     tries INTEGER NOT NULL, changed_at REAL NOT NULL,
-    pid INTEGER, birth_ticks INTEGER, boot_id TEXT
+    pid INTEGER, birth_ticks INTEGER, boot_id TEXT,
+    message_changed_at REAL, board_operation_id TEXT
 )"""
 BATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS message_wake_batch (
     agent TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL, sequence INTEGER NOT NULL,
     PRIMARY KEY (agent, source, id)
+)"""
+BOARD_WAKE_SCHEMA = """CREATE TABLE IF NOT EXISTS board_wake_attempts (
+    operation_id TEXT PRIMARY KEY, tries INTEGER NOT NULL, changed_at REAL NOT NULL
 )"""
 
 # Native workers get the first chance to deliver. An accepted Codex enqueue needs a
@@ -54,12 +59,22 @@ _OUTSTANDING_BATCH = """SELECT 1 FROM message_wake_batch AS batch
         AND msg.created_at + msg.ttl_s >= ?
         AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
 """
+_BOARD_ONLY_WAKE = "board_operation_id IS NOT NULL AND message_changed_at IS NULL AND tries = 0"
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
 
 class WakeLauncher(Protocol):
     def __call__(self, spec: AgentSpec, argv: tuple[str, ...], /) -> ProcessIdentity:
         """Return the foreground process receipt. OSError means a known launch failure."""
+
+
+type BoardWakeCursor = tuple[int, str, int]
+
+
+@dataclass(frozen=True)
+class BoardWakePage:
+    operations: tuple[str, ...] = ()
+    after: BoardWakeCursor | None = None
 
 
 @dataclass(frozen=True)
@@ -133,7 +148,8 @@ class WakeRecords:
             ).rowcount
             # A host reboot proves that an unrecorded process from the old boot is gone.
             db.execute(
-                "UPDATE message_wakes SET state = 'failed', tries = 0 "
+                "UPDATE message_wakes SET state = 'failed', "
+                "tries = CASE WHEN board_operation_id IS NULL THEN 0 ELSE tries END "
                 "WHERE state = 'uncertain' AND boot_id <> ?",
                 (boot_id,),
             )
@@ -156,19 +172,80 @@ class WakeRecords:
                     ((name, msg.source, msg.id, msg.sequence) for msg in claim.batch),
                 )
             db.execute(
-                """INSERT INTO message_wakes(agent, state, tries, changed_at, boot_id)
-                    VALUES (?, 'dispatching', ?, ?, ?)
+                """INSERT INTO message_wakes
+                    (agent, state, tries, changed_at, boot_id, message_changed_at)
+                    VALUES (?, 'dispatching', ?, ?, ?, ?)
                     ON CONFLICT(agent) DO UPDATE SET state = 'dispatching',
                         tries = excluded.tries, changed_at = excluded.changed_at,
-                        boot_id = excluded.boot_id""",
-                (name, claim.tries + 1, now, boot_id),
+                        boot_id = excluded.boot_id,
+                        message_changed_at = excluded.message_changed_at,
+                        board_operation_id = NULL""",
+                (name, claim.tries + 1, now, boot_id, now),
+            )
+            return True
+
+    def claim_board(self, name: str, operation_id: str, now: float, boot_id: str | None) -> bool:
+        # Reservation attempts keep their own budget, but share the message process fence.
+        with self._lock:
+            if not self._board_claimable(self._db, name, operation_id, now):
+                return False
+        with self._transaction() as db:
+            if not self._board_claimable(db, name, operation_id, now):
+                return False
+            db.execute(
+                "INSERT INTO board_wake_attempts(operation_id,tries,changed_at) VALUES(?,1,?) "
+                "ON CONFLICT(operation_id) DO UPDATE SET "
+                "tries=tries+1, changed_at=excluded.changed_at",
+                (operation_id, now),
+            )
+            db.execute(
+                "INSERT INTO message_wakes "
+                "(agent,state,tries,changed_at,boot_id,board_operation_id) "
+                "VALUES(?,'dispatching',0,?,?,?) ON CONFLICT(agent) DO UPDATE SET "
+                "state=excluded.state, changed_at=excluded.changed_at, boot_id=excluded.boot_id, "
+                "message_changed_at=CASE WHEN message_wakes.board_operation_id IS NULL "
+                "THEN coalesce(message_wakes.message_changed_at,message_wakes.changed_at) "
+                "ELSE message_wakes.message_changed_at END, "
+                "board_operation_id=excluded.board_operation_id",
+                (name, now, boot_id, operation_id),
             )
             return True
 
     @staticmethod
+    def _board_claimable(db: sqlite3.Connection, name: str, operation_id: str, now: float) -> bool:
+        record = db.execute("SELECT state FROM message_wakes WHERE agent=?", (name,)).fetchone()
+        if record is not None and record["state"] != "failed":
+            return False
+        if db.execute(_ONLINE, (name,)).fetchone() is not None:
+            return False
+        attempt = db.execute(
+            "SELECT tries, changed_at FROM board_wake_attempts WHERE operation_id=?",
+            (operation_id,),
+        ).fetchone()
+        return attempt is None or (
+            attempt["tries"] < MAX_ATTEMPTS and attempt["changed_at"] + RETRY_S <= now
+        )
+
+    def cancel_board_before_spawn(self, name: str, operation_id: str) -> None:
+        with self._transaction() as db:
+            changed = db.execute(
+                "UPDATE message_wakes SET state='failed' WHERE agent=? AND state='dispatching' "
+                "AND board_operation_id=?",
+                (name, operation_id),
+            ).rowcount
+            if changed:
+                db.execute(
+                    "UPDATE board_wake_attempts SET tries=tries-1, changed_at=changed_at-? "
+                    "WHERE operation_id=?",
+                    (RETRY_S, operation_id),
+                )
+
+    @staticmethod
     def _plan_claim(db: sqlite3.Connection, name: str, now: float) -> _Claim | None:
         record = db.execute(
-            "SELECT state, tries, changed_at FROM message_wakes WHERE agent = ?", (name,)
+            "SELECT state, tries, coalesce(message_changed_at, changed_at) AS retry_time, "
+            f"({_BOARD_ONLY_WAKE}) AS board_only FROM message_wakes WHERE agent = ?",
+            (name,),
         ).fetchone()
         if record is not None and record["state"] != "failed":
             return None
@@ -186,14 +263,15 @@ class WakeRecords:
             "SELECT max(sequence) FROM message_wake_batch WHERE agent = ?", (name,)
         ).fetchone()[0]
         if cutoff is None:
-            return None
+            # A Board-only process has never owned a message budget.
+            return _Claim(0, pending) if record["board_only"] else None
         # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
         has_newer = any(msg.sequence > cutoff for msg in pending)
         old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
         if has_newer and not old_remains:
             return _Claim(0, pending)
         tries = int(record["tries"])
-        if tries >= MAX_ATTEMPTS or (tries and record["changed_at"] + RETRY_S > now):
+        if tries >= MAX_ATTEMPTS or (tries and record["retry_time"] + RETRY_S > now):
             return None
         return _Claim(tries)
 
@@ -214,15 +292,18 @@ class WakeRecords:
         with self._transaction() as db:
             db.execute(
                 "UPDATE message_wakes SET state = ?, changed_at = ?, pid = ?, birth_ticks = ?, "
-                "boot_id = coalesce(?, boot_id) WHERE agent = ? AND state = ?",
-                (state, now, *receipt, name, previous),
+                "boot_id = coalesce(?, boot_id), message_changed_at = "
+                "CASE WHEN board_operation_id IS NULL THEN ? ELSE message_changed_at END "
+                "WHERE agent = ? AND state = ?",
+                (state, now, *receipt, now, name, previous),
             )
 
     def clear_drained(self, name: str, now: float) -> bool:
         with self._transaction() as db:
             removed = db.execute(
                 f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
-                "AND EXISTS (SELECT 1 FROM message_wake_batch WHERE agent = message_wakes.agent) "
+                f"AND (({_BOARD_ONLY_WAKE}) OR EXISTS "
+                "(SELECT 1 FROM message_wake_batch WHERE agent = message_wakes.agent)) "
                 f"AND NOT EXISTS ({_PENDING}) AND NOT EXISTS ({_OUTSTANDING_BATCH})",
                 (name, name, now, name, now),
             ).rowcount
@@ -234,8 +315,10 @@ class WakeRecords:
         with self._transaction() as db:
             db.execute(
                 "UPDATE message_wakes SET state = 'failed', tries = tries - 1, "
-                "changed_at = changed_at - ? WHERE agent = ? AND state = 'dispatching'",
-                (RETRY_S, name),
+                "changed_at = changed_at - ?, "
+                "message_changed_at = coalesce(message_changed_at, changed_at) - ? "
+                "WHERE agent = ? AND state = 'dispatching' AND board_operation_id IS NULL",
+                (RETRY_S, RETRY_S, name),
             )
 
 
@@ -323,11 +406,18 @@ class MessageWake:
         records: WakeRecords,
         clock: Clock,
         launch: WakeLauncher,
+        *,
+        board_work: Callable[[AgentSpec, BoardWakeCursor | None], BoardWakePage] | None = None,
+        board_admission: Callable[[AgentSpec, str], AbstractContextManager[bool]] | None = None,
     ) -> None:
         self._path = paths.config_dir / "wake.toml"
         self._records = records
         self._clock = clock
         self._launch = launch
+        self._board_work = board_work
+        self._board_admission = board_admission
+        self._board_after: dict[str, BoardWakeCursor] = {}
+        self._board_worker = ""
         self._config_error = False
         current = ProcessIdentity.capture(os.getpid())
         self._boot_id = None if current is None else current.boot_id
@@ -347,6 +437,7 @@ class MessageWake:
         return enrolled
 
     def run_once(self, roster: Roster, stopping: Callable[[], bool]) -> None:
+        board_workers: dict[str, tuple[AgentSpec, Enrollment]] = {}
         for name, enrollment in self._config().items():
             if stopping():
                 return
@@ -364,7 +455,11 @@ class MessageWake:
                 continue
             if record is not None and record.state != "failed":
                 continue
-            if enrollment.stopped or not self._records.claim(name, now, self._boot_id):
+            if enrollment.stopped:
+                continue
+            if not self._records.claim(name, now, self._boot_id):
+                if self._board_work is not None and not self._records.online(name):
+                    board_workers[name] = (spec, enrollment)
                 continue
             if (
                 stopping()
@@ -375,6 +470,43 @@ class MessageWake:
                 self._records.cancel_before_spawn(name)
                 continue
             self._start(spec, enrollment.command)
+        if board_workers and not stopping():
+            # One raw page per pass, rotating over enrolled workers with no message launch.
+            name = min(board_workers, key=lambda worker: (worker <= self._board_worker, worker))
+            self._board_worker = name
+            spec, enrollment = board_workers[name]
+            self._wake_board(spec, enrollment, self._clock.now(), stopping)
+
+    def _wake_board(
+        self, spec: AgentSpec, enrollment: Enrollment, now: float, stopping: Callable[[], bool]
+    ) -> None:
+        read_work = self._board_work
+        admit = self._board_admission
+        if read_work is None or admit is None:
+            return
+        page = read_work(spec, self._board_after.get(spec.name))
+        for operation in page.operations:
+            if self._records.claim_board(spec.name, operation, now, self._boot_id):
+                break
+        else:
+            if page.after is None:
+                self._board_after.pop(spec.name, None)
+            else:
+                self._board_after[spec.name] = page.after
+            return
+
+        @contextmanager
+        def admission() -> Iterator[bool]:
+            with admit(spec, operation) as eligible:
+                yield (
+                    eligible
+                    and self._config().get(spec.name) == enrollment
+                    and not stopping()
+                    and not self._records.online(spec.name)
+                )
+
+        if not self._start(spec, enrollment.command, admission=admission()):
+            self._records.cancel_board_before_spawn(spec.name, operation)
 
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
         process = record.process
@@ -392,18 +524,38 @@ class MessageWake:
             self._records.transition(name, state, "unregistered", now, process=process)
             log.warning("message wake for %s started without a Relay registration", name)
 
-    def _start(self, spec: AgentSpec, argv: tuple[str, ...]) -> None:
+    def _start(
+        self,
+        spec: AgentSpec,
+        argv: tuple[str, ...],
+        *,
+        admission: AbstractContextManager[bool] | None = None,
+    ) -> bool:
+        attempted = False
+        process: ProcessIdentity | None = None
         try:
-            process = self._launch(spec, argv)
-        except OSError as exc:
-            self._records.transition(spec.name, "dispatching", "failed", self._clock.now())
-            log.warning("message wake for %s failed (%s)", spec.name, type(exc).__name__)
+            with admission if admission is not None else nullcontext(True) as eligible:
+                if not eligible:
+                    return False
+                attempted = True
+                process = self._launch(spec, argv)
         except Exception as exc:
-            self._records.transition(spec.name, "dispatching", "uncertain", self._clock.now())
-            log.warning(
-                "message wake for %s has an uncertain outcome (%s)", spec.name, type(exc).__name__
-            )
-        else:
+            if not attempted:
+                log.exception("Board wake admission failed for %s", spec.name)
+                return False
+            if process is not None:
+                log.exception("Board wake admission failed after launch for %s", spec.name)
+            elif isinstance(exc, OSError):
+                self._records.transition(spec.name, "dispatching", "failed", self._clock.now())
+                log.warning("message wake for %s failed (%s)", spec.name, type(exc).__name__)
+            else:
+                self._records.transition(spec.name, "dispatching", "uncertain", self._clock.now())
+                log.warning(
+                    "message wake for %s has an uncertain outcome (%s)",
+                    spec.name,
+                    type(exc).__name__,
+                )
+        if process is not None:
             self._records.transition(
                 spec.name,
                 "dispatching",
@@ -412,3 +564,4 @@ class MessageWake:
                 process=process,
             )
             log.info("message wake started for %s", spec.name)
+        return True

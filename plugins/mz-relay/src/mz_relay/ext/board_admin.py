@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -13,6 +14,8 @@ from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 from mz_relay.managed.contracts import AttemptRef, ProcessState
 from mz_relay.roster import USER_NAME
+
+log = logging.getLogger(__name__)
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PROJECT_PAGE_SIZE = 100
@@ -128,6 +131,27 @@ def _retire_revoked_claims(
     static_grant_may_revoke: bool = False,
 ) -> None:
     managed = data.managed_project(db, project)
+    if not managed:
+        rows = db.execute(
+            "SELECT r.operation_id, r.ticket_id, r.worker FROM static_reservations r "
+            "JOIN tasks t ON t.id=r.ticket_id AND t.designated_worker=r.worker "
+            "WHERE t.project=? AND r.active=1 "
+            "AND (? IS NULL OR r.worker=?)",
+            (project, agent, agent),
+        ).fetchall()
+        for row in rows:
+            if data.access(db, project, row["worker"]) != "write":
+                data.retire_static_reservation(
+                    db, row["ticket_id"], operation_id=row["operation_id"]
+                )
+                data.add_event(
+                    db,
+                    row["ticket_id"],
+                    now,
+                    actor,
+                    "reservation_revoked",
+                    f"{row['worker']} no longer has Board write access",
+                )
     if not managed and not static_grant_may_revoke:
         return
 
@@ -231,6 +255,8 @@ class BoardAdmin:
             HumanAction("move", self.move),
             HumanAction("reprioritize", self.reprioritize),
             HumanAction("reassign", self.reassign),
+            HumanAction("reserve", self.reserve),
+            HumanAction("revoke_reservation", self.revoke_reservation),
             HumanAction("approve", self.approve),
             HumanAction("cancel", self.cancel),
             HumanAction("overview", self.overview, mutates=False),
@@ -290,6 +316,81 @@ class BoardAdmin:
             data.add_event(call.db, task["id"], call.now, "user", "reprioritized", str(priority))
         return {"text": f"{task['id']} priority is now {priority}"}
 
+    def reserve(self, call: HumanCall) -> dict[str, object]:
+        args = board_args(call.args, {"project", "id", "agent", "operation_id"})
+        project, ticket = args.text("project"), args.text("id")
+        agent, operation = args.text("agent"), args.text("operation_id")
+        db = call.db
+        worker = None if call.static_agents is None else call.static_agents.get(agent)
+        with data.transaction(db):
+            task = data.any_task(db, ticket)
+            if task["project"] != project:
+                raise data.not_found(f"task {ticket}")
+            if (
+                worker is None
+                or worker.name != agent
+                or not data.can_reserve_for(db, project, worker)
+            ):
+                raise ExtensionError(
+                    "not_allowed", f"{agent} is not eligible to claim in {project}"
+                )
+            previous = db.execute(
+                "SELECT ticket_id, worker FROM static_reservations WHERE operation_id=?",
+                (operation,),
+            ).fetchone()
+            if previous is not None:
+                if (previous["ticket_id"], previous["worker"]) != (ticket, agent):
+                    raise ExtensionError("conflict", "reservation operation ID already used")
+                reserved = data.next_static_reservation(db, worker, operation_id=operation)
+                if reserved is None:
+                    raise ExtensionError("conflict", "reservation is no longer eligible")
+                return {"text": f"reserved {ticket} for {agent}", "reservation": reserved}
+            if data.retire_ineligible_reservations(
+                db, call.static_agents, call.now, ticket_id=ticket
+            ):
+                task = data.any_task(db, ticket)
+            if task["state"] != "open" or any(
+                task[field] is not None for field in ("assignee", "attempt_id", "lease_until")
+            ):
+                raise ExtensionError("conflict", f"{ticket} must be open and unheld")
+            if task["designated_worker"] is not None:
+                raise ExtensionError("conflict", f"{ticket} is already designated")
+            if not data.ready(db, ticket):
+                raise ExtensionError("conflict", f"{ticket} waits on unfinished dependencies")
+            db.execute(
+                "UPDATE tasks SET designated_worker=?, version=version+1, updated_at=? WHERE id=?",
+                (agent, call.now, ticket),
+            )
+            db.execute(
+                "INSERT INTO static_reservations(operation_id,ticket_id,worker) VALUES(?,?,?)",
+                (operation, ticket, agent),
+            )
+            data.add_event(db, ticket, call.now, "user", "reserved", agent)
+            log.info("operator reserved Board ticket %s for %s", ticket, agent)
+        return {
+            "text": f"reserved {ticket} for {agent}",
+            "reservation": data.StaticReservation(
+                operation_id=operation, project=project, ticket_id=ticket, worker=agent
+            ),
+        }
+
+    def revoke_reservation(self, call: HumanCall) -> dict[str, object]:
+        operation = board_args(call.args, {"operation_id"}).text("operation_id")
+        db = call.db
+        with data.transaction(db):
+            row = db.execute(
+                "SELECT ticket_id, active FROM static_reservations WHERE operation_id=?",
+                (operation,),
+            ).fetchone()
+            if row is None:
+                raise data.not_found("reservation")
+            ticket = row["ticket_id"]
+            if row["active"]:
+                data.retire_static_reservation(db, ticket, operation_id=operation)
+                data.add_event(db, ticket, call.now, "user", "reservation_revoked")
+                log.info("operator revoked Board reservation for %s", ticket)
+        return {"text": f"reservation for {ticket} is inactive"}
+
     def reassign(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "agent"})
         agent = args.optional_text("agent")
@@ -313,6 +414,7 @@ class BoardAdmin:
             elif agent is None:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
             else:
+                data.retire_static_reservation(db, task["id"])
                 db.execute(
                     "UPDATE tasks SET assignee = ?, state = CASE state WHEN 'open' THEN "
                     "'in_progress' ELSE state END, lease_until = ?, version = version + 1, "
@@ -369,6 +471,7 @@ class BoardAdmin:
         db = call.db
         with data.transaction(db):
             data.reclaim(db, call.now)
+            data.retire_ineligible_reservations(db, call.static_agents, call.now)
             grants: dict[str, dict[str, str]] = {}
             for row in db.execute("SELECT project, agent, access FROM grants ORDER BY agent"):
                 grants.setdefault(row["project"], {})[row["agent"]] = row["access"]
@@ -395,6 +498,11 @@ class BoardAdmin:
     def task_detail(self, call: HumanCall) -> dict[str, object]:
         task_id = board_args(call.args, {"id"}).text("id")
         db = call.db
+        if call.static_agents is not None:
+            with data.transaction(db):
+                data.retire_ineligible_reservations(
+                    db, call.static_agents, call.now, ticket_id=task_id
+                )
         task = data.any_task(db, task_id)
         deps = db.execute(
             "SELECT t.id, t.state FROM task_deps d JOIN tasks t ON t.id = d.depends_on "

@@ -6,11 +6,14 @@ import logging
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import TypedDict
 
 from mz_relay.clock import iso_utc
+from mz_relay.ext import board_observation
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
-from mz_relay.roster import AgentSpec
+from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ LIMITS = {
     "note": 2000,
     "reason": 2000,
     "comment": 2000,
+    "operation_id": 128,
 }
 EVENTS_SHOWN = 10
 TASK_FIELDS = (
@@ -64,16 +68,61 @@ SCHEMA = (
     "CREATE INDEX tasks_ready ON tasks(project, state, priority DESC, n)",
 )
 
+RESERVATION_SCHEMA = (
+    """CREATE TABLE static_reservations(
+        operation_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tasks(id),
+        worker TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)""",
+    "CREATE UNIQUE INDEX static_reservation_ticket "
+    "ON static_reservations(ticket_id) WHERE active=1",
+    "CREATE INDEX static_reservation_worker ON static_reservations(worker) WHERE active=1",
+)
+
+
+class StaticReservation(TypedDict):
+    operation_id: str
+    project: str
+    ticket_id: str
+    worker: str
+
+
+_STATIC_RESERVATION_ROWS = (
+    "SELECT r.operation_id, r.ticket_id, t.project, t.priority, t.n FROM static_reservations r "
+    "JOIN tasks t ON t.id=r.ticket_id WHERE r.active=1 AND r.worker=? "
+    "AND t.designated_worker=r.worker AND t.state='open' "
+    "AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL"
+)
+_STATIC_RESERVATION_ORDER = " ORDER BY t.priority DESC, t.project, t.n"
+
+_STATIC_WAKE_OPEN = (
+    "state='open' AND assignee IS NULL AND attempt_id IS NULL AND lease_until IS NULL"
+)
+STATIC_WAKE_ORDER_INDEX = (
+    "CREATE INDEX static_wake_order ON tasks(designated_worker, priority DESC, project, n) "
+    f"WHERE {_STATIC_WAKE_OPEN}"
+)
+_STATIC_WAKE_PAGE_ROWS = (
+    "SELECT r.operation_id, t.id AS ticket_id, t.project, t.priority, t.n "
+    "FROM tasks t INDEXED BY static_wake_order "
+    "LEFT JOIN static_reservations r INDEXED BY static_reservation_ticket "
+    "ON r.ticket_id=t.id AND r.active=1 AND r.worker=t.designated_worker "
+    f"WHERE t.designated_worker=? AND {_STATIC_WAKE_OPEN}"
+)
+
+
 LIVE_CLAIM = """
     EXISTS (SELECT 1 FROM managed_attempts a WHERE a.worker_id = tasks.assignee
         AND a.attempt_id = tasks.attempt_id AND a.is_current = 1
         AND a.process_state IN ('starting', 'running'))
 """
 
-_PROJECT_ACCESS = """
+PROJECT_ACCESS = """
     SELECT CASE WHEN p.archived AND COALESCE(g.access, p.default_access) = 'write'
         THEN 'read' ELSE COALESCE(g.access, p.default_access) END
     FROM projects p LEFT JOIN grants g ON g.project = p.name AND g.agent = ?
+"""
+UNFINISHED_DEPENDENCIES = """
+    SELECT 1 FROM task_deps d JOIN tasks dependency ON dependency.id = d.depends_on
+    WHERE dependency.state != 'done'
 """
 
 
@@ -86,6 +135,7 @@ def transaction(db: sqlite3.Connection) -> Iterator[None]:
     db.execute("BEGIN IMMEDIATE")
     try:
         yield
+        board_observation.flush(db)
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -97,14 +147,14 @@ def not_found(what: str) -> ExtensionError:
 
 
 def access(db: sqlite3.Connection, project: str, agent: str) -> str:
-    row = db.execute(f"{_PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
+    row = db.execute(f"{PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
     return "none" if row is None else str(row[0])
 
 
 def renew_static_claims(db: sqlite3.Connection, agent: str, now: float) -> None:
     db.execute(
         "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
-        f"AND attempt_id IS NULL AND ({_PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
+        f"AND attempt_id IS NULL AND ({PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
         (now + LEASE_S, agent, agent),
     )
 
@@ -194,8 +244,7 @@ def any_task(db: sqlite3.Connection, task_id: str) -> sqlite3.Row:
 
 def ready(db: sqlite3.Connection, task_id: str) -> bool:
     return not db.execute(
-        "SELECT 1 FROM task_deps d JOIN tasks t ON t.id = d.depends_on "
-        "WHERE d.task = ? AND t.state != 'done'",
+        f"{UNFINISHED_DEPENDENCIES} AND d.task = ?",
         (task_id,),
     ).fetchone()
 
@@ -242,6 +291,128 @@ def require_wake_claim(db: sqlite3.Connection, ticket: str, attempt: AttemptRef 
         raise ExtensionError("conflict", "ticket requires its exact admitted managed attempt")
 
 
+def can_reserve_for(db: sqlite3.Connection, project: str, worker: AgentSpec) -> bool:
+    return (
+        not worker.name.startswith(MANAGED_PREFIX)
+        and worker.tools is not ToolMode.READ_ONLY
+        and not managed_project(db, project)
+        and access(db, project, worker.name) == "write"
+    )
+
+
+def next_static_reservation(
+    db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
+) -> StaticReservation | None:
+    return next(static_reservations(db, worker, operation_id=operation_id), None)
+
+
+def static_reservations(
+    db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
+) -> Iterator[StaticReservation]:
+    """Read durable Board work for a current static roster entry, without touching leases."""
+    sql = _STATIC_RESERVATION_ROWS
+    params: tuple[str, ...] = (worker.name,)
+    if operation_id is not None:
+        sql += " AND r.operation_id=?"
+        params += (operation_id,)
+    for row in db.execute(sql + _STATIC_RESERVATION_ORDER, params):
+        project, ticket = row["project"], row["ticket_id"]
+        if can_reserve_for(db, project, worker) and ready(db, ticket):
+            yield StaticReservation(
+                operation_id=row["operation_id"],
+                project=project,
+                ticket_id=ticket,
+                worker=worker.name,
+            )
+
+
+def static_wake_page(
+    db: sqlite3.Connection, worker: AgentSpec, after: BoardWakeCursor | None
+) -> BoardWakePage:
+    """Page raw rows before testing eligibility, so blocked rows consume the same scan budget."""
+    rows: list[sqlite3.Row] = []
+    bound = ""
+    params: tuple[str | int, ...] = (worker.name,)
+    limit = _STATIC_RESERVATION_ORDER + " LIMIT ?"
+    if after is not None:
+        priority, project, number = after
+        # Separate ranges let SQLite seek into the priority index in both cases.
+        rows = db.execute(
+            _STATIC_WAKE_PAGE_ROWS + " AND t.priority=? AND (t.project, t.n) > (?, ?)" + limit,
+            (worker.name, priority, project, number, BOARD_WAKE_PAGE_SIZE),
+        ).fetchall()
+        bound = " AND t.priority < ?"
+        params += (priority,)
+    if remaining := BOARD_WAKE_PAGE_SIZE - len(rows):
+        rows.extend(db.execute(_STATIC_WAKE_PAGE_ROWS + bound + limit, (*params, remaining)))
+    operations = tuple(
+        row["operation_id"]
+        for row in rows
+        if row["operation_id"] is not None
+        and can_reserve_for(db, row["project"], worker)
+        and ready(db, row["ticket_id"])
+    )
+    if len(rows) < BOARD_WAKE_PAGE_SIZE:
+        return BoardWakePage(operations)
+    last = rows[-1]
+    return BoardWakePage(operations, (last["priority"], last["project"], last["n"]))
+
+
+def retire_static_reservation(
+    db: sqlite3.Connection, ticket_id: str, *, operation_id: str | None = None
+) -> bool:
+    """Retire the active operation and release its designation in the Board transaction."""
+    row = db.execute(
+        "UPDATE static_reservations SET active=0 WHERE ticket_id=? AND active=1 "
+        "AND (? IS NULL OR operation_id=?) RETURNING worker",
+        (ticket_id, operation_id, operation_id),
+    ).fetchone()
+    if row is None:
+        return False
+    db.execute(
+        "UPDATE tasks SET designated_worker=NULL, version=version+1 "
+        "WHERE id=? AND designated_worker=?",
+        (ticket_id, row["worker"]),
+    )
+    return True
+
+
+def retire_ineligible_reservations(
+    db: sqlite3.Connection,
+    static_agents: Mapping[str, AgentSpec] | None,
+    now: float,
+    *,
+    ticket_id: str | None = None,
+    project: str | None = None,
+) -> bool:
+    """Recheck current static roster and access before a Board read or claim."""
+    if static_agents is None:
+        return False
+    reservations = db.execute(
+        "SELECT r.operation_id, r.ticket_id, r.worker, t.project FROM static_reservations r "
+        "JOIN tasks t ON t.id=r.ticket_id AND t.designated_worker=r.worker "
+        "WHERE r.active=1 AND (? IS NULL OR r.ticket_id=?) AND (? IS NULL OR t.project=?)",
+        (ticket_id, ticket_id, project, project),
+    ).fetchall()
+    retired = False
+    for row in reservations:
+        name = row["worker"]
+        worker = static_agents.get(name)
+        if worker is None:
+            reason = f"{name} no longer in the static roster"
+        elif worker.tools is ToolMode.READ_ONLY:
+            reason = f"{name} has read-only tools"
+        elif not can_reserve_for(db, row["project"], worker):
+            reason = f"{name} is no longer eligible to claim in {row['project']}"
+        else:
+            continue
+        if retire_static_reservation(db, row["ticket_id"], operation_id=row["operation_id"]):
+            add_event(db, row["ticket_id"], now, "user", "reservation_revoked", reason)
+            log.info("retired Board reservation for %s: %s", row["ticket_id"], reason)
+            retired = True
+    return retired
+
+
 def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:
     rows = db.execute(
         "SELECT * FROM tasks WHERE project = ? AND state = 'open' "
@@ -281,6 +452,7 @@ def set_state(
         params += [expected["version"], expected["attempt_id"]]
     if not db.execute(sql, params).rowcount:
         raise ExtensionError("conflict", f"{task_id} claim changed")
+    retire_static_reservation(db, task_id)
 
 
 def add_event(

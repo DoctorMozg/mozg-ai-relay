@@ -486,10 +486,13 @@ class ClaudeDriver:
         if stream is None or stream.reference != reference:
             return DriverInspection(False)
         with stream.state:
-            activity = TurnActivity(
-                stream.turn_generation, stream.turn is not None and not stream.turn.done
-            )
-            return DriverInspection(self.attach(reference), tuple(stream.events), activity)
+            running = self.attach(reference)
+            activity = None
+            if running and stream.identity_verified:
+                activity = TurnActivity(
+                    stream.turn_generation, stream.turn is not None and not stream.turn.done
+                )
+            return DriverInspection(running, tuple(stream.events), activity)
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream

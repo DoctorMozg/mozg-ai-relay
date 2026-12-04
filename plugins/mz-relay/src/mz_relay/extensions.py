@@ -8,14 +8,16 @@ import pkgutil
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
-from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, ToolMode
+from mz_relay.message_wake import BoardWakeCursor, BoardWakePage
+from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import Event, Store
 
 log = logging.getLogger(__name__)
@@ -23,6 +25,7 @@ log = logging.getLogger(__name__)
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 EVENT_BATCH = 200
 EVENT_WAIT_S = 1.0
+BOARD_RESERVATION_ACTIONS = frozenset({"reserve", "revoke_reservation"})
 CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS mz_ext_cursor("
     "id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
@@ -74,6 +77,8 @@ class ToolCall:
     now: float
     db: sqlite3.Connection
     managed: ManagedAccess | None = None
+    static_agents: Mapping[str, AgentSpec] | None = None
+    planner: PlannerScope | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,7 @@ class HumanCall:
     args: Mapping[str, object]
     now: float
     db: sqlite3.Connection
+    static_agents: Mapping[str, AgentSpec] | None = None
 
 
 def object_schema(properties: dict[str, object], required: Sequence[str] = ()) -> dict[str, object]:
@@ -165,9 +171,10 @@ class ExtTool:
     name: str
     description: str
     input_schema: Mapping[str, object]
-    # Mutating tools are hidden from and refused for read_only agents.
+    # Domain mutations are hidden from and refused for read_only agents.
     mutates: bool
     handler: Callable[[ToolCall], dict[str, object]]
+    planner_only: bool = False
 
     def __post_init__(self) -> None:
         if TOOL_NAME_RE.fullmatch(self.name) is None:
@@ -278,19 +285,52 @@ class Extensions:
         with board.lock:
             return all(access(board.db, project, agent) != "none" for agent in agents)
 
+    def board_wake_page(self, worker: AgentSpec, after: BoardWakeCursor | None) -> BoardWakePage:
+        """Read one bounded page in Board priority order, without running tools."""
+        from mz_relay.ext.board_data import static_wake_page
+
+        board = self._loaded.get("board")
+        if board is None:
+            return BoardWakePage()
+        with board.lock:
+            return static_wake_page(board.db, worker, after)
+
+    @contextmanager
+    def board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
+        """Hold Board's writer boundary across the final check and admitted launch."""
+        from mz_relay.ext.board_data import next_static_reservation, transaction
+
+        board = self._loaded.get("board")
+        if board is None:
+            yield False
+            return
+        with board.lock, transaction(board.db):
+            yield next_static_reservation(board.db, worker, operation_id=operation_id) is not None
+
     def brief_lines(self, caller: AgentSpec) -> list[str]:
         """Each extension's brief line for this agent, in name order; empty ones are left out."""
         lines = (self._loaded[name].ext.brief(caller) for name in self.names())
         return [f"- {line}" for line in lines if line]
 
     def tools_for(
-        self, caller: AgentSpec, managed: ManagedAccess | None = None
+        self,
+        caller: AgentSpec,
+        managed: ManagedAccess | None = None,
+        *,
+        planner: PlannerScope | None = None,
     ) -> list[dict[str, object]]:
         """The MCP tool entries this agent may call, named <extension>_<tool>."""
+        from mz_relay.ext.board_observation import allows_feed
+
         listed: list[dict[str, object]] = []
         for name in self.names():
-            for tool in self._loaded[name].tools.values():
+            loaded = self._loaded[name]
+            for tool in loaded.tools.values():
                 full_name = f"{name}_{tool.name}"
+                if tool.planner_only:
+                    with loaded.lock:
+                        if managed is not None or not allows_feed(loaded.db, planner, caller.name):
+                            continue
                 if managed is not None:
                     if not managed.permits_tool(caller, full_name):
                         continue
@@ -320,6 +360,9 @@ class Extensions:
         args: Mapping[str, object],
         now: float,
         managed: ManagedAccess | None = None,
+        *,
+        static_agents: Mapping[str, AgentSpec] | None = None,
+        planner: PlannerScope | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
         if managed is not None:
@@ -330,12 +373,20 @@ class Extensions:
                 "not_allowed", f"{full_name} changes state; {caller.name} has read_only tools"
             )
         with loaded.lock:
+            call = ToolCall(caller, args, now, loaded.db, managed, static_agents, planner)
             return self._run(
-                full_name, lambda: tool.handler(ToolCall(caller, args, now, loaded.db, managed))
+                full_name,
+                lambda: tool.handler(call),
             )
 
     def human(
-        self, ext_name: str, action_name: str, args: Mapping[str, object], now: float
+        self,
+        ext_name: str,
+        action_name: str,
+        args: Mapping[str, object],
+        now: float,
+        *,
+        static_agents: Mapping[str, AgentSpec] | None = None,
     ) -> dict[str, object]:
         loaded = self._loaded.get(ext_name)
         action = None if loaded is None else loaded.actions.get(action_name)
@@ -345,7 +396,9 @@ class Extensions:
             )
         with loaded.lock:
             label = f"{ext_name}.{action_name}"
-            return self._run(label, lambda: action.handler(HumanCall(args, now, loaded.db)))
+            return self._run(
+                label, lambda: action.handler(HumanCall(args, now, loaded.db, static_agents))
+            )
 
     def pump(self, store: Store, now: float) -> int:
         """Hands every extension the events after its cursor; returns how many it handed over."""

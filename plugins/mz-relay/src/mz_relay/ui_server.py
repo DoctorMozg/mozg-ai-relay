@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
+from mz_relay.extensions import BOARD_RESERVATION_ACTIONS
 from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
@@ -287,7 +288,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif path.startswith("/api/ext/") and path.count("/") == 4:
             _, _, _, ext, action = path.split("/")
             args = {"ext": ext, "action": action, "args": body}
-            self._json(HTTPStatus.OK, self._relay("ext_human", args))
+            relay = (
+                self._operator_relay
+                if ext == "board" and action in BOARD_RESERVATION_ACTIONS
+                else self._relay
+            )
+            self._json(HTTPStatus.OK, relay("ext_human", args))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
 

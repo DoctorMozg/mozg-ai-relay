@@ -46,7 +46,7 @@ from mz_relay.message_wake import MessageWake, WakeLauncher, launch_static
 from mz_relay.paths import Paths
 from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
-from mz_relay.roster import Harness, RosterCache
+from mz_relay.roster import AgentSpec, Harness, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
 from mz_relay.store import Store
 from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
@@ -258,7 +258,15 @@ class RelayDaemon:
         self._store, self._extensions = store, extensions
         self._wake_roster = roster
         launch = self._cfg.wake_launcher or partial(launch_static, self._paths)
-        self._message_wake = MessageWake(self._paths, store.wakes, self._clock, launch)
+        board_work = extensions.board_wake_page if "board" in extensions.names() else None
+        self._message_wake = MessageWake(
+            self._paths,
+            store.wakes,
+            self._clock,
+            launch,
+            board_work=board_work,
+            board_admission=self._board_wake_admission,
+        )
         self._engine = DeliveryEngine(
             EngineDeps(
                 store=store,
@@ -506,6 +514,11 @@ class RelayDaemon:
             except Exception:
                 log.exception("managed reconciliation pass failed")
             self._stop.wait(POLL_S)
+
+    @contextlib.contextmanager
+    def _board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
+        with self._extensions.board_wake_admission(worker, operation_id) as eligible:
+            yield eligible and self._wake_roster.current().agents.get(worker.name) == worker
 
     def _wake_messages(self) -> None:
         while not self._stop.is_set() and not self._service.stop_requested.is_set():
