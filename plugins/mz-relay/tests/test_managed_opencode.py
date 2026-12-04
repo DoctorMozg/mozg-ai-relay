@@ -8,8 +8,9 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from mz_relay.identity import ManagedIdentity
@@ -22,14 +23,17 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    ProbeState,
 )
-from mz_relay.managed.opencode_driver import OpenCodeDriver
+from mz_relay.managed.keeper import _Keeper
+from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
+from mz_relay.managed.opencode_driver import OpenCodeDriver, _NativeError
 from mz_relay.managed.resources import ResolvedGuide, ResolvedResources, ResolvedSkill
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.paths import Paths, user_home
-from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
+from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE, AttemptAuth
 from mz_relay.roster import Harness, Label, ToolMode
-from relay_rig import ServiceRig
+from relay_rig import FakeClock, ServiceRig
 from test_managed_identity import PROOF, add_worker
 from test_managed_identity import launch as register_attempt
 from test_managed_identity import managed_rig as managed_rig
@@ -107,8 +111,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 return
             time.sleep(0.15)
+        elif path.endswith("/inbox"):
+            inbox = Path("native-inbox")
+            data = json.loads(inbox.read_text()) if inbox.exists() else []
         elif path.endswith("/message"):
-            data = list(reversed(messages))
+            history = Path("native-history")
+            if "type=assistant" not in url.query and history.exists():
+                data = json.loads(history.read_text())
+            else:
+                data = list(reversed(messages))
         elif path.endswith("/prompt"):
             assert isinstance(body["text"], str) and "parts" not in body
             code = {"invalid": 400, "ambiguous": 503}.get(body["text"], 200)
@@ -195,6 +206,273 @@ def wire(launch: LaunchRequest) -> list[list[object]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+class IdleWire:
+    def __init__(self, session: str, workspace: Path) -> None:
+        self.session = session
+        self.workspace = workspace
+        self.prompts: list[str] = []
+        self.history: list[dict[str, object]] = []
+        self.inbox: list[str] = []
+        self.receipt = "exact"
+        self.waiting = False
+        self.foreign = False
+
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+        deadline: float | None = None,
+    ) -> object:
+        assert self.session in path
+        if path.endswith("/prompt"):
+            assert method == "POST"
+            assert body is not None
+            prompt = body["id"]
+            assert isinstance(prompt, str)
+            self.prompts.append(prompt)
+            if self.receipt == "lost":
+                raise TimeoutError
+            if self.receipt == "rejected":
+                raise _NativeError(400)
+            if self.receipt == "malformed":
+                return None
+            session = self.session if self.receipt == "exact" else "ses_foreign"
+            return {"type": "user", "id": prompt, "sessionID": session}
+        if path.endswith("/wait"):
+            assert method == "POST"
+            assert deadline is not None
+            if self.waiting:
+                raise TimeoutError
+            return None
+        if path.endswith("/inbox"):
+            return self.inbox
+        if "/message?" in path:
+            return [] if "type=assistant" in path else self.history
+        return {
+            "id": "ses_foreign" if self.foreign else self.session,
+            "location": {"directory": str(self.workspace)},
+        }
+
+    def settle(self, *prompts: str) -> None:
+        turns: list[dict[str, object]] = []
+        for index, prompt in reversed(list(enumerate(prompts, start=1))):
+            turns.extend(
+                [
+                    {
+                        "type": "assistant",
+                        "id": f"response-{index}",
+                        "finish": "stop",
+                        "time": {"completed": 10 * index + 1},
+                    },
+                    {"type": "user", "id": prompt, "time": {"created": 10 * index}},
+                ]
+            )
+        self.history = [
+            {
+                "type": "idle",
+                "id": "idle-1",
+                "outcome": "succeeded",
+                "time": {"created": 10 * len(prompts) + 2},
+            },
+            *turns,
+        ]
+
+
+@pytest.fixture
+def idle_opencode(
+    launch: LaunchRequest, monkeypatch: pytest.MonkeyPatch
+) -> tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock]:
+    driver = OpenCodeDriver()
+    session = NativeSession("ses_idle")
+    process = Mock(poll=Mock(return_value=None))
+    driver._session, driver._process, driver._workspace = session, process, launch.workspace.path
+    native = IdleWire(session.reference, launch.workspace.path)
+    monkeypatch.setattr(driver, "_api", native)
+    close = Mock()
+    monkeypatch.setattr(driver, "_close", close)
+    clock = FakeClock()
+    keeper = _Keeper(
+        launch.workspace.path,
+        KeeperStatus(
+            launch.attempt,
+            KeeperPhase.RUNNING,
+            native=session,
+            probe=ProbeState.SUCCEEDED,
+            capabilities=driver.validate(launch.profile),
+        ),
+        launch,
+        AttemptAuth(launch.attempt, PROOF),
+        now=clock.now,
+    )
+    return driver, keeper, native, clock, close
+
+
+def test_opencode_queued_and_running_followup_requires_terminal_history(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+) -> None:
+    driver, keeper, native, clock, close = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    first = native.prompts[-1]
+    native.settle(first)
+    keeper.inspect(driver)
+    clock.advance(299)
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    followup = native.prompts[-1]
+    native.inbox = [followup]
+    clock.advance(300)
+    assert keeper.inspect(driver).idle_generation is None
+    native.inbox = []
+    assert keeper.inspect(driver).idle_generation is None  # /wait alone misses absent history.
+    native.settle(first, followup)
+    terminal = native.history.pop(0)
+    native.history.pop(0)
+    assert keeper.inspect(driver).idle_generation is None
+    native.settle(first, followup)
+    native.history[0] = {**terminal, "outcome": {"type": "succeeded"}}
+    assert keeper.inspect(driver).idle_generation is None
+    native.history[0] = terminal
+    assistant = native.history[1]
+    native.history[1] = {**assistant, "time": {"completed": True}}
+    assert keeper.inspect(driver).idle_generation is None
+    native.history[1] = assistant
+    native.waiting = True
+    assert keeper.inspect(driver).idle_generation is None
+    native.waiting = False
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(299)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(1)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RELEASED
+    close.assert_called_once()
+
+
+@pytest.mark.parametrize("receipt", ["lost", "foreign", "malformed"])
+def test_opencode_retains_unconfirmed_prompt_until_exact_history_accounts_for_it(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock], receipt: str
+) -> None:
+    driver, keeper, native, _, _ = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    native.receipt = receipt
+    assert driver.deliver(delivery) is DeliveryAcceptance.UNKNOWN
+    unconfirmed = native.prompts[-1]
+    native.receipt = "exact"
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    latest = native.prompts[-1]
+    native.settle(latest)
+    assert driver.inspect(session).activity is None
+    native.settle(unconfirmed, latest)
+    native.foreign = True
+    assert driver.inspect(session).activity is None
+    native.foreign = False
+    idle = driver.inspect(session).activity
+    assert idle is not None
+    assert not idle.busy
+
+    native.receipt = "rejected"
+    assert driver.deliver(delivery) is DeliveryAcceptance.REJECTED
+    current = driver.inspect(session).activity
+    assert current is not None
+    assert not current.busy
+    assert current.generation > idle.generation
+
+
+def test_opencode_release_rechecks_generation_after_an_accepted_followup(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    driver, keeper, native, clock, close = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    native.settle(native.prompts[-1])
+    keeper.inspect(driver)
+    clock.advance(300)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+    inspect = keeper.inspect
+
+    def inspect_with_arrival(driver: OpenCodeDriver) -> KeeperStatus:
+        state = inspect(driver)
+        assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+        native.settle(*native.prompts)
+        return state
+
+    monkeypatch.setattr(keeper, "inspect", inspect_with_arrival)
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RUNNING
+    assert keeper.status.idle_generation is None
+    close.assert_not_called()
+
+
+def test_opencode_release_holds_the_input_lock_through_close(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+) -> None:
+    driver, keeper, native, clock, close = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    native.settle(native.prompts[-1])
+    keeper.inspect(driver)
+    clock.advance(300)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+
+    def competing_delivery(_process: object) -> None:
+        assert driver.deliver(delivery) is DeliveryAcceptance.REJECTED
+
+    close.side_effect = competing_delivery
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RELEASED
+    assert len(native.prompts) == 1
+
+
+def test_opencode_explicit_stop_works_while_input_is_busy(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+) -> None:
+    driver, keeper, _, _, close = idle_opencode
+    with driver._transition:
+        keeper.dispatch(
+            driver, {"operation": "stop", "proof": PROOF, "attempt": asdict(keeper.auth.attempt)}
+        )
+    assert keeper.status.phase is KeeperPhase.STOPPED
+    close.assert_called_once()
+
+
+def test_opencode_reads_idle_witness_over_the_native_lease(
+    launch: LaunchRequest, native: tuple[OpenCodeDriver, NativeSession]
+) -> None:
+    driver, session = native
+    assert driver.deliver(DeliveryRequest(session, "alice", "message-1", "task")) is (
+        DeliveryAcceptance.ACCEPTED
+    )
+    body = next(body for _, path, body in wire(launch) if str(path).endswith("/prompt"))
+    assert isinstance(body, dict)
+    prompt = body["id"]
+    assert isinstance(prompt, str)
+    evidence = IdleWire(session.reference, launch.workspace.path)
+    evidence.settle(prompt)
+    (launch.workspace.path / "native-history").write_text(json.dumps(evidence.history))
+    activity = driver.inspect(session).activity
+    assert activity is not None
+    assert not activity.busy
+    (launch.workspace.path / "native-inbox").write_text(json.dumps([prompt]))
+    activity = driver.inspect(session).activity
+    assert activity is not None
+    assert activity.busy
 
 
 def test_v2_scope_and_delivery(

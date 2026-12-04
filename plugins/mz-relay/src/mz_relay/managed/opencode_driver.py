@@ -13,7 +13,8 @@ import socket
 import subprocess
 import threading
 import time
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from urllib.parse import quote
@@ -31,6 +32,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    TurnActivity,
     safe_identifier,
     wire_items,
     wire_object,
@@ -46,6 +48,8 @@ _MCP = "mz_relay"
 _PEERS = f"{_MCP}_peers"
 _BOOTSTRAP = f"Call {_PEERS} once with no arguments, then end this turn. Do not use other tools."
 _IO_S = 2.0
+_IDLE_IO_S = 0.35
+_IDLE_HISTORY_LIMIT = 128
 _START_S = 15.0
 _MAX_RESPONSE = 4 * 1024 * 1024
 _READ_ACTIONS = ("read", "glob", "grep", "list", "skill", f"{_MCP}_*")
@@ -55,6 +59,71 @@ class _NativeError(RuntimeError):
     def __init__(self, status: int = 0) -> None:
         super().__init__(f"OpenCode V2 request failed (status {status})")
         self.status = status
+
+
+def _message_time(message: dict[str, object], key: str) -> int | None:
+    stamp = wire_object(message.get("time", {})).get(key)
+    return stamp if type(stamp) is int and stamp >= 0 else None
+
+
+def _message_id(message: dict[str, object]) -> str | None:
+    value = message.get("id")
+    return value if isinstance(value, str) and safe_identifier(value, 256) else None
+
+
+def _completion(message: dict[str, object], idle_at: int) -> int | None:
+    if message.get("finish") != "stop" or _message_id(message) is None:
+        return None
+    completed = _message_time(message, "completed")
+    return completed if completed is not None and completed <= idle_at else None
+
+
+def _settled_prompts(history: list[object], latest: str) -> set[str]:
+    """Recognize the verified newest-first terminal history without retaining content."""
+    if len(history) < 3:
+        return set()
+    marker, assistant = map(wire_object, history[:2])
+    idle_at = _message_time(marker, "created")
+    if (
+        marker.get("type") != "idle"
+        or marker.get("outcome") != "succeeded"
+        or _message_id(marker) is None
+        or idle_at is None
+        or assistant.get("type") != "assistant"
+    ):
+        return set()
+    completed = _completion(assistant, idle_at)
+    if completed is None:
+        return set()
+    settled: set[str] = set()
+    for entry in map(wire_object, history[2:]):
+        kind = entry.get("type")
+        if kind == "assistant":
+            if completed is None:
+                completed = _completion(entry, idle_at)
+        elif kind == "user":
+            message = _message_id(entry)
+            created = _message_time(entry, "created")
+            if (
+                message is None
+                or (not settled and message != latest)
+                or created is None
+                or completed is None
+                or completed < created
+            ):
+                break
+            settled.add(message)
+            completed = None
+        elif (
+            kind != "idle"
+            or not settled
+            or completed is not None
+            or entry.get("outcome") != "succeeded"
+            or _message_id(entry) is None
+            or _message_time(entry, "created") is None
+        ):
+            break
+    return settled
 
 
 def _remaining(deadline: float) -> float:
@@ -153,6 +222,9 @@ class OpenCodeDriver:
         self._initial = ""
         self._preload: tuple[str, ...] = ()
         self._transition = threading.Lock()
+        self._generation = 0
+        self._latest_prompt: str | None = None
+        self._pending_prompts: set[str] = set()
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         if profile.harness is not Harness.OPENCODE or profile.account != "env":
@@ -171,7 +243,11 @@ class OpenCodeDriver:
         if version.stdout.strip() not in {b"opencode v2.4.2", b"2.4.2", b"v2.4.2"}:
             raise ValueError("managed OpenCode requires verified V2 version 2.4.2")
         return DriverCapabilities(
-            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+            native_preload=True,
+            delivery=True,
+            inspection=True,
+            readiness_probe=True,
+            turn_activity=True,
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -342,6 +418,10 @@ class OpenCodeDriver:
     def _path(reference: NativeSession) -> str:
         return "/api/session/" + quote(reference.reference, safe="")
 
+    @staticmethod
+    def _wait_path(reference: NativeSession) -> str:
+        return "/api/experimental/session/" + quote(reference.reference, safe="") + "/wait"
+
     def _prompt(
         self,
         session: NativeSession,
@@ -353,9 +433,19 @@ class OpenCodeDriver:
         body: dict[str, object] = {"id": message, "text": text, "delivery": "queue"}
         if self._preload:
             body["skills"] = [{"id": skill} for skill in self._preload]
-        result = wire_object(
-            self._api("POST", self._path(session) + "/prompt", body=body, deadline=deadline)
-        )
+        previous = self._latest_prompt
+        self._generation += 1
+        self._latest_prompt = message
+        self._pending_prompts.add(message)
+        try:
+            result = wire_object(
+                self._api("POST", self._path(session) + "/prompt", body=body, deadline=deadline)
+            )
+        except _NativeError as error:
+            if error.status in _PROMPT_REJECTED:
+                self._pending_prompts.remove(message)
+                self._latest_prompt = previous
+            raise
         if (result.get("type"), result.get("id"), result.get("sessionID")) != (
             "user",
             message,
@@ -412,7 +502,56 @@ class OpenCodeDriver:
             events = tuple(event for _, event in self._tools(reference)[-OBSERVATION_LIMIT:])
         except (_NativeError, TimeoutError, KeyError, ValueError):
             events = ()
-        return DriverInspection(self._owns(reference), events)
+        activity = None
+        if self._transition.acquire(blocking=False):
+            try:
+                activity = self._activity(reference)
+            finally:
+                self._transition.release()
+        running = self._owns(reference)
+        return DriverInspection(running, events, activity if running else None)
+
+    def _activity(self, reference: NativeSession) -> TurnActivity | None:
+        latest = self._latest_prompt
+        if not self._owns(reference) or latest is None:
+            return None
+        deadline = time.monotonic() + _IDLE_IO_S
+        path = self._path(reference)
+        try:
+            session = wire_object(self._api("GET", path, deadline=deadline))
+            if not self._matches(session, reference.reference):
+                return None
+            if self._api("POST", self._wait_path(reference), deadline=deadline) is not None:
+                return None
+            if wire_items(self._api("GET", path + "/inbox", deadline=deadline)):
+                return TurnActivity(self._generation, True)
+            history = wire_items(
+                self._api(
+                    "GET",
+                    f"{path}/message?limit={_IDLE_HISTORY_LIMIT}&order=desc",
+                    deadline=deadline,
+                )
+            )
+            settled = _settled_prompts(history, latest)
+        except (_NativeError, TimeoutError, ValueError):
+            log.debug("OpenCode activity could not be verified")
+            return None
+        self._pending_prompts.difference_update(settled)
+        if latest not in settled or self._pending_prompts:
+            return None
+        return TurnActivity(self._generation, False)
+
+    @contextmanager
+    def idle_release(self, reference: NativeSession, generation: int) -> Iterator[bool]:
+        if not self._transition.acquire(blocking=False):
+            yield False
+            return
+        try:
+            yield self._generation == generation and self._activity(reference) == TurnActivity(
+                generation, False
+            )
+        finally:
+            self._transition.release()
 
     def probe(self, request: ProbeRequest) -> bool:
         if not self._transition.acquire(timeout=_remaining(request.deadline)):
@@ -429,7 +568,7 @@ class OpenCodeDriver:
         session, deadline = request.session, request.deadline
         if not self._owns(session):
             return False
-        wait = "/api/experimental/session/" + quote(session.reference, safe="") + "/wait"
+        wait = self._wait_path(session)
         self._api("POST", wait, deadline=deadline)
         if request.refresh:
             mcp = f"/api/experimental/mcp/{_MCP}"
