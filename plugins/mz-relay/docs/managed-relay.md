@@ -103,6 +103,37 @@ An empty list blocks every peer. A recipient with no entry keeps its existing ro
 
 The list governs new sends and dispatch retries. Messages already in Relay's queue retain their status. A malformed roster edit leaves the last valid roster active. A local process that claims a static recipient's name can still register an inbox or delivery route for it. Managed recipients authenticate their registration. The policy assumes peer processes cannot read the operator's or another caller's credentials or modify Relay's local data.
 
+## Enroll a static worker for automatic wake
+
+From the operator terminal, enroll an existing Codex or Claude roster identity
+using the local operator capability. The repository alias in `managed.toml`
+must point to the worker's roster workspace. The profile must match the
+worker's harness and account label, and its `account` must be the absolute
+path to the roster's Codex home or Claude config directory. Use an existing
+session UUID from that account and workspace. Relay verifies the roster
+owner and rejects ambiguous routes, UUIDs saved under another identity even
+when offline, and persisted Codex cutover routes. If another online
+registration could be using that account and Relay cannot verify its
+session, disconnect it or establish its native binding before enrolling.
+Reconcile a retained foreign UUID through its owning identity before
+attempting an automatic wake.
+
+```sh
+mz-relay wake enroll build-agent --repository main --profile local-codex --session "$session_id"
+mz-relay wake stop build-agent
+mz-relay wake enable build-agent
+```
+
+Static wake currently supports Codex 0.173.0 and Claude Code 2.1.332. The
+enrollment command checks the executable version and local sign-in status
+separately. On wake, Relay resumes the exact session and supplies its MCP
+configuration with the enrolled roster name. Named orchestrator
+capabilities remain protected even with an empty managed scope. Automatic
+wake for a proof-scoped planner needs separate enrollment support.
+Stopping pauses future launches
+while leaving the current process alone. Re-enrolling a stopped identity
+keeps it stopped until the operator enables it.
+
 ## Create, save and start the team
 
 The sample uses dedicated Git worktrees. Before starting the team, create an owner-only `worktrees/` directory in the Relay state directory, outside the source checkout and Git store. With `MZ_RELAY_HOME` set, this is `$MZ_RELAY_HOME/state/worktrees`. Otherwise it is `${XDG_STATE_HOME:-$HOME/.local/state}/mz-relay/worktrees` for the local OS account. Use mode `0700` for the directory.

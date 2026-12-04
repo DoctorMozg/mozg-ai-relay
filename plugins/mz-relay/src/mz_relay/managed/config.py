@@ -195,6 +195,9 @@ class ManagedConfig:
         authority = self._orchestrators.get(principal)
         return authority is not None and _matches(proof, authority.digest)
 
+    def is_protected_orchestrator(self, principal: str) -> bool:
+        return principal in self._orchestrators
+
     def authorize_orchestrator(
         self,
         registration: Registration,

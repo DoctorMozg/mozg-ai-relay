@@ -266,6 +266,7 @@ class RelayDaemon:
             launch,
             board_work=board_work,
             board_admission=self._board_wake_admission,
+            project_lock=self._service.project_lock,
         )
         self._engine = DeliveryEngine(
             EngineDeps(

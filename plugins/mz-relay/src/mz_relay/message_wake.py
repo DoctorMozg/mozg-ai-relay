@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
 import os
 import sqlite3
@@ -10,16 +11,19 @@ import threading
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
 from mz_relay.clock import Clock
+from mz_relay.errors import RelayError
+from mz_relay.install import toml_string
 from mz_relay.launcher import daemon_env
 from mz_relay.managed.config import ManagedConfigError, _read_private
-from mz_relay.managed.keeper_client import ProcessIdentity
+from mz_relay.managed.keeper_client import ProcessIdentity, write_record
 from mz_relay.paths import Paths
 from mz_relay.roster import NAME_RE, AgentSpec, Harness, Roster
+from mz_relay.wake_enrollment import NativeBinding, native_command
 
 log = logging.getLogger(__name__)
 
@@ -103,10 +107,12 @@ class WakeRecords:
         db: sqlite3.Connection,
         lock: AbstractContextManager[object],
         transaction: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        registration_lock: AbstractContextManager[object],
     ) -> None:
         self._db = db
         self._lock = lock
         self._transaction = transaction
+        self.registration_lock = registration_lock
 
     def states(self, now: float) -> dict[str, str]:
         with self._lock:
@@ -353,6 +359,7 @@ def launch_static(paths: Paths, spec: AgentSpec, argv: tuple[str, ...]) -> Proce
 class Enrollment:
     command: tuple[str, ...]
     stopped: bool
+    native: NativeBinding | None = None
 
 
 def _enrollments(data: bytes | None) -> dict[str, Enrollment]:
@@ -368,6 +375,11 @@ def _enrollments(data: bytes | None) -> dict[str, Enrollment]:
             raise ValueError("invalid agent enrollment")
         command = entry.get("command")
         stopped = entry.get("stopped", False)
+        if "native" in entry:
+            if set(entry) - {"native", "stopped"} or not isinstance(stopped, bool):
+                raise ValueError(f"invalid native binding or stop setting for {name}")
+            enrolled[name] = Enrollment((), stopped, NativeBinding.parse(entry["native"]))
+            continue
         if (
             set(entry) - {"command", "stopped"}
             or not isinstance(stopped, bool)
@@ -379,6 +391,68 @@ def _enrollments(data: bytes | None) -> dict[str, Enrollment]:
             raise ValueError(f"invalid command or stop setting for {name}")
         enrolled[name] = Enrollment(tuple(command), stopped)
     return enrolled
+
+
+@contextmanager
+def _enrollment_lock(directory: Path, *, shared: bool) -> Iterator[None]:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def store_enrollment(
+    paths: Paths, name: str, *, binding: NativeBinding | None = None, stopped: bool | None = None
+) -> bool:
+    if not NAME_RE.fullmatch(name) or (binding is None) == (stopped is None):
+        raise ValueError("expected an exact agent and one enrollment action")
+    path = paths.config_dir / "wake.toml"
+    with _enrollment_lock(path.parent, shared=False):
+        enrollments = _enrollments(_read_private(path, "wake.toml", CONFIG_LIMIT))
+        previous = enrollments.get(name)
+        if binding is not None:
+            if any(
+                worker != name
+                and entry.native is not None
+                and entry.native.session == binding.session
+                for worker, entry in enrollments.items()
+            ):
+                raise RelayError(
+                    "wake_enrollment_refused", "native session belongs to another enrollment"
+                )
+            updated = Enrollment((), previous is not None and previous.stopped, binding)
+        elif previous is not None and stopped is not None:
+            updated = replace(previous, stopped=stopped)
+        else:
+            raise RelayError("wake_enrollment_refused", "the exact roster identity is not enrolled")
+        if updated == previous:
+            return updated.stopped
+        enrollments[name] = updated
+        lines: list[str] = []
+        for worker, entry in sorted(enrollments.items()):
+            lines.extend(
+                (f"[agents.{toml_string(worker)}]", f"stopped = {str(entry.stopped).lower()}")
+            )
+            if entry.native is not None:
+                native = entry.native
+                lines.extend(
+                    (
+                        f"[agents.{toml_string(worker)}.native]",
+                        f"repository = {toml_string(native.repository)}",
+                        f"profile = {toml_string(native.profile)}",
+                        f"session = {toml_string(native.session)}",
+                        f"authorization = {toml_string(native.authorization)}",
+                    )
+                )
+            else:
+                lines.append("command = [" + ", ".join(map(toml_string, entry.command)) + "]")
+        data = ("\n".join(lines) + "\n").encode()
+        if len(data) > CONFIG_LIMIT:
+            raise RelayError("wake_enrollment_refused", "wake.toml would exceed its size limit")
+        write_record(path, data)
+        return updated.stopped
 
 
 def _group_exists(pid: int) -> bool:
@@ -409,13 +483,16 @@ class MessageWake:
         *,
         board_work: Callable[[AgentSpec, BoardWakeCursor | None], BoardWakePage] | None = None,
         board_admission: Callable[[AgentSpec, str], AbstractContextManager[bool]] | None = None,
+        project_lock: Callable[[], AbstractContextManager[object]] = nullcontext,
     ) -> None:
+        self._paths = paths
         self._path = paths.config_dir / "wake.toml"
         self._records = records
         self._clock = clock
         self._launch = launch
         self._board_work = board_work
         self._board_admission = board_admission
+        self._project_lock = project_lock
         self._board_after: dict[str, BoardWakeCursor] = {}
         self._board_worker = ""
         self._config_error = False
@@ -461,15 +538,8 @@ class MessageWake:
                 if self._board_work is not None and not self._records.online(name):
                     board_workers[name] = (spec, enrollment)
                 continue
-            if (
-                stopping()
-                or self._config().get(name) != enrollment
-                or self._records.online(name)
-                or not self._records.pending(name, self._clock.now())
-            ):
+            if not self._start(spec, enrollment, stopping):
                 self._records.cancel_before_spawn(name)
-                continue
-            self._start(spec, enrollment.command)
         if board_workers and not stopping():
             # One raw page per pass, rotating over enrolled workers with no message launch.
             name = min(board_workers, key=lambda worker: (worker <= self._board_worker, worker))
@@ -495,17 +565,7 @@ class MessageWake:
                 self._board_after[spec.name] = page.after
             return
 
-        @contextmanager
-        def admission() -> Iterator[bool]:
-            with admit(spec, operation) as eligible:
-                yield (
-                    eligible
-                    and self._config().get(spec.name) == enrollment
-                    and not stopping()
-                    and not self._records.online(spec.name)
-                )
-
-        if not self._start(spec, enrollment.command, admission=admission()):
+        if not self._start(spec, enrollment, stopping, admission=admit(spec, operation)):
             self._records.cancel_board_before_spawn(spec.name, operation)
 
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
@@ -527,24 +587,57 @@ class MessageWake:
     def _start(
         self,
         spec: AgentSpec,
-        argv: tuple[str, ...],
+        enrollment: Enrollment,
+        stopping: Callable[[], bool],
         *,
         admission: AbstractContextManager[bool] | None = None,
     ) -> bool:
         attempted = False
         process: ProcessIdentity | None = None
+        # Match Board tool handlers, including proof-scoped feeds: project, registration, Board.
+        project = self._project_lock() if enrollment.native is not None else nullcontext()
+        registration = (
+            self._records.registration_lock if enrollment.native is not None else nullcontext()
+        )
         try:
-            with admission if admission is not None else nullcontext(True) as eligible:
-                if not eligible:
+            with (
+                project,
+                _enrollment_lock(self._path.parent, shared=True),
+                registration,
+                admission if admission is not None else nullcontext(True) as eligible,
+            ):
+                if (
+                    not eligible
+                    or stopping()
+                    or self._config().get(spec.name) != enrollment
+                    or self._records.online(spec.name)
+                    or (
+                        admission is None
+                        and not self._records.pending(spec.name, self._clock.now())
+                    )
+                ):
                     return False
+                argv = enrollment.command
+                if enrollment.native is not None:
+                    try:
+                        native = native_command(self._paths, spec, enrollment.native)
+                        if stopping():
+                            return False
+                        argv = native.argv
+                        native.check_executable()
+                    except (RelayError, OSError) as exc:
+                        log.warning(
+                            "native wake enrollment unavailable for %s (%s)", spec.name, exc
+                        )
+                        return False
                 attempted = True
                 process = self._launch(spec, argv)
         except Exception as exc:
             if not attempted:
-                log.exception("Board wake admission failed for %s", spec.name)
+                log.exception("wake admission failed for %s", spec.name)
                 return False
             if process is not None:
-                log.exception("Board wake admission failed after launch for %s", spec.name)
+                log.exception("wake admission failed after launch for %s", spec.name)
             elif isinstance(exc, OSError):
                 self._records.transition(spec.name, "dispatching", "failed", self._clock.now())
                 log.warning("message wake for %s failed (%s)", spec.name, type(exc).__name__)

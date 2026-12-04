@@ -32,11 +32,13 @@ from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
 from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
 from mz_relay.launcher import PLUGIN_DIR, DaemonLauncher
+from mz_relay.managed.config import load_managed_config
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import DriverRegistry
 from mz_relay.managed.keeper import run_keeper
 from mz_relay.managed.keeper_client import KEEPER_COMMAND, KeeperError
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
+from mz_relay.message_wake import store_enrollment
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import read_codex_reconnect_proof
 from mz_relay.procs import run_in_group
@@ -45,6 +47,7 @@ from mz_relay.roster import Harness, load_roster
 from mz_relay.service import CONTEXT_EXTEND_MAX, LOG_LIMIT_DEFAULT, LOG_LIMIT_MAX
 from mz_relay.tool_backend import MCP_HARNESSES, run_mcp
 from mz_relay.ui_server import UiServer, write_launch_page
+from mz_relay.wake_enrollment import validate_binding
 
 log = logging.getLogger(__name__)
 
@@ -216,6 +219,16 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--ui", action="store_true", help="serve the local operator UI")
     daemon.add_argument("--ui-port", type=_port, metavar="PORT", help="UI port (default 0)")
     commands.add_parser("stop", help="shut down the running relayd")
+    wake = commands.add_parser("wake", help="manage local enrollment for static wake")
+    wake_actions = wake.add_subparsers(dest="wake_action", metavar="<action>", required=True)
+    enroll = wake_actions.add_parser("enroll", help="enroll a verified native session")
+    enroll.add_argument("name")
+    enroll.add_argument("--repository", required=True, help="authorized repository alias")
+    enroll.add_argument("--profile", required=True, help="authorized local account profile")
+    enroll.add_argument("--session", required=True, help="existing native session UUID")
+    for action in ("stop", "enable"):
+        toggle = wake_actions.add_parser(action, help=f"{action} automatic launch for one identity")
+        toggle.add_argument("name")
     cutover = commands.add_parser("codex-cutover", help="move a static Codex session's identity")
     cutover.add_argument("source")
     cutover.add_argument("destination")
@@ -378,6 +391,12 @@ def main(
         return _install(paths, args.kind, args.dest, force=args.force)
     if args.command == "doctor":
         return _report_findings(Doctor(paths, run=run_in_group).check())
+    if args.command == "wake":
+        if _refused(
+            terminal or user_terminal(), "wake", "wake enrollment requires the operator terminal"
+        ):
+            return EXIT_USAGE
+        return _wake(paths, args)
     user = UserCommands(paths)
     if args.command == "codex-cutover":
         if _refused(
@@ -434,6 +453,31 @@ def _ensure(paths: Paths) -> int:
         DaemonLauncher(paths, clock=SystemClock()).connect(client="cli").close()
     except RelayError as exc:
         return _fail(exc, EXIT_ERROR)
+    return EXIT_OK
+
+
+def _wake(paths: Paths, args: argparse.Namespace) -> int:
+    try:
+        config = load_managed_config(paths)
+        if config is None or config.authorize_operator(read_operator_proof(paths)) is None:
+            raise RelayError("wake_enrollment_refused", "local operator capability required")
+        if args.wake_action == "enroll":
+            spec = load_roster(paths.roster, pw_home=paths.pw_home).get(args.name)
+            binding = validate_binding(
+                paths, config, spec, args.repository, args.profile, args.session, run=run_in_group
+            )
+            stopped = store_enrollment(paths, spec.name, binding=binding)
+        else:
+            stopped = store_enrollment(paths, args.name, stopped=args.wake_action == "stop")
+    except RelayError as exc:
+        return _fail(exc, EXIT_ERROR)
+    except (ValueError, OSError):
+        log.warning("could not update private wake enrollment", exc_info=True)
+        return _fail(
+            RelayError("wake_enrollment_refused", "cannot update private wake.toml"), EXIT_ERROR
+        )
+    state = "stopped" if stopped else "enabled"
+    sys.stdout.write(f"Static wake for {args.name} is {state}.\n")
     return EXIT_OK
 
 
