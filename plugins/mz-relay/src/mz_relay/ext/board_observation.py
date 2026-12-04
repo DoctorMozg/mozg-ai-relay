@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import TypedDict
 
+from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
 from mz_relay.roster import PlannerScope, Roster
 
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 100
+PLANNER_WAKE_PREFIX = "planner-notice:"
 
 _SCHEMA = (
     """CREATE TABLE board_observations(
@@ -148,14 +150,18 @@ def pending(
     )
 
 
-def allows_feed(db: sqlite3.Connection, scope: PlannerScope | None, principal: str) -> bool:
-    from mz_relay.ext.board_data import PROJECT_ACCESS
+def allows_feed(
+    db: sqlite3.Connection, scope: PlannerScope | None, principal: str, *, write: bool = False
+) -> bool:
+    from mz_relay.ext.board_data import PROJECT_ACCESS, managed_project
 
     if scope is None or principal != scope.principal:
         return False
     row = db.execute(
         f"{PROJECT_ACCESS} WHERE p.name = ? AND p.archived = 0", (principal, scope.project)
     ).fetchone()
+    if write:
+        return row is not None and row[0] == "write" and not managed_project(db, scope.project)
     return row is not None and row[0] in ("read", "write")
 
 
@@ -175,13 +181,8 @@ def acknowledge(
 ) -> bool:
     if not db.in_transaction:
         raise ValueError("acknowledging a planner notice requires a Board transaction")
-    row = db.execute(
-        f"{_visible()} AND o.ticket_id = ?", (scope.project, scope.principal, ticket_id)
-    ).fetchone()
-    if row is None:
-        return False
-    ticket, version, ready, gen = row
-    if _notice(scope, Observation(ticket, version, bool(ready), gen))["id"] != notice_id:
+    notice = current_notice(db, scope, ticket_id)
+    if notice is None or notice["id"] != notice_id:
         return False
     db.execute(
         "UPDATE board_observations SET received_by = ? "
@@ -191,10 +192,68 @@ def acknowledge(
     return True
 
 
-def _visible() -> str:
+def current_notice(
+    db: sqlite3.Connection, scope: PlannerScope, ticket_id: str
+) -> PlannerNotice | None:
+    row = db.execute(
+        f"{_visible()} AND o.ticket_id = ?", (scope.project, scope.principal, ticket_id)
+    ).fetchone()
+    if row is None:
+        return None
+    ticket, version, ready, gen = row
+    return _notice(scope, Observation(ticket, version, bool(ready), gen))
+
+
+def wake_page(
+    db: sqlite3.Connection, scope: PlannerScope, after: BoardWakeCursor | None
+) -> BoardWakePage:
+    from mz_relay.ext.board_data import PRIORITY_MAX
+
+    # Feed keys sort before all reservation priorities and use the project's ticket number index.
+    marker = PRIORITY_MAX + 1
+    if after is not None and after[0] != marker:
+        return BoardWakePage()
+    number = after[2] if after is not None and after[1] == scope.project else 0
+    rows = db.execute(
+        f"{_visible(include_number=True)} AND t.n > ? AND o.received_by IS NOT ? "
+        "ORDER BY t.n LIMIT ?",
+        (scope.project, scope.principal, number, scope.principal, BOARD_WAKE_PAGE_SIZE),
+    ).fetchall()
+    if not rows:
+        return BoardWakePage()
+    operations = tuple(
+        _wake_operation(_notice(scope, Observation(ticket, version, bool(ready), gen)))
+        for ticket, version, ready, gen, _ in rows
+    )
+    return BoardWakePage(operations, (marker, scope.project, rows[-1][4]))
+
+
+def admits_wake(db: sqlite3.Connection, scope: PlannerScope, operation: str) -> bool:
+    ticket, separator, _ = operation.removeprefix(PLANNER_WAKE_PREFIX).partition(":")
+    if not separator:
+        return False
+    row = db.execute(
+        f"{_visible()} AND o.ticket_id = ? AND o.received_by IS NOT ?",
+        (scope.project, scope.principal, ticket, scope.principal),
+    ).fetchone()
+    if row is None:
+        return False
+    ticket, version, ready, gen = row
+    return operation == _wake_operation(
+        _notice(scope, Observation(ticket, version, bool(ready), gen))
+    )
+
+
+def _wake_operation(notice: PlannerNotice) -> str:
+    return f"{PLANNER_WAKE_PREFIX}{notice['ticket_id']}:{notice['id']}"
+
+
+def _visible(*, include_number: bool = False) -> str:
     from mz_relay.ext.board_data import PROJECT_ACCESS
 
-    return f"""SELECT o.ticket_id, o.version, o.ready, o.ready_generation FROM board_observations o
+    number = ", t.n" if include_number else ""
+    return f"""SELECT o.ticket_id, o.version, o.ready, o.ready_generation{number}
+        FROM board_observations o
         JOIN tasks t ON t.id = o.ticket_id
         WHERE t.project = ?
             AND ({PROJECT_ACCESS} WHERE p.name = t.project AND p.archived = 0) IN ('read', 'write')

@@ -31,6 +31,8 @@ from mz_relay.errors import (
     RelayError,
 )
 from mz_relay.ext.board_admin import PROJECT_RE
+from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
+from mz_relay.ext.board_planner import Handoff, HandoffAuthority, HandoffOrigin
 from mz_relay.extensions import BOARD_RESERVATION_ACTIONS, Extensions, ManagedAccess
 from mz_relay.human_decisions import (
     FINAL_STATUSES,
@@ -38,6 +40,7 @@ from mz_relay.human_decisions import (
     PAGE_LIMIT,
     DecisionAnswer,
     DecisionRequest,
+    DispatchApproval,
     operation_id,
 )
 from mz_relay.human_decisions import tool_catalog as decision_tools
@@ -49,7 +52,7 @@ from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
-from mz_relay.presence import PLANNER_NOTICE_TOOLS, _credential
+from mz_relay.presence import PLANNER_TOOLS, _credential
 from mz_relay.protocol import (
     PROTOCOL_VERSION,
     WORK_REFERENCE_MAX_CHARS,
@@ -58,6 +61,7 @@ from mz_relay.protocol import (
     valid_work_text,
 )
 from mz_relay.roster import (
+    BOARD_SIGNAL_SOURCE,
     MANAGED_PREFIX,
     NAME_RE,
     USER_NAME,
@@ -321,6 +325,8 @@ class RelayService:
         self.stop_requested = threading.Event()
         self._conn_lock = threading.Lock()
         self._connections: set[int] = set()
+        self._planner_signal_proofs: dict[str, tuple[str, bytes]] = {}
+        self._signal_pull_cursors: dict[tuple[str, bool], tuple[float, str]] = {}
         self._ops: dict[str, Callable[[ConnState, _Args], dict[str, object]]] = {
             "hello": self._hello,
             "register": self._register,
@@ -385,6 +391,7 @@ class RelayService:
                 "managed_control",
                 "managed_human",
                 "mcp_ready",
+                "inbox",
                 "work_get",
                 "work_list",
                 "work_report",
@@ -563,21 +570,29 @@ class RelayService:
             )
             store.upsert_registration(reg)
         conn.tokens.add(token)
+        self._record_planner_signal_proof(args, reg, roster)
         store.wake_recipient(spec.name, now)
         self._notify()
+        brief = self._brief(roster, spec)
         result: dict[str, object] = {
             "token": token,
             "agent": spec.card(),
             "delivery_mode": None if binding is None else binding.mode,
-            "brief": self._brief(roster, spec),
+            "brief": brief,
         }
         if access is not None:
             result["managed_attempt"] = access.attempt.attempt_id
         # Harnesses fix their tool list at connect, so the extension tools come with register.
         if self._deps.extensions.names():
-            result["ext_tools"] = self._deps.extensions.tools_for(
+            tools = self._deps.extensions.tools_for(
                 spec, access, planner=self._planner_scope(conn, args, reg, roster)
             )
+            result["ext_tools"] = tools
+            if any(tool["name"] == "board_planner_notices" for tool in tools):
+                result["brief"] = (
+                    f"{brief}\n\nCheck board_planner_notices for pending Board changes. "
+                    "Use board_get to read tickets and board_planner_ack to acknowledge notices."
+                )
         return result
 
     def _authorize_codex_registration(self, conn: ConnState, args: _Args, spec: AgentSpec) -> None:
@@ -719,6 +734,76 @@ class RelayService:
         if config is None or not config.authenticates_orchestrator(reg.name, proof):
             return None
         return scope
+
+    def _record_planner_signal_proof(self, args: _Args, reg: Registration, roster: Roster) -> None:
+        if (
+            roster.planner is None
+            or roster.planner.principal != reg.name
+            or reg.attempt_id is not None
+            or reg.client not in {"mcp", "hook"}
+        ):
+            return
+        try:
+            proof = _credential(args.raw("orchestrator_credential"))
+            config = load_managed_config(self._deps.paths)
+        except (AuthError, ManagedConfigError):
+            return
+        if config is not None and config.authenticates_orchestrator(reg.name, proof):
+            digest = config.named_capability_digest(reg.name)
+            assert digest is not None
+            self._planner_signal_proofs[reg.client] = (reg.token, digest)
+
+    @contextmanager
+    def board_signal_admission(
+        self,
+        envelope: Envelope,
+        registration: Registration | None = None,
+    ) -> Iterator[bool]:
+        store = self._deps.store
+        with self.project_lock(), store.registration_lock:
+            roster = self._deps.roster.current()
+            worker = roster.agents.get(envelope.to)
+            reg = (
+                store.latest_delivery_registration(envelope.to)
+                if registration is None
+                else store.registration(registration.token)
+            )
+            if (
+                worker is None
+                or reg is None
+                or not reg.online
+                or reg.name != worker.name
+                or reg.attempt_id is not None
+                or reg.harness is not worker.harness
+                or reg.client not in {"mcp", "hook"}
+            ):
+                yield False
+                return
+            scope = None
+            if envelope.body.startswith(PLANNER_WAKE_PREFIX):
+                scope = roster.planner
+                proof = self._planner_signal_proofs.get(reg.client)
+                try:
+                    config = load_managed_config(self._deps.paths)
+                except ManagedConfigError:
+                    config = None
+                digest = None if config is None else config.named_capability_digest(reg.name)
+                if (
+                    scope is None
+                    or scope.principal != reg.name
+                    or digest is None
+                    or proof != (reg.token, digest)
+                ):
+                    yield False
+                    return
+            with self._deps.extensions.board_wake_admission(
+                worker,
+                envelope.body,
+                planner=scope,
+                permits_handoff=self.permits_handoff,
+                planner_handoffs_only=True,
+            ) as allowed:
+                yield allowed and self._deps.roster.current().agents.get(worker.name) == worker
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.control import tool_catalog
@@ -1229,6 +1314,8 @@ class RelayService:
         pulled = store.pull_for(
             me.name, limit, self._deps.clock.now(), attempt_id=roster.attempts.get(me.name)
         )
+        if len(pulled) < limit:
+            pulled.extend(self._take_board_signals(conn, args, limit - len(pulled)))
         messages = [self._rendered(roster, row) for row in pulled]
         awaiting: list[dict[str, object]] = [
             {
@@ -1256,6 +1343,41 @@ class RelayService:
     def _rendered(self, roster: Roster, row: StoredMessage) -> dict[str, object]:
         env = row.envelope
         return {"envelope": env.to_json(), "text": render_text(env, roster)}
+
+    def _take_board_signals(
+        self, conn: ConnState, args: _Args, limit: int, *, waiter: bool = False
+    ) -> list[StoredMessage]:
+        reg = self._registration(args)
+        if reg.attempt_id is not None or reg.token not in conn.tokens or reg.client != conn.client:
+            return []
+        store, now = self._deps.store, self._deps.clock.now()
+        selected: list[StoredMessage] = []
+        key = (reg.name, waiter)
+        page = store.pullable_board_signals(
+            reg.name, now, waiter=waiter, after=self._signal_pull_cursors.get(key, (0, ""))
+        )
+        self._signal_pull_cursors.pop(key, None)
+        for row in page:
+            self._signal_pull_cursors[key] = (row.created_at, row.envelope.id)
+            with self.board_signal_admission(row.envelope, reg) as allowed:
+                if not allowed:
+                    continue
+                status = (
+                    StatusChange(Status.LEASED)
+                    if waiter
+                    else (StatusChange(Status.DELIVERED, via="inbox"))
+                )
+                if store.update_board_signal(
+                    row,
+                    status,
+                    self._deps.clock,
+                    expected=row.status,
+                    lease_for=LEASE_S if waiter else None,
+                ):
+                    selected.append(row)
+                    if len(selected) == limit:
+                        break
+        return selected
 
     def _user_inbox(self, conn: ConnState, args: _Args) -> dict[str, object]:
         """Hands the user its new messages, whole, and lists those still waiting for its ack."""
@@ -1285,10 +1407,14 @@ class RelayService:
         row = store.find_by_id(msg_id, recipient=acker)
         if row is None:
             raise NotFound("not_found", f"no message {msg_id} was sent to {acker}")
-        if row.status in ACKABLE:
+        # An ambiguous native Board signal needs a receipt from its delivery adapter.
+        ackable = (
+            frozenset({Status.DELIVERED}) if row.envelope.source == BOARD_SIGNAL_SOURCE else ACKABLE
+        )
+        if row.status in ackable:
             source = row.envelope.source
             change = StatusChange(Status.ACKED)
-            if store.update(source, msg_id, change, self._deps.clock.now(), expected=ACKABLE):
+            if store.update(source, msg_id, change, self._deps.clock.now(), expected=ackable):
                 log.info("%s acked %s from %s", acker, msg_id, source)
                 return self._ack_result(msg_id, acker)
             current = store.get(source, msg_id)
@@ -1442,24 +1568,105 @@ class RelayService:
         runtime = self._deps.runtime
         if tool == "board_claim" and access is not None and runtime is not None:
             access = replace(access, dispatch_is_admitted=runtime.control.dispatch_is_admitted)
-        static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
-        planner = (
-            self._planner_scope(conn, args, reg, roster) if tool in PLANNER_NOTICE_TOOLS else None
+        planner = self._planner_scope(conn, args, reg, roster) if tool in PLANNER_TOOLS else None
+        arguments = _object(args, "args")
+        handoff_authority = None
+        if tool == "board_planner_handoff" and planner is not None:
+            handoff_authority = self._authorize_planner_handoff(
+                roster, planner, Handoff.parse(arguments), args
+            )
+        static_agents = (
+            self._deps.roster.current().agents
+            if tool in {"board_claim", "board_planner_handoff"}
+            else None
         )
         result = extensions.call(
             me,
             tool,
-            _object(args, "args"),
+            arguments,
             now,
             access,
             static_agents=static_agents,
             planner=planner,
+            handoff_authority=handoff_authority,
+            permits_handoff=self.permits_handoff,
         )
         log.info("%s called %s", me.name, tool)
-        if extensions.mutates(tool):
+        no_change = (tool == "board_planner_edit" and result.get("changed") is False) or (
+            tool == "board_planner_handoff" and result.get("replayed") is True
+        )
+        if extensions.mutates(tool) and not no_change:
             ext, _, action = tool.partition("_")
             self._deps.store.record_ext_change(ext, me.name, now, action=action)
         return result
+
+    def _authorize_planner_handoff(
+        self, roster: Roster, scope: PlannerScope, handoff: Handoff, args: _Args
+    ) -> HandoffAuthority:
+        self._require_planner_route(roster, scope.principal, handoff.worker)
+        config = load_managed_config(self._deps.paths)
+        if config is None or not config.authenticates_orchestrator(
+            scope.principal, _credential(args.raw("orchestrator_credential"))
+        ):
+            raise AuthError("planner route capability is unavailable")
+        digest = config.named_capability_digest(scope.principal)
+        assert digest is not None
+        if handoff.decision_id is None and not config.requires_dispatch_approval(scope.principal):
+            return HandoffAuthority(digest, None)
+        approval = self._handoff_approval(scope.principal, scope.project, handoff)
+        decisions = self._deps.store.decisions
+        if not decisions.approves_dispatch(approval, decision_id=handoff.decision_id):
+            raise AuthError(
+                f"planner handoff requires matching approval for operation {handoff.approval_id}"
+            )
+        decision_id = decisions.result(scope.principal, scope.project, handoff.approval_id)["id"]
+        assert isinstance(decision_id, int)
+        return HandoffAuthority(digest, decision_id)
+
+    @staticmethod
+    def _require_planner_route(roster: Roster, principal: str, worker: str) -> None:
+        sender = roster.get(principal)
+        if (
+            sender.tools is ToolMode.READ_ONLY
+            or worker == principal
+            or worker not in sender.may_send_to
+            or worker not in roster.agents
+        ):
+            raise PolicyViolation("not_allowed", "planner route is not allowed")
+        roster.require_inbound(worker, principal)
+
+    @staticmethod
+    def _handoff_approval(principal: str, project: str, handoff: Handoff) -> DispatchApproval:
+        return DispatchApproval(
+            principal,
+            project,
+            handoff.ticket,
+            handoff.approval_id,
+            handoff.worker,
+            None,
+            ready_generation=handoff.generation,
+            ticket_version=handoff.version,
+        )
+
+    def permits_handoff(self, origin: HandoffOrigin) -> bool:
+        roster = self._deps.roster.current()
+        if roster.planner != PlannerScope(origin.principal, origin.project):
+            return False
+        try:
+            self._require_planner_route(roster, origin.principal, origin.request.worker)
+            config = load_managed_config(self._deps.paths)
+        except RelayError:
+            return False
+        if config is None or (
+            config.named_capability_digest(origin.principal) != origin.authority.capability_digest
+        ):
+            return False
+        if origin.authority.decision_id is None:
+            return not config.requires_dispatch_approval(origin.principal)
+        return self._deps.store.decisions.approves_dispatch(
+            self._handoff_approval(origin.principal, origin.project, origin.request),
+            decision_id=origin.authority.decision_id,
+        )
 
     def _ext_human(self, conn: ConnState, args: _Args) -> dict[str, object]:
         # Human actions can mean approval, so only the user's CLI or UI reaches them.
@@ -1538,6 +1745,10 @@ class RelayService:
                         leased = store.lease_fallback(
                             me.name, clock.now(), LEASE_S, attempt_id=attempt
                         )
+                        if leased is None:
+                            leased = next(
+                                iter(self._take_board_signals(conn, args, 1, waiter=True)), None
+                            )
                 if leased is not None:
                     log.info(
                         "waiter of %s (session %r) took %s", me.name, session_id, leased.envelope.id
@@ -1557,17 +1768,23 @@ class RelayService:
             raise NotFound("not_found", f"no message {msg_id} was sent to {me.name}")
         source = row.envelope.source
         change = StatusChange(Status.DELIVERED, via="rewake")
-        attempt = (
-            self._registration(args).attempt_id if me.name.startswith(MANAGED_PREFIX) else None
-        )
-        if store.update(
-            source,
-            msg_id,
-            change,
-            self._deps.clock.now(),
-            expected=Status.LEASED,
-            expected_attempt=attempt,
-        ):
+        if source == BOARD_SIGNAL_SOURCE:
+            confirmed = store.update_board_signal(
+                row, change, self._deps.clock, expected=Status.LEASED
+            )
+        else:
+            attempt = (
+                self._registration(args).attempt_id if me.name.startswith(MANAGED_PREFIX) else None
+            )
+            confirmed = store.update(
+                source,
+                msg_id,
+                change,
+                self._deps.clock.now(),
+                expected=Status.LEASED,
+                expected_attempt=attempt,
+            )
+        if confirmed:
             log.info("rewake delivery of %s to %s confirmed", msg_id, me.name)
         current = store.get(source, msg_id)
         status = row.status if current is None else current.status

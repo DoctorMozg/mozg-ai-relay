@@ -37,7 +37,7 @@ from mz_relay.presence import (
     CODEX_RECONNECT_FILE,
     MANAGED_AUTH_FILE,
     ORCHESTRATOR_AUTH_FILE,
-    PLANNER_NOTICE_TOOLS,
+    PLANNER_TOOLS,
     PresenceSession,
     RegisterArgs,
     configured_name,
@@ -197,7 +197,7 @@ class RelayToolBackend:
             return self._workflow_call(name, arguments)
         wire: dict[str, object] = {"tool": name, "args": dict(arguments)}
         if (
-            name in PLANNER_NOTICE_TOOLS
+            name in PLANNER_TOOLS
             and self._orchestrator_auth is not None
             and self._discovery is None
         ):
