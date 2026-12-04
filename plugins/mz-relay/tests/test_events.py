@@ -10,7 +10,14 @@ from pathlib import Path
 import pytest
 from mz_relay.envelope import Status
 from mz_relay.roster import Harness
-from mz_relay.store import EVENTS_KEPT, Registration, StatusChange, Store
+from mz_relay.store import (
+    EVENTS_KEPT,
+    SCHEMA_VERSION,
+    CodexCutover,
+    Registration,
+    StatusChange,
+    Store,
+)
 from relay_rig import InThread, ServiceRig, envelope, mid
 
 BODY = "secret body text that must not reach the event feed"
@@ -196,6 +203,7 @@ class TestMigration:
             ):
                 conn.execute(f"DROP TRIGGER {name}")
             conn.execute("DROP TABLE events")
+            conn.execute("DROP TABLE codex_cutovers")
             conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
 
         second = Store(db)
@@ -203,6 +211,12 @@ class TestMigration:
             second.update(
                 "alice", mid(1), StatusChange(Status.DELIVERED), 11.0, expected=Status.QUEUED
             )
+            cutover = CodexCutover(
+                "source", "destination", "00000000-0000-4000-8000-000000000001", b"\x01" * 32
+            )
+            assert second.cutover_codex(cutover, 12.0)
+            assert second.codex_cutover_for(cutover.source) == cutover
+            assert second.codex_thread_owner(cutover.native_id) == cutover.destination
             statuses = kinds_and_statuses(second)
             kept = second.get("alice", mid(1))
         finally:
@@ -210,9 +224,10 @@ class TestMigration:
 
         with raw(db) as conn:
             version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        assert version == ("5",)
+        assert version == (str(SCHEMA_VERSION),)
         assert statuses == [("message", "delivered")]
         assert kept is not None
+        assert kept.envelope.body == BODY
 
 
 class TestWatchOp:

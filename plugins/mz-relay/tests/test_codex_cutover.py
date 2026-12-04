@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
-from contextlib import closing
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event, Semaphore
 
 import pytest
 from codex_rig import FAKE_CODEX, FAST_PATH, codex_agent, fake_calls, index_line, write_index
@@ -77,6 +80,65 @@ def tool_names(tools: object) -> set[str]:
 def destination_agent(source_spec: str, cwd: Path) -> str:
     renamed = source_spec.replace(SOURCE, DESTINATION)
     return renamed.replace(f'role = "{DESTINATION}"', 'role = "orchestrator"') + f'cwd = "{cwd}"\n'
+
+
+@pytest.mark.parametrize("source_op", ["ext_call", "wait"], ids=["board-reader", "waiter"])
+def test_token_readers_reach_project_gate_and_recheck_codex_cutover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_op: str
+) -> None:
+    codex_home = tmp_path / "codex"
+    write_index(codex_home, index_line(NATIVE_ID, DESTINATION))
+    destination_cwd = tmp_path / DESTINATION
+    destination_cwd.mkdir()
+    source_spec = codex_agent(codex_home)
+    agents = source_spec + destination_agent(source_spec, destination_cwd)
+    reached = Semaphore(0)
+    resume = Event()
+
+    @contextmanager
+    def blocked_project_gate() -> Iterator[None]:
+        reached.release()
+        assert resume.wait(PROC_WAIT_S)
+        yield
+
+    with ServiceRig(tmp_path, extra_agents=agents, extensions=(Board(), Notes())) as rig:
+        configure_operator(rig.paths.config_dir)
+        cli = rig.hello(client="cli")
+        codex, old_token = rig.connect(SOURCE)
+        ordinary, ordinary_token = rig.connect("alice")
+        monkeypatch.setattr(rig.service, "project_lock", blocked_project_gate)
+        source_args: dict[str, object] = (
+            {"tool": "board_list", "args": {}}
+            if source_op == "ext_call"
+            else {"session_id": "cutover-wait", "timeout_s": 1}
+        )
+        receipt = {"source": SOURCE, "destination": DESTINATION, "native_id": NATIVE_ID}
+        cutover = {**receipt, "operator_credential": OPERATOR, "reconnect_credential": RECONNECT}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            old_read = pool.submit(rig.call, codex, source_op, token=old_token, **source_args)
+            try:
+                assert reached.acquire(timeout=PROC_WAIT_S), "Codex reader did not reach gate"
+                available = rig.store.registration_lock.acquire(blocking=False)
+                if available:
+                    rig.store.registration_lock.release()
+                assert available, "waiting for project gate held the registration lock"
+
+                other_read = pool.submit(rig.call, ordinary, "work_get", token=ordinary_token)
+                assert reached.acquire(timeout=PROC_WAIT_S), "ordinary reader did not reach gate"
+                changing = pool.submit(rig.call, cli, "codex_cutover", **cutover)
+                assert changing.result(timeout=PROC_WAIT_S) == receipt
+
+                resume.set()
+                with pytest.raises(RelayError) as refused:
+                    old_read.result(timeout=PROC_WAIT_S)
+                assert refused.value.code == "bad_token"
+                assert other_read.result(timeout=PROC_WAIT_S) == {"report": None}
+            finally:
+                rig.service.stop_requested.set()
+                resume.set()
+                # The fake clock cannot time out a waiter if a regression admits its old token.
+                with rig.changed:
+                    rig.changed.notify_all()
 
 
 def test_codex_cutover_survives_restart_and_reconnects_over_stdio(

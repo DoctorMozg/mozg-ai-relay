@@ -354,52 +354,48 @@ class RelayService:
 
     def dispatch(self, conn: ConnState, req: Request) -> dict[str, object]:
         """The op's result; a refusal raises the RelayError carrying its wire code."""
-        handler = self._ops.get(req.op)
+        op = req.op
+        handler = self._ops.get(op)
         if handler is None:
-            raise ProtocolError("unknown_op", f"unknown op {req.op!r}")
-        if req.op not in NO_HELLO_OPS and not conn.hello_done:
-            raise ProtocolError("invalid_request", f"{req.op}: hello first")
-        args = _Args(req.op, req.args)
+            raise ProtocolError("unknown_op", f"unknown op {op!r}")
+        if op not in NO_HELLO_OPS and not conn.hello_done:
+            raise ProtocolError("invalid_request", f"{op}: hello first")
+        args = _Args(op, req.args)
         store = self._deps.store
-        if req.op == "codex_cutover":
+        if op == "codex_cutover":
             with store.codex_cutover_lock, store.registration_lock:
                 return handler(conn, args)
-        # A registered action that has passed authorization must finish before token retirement.
-        if req.op == "register" or (
-            req.op not in {"wait", "watch"} and args.raw("token") is not None
-        ):
+        if op == "register":
+            name = args.raw("name")
+            # Managed registrations have an explicit worker name and use the attempt fence.
+            if isinstance(name, str) and name.startswith(MANAGED_PREFIX):
+                return handler(conn, args)
             with store.registration_lock:
-                return self._dispatch(conn, req.op, handler, args)
-        return self._dispatch(conn, req.op, handler, args)
+                return handler(conn, args)
+        if op in {"wait", "watch"}:
+            return handler(conn, args)
 
-    def _dispatch(
-        self,
-        conn: ConnState,
-        op: str,
-        handler: Callable[[ConnState, _Args], dict[str, object]],
-        args: _Args,
-    ) -> dict[str, object]:
-        if op in {"send", "peers", "inbox", "ack", "confirm"}:
-            with self._token_fence(args):
-                result = handler(conn, args)
-            if op in {"send", "ack"}:
-                self._notify()
-            return result
-        if op == "work_report":
-            with self.project_lock(), self._token_fence(args):
-                return handler(conn, args)
-        if op in {
-            "ext_call",
-            "ext_human",
-            "managed_control",
-            "managed_human",
-            "mcp_ready",
-            "work_get",
-            "work_list",
-        }:
-            with self.project_lock():
-                return handler(conn, args)
-        return handler(conn, args)
+        with ExitStack() as fences:
+            if op in {
+                "ext_call",
+                "ext_human",
+                "managed_control",
+                "managed_human",
+                "mcp_ready",
+                "work_get",
+                "work_list",
+                "work_report",
+            }:
+                fences.enter_context(self.project_lock())
+            if op in {"send", "peers", "inbox", "ack", "confirm", "work_report"}:
+                fences.enter_context(self._token_fence(args))
+            # Restore and attempt fences can wait. Take the static token lock after them,
+            # then let the handler authenticate against the current registration.
+            fences.enter_context(self._static_token_fence(args))
+            result = handler(conn, args)
+        if op in {"send", "ack"}:
+            self._notify()
+        return result
 
     def project_lock(self) -> AbstractContextManager[object]:
         runtime = self._deps.runtime
@@ -1410,7 +1406,7 @@ class RelayService:
         deadline = clock.now() + timeout_s
         while True:
             with ExitStack() as waiter:
-                with store.registration_lock, self.project_lock():
+                with self.project_lock(), self._static_token_fence(args):
                     # Keep the condition until wait releases it, so a commit cannot lose a wakeup.
                     waiter.enter_context(changed)
                     if self.stop_requested.is_set():
@@ -1497,6 +1493,12 @@ class RelayService:
         self.stop_requested.set()
         self._notify()
         return {}
+
+    def _static_token_fence(self, args: _Args) -> AbstractContextManager[object]:
+        reg = self._maybe_registration(args)
+        if reg is not None and not reg.name.startswith(MANAGED_PREFIX):
+            return self._deps.store.registration_lock
+        return nullcontext()
 
     @contextmanager
     def _token_fence(self, args: _Args) -> Iterator[str | None]:
