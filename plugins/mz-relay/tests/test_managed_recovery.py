@@ -36,7 +36,7 @@ from test_managed_identity import managed_rig as managed_rig
 from test_managed_routing import configure_dispatch
 
 if TYPE_CHECKING:
-    from mz_relay.managed.attempts import AttemptStatus
+    from mz_relay.managed.attempts import AttemptStatus, PreparedLaunch
     from mz_relay.managed.supervisor import ManagedSupervisor
 
 
@@ -209,7 +209,9 @@ def test_recovery_records_final_usage_only_from_same_keeper_and_native(
     recovered = make()
     # Simulate the usage commit surviving an interrupted terminal attempt transition.
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(recovered.attempts, "transition", lambda *args: False)
+        interrupted.setattr(
+            recovered.attempts, "transition", lambda old, new, now, *, prepared=None: False
+        )
         recovered.reconcile("first")
     assert recovered.records.lifetime_usage(ref.worker_id) == (
         sample if foreign is None else UsageSnapshot()
@@ -260,10 +262,16 @@ def test_terminal_before_running_reconciliation(
     if verified:
         transition = supervisor.attempts.transition
 
-        def interrupted(old: AttemptStatus, new: AttemptStatus, now: float) -> bool:
+        def interrupted(
+            old: AttemptStatus,
+            new: AttemptStatus,
+            now: float,
+            *,
+            prepared: PreparedLaunch | None = None,
+        ) -> bool:
             if new.attempt.process_state is ProcessState.EXITED:
                 return False
-            return transition(old, new, now)
+            return transition(old, new, now, prepared=prepared)
 
         with monkeypatch.context() as patch:
             patch.setattr(supervisor.attempts, "transition", interrupted)
