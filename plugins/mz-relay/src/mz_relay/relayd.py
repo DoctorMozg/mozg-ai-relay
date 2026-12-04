@@ -258,9 +258,14 @@ class RelayDaemon:
         self._store, self._extensions = store, extensions
         self._wake_roster = roster
         launch = self._cfg.wake_launcher or partial(launch_static, self._paths)
-        board_work = self._board_wake_operations if "board" in extensions.names() else None
+        board_work = extensions.board_wake_page if "board" in extensions.names() else None
         self._message_wake = MessageWake(
-            self._paths, store.wakes, self._clock, launch, board_work=board_work
+            self._paths,
+            store.wakes,
+            self._clock,
+            launch,
+            board_work=board_work,
+            board_admission=self._board_wake_admission,
         )
         self._engine = DeliveryEngine(
             EngineDeps(
@@ -510,13 +515,10 @@ class RelayDaemon:
                 log.exception("managed reconciliation pass failed")
             self._stop.wait(POLL_S)
 
-    def _board_wake_operations(
-        self, worker: AgentSpec, operation_id: str | None
-    ) -> tuple[str, ...]:
-        current = self._wake_roster.current().agents.get(worker.name)
-        if current is None or current != worker:
-            return ()
-        return self._extensions.board_wake_operations(current, operation_id)
+    @contextlib.contextmanager
+    def _board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
+        with self._extensions.board_wake_admission(worker, operation_id) as eligible:
+            yield eligible and self._wake_roster.current().agents.get(worker.name) == worker
 
     def _wake_messages(self) -> None:
         while not self._stop.is_set() and not self._service.stop_requested.is_set():

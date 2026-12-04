@@ -8,13 +8,15 @@ import pkgutil
 import re
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
+from mz_relay.message_wake import BoardWakeCursor, BoardWakePage
 from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, ToolMode
 from mz_relay.store import Event, Store
 
@@ -281,18 +283,27 @@ class Extensions:
         with board.lock:
             return all(access(board.db, project, agent) != "none" for agent in agents)
 
-    def board_wake_operations(self, worker: AgentSpec, operation_id: str | None) -> tuple[str, ...]:
-        """Read eligible operations in Board priority order, without running tools."""
-        from mz_relay.ext.board_data import static_reservations
+    def board_wake_page(self, worker: AgentSpec, after: BoardWakeCursor | None) -> BoardWakePage:
+        """Read one bounded page in Board priority order, without running tools."""
+        from mz_relay.ext.board_data import static_wake_page
 
         board = self._loaded.get("board")
         if board is None:
-            return ()
+            return BoardWakePage()
         with board.lock:
-            return tuple(
-                row["operation_id"]
-                for row in static_reservations(board.db, worker, operation_id=operation_id)
-            )
+            return static_wake_page(board.db, worker, after)
+
+    @contextmanager
+    def board_wake_admission(self, worker: AgentSpec, operation_id: str) -> Iterator[bool]:
+        """Hold Board's writer boundary across the final check and admitted launch."""
+        from mz_relay.ext.board_data import next_static_reservation, transaction
+
+        board = self._loaded.get("board")
+        if board is None:
+            yield False
+            return
+        with board.lock, transaction(board.db):
+            yield next_static_reservation(board.db, worker, operation_id=operation_id) is not None
 
     def brief_lines(self, caller: AgentSpec) -> list[str]:
         """Each extension's brief line for this agent, in name order; empty ones are left out."""

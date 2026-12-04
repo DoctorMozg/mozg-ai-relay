@@ -11,6 +11,7 @@ from typing import TypedDict
 from mz_relay.clock import iso_utc
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
+from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
 
 log = logging.getLogger(__name__)
@@ -81,6 +82,30 @@ class StaticReservation(TypedDict):
     project: str
     ticket_id: str
     worker: str
+
+
+_STATIC_RESERVATION_ROWS = (
+    "SELECT r.operation_id, r.ticket_id, t.project, t.priority, t.n FROM static_reservations r "
+    "JOIN tasks t ON t.id=r.ticket_id WHERE r.active=1 AND r.worker=? "
+    "AND t.designated_worker=r.worker AND t.state='open' "
+    "AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL"
+)
+_STATIC_RESERVATION_ORDER = " ORDER BY t.priority DESC, t.project, t.n"
+
+_STATIC_WAKE_OPEN = (
+    "state='open' AND assignee IS NULL AND attempt_id IS NULL AND lease_until IS NULL"
+)
+STATIC_WAKE_ORDER_INDEX = (
+    "CREATE INDEX static_wake_order ON tasks(designated_worker, priority DESC, project, n) "
+    f"WHERE {_STATIC_WAKE_OPEN}"
+)
+_STATIC_WAKE_PAGE_ROWS = (
+    "SELECT r.operation_id, t.id AS ticket_id, t.project, t.priority, t.n "
+    "FROM tasks t INDEXED BY static_wake_order "
+    "LEFT JOIN static_reservations r INDEXED BY static_reservation_ticket "
+    "ON r.ticket_id=t.id AND r.active=1 AND r.worker=t.designated_worker "
+    f"WHERE t.designated_worker=? AND {_STATIC_WAKE_OPEN}"
+)
 
 
 LIVE_CLAIM = """
@@ -238,17 +263,12 @@ def static_reservations(
     db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
 ) -> Iterator[StaticReservation]:
     """Read durable Board work for a current static roster entry, without touching leases."""
-    sql = (
-        "SELECT r.operation_id, r.ticket_id, t.project FROM static_reservations r "
-        "JOIN tasks t ON t.id=r.ticket_id WHERE r.active=1 AND r.worker=? "
-        "AND t.designated_worker=r.worker AND t.state='open' "
-        "AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL"
-    )
+    sql = _STATIC_RESERVATION_ROWS
     params: tuple[str, ...] = (worker.name,)
     if operation_id is not None:
         sql += " AND r.operation_id=?"
         params += (operation_id,)
-    for row in db.execute(sql + " ORDER BY t.priority DESC, t.project, t.n", params):
+    for row in db.execute(sql + _STATIC_RESERVATION_ORDER, params):
         project, ticket = row["project"], row["ticket_id"]
         if can_reserve_for(db, project, worker) and ready(db, ticket):
             yield StaticReservation(
@@ -257,6 +277,38 @@ def static_reservations(
                 ticket_id=ticket,
                 worker=worker.name,
             )
+
+
+def static_wake_page(
+    db: sqlite3.Connection, worker: AgentSpec, after: BoardWakeCursor | None
+) -> BoardWakePage:
+    """Page raw rows before testing eligibility, so blocked rows consume the same scan budget."""
+    rows: list[sqlite3.Row] = []
+    bound = ""
+    params: tuple[str | int, ...] = (worker.name,)
+    limit = _STATIC_RESERVATION_ORDER + " LIMIT ?"
+    if after is not None:
+        priority, project, number = after
+        # Separate ranges let SQLite seek into the priority index in both cases.
+        rows = db.execute(
+            _STATIC_WAKE_PAGE_ROWS + " AND t.priority=? AND (t.project, t.n) > (?, ?)" + limit,
+            (worker.name, priority, project, number, BOARD_WAKE_PAGE_SIZE),
+        ).fetchall()
+        bound = " AND t.priority < ?"
+        params += (priority,)
+    if remaining := BOARD_WAKE_PAGE_SIZE - len(rows):
+        rows.extend(db.execute(_STATIC_WAKE_PAGE_ROWS + bound + limit, (*params, remaining)))
+    operations = tuple(
+        row["operation_id"]
+        for row in rows
+        if row["operation_id"] is not None
+        and can_reserve_for(db, row["project"], worker)
+        and ready(db, row["ticket_id"])
+    )
+    if len(rows) < BOARD_WAKE_PAGE_SIZE:
+        return BoardWakePage(operations)
+    last = rows[-1]
+    return BoardWakePage(operations, (last["priority"], last["project"], last["n"]))
 
 
 def retire_static_reservation(

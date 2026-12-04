@@ -34,7 +34,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 5
+    schema_version = 6
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -58,6 +58,8 @@ class Board:
             ).fetchone():
                 for statement in data.RESERVATION_SCHEMA:
                     db.execute(statement)
+        if from_version < 6:
+            db.execute(data.STATIC_WAKE_ORDER_INDEX)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
