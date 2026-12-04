@@ -1328,12 +1328,16 @@ class RelayService:
                 if not allowed:
                     continue
                 status = (
-                    StatusChange(Status.LEASED, lease_until=now + LEASE_S)
+                    StatusChange(Status.LEASED)
                     if waiter
                     else (StatusChange(Status.DELIVERED, via="inbox"))
                 )
-                if store.update(
-                    BOARD_SIGNAL_SOURCE, row.envelope.id, status, now, expected=row.status
+                if store.update_board_signal(
+                    row,
+                    status,
+                    self._deps.clock,
+                    expected=row.status,
+                    lease_for=LEASE_S if waiter else None,
                 ):
                     selected.append(row)
                     if len(selected) == limit:
@@ -1368,10 +1372,14 @@ class RelayService:
         row = store.find_by_id(msg_id, recipient=acker)
         if row is None:
             raise NotFound("not_found", f"no message {msg_id} was sent to {acker}")
-        if row.status in ACKABLE:
+        # An ambiguous native Board signal needs a receipt from its delivery adapter.
+        ackable = (
+            frozenset({Status.DELIVERED}) if row.envelope.source == BOARD_SIGNAL_SOURCE else ACKABLE
+        )
+        if row.status in ackable:
             source = row.envelope.source
             change = StatusChange(Status.ACKED)
-            if store.update(source, msg_id, change, self._deps.clock.now(), expected=ACKABLE):
+            if store.update(source, msg_id, change, self._deps.clock.now(), expected=ackable):
                 log.info("%s acked %s from %s", acker, msg_id, source)
                 return self._ack_result(msg_id, acker)
             current = store.get(source, msg_id)
@@ -1708,17 +1716,23 @@ class RelayService:
             raise NotFound("not_found", f"no message {msg_id} was sent to {me.name}")
         source = row.envelope.source
         change = StatusChange(Status.DELIVERED, via="rewake")
-        attempt = (
-            self._registration(args).attempt_id if me.name.startswith(MANAGED_PREFIX) else None
-        )
-        if store.update(
-            source,
-            msg_id,
-            change,
-            self._deps.clock.now(),
-            expected=Status.LEASED,
-            expected_attempt=attempt,
-        ):
+        if source == BOARD_SIGNAL_SOURCE:
+            confirmed = store.update_board_signal(
+                row, change, self._deps.clock, expected=Status.LEASED
+            )
+        else:
+            attempt = (
+                self._registration(args).attempt_id if me.name.startswith(MANAGED_PREFIX) else None
+            )
+            confirmed = store.update(
+                source,
+                msg_id,
+                change,
+                self._deps.clock.now(),
+                expected=Status.LEASED,
+                expected_attempt=attempt,
+            )
+        if confirmed:
             log.info("rewake delivery of %s to %s confirmed", msg_id, me.name)
         current = store.get(source, msg_id)
         status = row.status if current is None else current.status

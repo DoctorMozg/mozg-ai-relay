@@ -21,6 +21,7 @@ from mz_relay.roster import (
     Roster,
 )
 from mz_relay.store import (
+    TTL_REASON,
     UNREACHABLE_PREFIX,
     Registration,
     StatusChange,
@@ -42,7 +43,6 @@ WAKEUP_STATUSES = frozenset({Status.QUEUED, Status.HANDED_OFF})
 NO_BINDING_DETAIL = "no live binding"
 # HELD waits for the user and DELIVERING for an adapter call in flight, so neither expires.
 EXPIRING = frozenset({Status.QUEUED, Status.HANDED_OFF, Status.FALLBACK, Status.LEASED})
-TTL_REASON = "ttl"
 CODEX_NATIVE_CLAIM = "Codex queue attempt in progress"
 CODEX_INTERRUPTED = "Codex queue acceptance unknown after interrupted attempt"
 RETRYABLE_CLAIM = "Retryable delivery attempt in progress"
@@ -231,7 +231,12 @@ class DeliveryEngine:
     @staticmethod
     def _interrupted_claim(row: StoredMessage, now: float) -> StatusChange:
         if row.envelope.source == BOARD_SIGNAL_SOURCE and row.reason != CODEX_NATIVE_CLAIM:
-            return StatusChange(Status.HANDED_OFF, reason=UNKNOWN_INTERRUPTED, handed_off_at=now)
+            return StatusChange(
+                Status.HANDED_OFF,
+                reason=UNKNOWN_INTERRUPTED,
+                handed_off_at=now,
+                next_attempt_at=now,
+            )
         # A managed attempt ID was already persisted before static claims recorded their route.
         if row.reason == RETRYABLE_CLAIM or (
             row.reason != CODEX_NATIVE_CLAIM
@@ -262,8 +267,11 @@ class DeliveryEngine:
             )
             with store.codex_cutover_lock if static_codex else nullcontext():
                 route = store.codex_cutover_for(spec.name) if static_codex else None
-                if row.reason in INTERRUPTED_CLAIMS and (
-                    not static_codex or (route is not None and route.source == spec.name)
+                signal = row.envelope.source == BOARD_SIGNAL_SOURCE
+                if (
+                    not signal
+                    and row.reason in INTERRUPTED_CLAIMS
+                    and (not static_codex or (route is not None and route.source == spec.name))
                 ):
                     # A replacement route cannot establish acceptance on the old route.
                     change = StatusChange(Status.HANDED_OFF, reason=row.reason)
@@ -272,14 +280,12 @@ class DeliveryEngine:
                     change = StatusChange(row.status, reason="Codex identity retired by operator")
                     return int(self._write(row, change, row.status, "retired Codex route"))
                 admit = self._deps.board_signal_admission
-                signal = row.envelope.source == BOARD_SIGNAL_SOURCE
-                if signal and row.created_at + row.envelope.ttl_s < self._deps.clock.now():
-                    change = StatusChange(Status.EXPIRED, reason=TTL_REASON)
-                    return int(self._write(row, change, row.status, "Board signal expired"))
                 fence = (
                     admit(row.envelope) if signal and admit is not None else nullcontext(not signal)
                 )
                 with fence as allowed:
+                    if signal and self._expire_board_signal(row, row.status):
+                        return 1
                     if not allowed:
                         change = StatusChange(
                             row.status,
@@ -340,6 +346,8 @@ class DeliveryEngine:
                 self._deps.store.codex_thread_owner if attempt.static_codex else None
             ),
         )
+        if env.source == BOARD_SIGNAL_SOURCE and self._expire_board_signal(row, Status.DELIVERING):
+            return 1
         try:
             result = adapter.deliver(job)
         except Exception as exc:
@@ -350,6 +358,14 @@ class DeliveryEngine:
             result = DeliveryResult(Outcome.HANDED_OFF, result.detail)
         self._commit_outcome(roster, attempt, result, Status.DELIVERING)
         return 1
+
+    def _expire_board_signal(self, row: StoredMessage, expected: Status) -> bool:
+        if row.created_at + row.envelope.ttl_s >= self._deps.clock.now():
+            return False
+        self._write(
+            row, StatusChange(Status.EXPIRED, reason=TTL_REASON), expected, "Board signal ttl"
+        )
+        return True
 
     def _confirm(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
         attempt = self._bind(roster, adapter, row)
@@ -371,6 +387,8 @@ class DeliveryEngine:
             now=self._deps.clock.now(),
             attempt_id=current,
         )
+        if env.source == BOARD_SIGNAL_SOURCE and self._expire_board_signal(row, Status.HANDED_OFF):
+            return 1
         try:
             result = adapter.confirm(job)
         except Exception as exc:
@@ -433,12 +451,22 @@ class DeliveryEngine:
                 self._requeue_stale(attempt.row, expected)
 
     def _requeue_stale(self, row: StoredMessage, expected: Status) -> None:
+        if row.envelope.source == BOARD_SIGNAL_SOURCE and expected is Status.HANDED_OFF:
+            self._defer_board_confirmation(row)
+            return
         change = StatusChange(Status.QUEUED, next_attempt_at=self._deps.clock.now())
         if self._write(row, change, expected, "superseded attempt"):
             log.info("requeued %s after delivery attempt changed", row.envelope.id)
 
     def _apply(self, attempt: _Attempt, result: DeliveryResult, expected: Status) -> None:
         row, now = attempt.row, self._deps.clock.now()
+        if (
+            row.envelope.source == BOARD_SIGNAL_SOURCE
+            and expected is Status.HANDED_OFF
+            and result.outcome is not Outcome.CONFIRMED
+        ):
+            self._defer_board_confirmation(row)
+            return
         if row.reason in INTERRUPTED_CLAIMS and result.outcome is not Outcome.CONFIRMED:
             result = DeliveryResult(Outcome.HANDED_OFF, row.reason or "")
         what = f"outcome {result.outcome}"
@@ -521,6 +549,9 @@ class DeliveryEngine:
 
     def _unreachable(self, attempt: _Attempt, detail: str, expected: Status) -> None:
         row = attempt.row
+        if row.envelope.source == BOARD_SIGNAL_SOURCE and expected is Status.HANDED_OFF:
+            self._defer_board_confirmation(row)
+            return
         if row.reason in INTERRUPTED_CLAIMS:
             self._apply(attempt, DeliveryResult(Outcome.HANDED_OFF), expected)
             return
@@ -540,6 +571,14 @@ class DeliveryEngine:
             )
         log.info("%s to %s unreachable", env.id, env.to)
         self._rearm_if_registered(attempt, None)
+
+    def _defer_board_confirmation(self, row: StoredMessage) -> None:
+        change = StatusChange(
+            Status.HANDED_OFF,
+            reason=row.reason,
+            next_attempt_at=self._deps.clock.now() + CONFIRM_EVERY_S,
+        )
+        self._write(row, change, Status.HANDED_OFF, "Board signal confirmation pending")
 
     def _rearm_if_registered(self, attempt: _Attempt, seen: Registration | None) -> None:
         # A register that committed before the park woke nothing, since the row was not parked yet.
@@ -585,7 +624,9 @@ class DeliveryEngine:
         env = row.envelope
         now = self._deps.clock.now()
         store = self._deps.store
-        if row.delivery_attempt_id is not None and expected in {
+        if env.source == BOARD_SIGNAL_SOURCE:
+            changed = store.update_board_signal(row, change, self._deps.clock, expected=expected)
+        elif row.delivery_attempt_id is not None and expected in {
             Status.DELIVERING,
             Status.HANDED_OFF,
             Status.LEASED,

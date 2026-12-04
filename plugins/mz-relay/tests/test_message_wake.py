@@ -9,12 +9,13 @@ import sys
 import threading
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 
 import pytest
-from mz_relay.delivery import Outcome
-from mz_relay.envelope import Status
+from mz_relay.delivery import DeliveryJob, DeliveryResult, Outcome
+from mz_relay.envelope import Envelope, Status
+from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ids import new_id
 from mz_relay.managed.keeper_client import ProcessIdentity
@@ -30,7 +31,7 @@ from mz_relay.protocol import PROTOCOL_VERSION, Request
 from mz_relay.relayd import DaemonConfig, RelayDaemon
 from mz_relay.roster import AgentSpec, Harness
 from mz_relay.service import ConnState
-from mz_relay.store import BOARD_SIGNAL_PAGE_SIZE, StatusChange, Store
+from mz_relay.store import BOARD_SIGNAL_PAGE_SIZE, Registration, StatusChange, Store
 from relay_rig import FakeAdapter, FakeClock, InThread, envelope, result, wait_until
 
 OPERATOR = "fixture-board-wake-proof"
@@ -820,6 +821,170 @@ def test_warm_board_signal_queue_is_bounded_per_recipient(rig: Rig) -> None:
         assert len(store.sent_by("relay-board", limit=64)) == BOARD_SIGNAL_PAGE_SIZE + 1
 
 
+@pytest.mark.parametrize("late_receipt", [False, True], ids=["receipt", "expired"])
+def test_ambiguous_board_signal_stays_confirmation_only_through_routes_and_restart(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, late_receipt: bool
+) -> None:
+    with (
+        rig.daemon(
+            board=True,
+            planner="bob",
+            run_wake=False,
+            run_delivery=False,
+            outcome=Outcome.HANDED_OFF,
+        ) as operator,
+        rig.client("mcp") as planner,
+    ):
+        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.register(
+            planner, orchestrator_credential=PLANNER_PROOF, delivery={"socket": "first-route"}
+        )
+        rig.board_ticket()
+        rig.running._reconcile_board_signals()
+        rig.running._engine.run_once(rig.harness)
+        [signal] = rig.running._store.sent_by("relay-board")
+        assert signal.status is Status.HANDED_OFF
+
+    with (
+        rig.daemon(
+            board=True, planner="bob", run_wake=False, run_delivery=False, outcome=Outcome.CONFIRMED
+        ),
+        rig.client("mcp") as planner,
+    ):
+        rig.clock.advance(2)
+        rig.running._engine.run_once(rig.harness)
+        assert rig.message_status(signal.envelope.id, "relay-board") is Status.HANDED_OFF
+        token = rig.register(
+            planner, orchestrator_credential=PLANNER_PROOF, delivery={"socket": "moved-route"}
+        )
+        with pytest.raises(RelayError, match="nothing to ack"):
+            planner.call("ack", {"token": token, "id": signal.envelope.id})
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.adapter, "validate_binding", lambda *_: None)
+            rig.clock.advance(6)
+            rig.running._engine.run_once(rig.harness)
+            assert rig.message_status(signal.envelope.id, "relay-board") is Status.HANDED_OFF
+        rig.adapter.confirms[:] = [
+            result(Outcome.NOT_CONFIRMED),
+            result(Outcome.FALLBACK),
+            result(Outcome.PULL_ONLY),
+            result(Outcome.UNREACHABLE),
+            result(Outcome.CONFIRMED),
+        ]
+        for _ in range(4):
+            rig.clock.advance(6)
+            rig.running._engine.run_once(rig.harness)
+            assert rig.message_status(signal.envelope.id, "relay-board") is Status.HANDED_OFF
+            assert planner.call("inbox", {"token": token})["messages"] == []
+        if late_receipt:
+            confirm = rig.adapter.confirm
+
+            def receipt_after_deadline(job: DeliveryJob) -> DeliveryResult:
+                received = confirm(job)
+                rig.clock.advance(signal.envelope.ttl_s)
+                return received
+
+            monkeypatch.setattr(rig.adapter, "confirm", receipt_after_deadline)
+        rig.clock.advance(6)
+        rig.running._engine.run_once(rig.harness)
+        final = Status.EXPIRED if late_receipt else Status.DELIVERED
+        assert rig.message_status(signal.envelope.id, "relay-board") is final
+        assert rig.adapter.delivered == []
+        assert [job.message.envelope for job in rig.adapter.confirmed] == [signal.envelope] * 5
+
+
+@pytest.mark.parametrize("path", ["native", "inbox", "wait"])
+@pytest.mark.parametrize("boundary", ["admission", "store"])
+def test_board_signal_rechecks_deadline_after_final_lock_wait(
+    rig: Rig,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    boundary: str,
+) -> None:
+    outcome = Outcome.FALLBACK if path == "wait" else Outcome.CONFIRMED
+    with (
+        rig.daemon(
+            board=True, planner="bob", run_wake=False, run_delivery=False, outcome=outcome
+        ) as operator,
+        rig.client("hook" if path == "wait" else "mcp") as planner,
+    ):
+        rig.board_action(operator, "create_project", name="work", default_access="write")
+        token = rig.register(
+            planner, orchestrator_credential=PLANNER_PROOF, delivery={"socket": "warm-route"}
+        )
+        rig.board_ticket()
+        rig.running._reconcile_board_signals()
+        store = rig.running._store
+        [signal] = store.sent_by("relay-board")
+        if path == "wait":
+            rig.running._engine.run_once(rig.harness)
+            assert rig.message_status(signal.envelope.id, "relay-board") is Status.FALLBACK
+        service = rig.running._service
+        admitted = service.board_signal_admission
+        transaction = store._transaction
+        ready = threading.Event()
+        release_to_writer = threading.Event()
+        entering_writer = threading.Event()
+
+        @contextmanager
+        def delayed_admission(
+            env: Envelope,
+            registration: Registration | None = None,
+        ) -> Iterator[bool]:
+            if boundary == "admission":
+                ready.set()
+            with admitted(env, registration) as allowed:
+                assert allowed
+                if boundary == "store":
+
+                    @contextmanager
+                    def delayed_transaction() -> Iterator[sqlite3.Connection]:
+                        entering_writer.set()
+                        with transaction() as db:
+                            yield db
+
+                    ready.set()
+                    assert release_to_writer.wait(3)
+                    monkeypatch.setattr(store, "_transaction", delayed_transaction)
+                yield allowed
+
+        monkeypatch.setattr(service, "board_signal_admission", delayed_admission)
+        engine = rig.running._engine
+        monkeypatch.setattr(
+            engine, "_deps", replace(engine._deps, board_signal_admission=delayed_admission)
+        )
+
+        def receive() -> object:
+            if path == "native":
+                return engine.run_once(rig.harness)
+            if path == "inbox":
+                return planner.call("inbox", {"token": token})["messages"]
+            return planner.call("wait", {"token": token, "session_id": "s1", "timeout_s": 1})
+
+        if boundary == "admission":
+            with rig.running._extensions._loaded["board"].lock:
+                receiver = InThread(receive)
+                assert ready.wait(3)
+                rig.clock.advance(signal.envelope.ttl_s + 1)
+        else:
+            receiver = InThread(receive)
+            assert ready.wait(3)
+            with closing(sqlite3.connect(rig.paths.db)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                release_to_writer.set()
+                assert entering_writer.wait(3)
+                rig.clock.advance(signal.envelope.ttl_s + 1)
+                writer.commit()
+        response = receiver.result(5)
+        if path == "native":
+            assert rig.adapter.delivered == []
+        elif path == "inbox":
+            assert response == []
+        else:
+            assert response == {"timeout": True}
+        assert rig.message_status(signal.envelope.id, "relay-board") is Status.EXPIRED
+
+
 @pytest.mark.parametrize(
     "revoke", ["none", "capability", "route", "version", "approval", "interrupted"]
 )
@@ -910,6 +1075,7 @@ def test_warm_builder_signal_survives_restart_without_refreshing_deadline(
         elif revoke == "interrupted":
             assert not rig.adapter.delivered
             assert resumed.status is Status.HANDED_OFF
+            assert [job.message.envelope for job in rig.adapter.confirmed] == [queued.envelope]
         else:
             assert not rig.adapter.delivered
             assert resumed.status is Status.QUEUED
@@ -946,7 +1112,10 @@ def test_revoked_planner_origin_blocks_exact_offline_builder(rig: Rig) -> None:
         assert rig.launcher.calls == []
 
 
-def test_warm_board_signal_waiter_checks_current_planner_proof(rig: Rig) -> None:
+@pytest.mark.parametrize("late_receipt", [False, True], ids=["receipt", "expired"])
+def test_warm_board_signal_waiter_checks_current_planner_proof(
+    rig: Rig, late_receipt: bool
+) -> None:
     with (
         rig.daemon(
             board=True, planner="bob", run_wake=False, run_delivery=False, outcome=Outcome.FALLBACK
@@ -969,6 +1138,10 @@ def test_warm_board_signal_waiter_checks_current_planner_proof(rig: Rig) -> None
         message = waiter.call("wait", {"token": token, "session_id": "s1", "timeout_s": 1})
         assert ticket in str(message["message"])
         assert rig.message_status(row.envelope.id, "relay-board") is Status.LEASED
+        if late_receipt:
+            rig.clock.advance(row.envelope.ttl_s + 1)
+        receipt = waiter.call("confirm", {"token": token, "id": row.envelope.id})
+        assert receipt["status"] == (Status.EXPIRED if late_receipt else Status.DELIVERED)
 
 
 def test_legacy_planner_reservation_does_not_block_later_operator_wake(rig: Rig) -> None:

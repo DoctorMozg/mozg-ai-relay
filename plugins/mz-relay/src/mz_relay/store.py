@@ -8,10 +8,10 @@ import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from mz_relay.clock import iso_utc
+from mz_relay.clock import Clock, iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, PolicyViolation, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
@@ -26,6 +26,7 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 6
 BUSY_TIMEOUT_MS = 5000
+TTL_REASON = "ttl"
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
 WORK_EVENT_SOURCE = "work"
@@ -580,6 +581,35 @@ class Store:
         allowed = _check_change(change, expected)
         with self._transaction():
             return self._apply(source, msg_id, change, now, allowed, expected_attempt)
+
+    def update_board_signal(
+        self,
+        row: StoredMessage,
+        change: StatusChange,
+        clock: Clock,
+        *,
+        expected: Status,
+        lease_for: float | None = None,
+    ) -> bool:
+        """Settle an exact Board signal against its original deadline under the writer lock."""
+        if row.envelope.source != BOARD_SIGNAL_SOURCE:
+            raise ValueError("update_board_signal requires a Board signal")
+        if expected is Status.HANDED_OFF and change.status not in {
+            Status.HANDED_OFF,
+            Status.DELIVERED,
+            Status.EXPIRED,
+        }:
+            raise ValueError("handed-off Board signals can only be confirmed or expire")
+        allowed = _check_change(change, expected)
+        with self._transaction():
+            now = clock.now()
+            if row.created_at + row.envelope.ttl_s < now:
+                expired = StatusChange(Status.EXPIRED, reason=TTL_REASON)
+                changed = self._apply(BOARD_SIGNAL_SOURCE, row.envelope.id, expired, now, allowed)
+                return changed and change.status is Status.EXPIRED
+            if lease_for is not None:
+                change = replace(change, lease_until=now + lease_for)
+            return self._apply(BOARD_SIGNAL_SOURCE, row.envelope.id, change, now, allowed)
 
     def record_acked_delivery(
         self, source: str, msg_id: str, via: str, now: float, *, attempt_id: str
