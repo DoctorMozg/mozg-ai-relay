@@ -1022,7 +1022,8 @@ class RelayService:
         result = extensions.call(me, tool, _object(args, "args"), now, access)
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
-            self._deps.store.record_ext_change(tool.partition("_")[0], me.name, now)
+            ext, _, action = tool.partition("_")
+            self._deps.store.record_ext_change(ext, me.name, now, action=action)
         return result
 
     def _ext_human(self, conn: ConnState, args: _Args) -> dict[str, object]:

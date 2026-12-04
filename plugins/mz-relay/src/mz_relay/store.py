@@ -897,13 +897,15 @@ class Store:
                     (now, row["name"], row["name"], current_attempt),
                 )
 
-    def record_ext_change(self, ext: str, actor: str, now: float) -> None:
+    def record_ext_change(
+        self, ext: str, actor: str, now: float, *, action: str | None = None
+    ) -> None:
         """An `ext` event: an extension changed its own state, so watchers reload it."""
         _check_name(ext, "ext")
         with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO events(at, kind, source, agent) VALUES(?, 'ext', ?, ?)",
-                (now, ext, actor),
+                "INSERT INTO events(at, kind, source, agent, status) VALUES(?, 'ext', ?, ?, ?)",
+                (now, ext, actor, action),
             )
 
     def mark_all_offline(self) -> None:

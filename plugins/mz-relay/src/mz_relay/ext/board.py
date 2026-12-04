@@ -66,8 +66,11 @@ class Board:
             ),
             ExtTool(
                 "get",
-                "One task whole: body, acceptance criteria, dependencies and recent events.",
-                object_schema({"id": _TASK_ID}, ["id"]),
+                "Read a ticket, recent workflow events and a page of comments. "
+                "Pass comments_before from the response to read older comments.",
+                object_schema(
+                    {"id": _TASK_ID, "comments_before": {"type": "integer", "minimum": 1}}, ["id"]
+                ),
                 mutates=False,
                 handler=self.get,
             ),
@@ -152,7 +155,10 @@ class Board:
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
-        # Any relay activity is a tick; leases need no thread of their own.
+        # A comment refreshes the UI without sweeping expired claims.
+        if event.kind == "ext" and event.source == self.name and event.status == "comment":
+            return
+        # Other relay activity is a tick; leases need no thread of their own.
         with data.transaction(db):
             data.reclaim(db, now)
 
@@ -170,11 +176,19 @@ class Board:
             return self._answer(call, text)
 
     def get(self, call: ToolCall) -> dict[str, object]:
-        task_id = board_args(call.args, {"id"}).text("id")
+        args = board_args(call.args, {"id", "comments_before"})
+        task_id = args.text("id")
+        before = (
+            args.integer("comments_before", 1, 1, 2**63 - 1)
+            if "comments_before" in call.args
+            else None
+        )
         with data.transaction(call.db):
             self._tick(call)
             task = data.task_for(call, task_id, "read")
-            text = data.task_text(call.db, task, call.now, scoped=call.managed is not None)
+            text = data.task_text(
+                call.db, task, call.now, scoped=call.managed is not None, comments_before=before
+            )
             return self._answer(call, text)
 
     def post(self, call: ToolCall) -> dict[str, object]:

@@ -322,6 +322,36 @@ class TestComments:
             ("board", "bob"),
         ]
 
+    def test_comment_notifications_do_not_reclaim_expired_claims(self, b: BoardRig) -> None:
+        ticket = b.post()
+        b.tool("bob", "claim", id=ticket)
+        b.rig.extensions.pump(b.rig.store, b.rig.clock.now())
+        b.rig.clock.advance(LEASE_S + 1)
+
+        b.tool("alice", "comment", id=ticket, comment="Checking in")
+        b.rig.extensions.pump(b.rig.store, b.rig.clock.now())
+
+        assert b.state(ticket) == "in_progress"
+
+    def test_comments_paginate_without_crowding_out_workflow_history(self, b: BoardRig) -> None:
+        ticket = b.post()
+        b.tool("bob", "claim", id=ticket)
+        b.tool("bob", "update", id=ticket, note="Important progress note")
+        for i in range(12):
+            b.tool("alice", "comment", id=ticket, comment=f"Comment {i:02}")
+
+        latest = b.text("alice", "get", id=ticket)
+        assert "Important progress note" in latest
+        assert "Comment 02" in latest
+        assert "Comment 11" in latest
+        assert "Comment 01" not in latest
+        cursor = int(latest.rsplit("comments_before=", 1)[-1])
+        older = b.text("alice", "get", id=ticket, comments_before=cursor)
+        assert "Important progress note" in older
+        assert older.index("Comment 00") < older.index("Comment 01")
+        assert "Comment 02" not in older
+        assert "comments_before=" not in older
+
     def test_comments_require_project_write_and_writable_tool_mode(self, b: BoardRig) -> None:
         ticket = b.post()
         assert b.refused("alice", "comment", id="web-2", comment="x").code == "not_found"

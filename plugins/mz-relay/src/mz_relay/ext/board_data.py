@@ -317,7 +317,12 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
 
 
 def task_text(
-    db: sqlite3.Connection, task: sqlite3.Row, now: float, *, scoped: bool = False
+    db: sqlite3.Connection,
+    task: sqlite3.Row,
+    now: float,
+    *,
+    scoped: bool = False,
+    comments_before: int | None = None,
 ) -> str:
     """One task whole as text: state, holder, claim, dependencies, body and recent events."""
     deps = db.execute(
@@ -326,8 +331,14 @@ def task_text(
         (task["id"], scoped, task["project"]),
     ).fetchall()
     events = db.execute(
-        "SELECT at, actor, kind, note FROM task_events WHERE task = ? ORDER BY id DESC LIMIT ?",
+        "SELECT actor, kind, note FROM task_events WHERE task = ? AND kind != 'comment' "
+        "ORDER BY id DESC LIMIT ?",
         (task["id"], EVENTS_SHOWN),
+    ).fetchall()
+    comments = db.execute(
+        "SELECT id, at, actor, note FROM task_events WHERE task = ? AND kind = 'comment' "
+        "AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+        (task["id"], comments_before, comments_before, EVENTS_SHOWN + 1),
     ).fetchall()
     lines = [
         f"{task['id']} [{task['state']}] p{task['priority']} {task['title']}",
@@ -347,7 +358,14 @@ def task_text(
         "--- events ---",
     ]
     for event in reversed(events):
-        prefix = f"{iso_utc(event['at'])} " if event["kind"] == "comment" else ""
         note = f": {event['note']}" if event["note"] else ""
-        lines.append(f"{prefix}{event['actor']} {event['kind']}{note}")
+        lines.append(f"{event['actor']} {event['kind']}{note}")
+    if comments:
+        lines.append("--- comments ---")
+        lines.extend(
+            f"{iso_utc(comment['at'])} {comment['actor']} comment: {comment['note']}"
+            for comment in reversed(comments[:EVENTS_SHOWN])
+        )
+        if len(comments) > EVENTS_SHOWN:
+            lines.append(f"Older comments: comments_before={comments[EVENTS_SHOWN - 1]['id']}")
     return "\n".join(lines)

@@ -61,7 +61,7 @@ class ManagedAccess:
         if caller.name != self.attempt.worker_id:
             return False
         if name == "board_comment":
-            return self.permits(None, write=True)
+            return caller.tools is not ToolMode.READ_ONLY and self.permits(None, write=True)
         return name in _MANAGED_TOOLS and self.permits(_MANAGED_TOOLS[name])
 
 
