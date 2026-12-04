@@ -131,6 +131,28 @@ class ManagedSupervisor:
             self.deps.notify(project)
         return result.jobs
 
+    def start_worker(
+        self,
+        project: str,
+        revision: int,
+        *,
+        worker_id: str,
+        operation_id: str,
+        scope: MutationScope,
+    ) -> str:
+        result = self.attempts.start_worker(
+            project,
+            revision,
+            worker_id=worker_id,
+            operation_id=operation_id,
+            scope=scope,
+            owner=self._owner,
+        )
+        if result.created:
+            self.deps.notify(project)
+        (job,) = result.jobs
+        return job
+
     def restart_attempt(self, approval: RestartApproval) -> str:
         if not isinstance(approval, RestartApproval) or not self.deps.authorize_restart(approval):
             raise RelayError("not_allowed", "valid operator restart approval required")
