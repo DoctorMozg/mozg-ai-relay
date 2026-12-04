@@ -136,7 +136,11 @@ class _Keeper:
 
         def run() -> None:
             try:
-                state = ProbeState.SUCCEEDED if driver.probe(request) is True else ProbeState.FAILED
+                outcome = driver.probe(request)
+                if outcome is ProbeState.DEFERRED:
+                    state = ProbeState.DEFERRED
+                else:
+                    state = ProbeState.SUCCEEDED if outcome is True else ProbeState.FAILED
             except TimeoutError:
                 state = ProbeState.TIMED_OUT
             except Exception:

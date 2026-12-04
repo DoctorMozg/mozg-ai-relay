@@ -847,8 +847,17 @@ class _ObservedOpenCode(OpenCodeDriver):
         *,
         body: dict[str, object] | None = None,
         deadline: float | None = None,
+        require_no_content: bool = False,
+        include_cursor: bool = False,
     ) -> object:
-        result = super()._api(method, path, body=body, deadline=deadline)
+        result = super()._api(
+            method,
+            path,
+            body=body,
+            deadline=deadline,
+            require_no_content=require_no_content,
+            include_cursor=include_cursor,
+        )
         if method == "GET" and path == "/api/skill" and isinstance(result, list):
             self._available_skills = _skill_ids(result)
         if (

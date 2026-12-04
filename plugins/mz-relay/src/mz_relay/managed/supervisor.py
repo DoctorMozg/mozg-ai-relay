@@ -45,6 +45,7 @@ from mz_relay.roster import Harness
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
+_PROBE_BACKOFF_S = 1
 _RECONCILE_BATCH = 8
 _STOPPED = frozenset(
     {
@@ -479,14 +480,21 @@ class ManagedSupervisor:
                 return row
             probe = self._probes[ref] = _Probe(now + _WAIT_S, False)
         reason = None
-        observed = state.probe if probe.scheduled else ProbeState.BUSY
+        observed = (
+            state.probe
+            if probe.scheduled or state.probe is ProbeState.DEFERRED
+            else ProbeState.BUSY
+        )
         if now >= probe.deadline:
             if observed is ProbeState.SUCCEEDED:
                 reason = "registration_timeout"
             else:
                 reason, observed = "probe_timed_out", ProbeState.TIMED_OUT
+        elif probe.scheduled and observed is ProbeState.DEFERRED:
+            probe.scheduled = False
+            probe.retry_at = now + _PROBE_BACKOFF_S
         elif not probe.scheduled and now >= probe.retry_at:
-            probe.retry_at = now + 1
+            probe.retry_at = now + _PROBE_BACKOFF_S
             try:
                 observed = keeper.probe()
             except (KeeperError, OSError, ValueError, KeyError):
