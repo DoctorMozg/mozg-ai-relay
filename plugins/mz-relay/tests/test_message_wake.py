@@ -25,6 +25,8 @@ from mz_relay.service import ConnState
 from mz_relay.store import StatusChange, Store
 from relay_rig import FakeAdapter, FakeClock, InThread, envelope, result, wait_until
 
+OPERATOR = "fixture-board-wake-proof"
+
 
 @dataclass
 class Launcher:
@@ -91,8 +93,21 @@ class Rig:
 
     @contextmanager
     def daemon(
-        self, *, outcome: Outcome = Outcome.PULL_ONLY, detail: str = "", production: bool = False
+        self,
+        *,
+        outcome: Outcome = Outcome.PULL_ONLY,
+        detail: str = "",
+        production: bool = False,
+        board: bool = False,
     ) -> Iterator[Client]:
+        if board:
+            for name, contents in (
+                ("operator.key", f"{OPERATOR}\n"),
+                ("managed.toml", 'operator_capability = "operator.key"\n'),
+            ):
+                path = self.paths.config_dir / name
+                path.touch(mode=0o600)
+                path.write_text(contents)
         self.paths.roster.write_text(
             f'''version = 1
 [agents.bob]
@@ -114,7 +129,8 @@ label = "corporate"
 role = "auditor"
 description = "Audits changes."
 may_send_to = ["bob"]
-""",
+"""
+            + ('\n[extensions]\nenabled = ["board", "notes"]\n' if board else ""),
             encoding="utf-8",
         )
         adapter = FakeAdapter(
@@ -201,10 +217,185 @@ may_send_to = ["bob"]
         assert isinstance(agents, list)
         return next(agent.get("wake") for agent in agents if agent["name"] == "bob")
 
+    @staticmethod
+    def board_action(client: Client, action: str, **args: object) -> dict[str, object]:
+        return client.call(
+            "ext_human",
+            {"ext": "board", "action": action, "args": args, "operator_credential": OPERATOR},
+        )
+
+    def board_ticket(self, **extra: object) -> str:
+        with self.client("mcp") as planner:
+            token = self.register(planner, "carol")
+            response = planner.call(
+                "ext_call",
+                {
+                    "token": token,
+                    "tool": "board_post",
+                    "args": {
+                        "project": "work",
+                        "title": "Implement",
+                        "body": "Ticket text must not reach the launcher",
+                        "acceptance": "The worker claims this exact ID",
+                        **extra,
+                    },
+                },
+            )
+        return str(response["id"])
+
 
 @pytest.fixture(params=[Harness.CODEX, Harness.CLAUDE])
 def rig(request: pytest.FixtureRequest, relay_paths: Paths) -> Rig:
     return Rig(relay_paths, Harness(request.param))
+
+
+def test_board_only_wake_preserves_exact_claim_and_fence_on_restart(rig: Rig) -> None:
+    with rig.daemon(board=True) as client:
+        rig.enroll(stopped=True)
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        rig.running.reconcile_wake()
+        assert not rig.launcher.calls
+        rig.enroll()
+        assert wait_until(lambda: len(rig.launcher.calls) == 1, 3)
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
+
+    with rig.daemon(board=True):
+        rig.send()
+        rig.running.reconcile_wake()
+        with rig.client("mcp") as worker:
+            token = rig.register(worker)
+            reserved = worker.call(
+                "ext_call", {"token": token, "tool": "board_reservation", "args": {}}
+            )
+            assert reserved["reservation"] == {
+                "project": "work",
+                "ticket_id": ticket,
+                "worker": "bob",
+                "operation_id": "reservation-1",
+            }
+            claimed = worker.call(
+                "ext_call", {"token": token, "tool": "board_claim", "args": {"id": ticket}}
+            )
+            assert claimed["id"] == ticket
+            assert len(rig.launcher.calls) == 1
+
+
+@pytest.mark.parametrize("uncertain", [False, True], ids=["known-failure", "uncertain"])
+def test_board_wake_preserves_failed_work_and_retries_only_known_failure(
+    rig: Rig, uncertain: bool
+) -> None:
+    rig.launcher.error = RuntimeError("missing receipt") if uncertain else OSError("launch failed")
+    expected = "uncertain" if uncertain else "failed"
+    rig.enroll()
+    with rig.daemon(board=True) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        assert wait_until(lambda: len(rig.launcher.calls) == 1, 3)
+        assert wait_until(
+            lambda: (
+                (record := rig.running._store.wakes.get("bob")) is not None
+                and record.state == expected
+            ),
+            3,
+        )
+        view = rig.board_action(client, "task", id=ticket)["task"]
+        assert isinstance(view, dict)
+        assert view["designated_worker"] == "bob"
+        assert view["state"] == "open"
+
+    rig.launcher.error = None
+    with rig.daemon(board=True):
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == 1
+        rig.clock.advance(RETRY_S)
+        rig.running.reconcile_wake()
+        if uncertain:
+            assert len(rig.launcher.calls) == 1
+        else:
+            assert wait_until(lambda: len(rig.launcher.calls) == 2, 3)
+
+
+def test_message_and_board_share_one_launch_when_both_are_ready(rig: Rig) -> None:
+    rig.enroll(stopped=True)
+    with rig.daemon(board=True) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        message = new_id()
+        now = rig.clock.now()
+        with closing(Store(rig.paths.db)) as store:
+            store.insert_message(
+                envelope(message, source="user", label="local", at=now),
+                Status.QUEUED,
+                now,
+                next_attempt_at=None,
+            )
+        rig.enroll()
+        assert wait_until(lambda: len(rig.launcher.calls) == 1, 3)
+        rig.running.reconcile_wake()
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
+        assert rig.parked(message)
+
+
+@pytest.mark.parametrize("change", ["revoke", "dependency", "grant", "roster", "stop"])
+def test_board_wake_rechecks_before_launch(
+    rig: Rig, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll(stopped=True)
+    with rig.daemon(board=True) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        prerequisite = rig.board_ticket()
+        rig.board_action(client, "move", id=prerequisite, state="done")
+        ticket = rig.board_ticket(depends_on=[prerequisite])
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        read_work = rig.running._board_wake_operation
+        rechecked = threading.Event()
+
+        def change_before_start(spec: AgentSpec, operation: str | None) -> str | None:
+            if operation is not None:
+                if change == "revoke":
+                    rig.board_action(client, "revoke_reservation", operation_id=operation)
+                elif change == "dependency":
+                    rig.board_action(client, "move", id=prerequisite, state="open")
+                elif change == "grant":
+                    rig.board_action(
+                        client, "set_access", project="work", agent="bob", access="read"
+                    )
+                elif change == "roster":
+                    path = rig.paths.roster
+                    roster = path.read_text()
+                    path.write_text(
+                        roster.replace("[agents.bob]", '[agents.bob]\ntools = "read_only"')
+                    )
+                else:
+                    rig.enroll(stopped=True)
+                rechecked.set()
+            return read_work(spec, operation)
+
+        monkeypatch.setattr(rig.running._message_wake, "_board_work", change_before_start)
+        rig.enroll()
+        rig.running.reconcile_wake()
+        assert rechecked.wait(3)
+        assert wait_until(
+            lambda: (
+                (record := rig.running._store.wakes.get("bob")) is not None
+                and record.state == "failed"
+            ),
+            3,
+        )
+        rig.running.reconcile_wake()
+        assert not rig.launcher.calls
 
 
 def test_offline_wake_deduplicates_and_survives_relay_restart(rig: Rig) -> None:

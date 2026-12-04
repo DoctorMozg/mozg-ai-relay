@@ -37,6 +37,9 @@ BATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS message_wake_batch (
     agent TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL, sequence INTEGER NOT NULL,
     PRIMARY KEY (agent, source, id)
 )"""
+BOARD_WAKE_SCHEMA = """CREATE TABLE IF NOT EXISTS board_wake_attempts (
+    operation_id TEXT PRIMARY KEY, tries INTEGER NOT NULL, changed_at REAL NOT NULL
+)"""
 
 # Native workers get the first chance to deliver. An accepted Codex enqueue needs a
 # running thread, but its row must stay under native confirmation even if wake fails.
@@ -158,6 +161,56 @@ class WakeRecords:
                 (name, claim.tries + 1, now, boot_id),
             )
             return True
+
+    def claim_board(self, name: str, operation_id: str, now: float, boot_id: str | None) -> bool:
+        # Reservation attempts keep their own budget, but share the message process fence.
+        with self._lock:
+            if not self._board_claimable(self._db, name, operation_id, now):
+                return False
+        with self._transaction() as db:
+            if not self._board_claimable(db, name, operation_id, now):
+                return False
+            db.execute(
+                "INSERT INTO board_wake_attempts(operation_id,tries,changed_at) VALUES(?,1,?) "
+                "ON CONFLICT(operation_id) DO UPDATE SET "
+                "tries=tries+1, changed_at=excluded.changed_at",
+                (operation_id, now),
+            )
+            db.execute(
+                "INSERT INTO message_wakes(agent,state,tries,changed_at,boot_id) "
+                "VALUES(?,'dispatching',0,?,?) ON CONFLICT(agent) DO UPDATE SET "
+                "state=excluded.state, changed_at=excluded.changed_at, boot_id=excluded.boot_id",
+                (name, now, boot_id),
+            )
+            return True
+
+    @staticmethod
+    def _board_claimable(db: sqlite3.Connection, name: str, operation_id: str, now: float) -> bool:
+        record = db.execute("SELECT state FROM message_wakes WHERE agent=?", (name,)).fetchone()
+        if record is not None and record["state"] != "failed":
+            return False
+        if db.execute(_ONLINE, (name,)).fetchone() is not None:
+            return False
+        attempt = db.execute(
+            "SELECT tries, changed_at FROM board_wake_attempts WHERE operation_id=?",
+            (operation_id,),
+        ).fetchone()
+        return attempt is None or (
+            attempt["tries"] < MAX_ATTEMPTS and attempt["changed_at"] + RETRY_S <= now
+        )
+
+    def cancel_board_before_spawn(self, name: str, operation_id: str) -> None:
+        with self._transaction() as db:
+            changed = db.execute(
+                "UPDATE message_wakes SET state='failed' WHERE agent=? AND state='dispatching'",
+                (name,),
+            ).rowcount
+            if changed:
+                db.execute(
+                    "UPDATE board_wake_attempts SET tries=tries-1, changed_at=changed_at-? "
+                    "WHERE operation_id=?",
+                    (RETRY_S, operation_id),
+                )
 
     @staticmethod
     def _plan_claim(db: sqlite3.Connection, name: str, now: float) -> _Claim | None:
@@ -323,11 +376,14 @@ class MessageWake:
         records: WakeRecords,
         clock: Clock,
         launch: WakeLauncher,
+        *,
+        board_work: Callable[[AgentSpec, str | None], str | None] | None = None,
     ) -> None:
         self._path = paths.config_dir / "wake.toml"
         self._records = records
         self._clock = clock
         self._launch = launch
+        self._board_work = board_work
         self._config_error = False
         current = ProcessIdentity.capture(os.getpid())
         self._boot_id = None if current is None else current.boot_id
@@ -364,7 +420,10 @@ class MessageWake:
                 continue
             if record is not None and record.state != "failed":
                 continue
-            if enrollment.stopped or not self._records.claim(name, now, self._boot_id):
+            if enrollment.stopped:
+                continue
+            if not self._records.claim(name, now, self._boot_id):
+                self._wake_board(spec, enrollment, now, stopping)
                 continue
             if (
                 stopping()
@@ -375,6 +434,32 @@ class MessageWake:
                 self._records.cancel_before_spawn(name)
                 continue
             self._start(spec, enrollment.command)
+
+    def _wake_board(
+        self, spec: AgentSpec, enrollment: Enrollment, now: float, stopping: Callable[[], bool]
+    ) -> None:
+        read_work = self._board_work
+        if read_work is None:
+            return
+        operation = read_work(spec, None)
+        if operation is None or not self._records.claim_board(
+            spec.name, operation, now, self._boot_id
+        ):
+            return
+        try:
+            allowed = (
+                read_work(spec, operation) == operation
+                and self._config().get(spec.name) == enrollment
+                and not stopping()
+                and not self._records.online(spec.name)
+            )
+        except Exception:
+            self._records.cancel_board_before_spawn(spec.name, operation)
+            raise
+        if not allowed:
+            self._records.cancel_board_before_spawn(spec.name, operation)
+            return
+        self._start(spec, enrollment.command)
 
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
         process = record.process
