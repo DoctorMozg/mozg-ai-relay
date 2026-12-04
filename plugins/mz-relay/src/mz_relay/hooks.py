@@ -33,7 +33,13 @@ from mz_relay.errors import (
 )
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.paths import PRIVATE_MODE, Paths, user_home
-from mz_relay.presence import DEFAULT_BACKOFF_S, RegisterArgs, Registered, configured_name
+from mz_relay.presence import (
+    DEFAULT_BACKOFF_S,
+    ORCHESTRATOR_AUTH_FILE,
+    RegisterArgs,
+    Registered,
+    configured_name,
+)
 from mz_relay.roster import Harness, RosterCache, ToolMode
 
 log = logging.getLogger(__name__)
@@ -246,6 +252,11 @@ class Waiter:
             client="hook",
             config_dir=config_dir,
             delivery=binding,
+            orchestrator_auth=(
+                Path(self._env[ORCHESTRATOR_AUTH_FILE])
+                if ORCHESTRATOR_AUTH_FILE in self._env
+                else None
+            ),
         )
         try:
             register = register.with_managed_auth(self._env)

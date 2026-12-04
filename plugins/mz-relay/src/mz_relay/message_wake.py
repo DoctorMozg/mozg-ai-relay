@@ -22,7 +22,7 @@ from mz_relay.launcher import daemon_env
 from mz_relay.managed.config import ManagedConfigError, _read_private
 from mz_relay.managed.keeper_client import ProcessIdentity, write_record
 from mz_relay.paths import Paths
-from mz_relay.roster import NAME_RE, AgentSpec, Harness, Roster
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, NAME_RE, AgentSpec, Harness, Roster
 from mz_relay.wake_enrollment import NativeBinding, native_command
 
 log = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ BOARD_WAKE_SCHEMA = """CREATE TABLE IF NOT EXISTS board_wake_attempts (
 
 # Native workers get the first chance to deliver. An accepted Codex enqueue needs a
 # running thread, but its row must stay under native confirmation even if wake fails.
-_ELIGIBLE = f"""created_at + ttl_s >= ?
+_ELIGIBLE = f"""source != '{BOARD_SIGNAL_SOURCE}' AND created_at + ttl_s >= ?
     AND (status = 'fallback' OR (status = 'queued' AND next_attempt_at IS NULL)
         OR (status = 'handed_off' AND reason = '{CODEX_QUEUE_RECEIPT}'))
 """

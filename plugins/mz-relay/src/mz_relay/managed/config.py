@@ -200,6 +200,13 @@ class ManagedConfig:
     def is_protected_orchestrator(self, principal: str) -> bool:
         return principal in self._orchestrators
 
+    def has_named_capability(self, principal: str) -> bool:
+        return self.named_capability_digest(principal) is not None
+
+    def named_capability_digest(self, principal: str) -> bytes | None:
+        authority = self._orchestrators.get(principal)
+        return None if authority is None else authority.digest
+
     def authorize_orchestrator(
         self,
         registration: Registration,
