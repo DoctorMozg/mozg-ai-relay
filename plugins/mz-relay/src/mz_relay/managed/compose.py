@@ -19,7 +19,7 @@ from mz_relay.extensions import Extensions
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
-from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
+from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, PreparedLaunch, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
 from mz_relay.managed.control import ControlDeps, ProjectControl
@@ -162,23 +162,32 @@ class _CoordinatedAttempts(AttemptRecords):
         records: ManagedRecords,
         lock: _ProjectGate,
         store: Store,
-        handoff: Callable[[sqlite3.Connection, AttemptRef], None],
+        handoff: Callable[[sqlite3.Connection, AttemptRef, PreparedLaunch | None], None],
     ) -> None:
         super().__init__(records)
         self._lock = lock
         self._store = store
         self._handoff = handoff
 
-    def _check_handoff(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> None:
-        self._handoff(db, attempt.ref)
+    def _check_handoff(
+        self, db: sqlite3.Connection, attempt: CurrentAttempt, prepared: PreparedLaunch | None
+    ) -> None:
+        self._handoff(db, attempt.ref, prepared)
 
-    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+    def transition(
+        self,
+        previous: AttemptStatus,
+        update: AttemptStatus,
+        now: float,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
         with self._lock:
             if update.job is JobState.RELEASED:
                 close = self._store.managed_close(update.attempt.ref)
                 if close is not None and close.generation is None:
                     update = replace(update, job=JobState.STOPPED, reason=JobState.STOPPED.value)
-            return super().transition(previous, update, now)
+            return super().transition(previous, update, now, prepared=prepared)
 
 
 @dataclass(frozen=True)
@@ -272,10 +281,12 @@ class ManagedRuntime:
             lambda config: self.identity.roster(self._deps.roster.current(), config=config),
         )
 
-    def _check_handoff(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
+    def _check_handoff(
+        self, db: sqlite3.Connection, ref: AttemptRef, prepared: PreparedLaunch | None
+    ) -> None:
         self.control.board_wakes.check_handoff(db, ref)
         self.schedules.check_handoff(db, ref)
-        self.inbox_wake.check_handoff(db, ref)
+        self.inbox_wake.check_handoff(db, ref, prepared)
 
     def _archive_stage(self, stage: str, boundary: str) -> None:
         """Fault boundary around a durable archive operation."""

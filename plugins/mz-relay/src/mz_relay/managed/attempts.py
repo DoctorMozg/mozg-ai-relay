@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
+from os import stat_result
 from typing import cast
 
 from mz_relay.errors import RelayError
@@ -21,7 +22,7 @@ from mz_relay.managed.contracts import (
     PresenceState,
     ProcessState,
 )
-from mz_relay.managed.driver import ProbeState
+from mz_relay.managed.driver import LaunchRequest, ProbeState
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -30,6 +31,7 @@ from mz_relay.managed.records import (
     project_record,
 )
 from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.managed.workspace import WorkspaceRequest
 from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
@@ -78,6 +80,14 @@ class AttemptStatus:
     ready_epoch: str | None
     ready: bool = False
     presence: PresenceState = PresenceState.OFFLINE
+
+
+@dataclass(frozen=True)
+class PreparedLaunch:
+    request: LaunchRequest
+    workspace_request: WorkspaceRequest
+    executable_stat: stat_result
+    checkout_stat: stat_result
 
 
 def _validate(project: str, revision: int) -> None:
@@ -280,7 +290,10 @@ class AttemptRecords:
         return (
             attempt.process_state is ProcessState.EXITED
             and row.job is JobState.FAILED
-            and row.stage is LaunchStage.PREPARING
+            and (
+                row.stage is LaunchStage.PREPARING
+                or (row.stage is LaunchStage.QUEUED and attempt.workspace_path is None)
+            )
             and row.reason == "launch_preparation_failed"
             and db.execute(
                 "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
@@ -403,10 +416,19 @@ class AttemptRecords:
                 is not None
             )
 
-    def _check_handoff(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> None:
+    def _check_handoff(
+        self, db: sqlite3.Connection, attempt: CurrentAttempt, prepared: PreparedLaunch | None
+    ) -> None:
         """Runtime hook for checking the durable source of a queued start."""
 
-    def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
+    def transition(
+        self,
+        previous: AttemptStatus,
+        update: AttemptStatus,
+        now: float,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
         """Share the board's BEGIN IMMEDIATE fence with identity and delivery settlement."""
         ref = previous.attempt.ref
         with self.records.connect() as db, transaction(db):
@@ -420,7 +442,7 @@ class AttemptRecords:
                 worker = worker_record(db, ref.worker_id)
                 assert worker is not None
                 _project(db, worker.project, attempt.revision)
-                self._check_handoff(db, attempt)
+                self._check_handoff(db, attempt, prepared)
             if update != previous:
                 db.execute(
                     "UPDATE managed_attempts SET process_state=?, native_state=?, "

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Callable
 from typing import cast
@@ -12,11 +13,14 @@ from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import new_id
+from mz_relay.managed.attempts import PreparedLaunch
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
-from mz_relay.managed.contracts import AttemptRef, ControlAction
+from mz_relay.managed.contracts import AttemptRef, ControlAction, WorkerSpec
 from mz_relay.managed.control import ControlDeps
-from mz_relay.managed.records import MutationScope, project_record
+from mz_relay.managed.records import ManagedProject, MutationScope, project_record
+from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.team_data import current_attempt, worker_record
+from mz_relay.managed.workspace import WorkspaceRequest, verify_prepared_workspace
 from mz_relay.roster import USER_NAME, Roster
 
 log = logging.getLogger(__name__)
@@ -122,11 +126,19 @@ class ManagedInboxWake:
             attempt_id = retry.attempt_id if retry is not None else None
             reason = None
             try:
-                revision, target = self._target(db, config, project, worker)
+                desired, spec = self._target(db, config, project, worker)
+                config.resolve_repository(desired.spec)
+                config.resolve_profile(spec)
+                target = ControlSelection(
+                    ControlAction.START,
+                    project,
+                    desired.spec.repo_alias,
+                    frozenset({spec.profile_id}),
+                )
                 scope = MutationScope(USER_NAME, lambda selection: selection == target)
                 self.deps.supervisor.start_worker(
                     project,
-                    revision,
+                    desired.revision,
                     worker_id=worker,
                     operation_id=new_id(),
                     scope=scope,
@@ -160,7 +172,7 @@ class ManagedInboxWake:
     @staticmethod
     def _target(
         db: sqlite3.Connection, config: ManagedConfig, project: str, worker: str
-    ) -> tuple[int, ControlSelection]:
+    ) -> tuple[ManagedProject, WorkerSpec]:
         desired = project_record(db, project)
         member = worker_record(db, worker)
         if (
@@ -173,16 +185,11 @@ class ManagedInboxWake:
             or db.execute("SELECT archived FROM projects WHERE name=?", (project,)).fetchone()[0]
         ):
             raise ManagedConfigError("managed inbox wake is no longer enabled for this worker")
-        config.resolve_repository(desired.spec)
-        config.resolve_profile(member.spec)
-        return desired.revision, ControlSelection(
-            ControlAction.START,
-            project,
-            desired.spec.repo_alias,
-            frozenset({member.spec.profile_id}),
-        )
+        return desired, member.spec
 
-    def check_handoff(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
+    def check_handoff(
+        self, db: sqlite3.Connection, ref: AttemptRef, prepared: PreparedLaunch | None
+    ) -> None:
         row = db.execute(
             "SELECT admitted FROM managed_inbox_wakes WHERE attempt_id=? AND worker_id=?",
             (ref.attempt_id, ref.worker_id),
@@ -194,10 +201,36 @@ class ManagedInboxWake:
         project = roster.projects.get(ref.worker_id)
         if project is None:
             raise RelayError("conflict", "managed inbox wake no longer has a configured worker")
-        self._target(db, config, project, ref.worker_id)
+        desired, spec = self._target(db, config, project, ref.worker_id)
         mail = self._authorized_mail(roster, ref.worker_id, self.deps.clock.now())
         if not any(mail.get(key) in _PICKUP for key in _keys(row["admitted"])):
             raise RelayError("conflict", "managed inbox wake no longer has admitted mail")
+
+        if prepared is None or prepared.request.attempt != ref:
+            raise RelayError("conflict", "managed inbox wake has no exact prepared launch")
+        profile = config.resolve_profile(spec)
+        workspace_request = WorkspaceRequest(
+            config.resolve_repository(desired.spec),
+            spec.workspace,
+            ref,
+            self.deps.supervisor.deps.worktree_root,
+        )
+        request = prepared.request
+        executable = profile.executable.stat()
+        if (
+            profile != request.profile
+            or workspace_request != prepared.workspace_request
+            or spec.initial_prompt != request.initial_prompt
+            or not os.path.samestat(executable, prepared.executable_stat)
+            or executable.st_ctime_ns != prepared.executable_stat.st_ctime_ns
+            or not os.path.samestat(request.workspace.path.stat(), prepared.checkout_stat)
+            or resolve_resources(
+                ResourceRequest(spec, config.guide_roots, config.skill_roots, True)
+            )
+            != request.resources
+        ):
+            raise RelayError("conflict", "prepared managed inbox launch inputs changed")
+        verify_prepared_workspace(workspace_request, request.workspace)
 
     def statuses(self) -> dict[str, str]:
         with self.deps.records.connect() as db:

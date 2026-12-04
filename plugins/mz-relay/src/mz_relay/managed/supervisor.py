@@ -20,6 +20,7 @@ from mz_relay.managed.attempts import (
     AttemptRecords,
     AttemptStatus,
     LaunchStage,
+    PreparedLaunch,
     RestartApproval,
 )
 from mz_relay.managed.config import ManagedConfig
@@ -227,8 +228,15 @@ class ManagedSupervisor:
                 else:
                     self._fail(project, row, "interrupted_before_launch", ProcessState.LOST)
 
-    def _save(self, project: str, old: AttemptStatus, new: AttemptStatus) -> bool:
-        if not self.attempts.transition(old, new, self.deps.now()):
+    def _save(
+        self,
+        project: str,
+        old: AttemptStatus,
+        new: AttemptStatus,
+        *,
+        prepared: PreparedLaunch | None = None,
+    ) -> bool:
+        if not self.attempts.transition(old, new, self.deps.now(), prepared=prepared):
             return False
         if old.reason != new.reason and new.reason is not None:
             log.info("managed attempt %s: %s", old.attempt.ref.attempt_id, new.reason)
@@ -262,6 +270,7 @@ class ManagedSupervisor:
             spec = worker.spec
             repository = config.resolve_repository(desired.spec)
             profile = config.resolve_profile(spec)
+            executable_stat = profile.executable.stat()
             path = repository
             if spec.workspace.mode is WorkspaceMode.WORKTREE:
                 path = self.deps.worktree_root / f"{ref.worker_id}.{ref.attempt_id}"
@@ -274,9 +283,10 @@ class ManagedSupervisor:
             if not self._save(project, row, prepared):
                 return
             row = prepared
-            workspace = self.deps.prepare(
-                WorkspaceRequest(repository, spec.workspace, ref, self.deps.worktree_root)
+            workspace_request = WorkspaceRequest(
+                repository, spec.workspace, ref, self.deps.worktree_root
             )
+            workspace = self.deps.prepare(workspace_request)
             if workspace.path != path:
                 raise RelayError("conflict", "prepared workspace does not match attempt")
             # The keeper validates actual native preload support before calling the driver.
@@ -284,15 +294,17 @@ class ManagedSupervisor:
                 ResourceRequest(spec, config.guide_roots, config.skill_roots, True)
             )
             keeper = self.deps.keeper(ref)
-            auth = keeper.prepare(
-                LaunchRequest(ref, profile, workspace, resources, spec.initial_prompt, _WAIT_S)
+            launch = LaunchRequest(ref, profile, workspace, resources, spec.initial_prompt, _WAIT_S)
+            identity = PreparedLaunch(
+                launch, workspace_request, executable_stat, workspace.path.stat()
             )
+            auth = keeper.prepare(launch)
             self.deps.set_credential(ref, auth.credential)
             handed_off = replace(
                 row, stage=LaunchStage.HANDED_OFF, deadline=self.deps.now() + _WAIT_S
             )
             with self.deps.launch_gate():
-                if not self._save(project, row, handed_off):
+                if not self._save(project, row, handed_off, prepared=identity):
                     return
                 row = handed_off
                 keeper.start()

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from os import getpid
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -12,18 +14,21 @@ from mz_relay.delivery import DeliveryEngine, EngineDeps
 from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
+from mz_relay.managed.attempts import LaunchStage
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
+from mz_relay.managed.driver import LaunchRequest
 from mz_relay.managed.keeper_client import KeeperPhase
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.team_data import current_attempt
+from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness
 from mz_relay.service import RelayService
 from mz_relay.store import StatusChange
 from relay_rig import PROC_WAIT_S, wait_until
 from test_dispatch_decisions import PROJECT, DispatchScenario
 from test_dispatch_decisions import scenario as scenario
-from test_managed_control import OPERATOR, ManagedFiles, catalog, create, rows, team
+from test_managed_control import OPERATOR, ManagedFiles, catalog, create, rows, team, worker_specs
 from test_managed_control import managed_files as managed_files
 from test_managed_daemon import OfflineKeeper, OfflineRuntime
 from test_managed_daemon import runtime as runtime
@@ -508,3 +513,163 @@ def test_managed_inbox_wake_over_daemon_socket(
             )
             client.call("ack", {"token": reg["token"], "source": "user", "id": msg})
         assert keeper.starts == 1
+
+
+def test_inbox_retries_proven_failure_before_preparing_after_daemon_restart(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    cold_worker: str,
+    fake_keepers: OfflineRuntime,
+    revision: int,
+) -> None:
+    service = scenario.service
+    runtime = service.runtime
+    rig = service.rig
+    enroll(managed_files, cold_worker)
+    msg = send(scenario)
+    with runtime.project_lock:
+        assert runtime.inbox_wake.reconcile()
+    with service.records.connect() as db:
+        queued = current_attempt(db, cold_worker)
+    assert queued is not None
+    runner = managed_files.config.with_name("runner")
+    runner.chmod(0o600)
+    runtime.supervisor.reconcile(PROJECT)
+    failed = runtime.attempts.exact(PROJECT, revision, queued.ref)
+    assert failed.stage is LaunchStage.QUEUED
+    assert failed.job is JobState.FAILED
+    assert failed.attempt.process_state is ProcessState.EXITED
+    assert failed.reason == "launch_preparation_failed"
+    assert queued.ref not in fake_keepers.keepers
+
+    runner.chmod(0o700)
+    reopened = ManagedRuntime(runtime._deps)
+    reopened.reconcile(rig.service)
+    assert started(fake_keepers) == {}
+    rig.clock.advance(10)
+    reopened.reconcile(rig.service)
+    reopened.reconcile(rig.service)
+
+    ((ref, keeper),) = started(fake_keepers).items()
+    assert ref != queued.ref
+    assert ref.worker_id == cold_worker
+    assert keeper.starts == 1
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT attempt_id, tries FROM managed_inbox_wakes WHERE worker_id=?",
+            (cold_worker,),
+        ).fetchone()
+        assert tuple(row) == (ref.attempt_id, 2)
+    stored = rig.store.get("user", msg)
+    assert stored is not None
+    assert stored.status is Status.QUEUED
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["profile", "repository", "worktree-repository", "replace-executable", "replace-workspace"],
+)
+def test_inbox_refuses_prepared_launch_after_concurrent_identity_change(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    cold_worker: str,
+    fake_keepers: OfflineRuntime,
+    revision: int,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = scenario.service
+    runtime = service.runtime
+    rig = service.rig
+    worktree = change == "worktree-repository"
+    worktrees = rig.paths.state_dir / "worktrees"
+    if worktree:
+        slot = next(
+            member.slot_key
+            for member in service.records.team(PROJECT)
+            if member.worker_id == cold_worker
+        )
+        definitions = worker_specs((Harness.OPENCODE, Harness.PI))
+        for definition in definitions:
+            if definition["slot_key"] == slot:
+                definition["workspace"] = {"mode": "worktree", "base_ref": "HEAD"}
+        saved = service.control(
+            "team_save",
+            project=PROJECT,
+            expected_revision=revision,
+            operation_id="enable-dedicated-checkout",
+            workers=definitions,
+        )
+        revision = int(str(saved["revision"]))
+        worktrees.mkdir(mode=0o700)
+    enroll(managed_files, cold_worker)
+    msg = send(scenario)
+    prepared = Event()
+    proceed = Event()
+    prepare = OfflineKeeper.prepare
+
+    def hold_after_prepare(keeper: OfflineKeeper, request: LaunchRequest) -> AttemptAuth:
+        auth = prepare(keeper, request)
+        prepared.set()
+        assert proceed.wait(PROC_WAIT_S)
+        return auth
+
+    monkeypatch.setattr(OfflineKeeper, "prepare", hold_after_prepare)
+    runner = managed_files.config.with_name("runner")
+    repo = managed_files.repo
+    expected_runner, expected_workspace = runner, repo
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(runtime.reconcile, rig.service)
+        try:
+            assert prepared.wait(PROC_WAIT_S)
+            with service.records.connect() as db:
+                prior = current_attempt(db, cold_worker)
+            assert prior is not None
+            if change in {"profile", "replace-executable"}:
+                executable = runner.with_name("replacement-runner")
+                executable.touch(mode=0o700)
+                if change == "profile":
+                    managed_files.config.write_text(
+                        managed_files.config.read_text().replace(
+                            f'executable = "{runner}"',
+                            f'executable = "{executable}"',
+                        )
+                    )
+                    expected_runner = executable
+                else:
+                    executable.replace(runner)
+            elif change in {"repository", "worktree-repository"}:
+                replacement = repo.with_name("replacement-checkout")
+                subprocess.run(
+                    ["git", "clone", "-q", "--local", str(repo), str(replacement)], check=True
+                )
+                managed_files.edit_config(f'local = "{repo}"', f'local = "{replacement}"')
+                expected_workspace = replacement
+            else:
+                original = repo.with_name("original-checkout")
+                repo.rename(original)
+                subprocess.run(
+                    ["git", "clone", "-q", "--local", str(original), str(repo)], check=True
+                )
+        finally:
+            proceed.set()
+        work.result(timeout=PROC_WAIT_S)
+
+    assert started(fake_keepers) == {}
+    failed = runtime.attempts.exact(PROJECT, revision, prior.ref)
+    assert failed.stage is LaunchStage.PREPARING
+    assert failed.job is JobState.FAILED
+    assert failed.reason == "launch_preparation_failed"
+    rig.clock.advance(10)
+    runtime.reconcile(rig.service)
+    ((ref, keeper),) = started(fake_keepers).items()
+    assert ref != prior.ref
+    launch = keeper.read_launch(keeper.directory)
+    assert launch.profile.executable == expected_runner
+    assert launch.workspace.common_dir == expected_workspace / ".git"
+    assert launch.workspace.path == (
+        worktrees / f"{ref.worker_id}.{ref.attempt_id}" if worktree else expected_workspace
+    )
+    stored = rig.store.get("user", msg)
+    assert stored is not None
+    assert stored.status is Status.QUEUED
