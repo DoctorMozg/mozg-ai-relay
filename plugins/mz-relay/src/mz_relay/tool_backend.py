@@ -34,11 +34,13 @@ from mz_relay.managed.contracts import ControlAction
 from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs, WorkOp
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import (
+    CODEX_RECONNECT_FILE,
     MANAGED_AUTH_FILE,
     ORCHESTRATOR_AUTH_FILE,
     PresenceSession,
     RegisterArgs,
     configured_name,
+    read_codex_reconnect_proof,
     read_orchestrator_proof,
 )
 from mz_relay.roster import MANAGED_PREFIX, Harness
@@ -405,6 +407,16 @@ def _register_args(harness: Harness, env: Mapping[str, str]) -> RegisterArgs:
     delivery: dict[str, object] | None = None
     if harness is Harness.CLAUDE and MANAGED_AUTH_FILE not in env:
         config_dir, delivery = _claude_binding(env)
+    native_id: str | None = None
+    reconnect_credential: str | None = None
+    if (
+        harness is Harness.CODEX
+        and CODEX_RECONNECT_FILE in env
+        and MANAGED_AUTH_FILE not in env
+        and not (name or "").startswith(MANAGED_PREFIX)
+    ):
+        native_id = env.get("CODEX_THREAD_ID")
+        reconnect_credential = read_codex_reconnect_proof(Path(env[CODEX_RECONNECT_FILE]))
     return RegisterArgs(
         name=name,
         harness=harness,
@@ -413,6 +425,8 @@ def _register_args(harness: Harness, env: Mapping[str, str]) -> RegisterArgs:
         client="mcp",
         config_dir=config_dir,
         delivery=delivery,
+        native_id=native_id,
+        reconnect_credential=reconnect_credential,
     ).with_managed_auth(env)
 
 

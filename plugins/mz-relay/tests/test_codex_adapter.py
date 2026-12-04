@@ -38,8 +38,8 @@ from codex_rig import (
 from mz_relay.adapters.codex import QUEUED_RE, CodexAdapter
 from mz_relay.client import RelayClient
 from mz_relay.delivery import (
-    CODEX_INTERRUPTED,
     CODEX_NATIVE_CLAIM,
+    UNKNOWN_INTERRUPTED,
     DeliveryJob,
     DeliveryResult,
     HarnessAdapter,
@@ -49,7 +49,7 @@ from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.roster import AgentSpec, Harness
-from mz_relay.store import StatusChange
+from mz_relay.store import CodexCutover, StatusChange
 from relay_rig import (
     BOB_SOCKET,
     DAVE_PI,
@@ -702,7 +702,7 @@ class TestEngine:
 
         assert rig.engine.recover() == 0
         row = rig.row(msg_id)
-        assert (row.status, row.reason) == (Status.HANDED_OFF, CODEX_INTERRUPTED)
+        assert (row.status, row.reason) == (Status.HANDED_OFF, UNKNOWN_INTERRUPTED)
         assert rig.store.pull_for("reviewer", 1, rig.t0) == []
         rig.engine.run_once(Harness.CODEX)
 
@@ -715,6 +715,53 @@ class TestEngine:
             assert rig.engine.sweep() == 1
             assert rig.row(msg_id).status is Status.EXPIRED
         assert codex.calls() == []
+
+    @pytest.mark.parametrize(
+        ("source", "reason"),
+        [
+            ("reviewer", "Codex identity retired by operator"),
+            ("source", "Codex UUID is bound to another identity"),
+        ],
+    )
+    def test_cutover_suppresses_old_and_alias_wakeups(
+        self, make_engine: MakeEngine, codex: CodexRig, source: str, reason: str
+    ) -> None:
+        rig = make_engine()
+        msg_id = rig.queue("reviewer")
+        assert rig.store.cutover_codex(
+            CodexCutover(source, "destination", NATIVE_ID, b"fixture"), rig.t0
+        )
+
+        rig.engine.run_once(Harness.CODEX)
+
+        row = rig.row(msg_id)
+        assert row.status is Status.QUEUED
+        assert row.reason is not None
+        assert reason in row.reason
+        assert row.next_attempt_at is None
+        assert codex.calls() == []
+
+    def test_cutover_delivers_to_the_persisted_uuid(
+        self, make_engine: MakeEngine, codex: CodexRig
+    ) -> None:
+        codex.index(index_line(OTHER_NATIVE_ID, "reviewer"))
+        rig = make_engine("deliver")
+        assert rig.store.cutover_codex(
+            CodexCutover("source", "reviewer", NATIVE_ID, b"fixture"), rig.t0
+        )
+        msg_id = rig.queue("reviewer")
+        rig.engine.run_once(Harness.CODEX)
+        assert codex.calls() == []
+
+        rig.register("reviewer", {}, mode="codex")
+        rig.store.wake_recipient("reviewer", rig.clock.now())
+        rig.engine.run_once(Harness.CODEX)
+        rig.at(1)
+        rig.engine.run_once(Harness.CODEX)
+
+        assert rig.row(msg_id).status is Status.DELIVERED
+        [call] = codex.calls()
+        assert call["argv"][:4] == [str(FAKE_CODEX), "queue", "--thread", NATIVE_ID]
 
     def test_a_slow_codex_does_not_hold_up_a_pi_delivery(self, make_engine: MakeEngine) -> None:
         # The fake sleeps 5 s; codex is cut at 3 s, so the pi pass has 2 s of margin.

@@ -8,23 +8,28 @@ import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from mz_relay.clock import iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
-from mz_relay.errors import NotFound, StoreError
+from mz_relay.errors import NotFound, PolicyViolation, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
 from mz_relay.human_decisions import DecisionQueue
 from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 BUSY_TIMEOUT_MS = 5000
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
 WORK_EVENT_SOURCE = "work"
+CODEX_CUTOVER_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS codex_cutovers("
+    "source TEXT PRIMARY KEY, destination TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL UNIQUE, "
+    "proof_digest BLOB NOT NULL)"
+)
 WORK_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_reports("
     "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
@@ -297,12 +302,23 @@ def _registration(row: sqlite3.Row) -> Registration:
     )
 
 
+@dataclass(frozen=True)
+class CodexCutover:
+    source: str
+    destination: str
+    native_id: str
+    proof_digest: bytes = field(repr=False)
+
+
 class Store:
     """One SQLite connection for all threads; an RLock orders threads, BEGIN IMMEDIATE processes."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self._lock = threading.RLock()
+        # A native submission and an identity cutover must have a single order.
+        self.codex_cutover_lock = threading.RLock()
+        self.registration_lock = threading.RLock()
         # Waiters hold only this condition, never _lock, so writers may notify under _lock.
         self._commits = threading.Condition()
         self._generation = 0
@@ -331,6 +347,7 @@ class Store:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
             )
+            conn.execute(CODEX_CUTOVER_SCHEMA)
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if row is None:
                 for statement in SCHEMA.split(";"):
@@ -755,21 +772,6 @@ class Store:
         log.info("leased %s to the waiter of %s until %.3f", msg_id, recipient, now + lease_s)
         return leased
 
-    def requeue_inflight(self, now: float) -> int:
-        """Makes rows claimed by a previous daemon due again; run once at daemon start."""
-        delivering = (Status.DELIVERING.value,)
-        change = StatusChange(Status.QUEUED, next_attempt_at=now)
-        with self._transaction() as conn:
-            keys = conn.execute(
-                "SELECT source, id FROM messages WHERE status = ?", delivering
-            ).fetchall()
-            requeued = sum(
-                self._apply(source, msg_id, change, now, delivering) for source, msg_id in keys
-            )
-        if requeued:
-            log.info("requeued %d messages left delivering by a previous daemon", requeued)
-        return requeued
-
     def awaiting_ack(self, recipient: str) -> list[StoredMessage]:
         _check_name(recipient, "recipient")
         awaiting = _status_set(AWAITING_ACK, "awaiting")
@@ -881,6 +883,54 @@ class Store:
     def registration(self, token: str) -> Registration | None:
         found = self._registrations("token = ?", (token,))
         return found[0] if found else None
+
+    def codex_cutover_for(self, name: str) -> CodexCutover | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT source, destination, native_id, proof_digest FROM codex_cutovers "
+                "WHERE source = ? OR destination = ?",
+                (name, name),
+            ).fetchone()
+        return None if row is None else CodexCutover(*row)
+
+    def codex_thread_owner(self, native_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT destination FROM codex_cutovers WHERE native_id = ?", (native_id,)
+            ).fetchone()
+        return None if row is None else str(row["destination"])
+
+    def cutover_codex(self, cutover: CodexCutover, now: float) -> bool:
+        """Record the binding and retire source credentials in the same transaction."""
+        with self.codex_cutover_lock, self.registration_lock, self._transaction() as db:
+            source, destination = cutover.source, cutover.destination
+            previous = self.codex_cutover_for(source)
+            if previous == cutover:
+                return False
+            if (
+                previous is not None
+                or self.codex_cutover_for(destination) is not None
+                or self.codex_thread_owner(cutover.native_id) is not None
+                or db.execute(
+                    "SELECT 1 FROM registrations WHERE name = ? AND online = 1", (destination,)
+                ).fetchone()
+                is not None
+            ):
+                raise PolicyViolation(
+                    "not_allowed", "Codex cutover conflicts with an existing route"
+                )
+            db.execute(
+                "INSERT INTO codex_cutovers VALUES(?, ?, ?, ?)",
+                (source, destination, cutover.native_id, cutover.proof_digest),
+            )
+            # Previously issued destination credentials have never presented the new proof.
+            db.execute(
+                "UPDATE registrations SET online = 0, last_seen = ? "
+                "WHERE name IN (?, ?) AND online = 1",
+                (now, source, destination),
+            )
+            db.execute("DELETE FROM registrations WHERE name IN (?, ?)", (source, destination))
+        return True
 
     def latest_delivery_registration(
         self, name: str, attempt_id: str | None = None

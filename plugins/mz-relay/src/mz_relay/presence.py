@@ -27,6 +27,7 @@ SLEEP_SLICE_S = 0.05
 NAME_VARIABLES = ("CLAUDE_PLUGIN_OPTION_RELAY_NAME", "MZ_RELAY_NAME")
 MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE"
 ORCHESTRATOR_AUTH_FILE = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
+CODEX_RECONNECT_FILE = "MZ_RELAY_CODEX_RECONNECT_FILE"
 MAX_PROOF = 4096
 
 
@@ -88,6 +89,14 @@ def read_orchestrator_proof(path: Path) -> str:
         raise AuthError("invalid relay orchestrator capability") from None
 
 
+def read_codex_reconnect_proof(path: Path) -> str:
+    raw = _capability_file(path, MAX_PROOF)
+    try:
+        return _credential(raw.decode("utf-8").removesuffix("\n"))
+    except UnicodeError:
+        raise AuthError("invalid Codex reconnect capability") from None
+
+
 def configured_name(env: Mapping[str, str]) -> str | None:
     """The first configured roster name; empty or an unsubstituted `${...}` counts as unset."""
     for variable in NAME_VARIABLES:
@@ -108,6 +117,8 @@ class RegisterArgs:
     delivery: Mapping[str, object] | None = None
     managed_attempt: str | None = None
     managed_credential: str | None = field(default=None, repr=False)
+    native_id: str | None = None
+    reconnect_credential: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.name is not None and not self.name:
@@ -128,6 +139,17 @@ class RegisterArgs:
             ):
                 raise AuthError("invalid managed registration identity")
             _credential(self.managed_credential)
+        if self.reconnect_credential is not None:
+            if (
+                self.harness is not Harness.CODEX
+                or self.client != "mcp"
+                or self.managed_attempt is not None
+                or (self.name or "").startswith(MANAGED_PREFIX)
+                or not self.native_id
+                or any(char.isspace() or char == "\0" for char in self.native_id)
+            ):
+                raise AuthError("Codex reconnect requires a valid CODEX_THREAD_ID")
+            _credential(self.reconnect_credential)
 
     def with_managed_auth(self, env: Mapping[str, str]) -> RegisterArgs:
         if MANAGED_AUTH_FILE not in env:
@@ -156,6 +178,10 @@ class RegisterArgs:
         if self.managed_attempt is not None:
             wire["managed_attempt"] = self.managed_attempt
             wire["managed_credential"] = self.managed_credential
+        if self.native_id is not None:
+            wire["native_id"] = self.native_id
+        if self.reconnect_credential is not None:
+            wire["reconnect_credential"] = self.reconnect_credential
         return wire
 
 
@@ -177,8 +203,12 @@ class Registered:
                 raise AuthError("relay did not authenticate the managed attempt")
             return cls.from_result(result)
         except DaemonUnavailable:
+            if args.reconnect_credential is not None:
+                raise DaemonUnavailable("Codex reconnect registration unavailable") from None
             raise
         except RelayError:
+            if args.reconnect_credential is not None:
+                raise AuthError("Codex reconnect registration was refused") from None
             if args.managed_attempt is not None:
                 raise AuthError("managed registration was refused") from None
             raise
