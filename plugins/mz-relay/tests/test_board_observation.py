@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import cast
 
 import pytest
-from mz_relay.errors import RosterError
+from mz_relay.errors import RelayError, RosterError
 from mz_relay.ext import board_observation
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import transaction
-from mz_relay.ext.board_observation import Observation, pending
+from mz_relay.ext.board_observation import Observation, PlannerNotice, pending
 from relay_rig import ServiceRig
 from test_board import BoardRig
 
@@ -155,3 +157,120 @@ def test_config_requires_an_existing_static_principal(relay_home: Path, principa
         board(relay_home, PLANNER.replace('"bob"', f'"{principal}"')),
     ):
         pytest.fail("invalid principal was accepted")
+
+
+def notice_page(reply: dict[str, object]) -> list[PlannerNotice]:
+    return cast(list[PlannerNotice], json.loads(str(reply["text"]))["notices"])
+
+
+def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="other", default_access="write")
+        active.post(project="other")
+        ticket = active.post(title="Untrusted title", body="Untrusted body")
+        active.human("reprioritize", id=ticket, priority=2)
+        assert "bob" not in active.rig.store.online_names()
+
+    with board(relay_home) as active:
+        page = active.tool("bob", "planner_notices")
+        [notice] = notice_page(page)
+        original = notice["id"]
+        assert notice == {
+            "id": original,
+            "project": "web",
+            "ticket_id": ticket,
+            "version": 2,
+            "ready": True,
+            "ready_generation": 1,
+        }
+        assert page == active.tool("bob", "planner_notices")
+
+    with board(relay_home) as active:
+        assert active.tool("bob", "planner_notices") == page
+        active.human("reprioritize", id=ticket, priority=3)
+        assert not active.tool("bob", "planner_ack", ticket_id=ticket, id=original)["acknowledged"]
+        [current] = notice_page(active.tool("bob", "planner_notices"))
+        latest = current["id"]
+        assert latest != original
+        assert current["version"] == 3
+        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=latest)["acknowledged"]
+        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=latest)["acknowledged"]
+
+    with board(relay_home) as active:
+        assert active.tool("bob", "planner_notices")["notices"] == []
+        active.human("reprioritize", id=ticket, priority=4)
+        assert active.tool("bob", "planner_notices")["notices"]
+
+
+def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_home: Path) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        active.human("set_access", project="web", agent="bob", access="read")
+        ticket = active.post()
+        active.tool("alice", "claim", id=ticket)
+        with closing(sqlite3.connect(db_path(active))) as db:
+            before = db.execute("SELECT * FROM tasks WHERE id=?", (ticket,)).fetchone()
+            planner_tools = {"board_planner_notices", "board_planner_ack"}
+            conn = active.rig.hello()
+            reg = active.rig.register(conn, "bob")
+            assert planner_tools <= {tool["name"] for tool in reg["ext_tools"]}
+            active.rig.service.connection_closed(conn)
+            with pytest.raises(RelayError, match="planner notice"):
+                active.rig.call(
+                    active.rig.hello(), "ext_call", token=reg["token"], tool="board_planner_notices"
+                )
+            with pytest.raises(RelayError, match="planner notice"):
+                active.tool("alice", "planner_notices")
+            reply = active.tool("bob", "planner_notices")
+            [notice] = notice_page(reply)
+            receipt = {"ticket_id": ticket, "id": notice["id"]}
+            assert notice["ready"] is False
+            active.human("set_access", project="web", agent="bob", access="none")
+            denied = active.rig.register(active.rig.hello(), "bob")
+            assert planner_tools.isdisjoint(tool["name"] for tool in denied["ext_tools"])
+            for tool, args in (("planner_notices", {}), ("planner_ack", receipt)):
+                with pytest.raises(RelayError, match="planner notice"):
+                    active.tool("bob", tool, **args)
+            active.human("set_access", project="web", agent="bob", access="read")
+            assert active.tool("bob", "planner_notices") == reply
+            assert active.tool("bob", "planner_ack", **receipt)["acknowledged"]
+            assert db.execute("SELECT * FROM tasks WHERE id=?", (ticket,)).fetchone() == before
+
+            path = active.rig.roster_path
+            path.write_text(path.read_text().replace('principal = "bob"', 'principal = "alice"'))
+            with pytest.raises(RelayError, match="planner notice"):
+                active.tool("bob", "planner_ack", **receipt)
+
+
+def test_bounded_feed_requeues_readiness_edges_at_same_revision(
+    relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(board_observation, "PAGE_SIZE", 1)
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="deps", default_access="write")
+        dependency = active.post(project="deps")
+        ticket = active.post(depends_on=[dependency])
+        next_ticket = active.post()
+        [blocked] = notice_page(active.tool("bob", "planner_notices"))
+        assert blocked["ticket_id"] == ticket
+        assert not blocked["ready"]
+        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=blocked["id"])["acknowledged"]
+        [next_notice] = notice_page(active.tool("bob", "planner_notices"))
+        assert next_notice["ticket_id"] == next_ticket
+
+        active.human("move", id=dependency, state="done")
+        [ready] = notice_page(active.tool("bob", "planner_notices"))
+        assert ready["ticket_id"] == ticket
+        assert ready["version"] == blocked["version"]
+        assert ready["ready_generation"] == blocked["ready_generation"] + 1
+        assert ready["ready"]
+        assert ready["id"] != blocked["id"]
+        assert not active.tool("bob", "planner_ack", ticket_id=ticket, id=blocked["id"])[
+            "acknowledged"
+        ]
+        assert not active.tool("bob", "planner_ack", ticket_id=dependency, id=ready["id"])[
+            "acknowledged"
+        ]
+        assert notice_page(active.tool("bob", "planner_notices")) == [ready]

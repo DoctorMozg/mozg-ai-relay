@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from collections.abc import Sequence
@@ -20,7 +21,7 @@ from mz_relay.extensions import (
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
 from mz_relay.managed.contracts import WorkerAction
-from mz_relay.roster import AgentSpec, ToolMode
+from mz_relay.roster import AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 6
+    schema_version = 7
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -63,6 +64,8 @@ class Board:
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_observations'"
             ).fetchone():
                 board_observation.migrate(db)
+        if from_version < 7:
+            board_observation.migrate_receipts(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -117,6 +120,22 @@ class Board:
                 object_schema({}),
                 mutates=False,
                 handler=self.reservation,
+            ),
+            ExtTool(
+                "planner_notices",
+                "Read pending Board notices for your configured project. Acknowledge each by ID.",
+                object_schema({}),
+                mutates=False,
+                handler=self.planner_notices,
+                planner_only=True,
+            ),
+            ExtTool(
+                "planner_ack",
+                "Acknowledge an exact Board notice from board_planner_notices.",
+                object_schema({"ticket_id": _TASK_ID, "id": _STR}, ["ticket_id", "id"]),
+                mutates=False,
+                handler=self.planner_ack,
+                planner_only=True,
             ),
             ExtTool(
                 "claim",
@@ -270,6 +289,28 @@ class Board:
         reserved = data.next_static_reservation(call.db, call.caller)
         text = "no ready reservation" if reserved is None else f"reserved {reserved['ticket_id']}"
         return {"text": text, "reservation": reserved}
+
+    def planner_notices(self, call: ToolCall) -> dict[str, object]:
+        board_args(call.args, set())
+        scope = self._planner_scope(call)
+        result = {"notices": board_observation.notices(call.db, scope)}
+        return {**result, "text": json.dumps(result)}
+
+    def planner_ack(self, call: ToolCall) -> dict[str, object]:
+        args = ExtArgs(call.args, {"ticket_id", "id"}, {"ticket_id": 52, "id": 64})
+        ticket_id, notice_id = args.text("ticket_id"), args.text("id")
+        with data.transaction(call.db):
+            scope = self._planner_scope(call)
+            acknowledged = board_observation.acknowledge(call.db, scope, ticket_id, notice_id)
+        result = {"acknowledged": acknowledged}
+        return {**result, "text": json.dumps(result)}
+
+    @staticmethod
+    def _planner_scope(call: ToolCall) -> PlannerScope:
+        scope = call.planner
+        if scope is None or not board_observation.allows_feed(call.db, scope, call.caller.name):
+            raise ExtensionError("not_allowed", "planner notice feed is not available")
+        return scope
 
     def claim(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "project"})

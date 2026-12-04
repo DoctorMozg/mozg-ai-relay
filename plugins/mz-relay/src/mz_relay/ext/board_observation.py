@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 from dataclasses import dataclass
+from hashlib import sha256
+from typing import TypedDict
 
-from mz_relay.roster import Roster
+from mz_relay.roster import PlannerScope, Roster
 
 log = logging.getLogger(__name__)
 
@@ -17,7 +20,8 @@ _SCHEMA = (
         ticket_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
         version INTEGER NOT NULL,
         ready INTEGER NOT NULL,
-        ready_generation INTEGER NOT NULL)""",
+        ready_generation INTEGER NOT NULL,
+        received_by TEXT)""",
     "CREATE TABLE board_observation_dirty(ticket_id TEXT PRIMARY KEY)",
     "CREATE INDEX task_deps_reverse ON task_deps(depends_on, task)",
     """CREATE TRIGGER board_observation_post AFTER INSERT ON tasks BEGIN
@@ -60,11 +64,30 @@ class Observation:
     ready_generation: int
 
 
+class PlannerNotice(TypedDict):
+    id: str
+    project: str
+    ticket_id: str
+    version: int
+    ready: bool
+    ready_generation: int
+
+
 def migrate(db: sqlite3.Connection) -> None:
     for statement in _SCHEMA:
         db.execute(statement)
     db.execute("INSERT INTO board_observation_dirty SELECT id FROM tasks")
     flush(db)
+
+
+def migrate_receipts(db: sqlite3.Connection) -> None:
+    if (
+        db.execute(
+            "SELECT 1 FROM pragma_table_info('board_observations') WHERE name = 'received_by'"
+        ).fetchone()
+        is None
+    ):
+        db.execute("ALTER TABLE board_observations ADD COLUMN received_by TEXT")
 
 
 def flush(db: sqlite3.Connection) -> None:
@@ -95,7 +118,8 @@ def flush(db: sqlite3.Connection) -> None:
             version = excluded.version,
             ready = excluded.ready,
             ready_generation = board_observations.ready_generation
-                + (excluded.ready AND NOT board_observations.ready)
+                + (excluded.ready AND NOT board_observations.ready),
+            received_by = NULL
         WHERE excluded.version != board_observations.version
             OR excluded.ready != board_observations.ready"""
     )
@@ -107,8 +131,6 @@ def pending(
     db: sqlite3.Connection, roster: Roster, principal: str, project: str, *, after: str = ""
 ) -> tuple[Observation, ...]:
     """Read a bounded page for the configured principal, without invoking Board tools."""
-    from mz_relay.ext.board_data import PROJECT_ACCESS
-
     scope = roster.planner
     if (
         scope is None
@@ -118,15 +140,82 @@ def pending(
     ):
         return ()
     rows = db.execute(
-        f"""SELECT o.ticket_id, o.version, o.ready, o.ready_generation FROM board_observations o
-        JOIN tasks t ON t.id = o.ticket_id
-        WHERE t.project = ? AND o.ticket_id > ?
-            AND ({PROJECT_ACCESS} WHERE p.name = t.project AND p.archived = 0) != 'none'
-            AND NOT EXISTS (SELECT 1 FROM board_observation_dirty d WHERE d.ticket_id = t.id)
-        ORDER BY o.ticket_id LIMIT ?""",
-        (project, after, principal, PAGE_SIZE),
+        f"{_visible()} AND o.ticket_id > ? ORDER BY o.ticket_id LIMIT ?",
+        (project, principal, after, PAGE_SIZE),
     )
     return tuple(
-        Observation(ticket, version, bool(ready), generation)
-        for ticket, version, ready, generation in rows
+        Observation(ticket, version, bool(ready), gen) for ticket, version, ready, gen in rows
     )
+
+
+def allows_feed(db: sqlite3.Connection, scope: PlannerScope | None, principal: str) -> bool:
+    from mz_relay.ext.board_data import PROJECT_ACCESS
+
+    if scope is None or principal != scope.principal:
+        return False
+    row = db.execute(
+        f"{PROJECT_ACCESS} WHERE p.name = ? AND p.archived = 0", (principal, scope.project)
+    ).fetchone()
+    return row is not None and row[0] in ("read", "write")
+
+
+def notices(db: sqlite3.Connection, scope: PlannerScope) -> list[PlannerNotice]:
+    rows = db.execute(
+        f"{_visible()} AND o.received_by IS NOT ? ORDER BY o.ticket_id LIMIT ?",
+        (scope.project, scope.principal, scope.principal, PAGE_SIZE),
+    )
+    return [
+        _notice(scope, Observation(ticket, version, bool(ready), gen))
+        for ticket, version, ready, gen in rows
+    ]
+
+
+def acknowledge(
+    db: sqlite3.Connection, scope: PlannerScope, ticket_id: str, notice_id: str
+) -> bool:
+    if not db.in_transaction:
+        raise ValueError("acknowledging a planner notice requires a Board transaction")
+    row = db.execute(
+        f"{_visible()} AND o.ticket_id = ?", (scope.project, scope.principal, ticket_id)
+    ).fetchone()
+    if row is None:
+        return False
+    ticket, version, ready, gen = row
+    if _notice(scope, Observation(ticket, version, bool(ready), gen))["id"] != notice_id:
+        return False
+    db.execute(
+        "UPDATE board_observations SET received_by = ? "
+        "WHERE ticket_id = ? AND received_by IS NOT ?",
+        (scope.principal, ticket_id, scope.principal),
+    )
+    return True
+
+
+def _visible() -> str:
+    from mz_relay.ext.board_data import PROJECT_ACCESS
+
+    return f"""SELECT o.ticket_id, o.version, o.ready, o.ready_generation FROM board_observations o
+        JOIN tasks t ON t.id = o.ticket_id
+        WHERE t.project = ?
+            AND ({PROJECT_ACCESS} WHERE p.name = t.project AND p.archived = 0) IN ('read', 'write')
+            AND NOT EXISTS (SELECT 1 FROM board_observation_dirty d WHERE d.ticket_id = t.id)
+    """
+
+
+def _notice(scope: PlannerScope, observed: Observation) -> PlannerNotice:
+    identity = (
+        scope.principal,
+        scope.project,
+        observed.ticket_id,
+        observed.version,
+        observed.ready,
+        observed.ready_generation,
+    )
+    return {
+        "id": sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest(),
+        "project": scope.project,
+        "ticket_id": observed.ticket_id,
+        "version": observed.version,
+        "ready": observed.ready,
+        "ready_generation": observed.ready_generation,
+    }

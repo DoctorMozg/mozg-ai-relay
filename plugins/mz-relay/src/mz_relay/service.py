@@ -573,7 +573,9 @@ class RelayService:
             result["managed_attempt"] = access.attempt.attempt_id
         # Harnesses fix their tool list at connect, so the extension tools come with register.
         if self._deps.extensions.names():
-            result["ext_tools"] = self._deps.extensions.tools_for(spec, access)
+            result["ext_tools"] = self._deps.extensions.tools_for(
+                spec, access, planner=roster.planner
+            )
         return result
 
     def _authorize_codex_registration(self, conn: ConnState, args: _Args, spec: AgentSpec) -> None:
@@ -1348,13 +1350,21 @@ class RelayService:
         }
 
     def _ext_call(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        me = self._caller(self.effective_roster(), args)
+        roster = self.effective_roster()
+        me = self._caller(roster, args)
         tool = args.text("tool")
         extensions, now = self._deps.extensions, self._deps.clock.now()
-        access = self._managed_access(self._registration(args))
+        reg = self._registration(args)
+        access = self._managed_access(reg)
         static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
         result = extensions.call(
-            me, tool, _object(args, "args"), now, access, static_agents=static_agents
+            me,
+            tool,
+            _object(args, "args"),
+            now,
+            access,
+            static_agents=static_agents,
+            planner=roster.planner if reg.online else None,
         )
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):

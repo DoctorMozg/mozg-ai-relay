@@ -15,7 +15,7 @@ from typing import Protocol
 
 from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
-from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, ToolMode
+from mz_relay.roster import EXTENSION_NAME_RE, AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import Event, Store
 
 log = logging.getLogger(__name__)
@@ -76,6 +76,7 @@ class ToolCall:
     db: sqlite3.Connection
     managed: ManagedAccess | None = None
     static_agents: Mapping[str, AgentSpec] | None = None
+    planner: PlannerScope | None = None
 
 
 @dataclass(frozen=True)
@@ -168,9 +169,10 @@ class ExtTool:
     name: str
     description: str
     input_schema: Mapping[str, object]
-    # Mutating tools are hidden from and refused for read_only agents.
+    # Domain mutations are hidden from and refused for read_only agents.
     mutates: bool
     handler: Callable[[ToolCall], dict[str, object]]
+    planner_only: bool = False
 
     def __post_init__(self) -> None:
         if TOOL_NAME_RE.fullmatch(self.name) is None:
@@ -300,13 +302,24 @@ class Extensions:
         return [f"- {line}" for line in lines if line]
 
     def tools_for(
-        self, caller: AgentSpec, managed: ManagedAccess | None = None
+        self,
+        caller: AgentSpec,
+        managed: ManagedAccess | None = None,
+        *,
+        planner: PlannerScope | None = None,
     ) -> list[dict[str, object]]:
         """The MCP tool entries this agent may call, named <extension>_<tool>."""
+        from mz_relay.ext.board_observation import allows_feed
+
         listed: list[dict[str, object]] = []
         for name in self.names():
-            for tool in self._loaded[name].tools.values():
+            loaded = self._loaded[name]
+            for tool in loaded.tools.values():
                 full_name = f"{name}_{tool.name}"
+                if tool.planner_only:
+                    with loaded.lock:
+                        if managed is not None or not allows_feed(loaded.db, planner, caller.name):
+                            continue
                 if managed is not None:
                     if not managed.permits_tool(caller, full_name):
                         continue
@@ -338,6 +351,7 @@ class Extensions:
         managed: ManagedAccess | None = None,
         *,
         static_agents: Mapping[str, AgentSpec] | None = None,
+        planner: PlannerScope | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
         if managed is not None:
@@ -348,7 +362,7 @@ class Extensions:
                 "not_allowed", f"{full_name} changes state; {caller.name} has read_only tools"
             )
         with loaded.lock:
-            call = ToolCall(caller, args, now, loaded.db, managed, static_agents)
+            call = ToolCall(caller, args, now, loaded.db, managed, static_agents, planner)
             return self._run(
                 full_name,
                 lambda: tool.handler(call),
