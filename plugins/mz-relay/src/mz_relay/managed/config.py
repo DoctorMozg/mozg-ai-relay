@@ -222,6 +222,10 @@ class ManagedConfig:
             return current
         return None
 
+    @property
+    def operator_configured(self) -> bool:
+        return self._operator_digest is not None
+
 
 def _require_available(path: Path, *, executable: bool) -> None:
     try:

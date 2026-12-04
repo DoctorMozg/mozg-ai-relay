@@ -379,7 +379,15 @@ class RelayDaemon:
         with self._conn_lock:
             if self._open:
                 return 0.0
-            return self._clock.now() - self._idle_since
+            idle_for = self._clock.now() - self._idle_since
+        if idle_for >= self._cfg.idle_exit_s and self._managed is not None:
+            try:
+                if self._managed.schedules.has_background_work():
+                    return 0.0
+            except (RelayError, sqlite3.OperationalError):
+                log.warning("could not check scheduled work before idle shutdown", exc_info=True)
+                return 0.0
+        return idle_for
 
     def _shut_down(self, server: _Server, threads: list[threading.Thread]) -> None:
         self._stop.set()

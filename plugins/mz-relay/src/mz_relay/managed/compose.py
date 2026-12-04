@@ -26,6 +26,7 @@ from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
+from mz_relay.managed.schedule_runtime import ScheduleRuntime
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
 from mz_relay.managed.team_data import CurrentAttempt
 from mz_relay.paths import Paths
@@ -225,7 +226,7 @@ class ManagedRuntime:
             self.records,
             self.project_lock,
             deps.store,
-            lambda db, ref: self.control.board_wakes.check_handoff(db, ref),
+            self._check_handoff,
         )
         self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
         self._epochs: dict[str, _Attestation] = {}
@@ -264,6 +265,11 @@ class ManagedRuntime:
                 self.archive,
             )
         )
+        self.schedules = ScheduleRuntime(self.control.deps)
+
+    def _check_handoff(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
+        self.control.board_wakes.check_handoff(db, ref)
+        self.schedules.check_handoff(db, ref)
 
     def _archive_stage(self, stage: str, boundary: str) -> None:
         """Fault boundary around a durable archive operation."""
@@ -353,7 +359,11 @@ class ManagedRuntime:
         return keeper.inspect_drained(drained)
 
     def _board_work_pending(self, ref: AttemptRef, now: float) -> bool:
-        return self.attempts.has_live_claim(ref, now) or self.control.has_pending_handoff(ref)
+        return (
+            self.attempts.has_live_claim(ref, now)
+            or self.control.has_pending_handoff(ref)
+            or self.schedules.has_pending(ref)
+        )
 
     def _notify(self, actor: str) -> None:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
@@ -373,6 +383,8 @@ class ManagedRuntime:
             config = self.authorize_operator(proof)
             if action == "stop":
                 return self._stop(arguments)
+            if action.startswith("schedule_"):
+                return self.schedules.operator(action, arguments)
 
             def restart(approval: RestartApproval) -> str:
                 self.authorize_operator(proof)
@@ -425,6 +437,8 @@ class ManagedRuntime:
         with self.project_lock:
             if self.control.board_wakes.drain():
                 self._notify("board")
+            if self.schedules.reconcile():
+                self._notify("schedule")
             if self.control.drain(service.dispatch_to_worker):
                 self._notify("outbox")
         with self.records.connect() as db:

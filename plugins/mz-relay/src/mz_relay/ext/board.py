@@ -18,6 +18,7 @@ from mz_relay.extensions import (
     object_schema,
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
+from mz_relay.managed import schedule_board
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
@@ -272,6 +273,7 @@ class Board:
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
+            schedule_board.claim(db, task["id"], me.name, self._attempt_id(call), call.now)
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "
@@ -311,6 +313,7 @@ class Board:
                 or task["attempt_id"] != attempt_id
             ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
+            schedule_board.report(db, task["id"], me.name, attempt_id, state, note)
             if state is not None or attempt_id is not None:
                 data.set_state(
                     db,
@@ -382,6 +385,8 @@ class Board:
                 )
             else:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
+            if decision == "reject":
+                schedule_board.reject(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, decision, note)
             log.info("%s %sd %s", me.name, decision, task["id"])
             return self._answer(call, f"{decision}d {task['id']}")

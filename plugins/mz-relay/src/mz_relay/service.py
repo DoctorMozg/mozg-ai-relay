@@ -781,6 +781,10 @@ class RelayService:
             "start",
             "restart",
             "stop",
+            "schedule_create",
+            "schedule_pause",
+            "schedule_resume",
+            "schedule_retry",
             "notes_add",
             "notes_delete",
         }:
