@@ -16,6 +16,7 @@ from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, PolicyViolation, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
 from mz_relay.human_decisions import DecisionQueue
+from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
 from mz_relay.message_wake import WakeRecords
@@ -37,6 +38,14 @@ WORK_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_reports("
     "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
     "attempt_id TEXT, updated_at REAL NOT NULL)"
+)
+MANAGED_CLOSE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_closures(
+    attempt_id TEXT PRIMARY KEY, generation INTEGER
+)"""
+_MANAGED_PENDING = (
+    "SELECT 1 FROM messages WHERE recipient=? AND "
+    "(status IN ('delivering','handed_off','leased') OR "
+    "(status IN ('queued','fallback') AND created_at + ttl_s >= ?)) LIMIT 1"
 )
 
 SCHEMA = f"""
@@ -115,6 +124,12 @@ class WorkReport:
     reference: str | None
     attempt_id: str | None
     updated_at: float
+
+
+@dataclass(frozen=True)
+class ManagedClose:
+    # No generation means the operator requested a stop regardless of activity.
+    generation: int | None
 
 
 @dataclass(frozen=True)
@@ -354,6 +369,7 @@ class Store:
             conn.execute(WAKE_SCHEMA)
             conn.execute(WAKE_BATCH_SCHEMA)
             conn.execute(CODEX_CUTOVER_SCHEMA)
+            conn.execute(MANAGED_CLOSE_SCHEMA)
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if row is None:
                 for statement in SCHEMA.split(";"):
@@ -701,6 +717,47 @@ class Store:
             ).fetchone()
         return int(row[0])
 
+    def managed_close(self, ref: AttemptRef) -> ManagedClose | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT generation FROM managed_closures WHERE attempt_id=?", (ref.attempt_id,)
+            ).fetchone()
+        return None if row is None else ManagedClose(row["generation"])
+
+    def managed_closing(self, ref: AttemptRef) -> bool:
+        return self.managed_close(ref) is not None
+
+    def managed_work_pending(self, ref: AttemptRef, now: float) -> bool:
+        with self._lock:
+            return self._conn.execute(_MANAGED_PENDING, (ref.worker_id, now)).fetchone() is not None
+
+    def reserve_managed_close(self, ref: AttemptRef, now: float, *, generation: int | None) -> bool:
+        """Order idle closure against committed inbox and in-flight work."""
+        with self._transaction() as db:
+            if (
+                generation is not None
+                and db.execute(
+                    _MANAGED_PENDING,
+                    (ref.worker_id, now),
+                ).fetchone()
+            ):
+                return False
+            return bool(
+                db.execute(
+                    "INSERT INTO managed_closures(attempt_id,generation) VALUES (?,?) "
+                    "ON CONFLICT(attempt_id) DO UPDATE SET generation=NULL "
+                    "WHERE excluded.generation IS NULL",
+                    (ref.attempt_id, generation),
+                ).rowcount
+            )
+
+    def cancel_idle_close(self, ref: AttemptRef, generation: int) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "DELETE FROM managed_closures WHERE attempt_id=? AND generation=?",
+                (ref.attempt_id, generation),
+            )
+
     def past_ttl(self, statuses: frozenset[Status], now: float) -> list[StoredMessage]:
         """Rows in the statuses whose own ttl ended before now."""
         allowed = _status_set(statuses, "statuses")
@@ -730,13 +787,22 @@ class Store:
             ).fetchall()
         return {str(row[0]): int(row[1]) for row in rows}
 
-    def pull_for(self, recipient: str, limit: int, now: float) -> list[StoredMessage]:
+    def pull_for(
+        self, recipient: str, limit: int, now: float, *, attempt_id: str | None = None
+    ) -> list[StoredMessage]:
         """Delivers the oldest QUEUED and FALLBACK rows via inbox, in one transaction."""
         _check_name(recipient, "recipient")
         _check_limit(limit)
         pullable = _status_set(PULLABLE, "pullable")
         change = StatusChange(Status.DELIVERED, via="inbox")
         with self._transaction() as conn:
+            if (
+                attempt_id is not None
+                and conn.execute(
+                    "SELECT 1 FROM managed_closures WHERE attempt_id=?", (attempt_id,)
+                ).fetchone()
+            ):
+                return []
             keys = conn.execute(
                 "SELECT source, id FROM messages "
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
@@ -761,6 +827,13 @@ class Store:
             raise ValueError(f"lease_s must be positive, got {lease_s!r}")
         fallback = (Status.FALLBACK.value,)
         with self._transaction() as conn:
+            if (
+                attempt_id is not None
+                and conn.execute(
+                    "SELECT 1 FROM managed_closures WHERE attempt_id=?", (attempt_id,)
+                ).fetchone()
+            ):
+                return None
             key = conn.execute(
                 "SELECT source, id FROM messages WHERE recipient = ? AND status = ? "
                 "ORDER BY created_at, rowid LIMIT 1",
