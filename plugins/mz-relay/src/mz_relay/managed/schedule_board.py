@@ -9,6 +9,41 @@ from mz_relay.extensions import ExtensionError
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.schedules import RunRef, RunState, _text, advance_run
 
+# Each scheduled generation creates its own ticket; a later Board reassign ends
+# that generation's ownership even if the operator picks the same worker.
+REASSIGNED = "EXISTS (SELECT 1 FROM task_events e WHERE e.task=t.id AND e.kind='reassigned')"
+# Before pickup, only audited priority edits may advance the original designation version.
+ORIGINAL_VERSION = """(t.version=l.designation_version OR (
+    t.version>l.designation_version AND t.version-l.designation_version=(
+        SELECT count(*) FROM task_events e WHERE e.task=t.id AND e.kind='reprioritized'
+    )
+))"""
+
+
+# report() records the post-release version in the same transaction as Board's
+# authenticated release event. Only count version bumps after that event.
+RELEASED_VERSION = """(
+    l.outcome='released' AND t.state='open' AND t.designated_worker=a.worker_id
+    AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL
+    AND t.version>l.designation_version
+    AND EXISTS (
+        SELECT 1 FROM task_events released
+        WHERE released.task=t.id AND released.kind='released' AND released.actor=a.worker_id
+        AND released.id=(
+            SELECT min(id) FROM task_events WHERE task=t.id AND kind='released'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM task_events later WHERE later.task=t.id AND later.id>released.id
+            AND later.kind!='comment'
+            AND NOT (later.kind='reprioritized' AND later.actor='user')
+        )
+        AND t.version-l.designation_version=(
+            SELECT count(*) FROM task_events later WHERE later.task=t.id AND later.id>released.id
+            AND later.kind='reprioritized' AND later.actor='user'
+        )
+    )
+)"""
+
 
 def _installed(db: sqlite3.Connection) -> bool:
     return (
@@ -34,7 +69,7 @@ def assignment(db: sqlite3.Connection, attempt: AttemptRef) -> sqlite3.Row | Non
            AND t.designated_worker=s.worker_id AND t.attempt_id IS NULL
            AND t.state='open' AND t.assignee IS NULL
            AND r.state='starting' AND l.generation=r.generation AND l.launch_blocked=0
-           AND s.enabled=1
+           AND s.enabled=1 AND NOT {REASSIGNED} AND {ORIGINAL_VERSION}
            AND NOT EXISTS ({board_data.UNFINISHED_DEPENDENCIES} AND d.task=t.id)
            ORDER BY r.due_slot, l.run_id LIMIT 1""",
         (attempt.attempt_id, attempt.worker_id),
@@ -48,10 +83,13 @@ def _link(db: sqlite3.Connection, ticket: str) -> sqlite3.Row | None:
     if not _installed(db):
         return None
     row: sqlite3.Row | None = db.execute(
-        """SELECT l.*, r.generation AS current_generation, r.state,
-                  s.worker_id, s.enabled FROM managed_schedule_tickets l
-           JOIN managed_schedule_runs r USING(run_id)
-           JOIN managed_schedules s USING(schedule_id) WHERE l.ticket_id=?""",
+        f"""SELECT l.*, r.generation AS current_generation, r.state,
+                   s.worker_id, s.enabled FROM managed_schedule_tickets l
+            JOIN tasks t ON t.id=l.ticket_id
+            JOIN managed_schedule_runs r USING(run_id)
+            JOIN managed_schedules s USING(schedule_id)
+            WHERE l.ticket_id=? AND NOT {REASSIGNED}
+            AND (r.state NOT IN ('starting','start_failed') OR {ORIGINAL_VERSION})""",
         (ticket,),
     ).fetchone()
     return row
@@ -96,9 +134,11 @@ def report(
             raise ExtensionError("invalid_args", "invalid scheduled result text")
         outcome = {"review": "submitted", "open": "released"}.get(state or "")
         db.execute(
-            "UPDATE managed_schedule_tickets SET report=coalesce(?, report), outcome=? "
-            "WHERE ticket_id=?",
-            (note, outcome, ticket),
+            """UPDATE managed_schedule_tickets SET report=coalesce(?, report), outcome=?,
+               designation_version=CASE WHEN ?='released'
+                   THEN (SELECT version+1 FROM tasks WHERE id=?) ELSE designation_version END
+               WHERE ticket_id=?""",
+            (note, outcome, outcome, ticket, ticket),
         )
 
 

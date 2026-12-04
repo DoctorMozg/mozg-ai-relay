@@ -91,6 +91,7 @@ class _Probe:
     epoch: str | None = None
     retry_at: float = 0
     previous_epoch: str | None = None
+    failure: str | None = None
 
 
 class _SpawnNotRecorded(KeeperError):
@@ -227,6 +228,16 @@ class ManagedSupervisor:
     def ready_for_handoff(self, project: str, revision: int, ref: AttemptRef) -> bool:
         row = self.attempts.exact(project, revision, ref)
         return row.attempt.process_state is ProcessState.RUNNING and self._ready(row)
+
+    def observed_readiness_failure(self, ref: AttemptRef, reason: str) -> bool:
+        """Match a stored launch failure to this supervisor and the current MCP epoch."""
+        probe = self._probes.get(ref)
+        return (
+            probe is not None
+            and probe.done
+            and probe.failure == reason
+            and probe.epoch == self.deps.mcp_epoch(ref)
+        )
 
     def _ready(self, row: AttemptStatus) -> bool:
         ref = row.attempt.ref
@@ -599,7 +610,7 @@ class ManagedSupervisor:
         }:
             reason = f"probe_{observed.value}"
         if ready or reason is not None:
-            probe.done, probe.epoch = True, epoch
+            probe.done, probe.epoch, probe.failure = True, epoch, reason
             if reason == "probe_timed_out":
                 # A live native turn can outlast the probe window without changing the MCP epoch.
                 probe.retry_at = now + _WAIT_S
