@@ -336,8 +336,8 @@ class ScheduleRecords:
         log.info("scheduled run %s generation %d is %s", ref.run_id, ref.generation, state)
         return run
 
-    def retry_start(self, failed_ref: RunRef) -> ScheduleRun:
-        """Retry a known failed start once, preserving the run ID and due slot."""
+    def retry_run(self, failed_ref: RunRef) -> ScheduleRun:
+        """Reserve a new generation of a recorded failed run with the same ID and due slot."""
         if not isinstance(failed_ref, RunRef):
             raise RelayError("invalid_args", "invalid schedule run reference")
         with self._records.connect() as db, transaction(db):
@@ -346,8 +346,8 @@ class ScheduleRecords:
                 raise RelayError("not_found", "scheduled run not found")
             if run.ref.generation > failed_ref.generation:
                 return run
-            if run.ref != failed_ref or run.state is not RunState.START_FAILED:
-                raise RelayError("conflict", "retry requires a recorded failed start")
+            if run.ref != failed_ref or run.state not in {RunState.START_FAILED, RunState.FAILED}:
+                raise RelayError("conflict", "retry requires a recorded start or task failure")
             if run.ref.generation == _MAX_GENERATION:
                 raise RelayError("conflict", "scheduled run exhausted its retry generations")
             schedule = _read_schedule(db, run.schedule_id)

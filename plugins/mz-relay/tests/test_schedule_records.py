@@ -203,27 +203,34 @@ def test_pause_does_not_interrupt_an_admitted_run(
     assert schedules.scan_due() == ()
 
 
-def test_retry_start_is_idempotent_and_rejects_late_completion(schedule: ScheduleFixture) -> None:
+@pytest.mark.parametrize("initial_failure", [RunState.START_FAILED, RunState.FAILED])
+def test_retry_run_is_idempotent_and_rejects_late_completion(
+    schedule: ScheduleFixture, initial_failure: RunState
+) -> None:
     schedules = schedule.schedules
     schedule.clock.advance(INTERVAL)
     (pending,) = schedules.scan_due()
     assert schedules.advance(pending.ref, RunState.SUCCEEDED, detail="Too early.") is None
     assert schedules.advance(pending.ref, RunState.STARTING) is not None
+    if initial_failure is RunState.FAILED:
+        assert schedules.advance(pending.ref, RunState.RUNNING) is not None
     with pytest.raises(RelayError) as incomplete:
-        schedules.advance(pending.ref, RunState.START_FAILED)
+        schedules.advance(pending.ref, initial_failure)
     assert incomplete.value.code == "invalid_args"
-    explanation = "Keeper failed to start."
-    failed = schedules.advance(pending.ref, RunState.START_FAILED, detail=explanation)
+    explanation = "Keeper start failed." if initial_failure is RunState.START_FAILED else "Exit 2."
+    last_start_failure = explanation if initial_failure is RunState.START_FAILED else None
+    failed = schedules.advance(pending.ref, initial_failure, detail=explanation)
     assert failed is not None
     assert failed.detail == explanation
     assert schedules.list_runs(schedule.spec.schedule_id) == (failed,)
+    assert schedules.scan_due() == ()
 
     barrier = Barrier(2)
 
     def retry() -> ScheduleRun:
         independent = ScheduleRecords(ManagedRecords(schedule.database.board_db), schedule.clock)
         barrier.wait(timeout=5)
-        return independent.retry_start(pending.ref)
+        return independent.retry_run(pending.ref)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first, second = (pool.submit(retry) for _ in range(2))
@@ -233,7 +240,7 @@ def test_retry_start_is_idempotent_and_rejects_late_completion(schedule: Schedul
     assert retried.ref.generation == pending.ref.generation + 1
     assert retried.due_slot == pending.due_slot
     assert retried.state is RunState.PENDING
-    assert retried.last_start_failure == explanation
+    assert retried.last_start_failure == last_start_failure
     assert schedules.advance(retried.ref, RunState.STARTING) is not None
     assert schedules.advance(pending.ref, RunState.RUNNING) is None
     assert schedules.advance(retried.ref, RunState.RUNNING) is not None
@@ -241,33 +248,61 @@ def test_retry_start_is_idempotent_and_rejects_late_completion(schedule: Schedul
     final = schedules.advance(retried.ref, RunState.FAILED, detail="Build exited with code 2.")
     assert final is not None
     assert final.detail == "Build exited with code 2."
-    assert final.last_start_failure == explanation
+    assert final.last_start_failure == last_start_failure
     assert schedules.get_run(pending.ref.run_id) == final
-    assert schedules.retry_start(pending.ref) == final
+    assert schedules.retry_run(pending.ref) == final
     assert schedules.advance(retried.ref, RunState.SUCCEEDED, detail="Duplicate result.") is None
 
 
-@pytest.mark.parametrize("condition", ["not_failed", "paused", "competing"])
-def test_retry_start_refuses_unavailable_or_unfailed_run(
-    schedule: ScheduleFixture, condition: str
+@pytest.mark.parametrize("failure", [RunState.START_FAILED, RunState.FAILED])
+@pytest.mark.parametrize("condition", ["paused", "competing"])
+def test_retry_run_refuses_paused_or_competing_schedule(
+    schedule: ScheduleFixture, condition: str, failure: RunState
 ) -> None:
     schedules = schedule.schedules
     schedule_id = schedule.spec.schedule_id
     schedule.clock.advance(INTERVAL)
     (run,) = schedules.scan_due()
-    if condition != "not_failed":
-        assert schedules.advance(run.ref, RunState.STARTING) is not None
-        assert schedules.advance(run.ref, RunState.START_FAILED, detail="Startup refused.")
+    assert schedules.advance(run.ref, RunState.STARTING) is not None
+    if failure is RunState.FAILED:
+        assert schedules.advance(run.ref, RunState.RUNNING) is not None
+    assert schedules.advance(run.ref, failure, detail="Known failure.")
     if condition == "paused":
         schedules.set_enabled(schedule_id, False)
-    elif condition == "competing":
+        reason = "schedule is paused"
+    else:
         schedule.clock.advance(INTERVAL)
         (competing,) = schedules.scan_due()
         assert competing.ref.run_id != run.ref.run_id
+        reason = "already has an active run"
+
+    before = schedules.list_runs(schedule_id)
+    with pytest.raises(RelayError, match=reason) as refused:
+        schedules.retry_run(run.ref)
+    assert refused.value.code == "conflict"
+    assert schedules.list_runs(schedule_id) == before
+
+
+@pytest.mark.parametrize(
+    "state", [RunState.PENDING, RunState.STARTING, RunState.RUNNING, RunState.SUCCEEDED]
+)
+def test_retry_run_refuses_active_and_successful_runs(
+    schedule: ScheduleFixture, state: RunState
+) -> None:
+    schedules = schedule.schedules
+    schedule_id = schedule.spec.schedule_id
+    schedule.clock.advance(INTERVAL)
+    (run,) = schedules.scan_due()
+    if state is not RunState.PENDING:
+        assert schedules.advance(run.ref, RunState.STARTING) is not None
+    if state in {RunState.RUNNING, RunState.SUCCEEDED}:
+        assert schedules.advance(run.ref, RunState.RUNNING) is not None
+    if state is RunState.SUCCEEDED:
+        assert schedules.advance(run.ref, state, detail="Build refreshed.")
 
     before = schedules.list_runs(schedule_id)
     with pytest.raises(RelayError) as refused:
-        schedules.retry_start(run.ref)
+        schedules.retry_run(run.ref)
     assert refused.value.code == "conflict"
     assert schedules.list_runs(schedule_id) == before
 
