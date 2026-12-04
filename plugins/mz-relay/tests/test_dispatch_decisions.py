@@ -386,34 +386,46 @@ def test_offline_assignment_reserves_exact_ticket_then_admits_once(
         )["id"]
         is None
     )
+    service.rig.call(
+        conn,
+        "ext_call",
+        token=token,
+        tool="board_update",
+        args={"id": assigned, "state": "review", "note": "Work completed."},
+    )
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="approve",
+        args={"id": assigned},
+        operator_credential=OPERATOR,
+    )
+    with service.records.connect() as db:
+        task = db.execute("SELECT state, attempt_id FROM tasks WHERE id=?", (assigned,)).fetchone()
+        assert tuple(task) == ("done", None)
+    assert service.control("dispatch", **scenario.arguments())["state"] == "claimed"
     service.runtime.reconcile(service.rig.service)
     assert service.control("dispatch", **scenario.arguments())["state"] == "claimed"
     assert keeper.starts == 1
 
 
 @pytest.mark.parametrize(
-    ("admitted", "legacy"),
-    [(False, False), (True, False), (False, True)],
-    ids=["pending", "admitted", "legacy-receipt"],
+    "mode",
+    ["pending", "admitted", "legacy-pending", "legacy-failed", "legacy-operator"],
 )
 def test_reprioritized_reservation_releases_its_own_designation(
     scenario: DispatchScenario,
-    admitted: bool,
-    legacy: bool,
+    mode: str,
 ) -> None:
     service = scenario.service
     with service.records.connect() as db:
         db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (scenario.target.worker_id,))
     decision = service.request(scenario.ticket, dispatch={"worker_id": scenario.target.worker_id})
     service.answer(decision["id"], "approved")
-    service.control("dispatch", **scenario.arguments())
+    reservation = service.control("dispatch", **scenario.arguments())
     runtime = service.runtime
-    if legacy:
-        with service.records.connect() as db, transaction(db):
-            db.execute("DROP TRIGGER managed_board_wake_replaced")
-            db.execute("DROP TABLE managed_board_wake_owners")
-        runtime = ManagedRuntime(service.runtime._deps)
-    if admitted:
+    if mode == "admitted":
         assert runtime.control.board_wakes.drain()
     service.rig.call(
         service.rig.hello(client="cli"),
@@ -423,7 +435,32 @@ def test_reprioritized_reservation_releases_its_own_designation(
         args={"id": scenario.ticket, "priority": 50},
         operator_credential=OPERATOR,
     )
-    assert runtime.control.board_wakes.drain()
+    failed = mode in {"legacy-failed", "legacy-operator"}
+    if mode.startswith("legacy-"):
+        with service.records.connect() as db, transaction(db):
+            if failed:
+                db.execute("DELETE FROM managed_board_wake_owners")
+                db.execute(
+                    "UPDATE managed_board_wakes SET state='failed', "
+                    "reason='board_start_ticket_changed'"
+                )
+            else:
+                db.execute("DROP TRIGGER managed_board_wake_replaced")
+                db.execute("DROP TABLE managed_board_wake_owners")
+        if mode == "legacy-operator":
+            result = service.rig.call(
+                service.rig.hello(client="cli"),
+                "ext_human",
+                ext="board",
+                action="repair_managed_reservation",
+                operator_credential=OPERATOR,
+                args={"id": scenario.ticket, "reservation_id": reservation["reservation_id"]},
+            )
+            assert result["cleared"] is True
+            assert result["retryable"] is True
+        else:
+            runtime = ManagedRuntime(service.runtime._deps)
+    assert runtime.control.board_wakes.drain() is not failed
     assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
     with service.records.connect() as db:
         row = db.execute(
@@ -432,10 +469,15 @@ def test_reprioritized_reservation_releases_its_own_designation(
         assert tuple(row) == ("open", None, 50)
 
 
-@pytest.mark.parametrize("same_worker", [False, True])
+@pytest.mark.parametrize(
+    ("same_worker", "audited"),
+    [(False, True), (True, True), (True, False)],
+    ids=["different-worker", "same-worker", "unexplained-version"],
+)
 def test_old_reservation_never_clears_replacement_designation(
     scenario: DispatchScenario,
     same_worker: bool,
+    audited: bool,
 ) -> None:
     service = scenario.service
     target = scenario.target.worker_id
@@ -443,17 +485,24 @@ def test_old_reservation_never_clears_replacement_designation(
         db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (target,))
     decision = service.request(scenario.ticket, dispatch={"worker_id": target})
     service.answer(decision["id"], "approved")
-    service.control("dispatch", **scenario.arguments())
+    reservation = service.control("dispatch", **scenario.arguments())
     assert service.runtime.control.board_wakes.drain()
     replacement = target if same_worker else scenario.alternate.worker_id
-    service.rig.call(
-        service.rig.hello(client="cli"),
-        "ext_human",
-        ext="board",
-        action="reassign",
-        args={"id": scenario.ticket, "agent": replacement},
-        operator_credential=OPERATOR,
-    )
+    if audited:
+        service.rig.call(
+            service.rig.hello(client="cli"),
+            "ext_human",
+            ext="board",
+            action="reassign",
+            args={"id": scenario.ticket, "agent": replacement},
+            operator_credential=OPERATOR,
+        )
+    else:
+        with service.records.connect() as db:
+            db.execute(
+                "UPDATE tasks SET designated_worker=?, version=version+1 WHERE id=?",
+                (replacement, scenario.ticket),
+            )
     with service.records.connect() as db:
         assert (
             db.execute(
@@ -464,6 +513,28 @@ def test_old_reservation_never_clears_replacement_designation(
     reopened = ManagedRuntime(service.runtime._deps)
     assert reopened.control.board_wakes.drain()
     assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    operator = service.rig.hello(client="cli")
+    repair = {
+        "ext": "board",
+        "action": "repair_managed_reservation",
+        "args": {"id": scenario.ticket, "reservation_id": reservation["reservation_id"]},
+    }
+    with pytest.raises(RelayError) as denied:
+        service.rig.call(operator, "ext_human", **repair)
+    assert denied.value.code == "bad_token"
+    with pytest.raises(RelayError, match="managed reservation"):
+        service.rig.call(
+            operator,
+            "ext_human",
+            ext="board",
+            action="repair_managed_reservation",
+            operator_credential=OPERATOR,
+            args={"id": scenario.alternate_ticket, "reservation_id": reservation["reservation_id"]},
+        )
+    result = service.rig.call(operator, "ext_human", **repair, operator_credential=OPERATOR)
+    assert result["cleared"] is False
+    assert result["retryable"] is False
+    assert result["designated_worker"] == replacement
     with service.records.connect() as db:
         row = db.execute(
             "SELECT state, designated_worker FROM tasks WHERE id=?", (scenario.ticket,)

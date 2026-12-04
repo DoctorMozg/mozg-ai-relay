@@ -372,7 +372,7 @@ class Board:
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
-            data.require_wake_claim(
+            reservation = data.require_wake_claim(
                 db, task["id"], call.managed.attempt if call.managed is not None else None
             )
             claimed = db.execute(
@@ -392,6 +392,8 @@ class Board:
             ).rowcount
             if not claimed:
                 raise ExtensionError("conflict", f"{task['id']} changed while claiming; try again")
+            if reservation is not None:
+                data.record_wake_claim(db, reservation)
             if static:
                 data.retire_static_reservation(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, "claimed")

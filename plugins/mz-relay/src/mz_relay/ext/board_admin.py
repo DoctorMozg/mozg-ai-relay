@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from mz_relay.ext import board_data as data
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
+from mz_relay.ids import valid_id
 from mz_relay.managed.contracts import AttemptRef, ProcessState
 from mz_relay.roster import USER_NAME
 
@@ -257,6 +258,7 @@ class BoardAdmin:
             HumanAction("reassign", self.reassign),
             HumanAction("reserve", self.reserve),
             HumanAction("revoke_reservation", self.revoke_reservation),
+            HumanAction("repair_managed_reservation", self.repair_managed_reservation),
             HumanAction("approve", self.approve),
             HumanAction("cancel", self.cancel),
             HumanAction("overview", self.overview, mutates=False),
@@ -390,6 +392,64 @@ class BoardAdmin:
                 data.add_event(db, ticket, call.now, "user", "reservation_revoked")
                 log.info("operator revoked Board reservation for %s", ticket)
         return {"text": f"reservation for {ticket} is inactive"}
+
+    def repair_managed_reservation(self, call: HumanCall) -> dict[str, object]:
+        args = board_args(call.args, {"id", "reservation_id"})
+        ticket, reservation = args.text("id"), args.text("reservation_id")
+        if not valid_id(reservation):
+            raise ExtensionError("invalid_args", "invalid managed reservation ID")
+        db = call.db
+        with data.transaction(db):
+            task = data.any_task(db, ticket)
+            if not data.wake_owners_available(db) or not data.managed_project(db, task["project"]):
+                raise data.not_found("managed reservation")
+            wake = db.execute(
+                "SELECT state, reason FROM managed_board_wakes "
+                "WHERE reservation_id=? AND ticket_id=? AND project=?",
+                (reservation, ticket, task["project"]),
+            ).fetchone()
+            if wake is None:
+                raise data.not_found("managed reservation")
+            if wake["state"] != "failed":
+                raise ExtensionError("conflict", "only failed managed reservations can be repaired")
+            data.recover_legacy_wake_owner(db, reservation)
+            cleared = data.clear_wake_designation(db, ticket, reservation)
+            if cleared:
+                data.add_event(
+                    db, ticket, call.now, USER_NAME, "managed_start_repaired", reservation
+                )
+                task = data.any_task(db, ticket)
+            retryable = (
+                task["state"] == "open"
+                and all(
+                    task[field] is None
+                    for field in (
+                        "designated_worker",
+                        "assignee",
+                        "attempt_id",
+                        "lease_until",
+                    )
+                )
+                and data.ready(db, ticket)
+            )
+        if retryable:
+            text = f"{ticket} is ready for a fresh dispatch operation."
+        else:
+            worker = task["designated_worker"] or "none"
+            text = (
+                f"{ticket} needs operator review before retry. "
+                f"Board version {task['version']}, current designation {worker}."
+            )
+        return {
+            "text": text,
+            "id": ticket,
+            "reservation_id": reservation,
+            "reason": wake["reason"],
+            "version": task["version"],
+            "designated_worker": task["designated_worker"],
+            "cleared": cleared,
+            "retryable": retryable,
+        }
 
     def reassign(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "agent"})

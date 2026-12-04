@@ -67,6 +67,17 @@ class BoardWakes:
                     WHERE w.state IN ('pending','admitted')
                     AND t.state='open' AND t.assignee IS NULL
                     AND t.designated_worker=w.worker_id AND t.version=w.designation_version""")
+            # The previous implementation could already have failed these orphaned receipts.
+            retired = db.execute("""SELECT w.* FROM managed_board_wakes w
+                JOIN tasks t ON t.id=w.ticket_id AND t.project=w.project
+                WHERE w.state='failed' AND t.state='open' AND t.assignee IS NULL
+                AND t.designated_worker=w.worker_id AND t.version>w.designation_version
+                AND NOT EXISTS (
+                    SELECT 1 FROM managed_board_wake_owners o WHERE o.ticket_id=t.id)
+                """).fetchall()
+            for row in retired:
+                if board_data.recover_legacy_wake_owner(db, row["reservation_id"]):
+                    self._fail(db, row, row["reason"] or "board_start_ticket_changed")
 
     @staticmethod
     def card(row: sqlite3.Row) -> dict[str, object]:
@@ -279,13 +290,9 @@ class BoardWakes:
         )
 
     def _fail(self, db: sqlite3.Connection, row: sqlite3.Row, reason: str) -> None:
-        if db.execute(
-            "UPDATE tasks SET designated_worker=NULL, version=version+1 "
-            "WHERE id=? AND project=? AND state='open' AND assignee IS NULL "
-            "AND designated_worker=? AND EXISTS (SELECT 1 FROM managed_board_wake_owners o "
-            "WHERE o.ticket_id=tasks.id AND o.reservation_id=?)",
-            (row["ticket_id"], row["project"], row["worker_id"], row["reservation_id"]),
-        ).rowcount:
+        reservation = row["reservation_id"]
+        board_data.recover_legacy_wake_owner(db, reservation)
+        if board_data.clear_wake_designation(db, row["ticket_id"], reservation):
             board_data.add_event(
                 db,
                 row["ticket_id"],
@@ -294,6 +301,12 @@ class BoardWakes:
                 "managed_start_failed",
                 reason,
             )
+        elif db.execute(
+            "SELECT 1 FROM tasks WHERE id=? AND project=? AND state='open' "
+            "AND assignee IS NULL AND designated_worker=?",
+            (row["ticket_id"], row["project"], row["worker_id"]),
+        ).fetchone():
+            reason = "board_start_ownership_unproven"
         db.execute(
             "UPDATE managed_board_wakes SET state='failed', reason=? WHERE reservation_id=?",
             (reason, row["reservation_id"]),
