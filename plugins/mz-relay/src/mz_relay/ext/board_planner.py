@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -58,6 +58,72 @@ class Handoff:
         return _identity(
             "planner-approval", self.ticket, self.generation, self.version, self.worker
         )
+
+
+@dataclass(frozen=True)
+class HandoffAuthority:
+    capability_digest: bytes
+    decision_id: int | None
+
+
+@dataclass(frozen=True)
+class HandoffOrigin:
+    principal: str
+    project: str
+    request: Handoff
+    authority: HandoffAuthority
+
+
+def migrate_origin(db: sqlite3.Connection) -> None:
+    db.execute(
+        """CREATE TABLE board_handoff_origins(
+           operation_id TEXT PRIMARY KEY REFERENCES static_reservations(operation_id),
+           principal TEXT NOT NULL, version INTEGER, generation INTEGER,
+           capability_digest BLOB, decision_id INTEGER)"""
+    )
+    # The old audit trail identifies planner reservations, but cannot establish their proof.
+    db.execute(
+        """INSERT INTO board_handoff_origins(operation_id,principal)
+           SELECT r.operation_id,e.actor FROM static_reservations r JOIN task_events e ON e.id=(
+               SELECT ev.id FROM task_events ev WHERE ev.task=r.ticket_id AND ev.kind='reserved'
+               ORDER BY ev.id DESC LIMIT 1
+           ) WHERE r.active=1 AND e.actor!='user'"""
+    )
+
+
+def admits_origin(
+    db: sqlite3.Connection,
+    operation: str,
+    permits: Callable[[HandoffOrigin], bool] | None,
+    *,
+    required: bool = False,
+) -> bool:
+    row = db.execute(
+        """SELECT p.*, t.project, t.version AS current_version, t.id AS ticket,
+                  r.worker, o.ready_generation
+           FROM board_handoff_origins p JOIN static_reservations r USING(operation_id)
+           JOIN tasks t ON t.id=r.ticket_id LEFT JOIN board_observations o ON o.ticket_id=t.id
+           WHERE p.operation_id=?""",
+        (operation,),
+    ).fetchone()
+    if row is None:
+        return not required
+    if (
+        permits is None
+        or row["version"] is None
+        or row["capability_digest"] is None
+        or row["current_version"] != row["version"] + 1
+        or row["ready_generation"] != row["generation"]
+    ):
+        return False
+    scope = PlannerScope(row["principal"], row["project"])
+    if not board_observation.allows_feed(db, scope, scope.principal, write=True):
+        return False
+    request = Handoff(row["ticket"], row["version"], row["generation"], row["worker"], None)
+    authority = HandoffAuthority(row["capability_digest"], row["decision_id"])
+    return request.operation_id == operation and permits(
+        HandoffOrigin(scope.principal, scope.project, request, authority)
+    )
 
 
 def _identity(*fields: str | int) -> str:
@@ -182,6 +248,9 @@ def handoff(call: ToolCall) -> dict[str, object]:
     db = call.db
     with data.transaction(db):
         scope = _scope(call)
+        authority = call.handoff_authority
+        if authority is None:
+            raise ExtensionError("not_allowed", "planner handoff authority is unavailable")
         task = _own_ticket(db, scope, request.ticket)
         worker = None if call.static_agents is None else call.static_agents.get(request.worker)
         if worker is None or not data.can_reserve_for(db, scope.project, worker):
@@ -192,12 +261,21 @@ def handoff(call: ToolCall) -> dict[str, object]:
             ticket_id=request.ticket,
             worker=request.worker,
         )
+        origin = (
+            scope.principal,
+            request.version,
+            request.generation,
+            authority.capability_digest,
+            authority.decision_id,
+        )
         previous = db.execute(
-            "SELECT ticket_id, worker FROM static_reservations WHERE operation_id=?",
+            "SELECT r.ticket_id, r.worker, o.principal, o.version, o.generation, "
+            "o.capability_digest, o.decision_id FROM static_reservations r "
+            "LEFT JOIN board_handoff_origins o USING(operation_id) WHERE r.operation_id=?",
             (request.operation_id,),
         ).fetchone()
         if previous is not None:
-            if (previous["ticket_id"], previous["worker"]) != (request.ticket, request.worker):
+            if tuple(previous) != (request.ticket, request.worker, *origin):
                 raise ExtensionError("conflict", "ready generation has already been routed")
             return _reply({"reservation": reservation, "replayed": True})
         _require_revision(task, request.version)
@@ -209,6 +287,10 @@ def handoff(call: ToolCall) -> dict[str, object]:
         ):
             raise ExtensionError("conflict", "ticket is not in the requested ready generation")
         commit_static_reservation(db, task, reservation, actor=scope.principal, now=call.now)
+        db.execute(
+            "INSERT INTO board_handoff_origins VALUES(?,?,?,?,?,?)",
+            (request.operation_id, *origin),
+        )
         _consume_change(db, scope, request.ticket)
         log.info("planner %s reserved Board ticket %s", scope.principal, request.ticket)
         return _reply({"reservation": reservation, "replayed": False})

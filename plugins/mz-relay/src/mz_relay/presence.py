@@ -188,7 +188,7 @@ class RegisterArgs:
             wire["reconnect_credential"] = self.reconnect_credential
         if (
             self.orchestrator_auth is not None
-            and self.client == "mcp"
+            and self.client in {"mcp", "hook"}
             and self.managed_attempt is None
         ):
             try:

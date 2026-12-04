@@ -12,7 +12,10 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from mz_relay.ext.board_planner import HandoffAuthority, HandoffOrigin
 
 from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
@@ -79,6 +82,8 @@ class ToolCall:
     managed: ManagedAccess | None = None
     static_agents: Mapping[str, AgentSpec] | None = None
     planner: PlannerScope | None = None
+    handoff_authority: HandoffAuthority | None = None
+    permits_handoff: Callable[[HandoffOrigin], bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -291,10 +296,12 @@ class Extensions:
         after: BoardWakeCursor | None,
         *,
         planner: PlannerScope | None = None,
+        permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
     ) -> BoardWakePage:
         """Read one bounded page in Board priority order, without running tools."""
         from mz_relay.ext.board_data import PRIORITY_MAX, static_wake_page
         from mz_relay.ext.board_observation import wake_page
+        from mz_relay.ext.board_planner import admits_origin
 
         board = self._loaded.get("board")
         if board is None:
@@ -306,15 +313,30 @@ class Extensions:
                     return page
             if after is not None and after[0] > PRIORITY_MAX:
                 after = None
-            return static_wake_page(board.db, worker, after)
+            page = static_wake_page(board.db, worker, after)
+            return BoardWakePage(
+                tuple(
+                    operation
+                    for operation in page.operations
+                    if admits_origin(board.db, operation, permits_handoff)
+                ),
+                page.after,
+            )
 
     @contextmanager
     def board_wake_admission(
-        self, worker: AgentSpec, operation_id: str, *, planner: PlannerScope | None = None
+        self,
+        worker: AgentSpec,
+        operation_id: str,
+        *,
+        planner: PlannerScope | None = None,
+        permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
+        planner_handoffs_only: bool = False,
     ) -> Iterator[bool]:
         """Hold Board's writer boundary across the final check and admitted launch."""
         from mz_relay.ext.board_data import next_static_reservation, transaction
         from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX, admits_wake
+        from mz_relay.ext.board_planner import admits_origin
 
         board = self._loaded.get("board")
         if board is None:
@@ -330,6 +352,9 @@ class Extensions:
             else:
                 yield (
                     next_static_reservation(board.db, worker, operation_id=operation_id) is not None
+                    and admits_origin(
+                        board.db, operation_id, permits_handoff, required=planner_handoffs_only
+                    )
                 )
 
     def brief_lines(self, caller: AgentSpec) -> list[str]:
@@ -390,6 +415,8 @@ class Extensions:
         *,
         static_agents: Mapping[str, AgentSpec] | None = None,
         planner: PlannerScope | None = None,
+        handoff_authority: HandoffAuthority | None = None,
+        permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
         if managed is not None:
@@ -400,7 +427,17 @@ class Extensions:
                 "not_allowed", f"{full_name} changes state; {caller.name} has read_only tools"
             )
         with loaded.lock:
-            call = ToolCall(caller, args, now, loaded.db, managed, static_agents, planner)
+            call = ToolCall(
+                caller,
+                args,
+                now,
+                loaded.db,
+                managed,
+                static_agents,
+                planner,
+                handoff_authority,
+                permits_handoff,
+            )
             return self._run(
                 full_name,
                 lambda: tool.handler(call),

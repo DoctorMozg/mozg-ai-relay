@@ -20,7 +20,7 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
 from mz_relay.message_wake import BOARD_WAKE_SCHEMA, WakeRecords
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
-from mz_relay.roster import MANAGED_PREFIX, Harness, Label
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +109,7 @@ OPEN_STATUSES = (
     Status.LEASED,
 )
 PULLABLE = frozenset({Status.QUEUED, Status.FALLBACK})
+BOARD_SIGNAL_PAGE_SIZE = 32
 AWAITING_ACK = frozenset({Status.DELIVERED, Status.HANDED_OFF, Status.LEASED})
 FALLBACK_MODE = "fallback"
 UNREACHABLE_PREFIX = "unreachable:"
@@ -717,6 +718,7 @@ class Store:
         with self._lock:
             row = self._conn.execute(
                 "SELECT count(*) FROM messages WHERE recipient = ? AND "
+                f"source != '{BOARD_SIGNAL_SOURCE}' AND "
                 f"(status IN ({_placeholders(len(open_values))}) "
                 "OR (status = ? AND ack_required = 1))",
                 (recipient, *open_values, Status.DELIVERED.value),
@@ -812,6 +814,7 @@ class Store:
             keys = conn.execute(
                 "SELECT source, id FROM messages "
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
+                f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "AND created_at + ttl_s >= ? "
                 "ORDER BY created_at, rowid LIMIT ?",
                 (recipient, *pullable, now, limit),
@@ -842,6 +845,7 @@ class Store:
                 return None
             key = conn.execute(
                 "SELECT source, id FROM messages WHERE recipient = ? AND status = ? "
+                f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "ORDER BY created_at, rowid LIMIT 1",
                 (recipient, Status.FALLBACK.value),
             ).fetchone()
@@ -865,6 +869,33 @@ class Store:
             (recipient, *awaiting),
             "ORDER BY created_at, rowid",
         )
+
+    def pullable_board_signals(
+        self,
+        recipient: str,
+        now: float,
+        *,
+        waiter: bool,
+        after: tuple[float, str] = (0, ""),
+    ) -> list[StoredMessage]:
+        statuses = (Status.FALLBACK.value,) if waiter else _status_set(PULLABLE, "pullable")
+        return self._select(
+            f"source=? AND recipient=? AND status IN ({_placeholders(len(statuses))}) "
+            "AND created_at + ttl_s >= ? AND (created_at, id) > (?, ?)",
+            (BOARD_SIGNAL_SOURCE, recipient, *statuses, now, *after, BOARD_SIGNAL_PAGE_SIZE),
+            "ORDER BY created_at, id LIMIT ?",
+        )
+
+    def board_signal_capacity(self, recipient: str, now: float) -> bool:
+        """Bound warm signals separately from ordinary inbox work."""
+        with self._lock:
+            pending = self._conn.execute(
+                "SELECT 1 FROM messages WHERE source=? AND recipient=? AND created_at+ttl_s>=? "
+                "AND status IN ('queued','fallback','leased','delivering','handed_off') "
+                "LIMIT 1 OFFSET ?",
+                (BOARD_SIGNAL_SOURCE, recipient, now, BOARD_SIGNAL_PAGE_SIZE - 1),
+            ).fetchone()
+        return pending is None
 
     def sent_by(self, source: str, limit: int = 20) -> list[StoredMessage]:
         """The sender's newest messages first."""

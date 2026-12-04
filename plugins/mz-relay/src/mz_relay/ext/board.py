@@ -20,6 +20,7 @@ from mz_relay.extensions import (
     object_schema,
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
+from mz_relay.ids import valid_id
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
@@ -37,7 +38,7 @@ _POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 class Board:
     name = "board"
-    schema_version = 8
+    schema_version = 9
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -70,6 +71,8 @@ class Board:
                 "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='static_wake_order'"
             ).fetchone():
                 db.execute(data.STATIC_WAKE_ORDER_INDEX)
+        if from_version < 9:
+            board_planner.migrate_origin(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -120,8 +123,8 @@ class Board:
             ),
             ExtTool(
                 "reservation",
-                "Read your next reserved ticket ID without claiming it.",
-                object_schema({}),
+                "Read your next reserved ticket ID, or pass the exact operation ID.",
+                object_schema({"operation_id": _STR}),
                 mutates=False,
                 handler=self.reservation,
             ),
@@ -335,8 +338,18 @@ class Board:
             return self._answer(call, f"posted {task_id}{waits}", id=task_id)
 
     def reservation(self, call: ToolCall) -> dict[str, object]:
-        board_args(call.args, set())
-        reserved = data.next_static_reservation(call.db, call.caller)
+        args = board_args(call.args, {"operation_id"})
+        operation = args.optional_text("operation_id")
+        if operation is not None and not valid_id(operation):
+            raise ExtensionError("invalid_args", "invalid Board reservation operation ID")
+        reserved = next(
+            (
+                item
+                for item in data.static_reservations(call.db, call.caller, operation_id=operation)
+                if board_planner.admits_origin(call.db, item["operation_id"], call.permits_handoff)
+            ),
+            None,
+        )
         text = "no ready reservation" if reserved is None else f"reserved {reserved['ticket_id']}"
         return {"text": text, "reservation": reserved}
 
@@ -394,6 +407,15 @@ class Board:
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
+            if task["designated_worker"] == me.name and call.managed is None:
+                reservation = db.execute(
+                    "SELECT operation_id FROM static_reservations WHERE ticket_id=? AND active=1",
+                    (task["id"],),
+                ).fetchone()
+                if reservation is not None and not board_planner.admits_origin(
+                    db, reservation["operation_id"], call.permits_handoff
+                ):
+                    raise ExtensionError("not_allowed", "planner reservation authority changed")
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "

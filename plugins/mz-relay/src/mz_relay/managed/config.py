@@ -196,8 +196,11 @@ class ManagedConfig:
         return authority is not None and _matches(proof, authority.digest)
 
     def has_named_capability(self, principal: str) -> bool:
+        return self.named_capability_digest(principal) is not None
+
+    def named_capability_digest(self, principal: str) -> bytes | None:
         authority = self._orchestrators.get(principal)
-        return authority is not None and authority.digest is not None
+        return None if authority is None else authority.digest
 
     def authorize_orchestrator(
         self,

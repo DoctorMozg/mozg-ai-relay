@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol, assert_never
 
 from mz_relay.clock import Clock
-from mz_relay.envelope import Status, render_text
+from mz_relay.envelope import Envelope, Status, render_text
 from mz_relay.errors import BindingError
-from mz_relay.roster import MANAGED_PREFIX, USER_NAME, AgentSpec, Harness, Roster
+from mz_relay.roster import (
+    BOARD_SIGNAL_SOURCE,
+    MANAGED_PREFIX,
+    USER_NAME,
+    AgentSpec,
+    Harness,
+    Roster,
+)
 from mz_relay.store import (
     UNREACHABLE_PREFIX,
     Registration,
@@ -98,6 +105,7 @@ class EngineDeps:
     roster: Callable[[], Roster]
     adapters: Mapping[Harness, HarnessAdapter]
     clock: Clock
+    board_signal_admission: Callable[[Envelope], AbstractContextManager[bool]] | None = None
 
 
 def pull_only_reason(to: str) -> str:
@@ -222,6 +230,8 @@ class DeliveryEngine:
 
     @staticmethod
     def _interrupted_claim(row: StoredMessage, now: float) -> StatusChange:
+        if row.envelope.source == BOARD_SIGNAL_SOURCE and row.reason != CODEX_NATIVE_CLAIM:
+            return StatusChange(Status.HANDED_OFF, reason=UNKNOWN_INTERRUPTED, handed_off_at=now)
         # A managed attempt ID was already persisted before static claims recorded their route.
         if row.reason == RETRYABLE_CLAIM or (
             row.reason != CODEX_NATIVE_CLAIM
@@ -261,15 +271,34 @@ class DeliveryEngine:
                 if route is not None and route.source == spec.name:
                     change = StatusChange(row.status, reason="Codex identity retired by operator")
                     return int(self._write(row, change, row.status, "retired Codex route"))
-                if row.status is Status.HANDED_OFF:
-                    return self._confirm(roster, adapter, row)
-                return self._deliver(roster, adapter, row)
+                admit = self._deps.board_signal_admission
+                signal = row.envelope.source == BOARD_SIGNAL_SOURCE
+                if signal and row.created_at + row.envelope.ttl_s < self._deps.clock.now():
+                    change = StatusChange(Status.EXPIRED, reason=TTL_REASON)
+                    return int(self._write(row, change, row.status, "Board signal expired"))
+                fence = (
+                    admit(row.envelope) if signal and admit is not None else nullcontext(not signal)
+                )
+                with fence as allowed:
+                    if not allowed:
+                        change = StatusChange(
+                            row.status,
+                            reason=row.reason,
+                            next_attempt_at=self._deps.clock.now() + 5,
+                        )
+                        return int(self._write(row, change, row.status, "Board signal deferred"))
+                    if row.status is Status.HANDED_OFF:
+                        return self._confirm(roster, adapter, row)
+                    return self._deliver(roster, adapter, row)
         except Exception as exc:
             self._defer_faulty(row, exc)
             return 0
 
     def _deliver(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
-        if row.envelope.source != USER_NAME and row.envelope.source not in roster.agents:
+        if (
+            row.envelope.source not in {USER_NAME, BOARD_SIGNAL_SOURCE}
+            and row.envelope.source not in roster.agents
+        ):
             self._drop_orphan(row)
             return 1
         attempt = self._bind(roster, adapter, row)
@@ -317,6 +346,8 @@ class DeliveryEngine:
             log.exception("adapter %s raised delivering %s to %s", adapter.via, env.id, env.to)
             outcome = Outcome.HANDED_OFF if attempt.static_codex else Outcome.NOT_CONFIRMED
             result = DeliveryResult(outcome, f"internal: {type(exc).__name__}")
+        if env.source == BOARD_SIGNAL_SOURCE and result.outcome is Outcome.NOT_CONFIRMED:
+            result = DeliveryResult(Outcome.HANDED_OFF, result.detail)
         self._commit_outcome(roster, attempt, result, Status.DELIVERING)
         return 1
 

@@ -535,7 +535,17 @@ def test_planner_handoff_binds_required_human_approval(relay_home: Path) -> None
         with pytest.raises(RelayError, match="matching approval"):
             planner_tool(active, "handoff", **revised, decision_id=old)
         approval = approve(Handoff.parse(revised), version=2)
-        assert planner_tool(active, "handoff", **revised, decision_id=approval)["replayed"] is False
+        result = planner_tool(active, "handoff", **revised, decision_id=approval)
+        assert result["replayed"] is False
+        assert active.tool("alice", "reservation")["reservation"] == result["reservation"]
+        # A different persisted receipt must not stand in for the exact approval.
+        with closing(sqlite3.connect(db_path(active))) as db, db:
+            db.execute("UPDATE board_handoff_origins SET decision_id=?", (old,))
+        assert active.tool("alice", "reservation")["reservation"] is None
+        with pytest.raises(RelayError, match="already been routed"):
+            planner_tool(active, "handoff", **revised, decision_id=approval)
+        with pytest.raises(RelayError, match="authority changed"):
+            active.tool("alice", "claim", id=ticket)
 
 
 def test_planner_write_admission_checks_grant_scope_and_caller_edge(relay_home: Path) -> None:
