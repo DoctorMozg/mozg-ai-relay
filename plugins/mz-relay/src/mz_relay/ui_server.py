@@ -26,7 +26,9 @@ from mz_relay.extensions import BOARD_RESERVATION_ACTIONS
 from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
+from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT
 from mz_relay.protocol import MAX_LINE_BYTES
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +38,7 @@ RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
 # Allow expanded team definitions and leave room for the relay envelope and encoded credential.
 _MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": MAX_LINE_BYTES - 32 * 1024}
 MANAGED_PATH = "/api/managed"
+USAGE_PATH = "/api/usage"
 WORK_PATH = "/api/work"
 MANAGED_ACTIONS = frozenset(
     {
@@ -59,6 +62,7 @@ MANAGED_ACTIONS = frozenset(
 # A comment line this often keeps proxies and the browser from dropping an idle stream.
 KEEPALIVE_S = 15
 STATE_LOG_LIMIT = 100
+STATE_READ_ATTEMPTS = 3
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -83,6 +87,7 @@ ERROR_STATUS = {
     "not_found": HTTPStatus.NOT_FOUND,
     "not_held": HTTPStatus.CONFLICT,
     "not_allowed": HTTPStatus.FORBIDDEN,
+    "state_unstable": HTTPStatus.SERVICE_UNAVAILABLE,
     "archive_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
     "restore_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
 }
@@ -179,10 +184,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         try:
             self._check_host()
-            route(
-                target.path,
-                parse_qs(target.query, keep_blank_values=target.path in {MANAGED_PATH, WORK_PATH}),
-            )
+            keep_blank = target.path in {MANAGED_PATH, WORK_PATH, USAGE_PATH}
+            route(target.path, parse_qs(target.query, keep_blank_values=keep_blank))
         except _Refused as exc:
             log.info("refused %s %s: %s", self.command, target.path, exc.message)
             self._json(exc.status, {"error": {"code": "refused", "message": exc.message}})
@@ -225,6 +228,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._static(path.removeprefix("/static/"))
         elif path == "/api/state":
             self._json(HTTPStatus.OK, self._state())
+        elif path == USAGE_PATH:
+            names = query.get("worker_id", [])
+            invalid = any(
+                not name.startswith(MANAGED_PREFIX) or not NAME_RE.fullmatch(name) for name in names
+            )
+            if query.keys() - {"worker_id"} or len(names) > 4 * USAGE_PAGE_LIMIT or invalid:
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid telemetry worker IDs")
+            self._json(HTTPStatus.OK, {"usage": self._agent_usage(list(dict.fromkeys(names)))})
         elif path == "/api/log":
             args: dict[str, object] = {"limit": _limit(_one(query, "limit"))}
             context = _one(query, "context")
@@ -376,13 +387,38 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
-            return {
-                "status": relay.call("status", {}),
-                "peers": {"agents": peer_cards(relay.call)},
-                "held": relay.call("held", {}),
-                "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
-                "head": relay.call("watch", {})["last_seq"],
-            }
+            # Message transitions and presence events commit with the rows they describe.
+            # Retry a mixed read without holding the Store lock during roster lookups.
+            for _ in range(STATE_READ_ATTEMPTS):
+                cursor = relay.call("watch", {})
+                head = cursor["last_seq"]
+                state = {
+                    "status": relay.call("status", {}),
+                    "peers": {"agents": peer_cards(relay.call)},
+                    "held": relay.call("held", {}),
+                    "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
+                    "head": head,
+                    "stream_id": cursor.get("stream_id"),
+                }
+                if head == relay.call("watch", {})["last_seq"]:
+                    return state
+        raise RelayError("state_unstable", "relay state changed during each snapshot read")
+
+    def _agent_usage(self, names: list[str]) -> dict[str, object]:
+        call = self.server.cfg.managed
+        if call is None:
+            return {}
+        usage: dict[str, object] = {}
+        for offset in range(0, len(names), USAGE_PAGE_LIMIT):
+            batch = names[offset : offset + USAGE_PAGE_LIMIT]
+            try:
+                page = call("usage", {"worker_ids": batch}).get("usage")
+            except RelayError as exc:
+                log.debug("signed-in agent telemetry unavailable: %s", exc.code)
+                continue
+            if isinstance(page, dict):
+                usage.update({worker: page[worker] for worker in batch if worker in page})
+        return usage
 
     def _events(self) -> None:
         last = self.headers.get("Last-Event-ID")
@@ -403,17 +439,49 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _stream(self, since: int | None) -> None:
         # One relayd connection per stream: watch blocks it while nothing happens.
         with closing(self.server.cfg.connect()) as relay:
+            cursor = relay.call("watch", {})
+            head = int(str(cursor["last_seq"]))
+            stream_id = cursor.get("stream_id")
+            initial = (
+                relay.call("watch", {"since": since, "timeout_s": 0})
+                if since is not None and since <= head
+                else None
+            )
             if since is None:
-                since = int(str(relay.call("watch", {})["last_seq"]))
+                since = head
+            reset_pending = since > head
+            if initial is not None and initial.get("gap") is True:
+                head = int(str(initial["head"]))
+                reset_pending = True
             # Only now is relayd known to answer; the page shows "live" on this event.
-            self._event("hello", {"last_seq": since}, since)
+            self._event(
+                "hello",
+                {
+                    "last_seq": since,
+                    "head": head,
+                    "stream_id": stream_id,
+                    "reset_pending": reset_pending,
+                },
+                since,
+            )
+            if reset_pending:
+                since = head
+                initial = None
+                self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
             while not self.server.stopping.is_set():
-                page = relay.call(
-                    "watch", {"since": since, "timeout_s": KEEPALIVE_S}, timeout_s=KEEPALIVE_S + 5
+                page = (
+                    initial
+                    if initial is not None
+                    else relay.call(
+                        "watch",
+                        {"since": since, "timeout_s": KEEPALIVE_S},
+                        timeout_s=KEEPALIVE_S + 5,
+                    )
                 )
+                initial = None
                 if page.get("gap"):
-                    since = int(str(page["last_seq"]))
-                    self._event("reset", {"last_seq": since}, since)
+                    since = int(str(page["head"]))
+                    self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
                     continue
                 events = page.get("events")
                 if not isinstance(events, list) or not events:

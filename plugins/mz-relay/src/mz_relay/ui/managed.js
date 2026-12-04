@@ -1,6 +1,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
 import { createManagedControls, ManagedActions } from "./managed_controls.js";
 import { StatusValue } from "./status.js";
+import { usageForAttempt, useWorkerUsage, WorkerUsage } from "./usage.js";
 import { BOARD_COLUMNS } from "./view.js";
 import { WorkReport } from "./work.js";
 
@@ -331,6 +332,8 @@ export function projectActivity(snapshot) {
       const attempt = attempts.get(worker.worker_id);
       return {
         ...worker,
+        attempt_id: attempt?.attempt_id ?? null,
+        native_session_id: attempt?.native_session_id ?? null,
         process: attempt?.process_state ?? null,
         presence: attempt?.presence ?? null,
         job: attempt?.job ?? null,
@@ -485,7 +488,7 @@ function Activity({ data, openTicket }) {
     </section>`;
 }
 
-function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, work }) {
+function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, work, usage }) {
   const activeTickets = new Map();
   for (const ticket of data.tickets) {
     if (ticket.state === "done" || ticket.state === "cancelled") continue;
@@ -520,6 +523,8 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, wo
               <div><dt>Presence</dt><dd><${StatusValue} status=${presence} kind="worker" /></dd></div>
               <div><dt>Job</dt><dd><${StatusValue} status=${worker.job} kind="worker" /></dd></div>
             </dl>
+            <${WorkerUsage} usage=${usageForAttempt(usage.get(worker.worker_id), worker)}
+              online=${presence === "online"} />
             <${WorkReport} report=${report} online=${online} now=${work?.now} />
             <details class="managed-agent-details">
               <summary>Worker details</summary>
@@ -628,6 +633,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
   }, [state.projectId, onProjectChange]);
   const { projectId, snapshot, status } = state;
   const data = snapshot && projectActivity(snapshot);
+  const usage = useWorkerUsage(dashboard.actionApi, data?.workers ?? []);
   const canManage = state.catalogLoaded;
   const openTicket = onOpenBoard && ((ticketId) => onOpenBoard(projectId, ticketId));
   return html`
@@ -672,7 +678,8 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
           <div class="managed-context">
             <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
               openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
-            <${Team} data=${data} state=${state} work=${work} loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
+            <${Team} data=${data} state=${state} work=${work} usage=${usage}
+              loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
               onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
           </div>
         </div>`}

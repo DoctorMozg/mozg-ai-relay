@@ -9,7 +9,9 @@ import os
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from mz_relay import service
@@ -20,9 +22,11 @@ from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.roster import USER_NAME
 from mz_relay.ui_server import (
+    KEEPALIVE_S,
     MAX_BODY_BYTES,
     UiConfig,
     UiServer,
+    _Handler,
     bundled_static,
     new_token,
     write_launch_page,
@@ -301,6 +305,165 @@ class TestRequestGuards:
 
 
 class TestActions:
+    @pytest.mark.parametrize("settles", [False, True])
+    def test_state_only_returns_rows_with_a_stable_event_head(self, settles: bool) -> None:
+        relay = Mock()
+        heads = iter([10, 12, 12, 12] if settles else [10, 11, 11, 12, 12, 13])
+        samples: list[int] = []
+
+        def call(op: str, _args: dict[str, object]) -> dict[str, object]:
+            if op == "watch":
+                samples.append(next(heads))
+                return {"last_seq": samples[-1]}
+            if op == "peers":
+                return {"agents": []}
+            if op == "log":
+                return {"messages": [{"status": "acked", "read_head": samples[-1]}]}
+            return {}
+
+        relay.call.side_effect = call
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
+
+        if settles:
+            state = handler._state()
+            assert state["head"] == 12
+            assert state["log"] == {"messages": [{"status": "acked", "read_head": 12}]}
+            assert samples == [10, 12, 12, 12]
+        else:
+            with pytest.raises(RelayError) as raised:
+                handler._state()
+            assert raised.value.code == "state_unstable"
+            assert samples == [10, 11, 11, 12, 12, 13]
+
+    @pytest.mark.parametrize(("cursor", "head", "reset_head"), [(90, 2, 2), (2, 90, 120)])
+    def test_stream_hello_announces_an_initial_resume_gap(
+        self, monkeypatch: pytest.MonkeyPatch, cursor: int, head: int, reset_head: int
+    ) -> None:
+        relay = Mock()
+        pages = [{"last_seq": head, "stream_id": "fixture"}]
+        if cursor <= head:
+            pages.append({"last_seq": 104, "head": reset_head, "gap": True})
+        event = {"kind": "message", "seq": reset_head + 1}
+        pages.append({"last_seq": reset_head + 1, "gap": False, "events": [event]})
+        relay.call.side_effect = pages
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
+        handler.server.stopping = Mock(is_set=Mock(side_effect=[False, True]))
+        send = Mock()
+        monkeypatch.setattr(handler, "_event", send)
+
+        handler._stream(cursor)
+
+        expected_calls: list[tuple[str, dict[str, int]]] = [("watch", {})]
+        if cursor <= head:
+            expected_calls.append(("watch", {"since": cursor, "timeout_s": 0}))
+        expected_calls.append(("watch", {"since": reset_head, "timeout_s": KEEPALIVE_S}))
+        assert [call.args for call in relay.call.call_args_list] == expected_calls
+        assert [call.args for call in send.call_args_list] == [
+            (
+                "hello",
+                {
+                    "last_seq": cursor,
+                    "head": reset_head,
+                    "stream_id": "fixture",
+                    "reset_pending": True,
+                },
+                cursor,
+            ),
+            ("reset", {"last_seq": reset_head, "stream_id": "fixture"}, reset_head),
+            ("message", event, reset_head + 1),
+        ]
+
+    def test_stream_replays_the_initial_page_and_still_resets_on_a_later_gap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        relay = Mock()
+        event = {"kind": "message", "seq": 3}
+        relay.call.side_effect = [
+            {"last_seq": 4, "stream_id": "fixture"},
+            {"last_seq": 3, "gap": False, "events": [event]},
+            {"last_seq": 90, "head": 100, "gap": True},
+        ]
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
+        handler.server.stopping = Mock(is_set=Mock(side_effect=[False, False, True]))
+        send = Mock()
+        monkeypatch.setattr(handler, "_event", send)
+
+        handler._stream(2)
+
+        assert [call.args for call in send.call_args_list] == [
+            (
+                "hello",
+                {"last_seq": 2, "head": 4, "stream_id": "fixture", "reset_pending": False},
+                2,
+            ),
+            ("message", event, 3),
+            ("reset", {"last_seq": 100, "stream_id": "fixture"}, 100),
+        ]
+
+    @pytest.mark.parametrize("later_batch_fails", [False, True])
+    def test_agent_usage_is_batched_only_after_browser_sign_in(
+        self, monkeypatch: pytest.MonkeyPatch, later_batch_fails: bool
+    ) -> None:
+        names = [f"mzr-worker-{number}" for number in range(65)]
+        agent_cards = [{"name": name} for name in [*names, "legacy"]]
+        telemetry = {"input_tokens": "0"}
+        relay = Mock()
+        relay.call.side_effect = lambda op, _: {
+            "peers": {"agents": agent_cards},
+            "watch": {"last_seq": 0},
+        }.get(op, {})
+
+        def observe(_action: str, args: dict[str, list[str]]) -> dict[str, object]:
+            if later_batch_fails and args["worker_ids"] == names[64:]:
+                raise RelayError("daemon_unavailable", "fixture telemetry timeout")
+            return {"usage": {**dict.fromkeys(args["worker_ids"], telemetry), "foreign": telemetry}}
+
+        managed = Mock(side_effect=observe)
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static(), managed)
+        handler.server.cookie = "relay-test"
+        handler.server.allowed_hosts = {"127.0.0.1"}
+        handler.headers = http.client.HTTPMessage()
+        handler.headers["Host"] = "127.0.0.1"
+        handler.path = "/api/usage?" + "&".join(f"worker_id={name}" for name in names)
+        handler.command = "GET"
+        send = Mock()
+        monkeypatch.setattr(handler, "_json", send)
+
+        handler.do_GET()
+        assert send.call_args.args[0] == HTTPStatus.UNAUTHORIZED
+        managed.assert_not_called()
+        relay.call.assert_not_called()
+
+        handler.headers["Cookie"] = f"relay-test={handler.server.cfg.token}"
+        usage_path = handler.path
+        handler.path = "/api/state"
+        handler.do_GET()
+        status, core = send.call_args.args
+        assert status == HTTPStatus.OK
+        assert "usage" not in core
+        assert relay.call.call_args_list[0].args == ("watch", {})
+        managed.assert_not_called()
+
+        handler.path = usage_path
+        handler.do_GET()
+        status, response = send.call_args.args
+        assert status == HTTPStatus.OK
+        assert response["usage"] == dict.fromkeys(
+            names[:64] if later_batch_fails else names, telemetry
+        )
+        assert [call.args for call in managed.call_args_list] == [
+            ("usage", {"worker_ids": names[:64]}),
+            ("usage", {"worker_ids": names[64:]}),
+        ]
+
     def test_state_lists_agents_held_messages_the_log_and_the_event_head(self, ui: Ui) -> None:
         held_id = ui.agent_send("carol", "alice")
 

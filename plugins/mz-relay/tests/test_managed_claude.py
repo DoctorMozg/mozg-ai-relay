@@ -13,6 +13,7 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from mz_relay import __version__
@@ -20,13 +21,16 @@ from mz_relay.adapters.claude import ClaudeAdapter
 from mz_relay.delivery import DeliveryEngine, EngineDeps
 from mz_relay.envelope import Status, render_text
 from mz_relay.identity import ManagedIdentity
+from mz_relay.managed import claude_driver
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import AttemptRef, ProjectSpec, SkillMode, WorkerSpec
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DriverEvent,
     LaunchRequest,
+    NativeSession,
     ProbeState,
+    UsageSnapshot,
     safe_identifier,
 )
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase
@@ -117,6 +121,7 @@ skill = plugin / "skills/relay-check/SKILL.md"
 assert "isolated skill body" in skill.read_text()
 mode = pathlib.Path("probe-mode").read_text()
 initialized = False
+result_index = 0
 model = "other-model" if mode == "model" else "test-model"
 connect()
 try:
@@ -181,7 +186,8 @@ try:
                  "is_error": mode == "error" or result.get("isError", False)}
             ]})
         emit(type="result", subtype="success", is_error=False, session_id=session,
-             uuid=str(uuid4()), user_message_uuid=frame["uuid"])
+             uuid=str(uuid4()), user_message_uuid=frame["uuid"], result_index=result_index)
+        result_index += 1
 finally:
     if mcp.poll() is None:
         disconnect()
@@ -514,6 +520,323 @@ def test_write_timeout_preserves_only_an_intact_stream(
         finally:
             process.terminate()
             process.wait(timeout=2)
+
+
+@pytest.fixture
+def usage_stream() -> Iterator[tuple[claude_driver.ClaudeDriver, claude_driver._Stream]]:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        driver = claude_driver.ClaudeDriver()
+        stream = claude_driver._Stream(process, NativeSession(str(uuid4()), process.pid))
+        driver._stream = stream
+        stream.model = "test-model"
+        try:
+            yield driver, stream
+        finally:
+            stream.close_input()
+            process.wait(timeout=2)
+
+
+def _usage_result(stream: claude_driver._Stream) -> dict[str, object]:
+    stream.turn = claude_driver._Turn(str(uuid4()))
+    return {
+        "type": "result",
+        "session_id": stream.reference.reference,
+        "uuid": str(uuid4()),
+        "result_index": stream.result_index + 1,
+        "user_message_uuid": stream.turn.token,
+        "subtype": "success",
+        "is_error": False,
+        "result": "private-result-text",
+        "usage": {"input_tokens": 10000, "output_tokens": 9000},
+        "model_usage_since_last_result": {
+            "test-model": {
+                "inputTokens": 3,
+                "outputTokens": 5,
+                "cacheReadInputTokens": 7,
+                "cacheCreationInputTokens": 11,
+                "contextWindow": 200000,
+            },
+            "side-model": {
+                "inputTokens": 13,
+                "outputTokens": 17,
+                "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0,
+                "contextWindow": 1000000,
+            },
+        },
+    }
+
+
+def _ack_usage_turn(stream: claude_driver._Stream, result: dict[str, object]) -> None:
+    stream._observe(
+        {
+            "type": "user",
+            "session_id": stream.reference.reference,
+            "isReplay": True,
+            "uuid": result["user_message_uuid"],
+        }
+    )
+
+
+def test_inspect_counts_only_accepted_terminal_deltas(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    session = stream.reference
+    with stream.state:
+        assert driver.inspect(session).model is None
+        stream._observe(
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": session.reference,
+                "model": "test-model",
+                "apiKeySource": "ANTHROPIC_API_KEY",
+                "permissionMode": "dontAsk",
+            }
+        )
+        stream._observe(_usage_result(stream))  # No acknowledgment.
+        assert stream.result_index == -1
+        first = _usage_result(stream)
+        _ack_usage_turn(stream, first)
+        unindexed = first.copy()
+        del unindexed["result_index"]
+        stream._observe({**unindexed, "session_id": "foreign"})
+        stream._observe({**unindexed, "uuid": str(uuid4()), "user_message_uuid": str(uuid4())})
+        stream._observe({**unindexed, "parent_tool_use_id": "child"})
+        stream._observe({**unindexed, "isReplay": True})
+        stream._observe(
+            {
+                **first,
+                "type": "assistant",
+                "message": {"usage": first["usage"], "content": ["private-assistant-text"]},
+            }
+        )
+        assert driver.inspect(session).usage is None
+        assert stream.result_index == -1
+        assert stream.turn is not None
+        assert not stream.turn.done
+
+        assert first["result_index"] == 0
+        stream._observe(first)
+        stream._observe(first)
+        assert stream.result_index == 0
+        assert driver.inspect(session).usage == UsageSnapshot(34, 22, None, 200000)
+        second = _usage_result(stream)
+        _ack_usage_turn(stream, second)
+        stream._observe(second)
+        third = _usage_result(stream)
+        _ack_usage_turn(stream, third)
+        for previous_index in (1, 0):
+            stream._observe({**third, "result_index": previous_index, "uuid": str(uuid4())})
+            assert not stream.turn.done
+            assert stream.result_index == 1
+            assert driver.inspect(session).usage == UsageSnapshot(68, 44, None, 200000)
+        stream._observe(third)
+        inspection = driver.inspect(session)
+        assert inspection.usage == UsageSnapshot(102, 66, None, 200000)
+        assert inspection.model == "test-model"
+        assert "private-" not in repr(inspection)
+        assert driver.inspect(NativeSession(str(uuid4()), session.pid)).usage is None
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 2**63, 1.5, "3", None])
+@pytest.mark.parametrize(
+    "field", ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"]
+)
+def test_inspect_rejects_malformed_delta(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+    field: str,
+    invalid: object,
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        result = _usage_result(stream)
+        _ack_usage_turn(stream, result)
+        counts: dict[str, object] = {
+            "inputTokens": 3,
+            "outputTokens": 2,
+            "cacheReadInputTokens": 0,
+            "cacheCreationInputTokens": 0,
+            "contextWindow": 200000,
+        }
+        counts[field] = invalid
+        result["model_usage_since_last_result"] = {"test-model": counts}
+        stream._observe(result)
+        output_invalid = field == "outputTokens"
+        usage = driver.inspect(stream.reference).usage
+        assert usage is not None
+        assert usage.input_incomplete is not output_invalid
+        assert usage.output_incomplete is output_invalid
+        if output_invalid:
+            assert usage.input_tokens == 3
+        else:
+            assert usage.output_tokens == 2
+        next_result = _usage_result(stream)
+        _ack_usage_turn(stream, next_result)
+        stream._observe(next_result)
+        usage = driver.inspect(stream.reference).usage
+        assert usage is not None
+        assert usage.input_incomplete is not output_invalid
+        assert usage.output_incomplete is output_invalid
+        if output_invalid:
+            assert usage.input_tokens == 37
+        else:
+            assert usage.output_tokens == 24
+
+
+def test_inspect_empty_delta_leaves_usage_unknown(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        result = _usage_result(stream)
+        _ack_usage_turn(stream, result)
+        stream._observe({**result, "model_usage_since_last_result": {}})
+        assert driver.inspect(stream.reference).usage is None
+
+
+@pytest.mark.parametrize("last_result", ["exact", "missing", "foreign", "unaccepted", "early"])
+def test_clean_eof_finalizes_accepted_turn_usage(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream], last_result: str
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        first = _usage_result(stream)
+        _ack_usage_turn(stream, first)
+        stream._observe(first)
+        last = _usage_result(stream)
+        if last_result == "early":
+            stream._observe(last)
+        if last_result != "unaccepted":
+            _ack_usage_turn(stream, last)
+        if last_result == "exact":
+            stream._observe(last)
+        elif last_result == "foreign":
+            stream._observe({**last, "session_id": "foreign"})
+
+    stream.close_input()
+    stream.process.wait(timeout=2)
+    assert driver.drain_usage(stream.reference, 2)
+    usage = driver.inspect(stream.reference).usage
+    if last_result == "exact":
+        assert usage == UsageSnapshot(68, 44, None, 200000)
+    elif last_result == "unaccepted":
+        assert usage == UsageSnapshot(34, 22, None, 200000)
+    else:
+        assert usage == UsageSnapshot(
+            context_capacity=200000, input_incomplete=True, output_incomplete=True
+        )
+
+
+@pytest.mark.parametrize("missing_field", ["result_index", "model_usage_since_last_result"])
+def test_inspect_unusable_result_preserves_turn_completion(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+    missing_field: str,
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        result = _usage_result(stream)
+        _ack_usage_turn(stream, result)
+        del result[missing_field]
+        stream._observe(result)
+        assert stream.turn is not None
+        assert stream.turn.done
+        assert stream.turn.success
+        usage = driver.inspect(stream.reference).usage
+        assert usage is not None
+        assert usage.input_incomplete
+        assert usage.output_incomplete
+
+
+def test_indexed_usage_without_result_uuid_does_not_prove_idle(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        result = _usage_result(stream)
+        _ack_usage_turn(stream, result)
+        del result["uuid"]
+        stream._observe(result)
+        observed = driver.inspect(stream.reference)
+
+    assert observed.usage == UsageSnapshot(34, 22, None, 200000)
+    assert observed.activity is not None
+    assert observed.activity.busy
+
+    with stream.state:
+        foreign_uuid = str(uuid4())
+        stream._observe({**result, "uuid": foreign_uuid, "user_message_uuid": str(uuid4())})
+        stream._observe({**result, "uuid": foreign_uuid})
+        stream._observe({**result, "uuid": "invalid-uuid"})
+        still_busy = driver.inspect(stream.reference)
+        assert still_busy.activity is not None
+        assert still_busy.activity.busy
+        enriched = {**result, "uuid": str(uuid4())}
+        stream._observe(enriched)
+        stream._observe(enriched)
+        completed = driver.inspect(stream.reference)
+
+    assert completed.usage == observed.usage
+    assert completed.activity is not None
+    assert not completed.activity.busy
+
+
+def test_inspect_marks_both_counters_incomplete_after_result_index_gap(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        first = _usage_result(stream)
+        _ack_usage_turn(stream, first)
+        stream._observe(first)
+        gap = {**_usage_result(stream), "result_index": 2}
+        _ack_usage_turn(stream, gap)
+        stream._observe(gap)
+        assert stream.result_index == 2
+        assert stream.turn is not None
+        assert stream.turn.success
+        usage = driver.inspect(stream.reference).usage
+        assert usage is not None
+        assert usage.input_incomplete
+        assert usage.output_incomplete
+        following = _usage_result(stream)
+        _ack_usage_turn(stream, following)
+        stream._observe(following)
+        assert stream.result_index == 3
+        usage = driver.inspect(stream.reference).usage
+        assert usage is not None
+        assert usage.input_incomplete
+        assert usage.output_incomplete
+
+
+def test_inspect_keeps_advancing_past_4096_results(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        for index in range(4098):
+            result = _usage_result(stream)
+            assert result["result_index"] == index
+            _ack_usage_turn(stream, result)
+            stream._observe(result)
+            assert stream.turn is not None
+            assert stream.turn.done
+        assert stream.result_index == 4097
+        assert driver.inspect(stream.reference).usage == UsageSnapshot(
+            34 * 4098, 22 * 4098, None, 200000
+        )
 
 
 def test_full_tool_worker_preloads_skill_into_context(

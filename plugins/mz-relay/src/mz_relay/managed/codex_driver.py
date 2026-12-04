@@ -32,7 +32,9 @@ from mz_relay.managed.driver import (
     NativeSession,
     ProbeRequest,
     TurnActivity,
+    UsageSnapshot,
     safe_identifier,
+    usage_count,
     wire_items,
     wire_object,
     wire_text,
@@ -74,6 +76,13 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _cumulative_count(value: object, previous: int | None) -> int | None:
+    count = usage_count(value)
+    if count is None:
+        return previous
+    return count if previous is None else max(count, previous)
+
+
 class _AppServer:
     def __init__(self, request: LaunchRequest, env: dict[str, str]) -> None:
         try:
@@ -101,15 +110,19 @@ class _AppServer:
         self._shutdown_started = False
         self.thread_id: str | None = None
         self._events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
+        self._usage: UsageSnapshot | None = None
+        self._model: str | None = None
+        self._output_drained = False
         self._turn_lock = threading.Lock()
         self._turns: set[str] = set()
         self._early_completions: deque[str] = deque(maxlen=OBSERVATION_LIMIT)
         self._submitting = False
         self._turn_unknown = False
         self._turn_generation = 0
-        threading.Thread(
+        self._reader = threading.Thread(
             target=self._read, args=(self.process.stdout,), name="codex-app-server", daemon=True
-        ).start()
+        )
+        self._reader.start()
 
     def notify(self, method: str, deadline: float) -> None:
         self._send({"method": method}, deadline)
@@ -138,6 +151,12 @@ class _AppServer:
     def note(self, event: DriverEvent) -> None:
         with self._lock:
             self._events.append(event)
+
+    def register_thread(self, thread_id: str, model: str) -> None:
+        with self._lock:
+            self._model = model
+            self.thread_id = thread_id
+            self._events.append(DriverEvent("thread/configured"))
 
     def start_turn(self, params: Wire, deadline: float) -> Wire:
         with self._turn_lock:
@@ -180,7 +199,34 @@ class _AppServer:
         with self._lock:
             busy = self._submitting or self._turn_unknown or bool(self._turns)
             activity = TurnActivity(self._turn_generation, busy)
-            return DriverInspection(self._running(), tuple(self._events), activity)
+            return DriverInspection(
+                self._running(), tuple(self._events), activity, usage=self._usage, model=self._model
+            )
+
+    def drain_usage(self, timeout_s: float) -> bool:
+        if self.process.poll() is None:
+            return False
+        self._reader.join(timeout_s)
+        return not self._reader.is_alive() and self._output_drained
+
+    def _observe_usage(self, value: object) -> None:
+        if not isinstance(value, dict):
+            return
+        usage = wire_object(value)
+        raw_total = usage.get("total")
+        raw_last = usage.get("last")
+        total = wire_object(raw_total) if isinstance(raw_total, dict) else {}
+        last = wire_object(raw_last) if isinstance(raw_last, dict) else {}
+        with self._lock:
+            previous = self._usage or UsageSnapshot()
+            # Thread totals can arrive out of order, while context is a reading from this frame.
+            observed = UsageSnapshot(
+                input_tokens=_cumulative_count(total.get("inputTokens"), previous.input_tokens),
+                output_tokens=_cumulative_count(total.get("outputTokens"), previous.output_tokens),
+                context_tokens=usage_count(last.get("totalTokens")),
+                context_capacity=usage_count(usage.get("modelContextWindow")),
+            )
+            self._usage = observed if observed != UsageSnapshot() else None
 
     def _close_input(self) -> None:
         with self._lock:
@@ -258,6 +304,8 @@ class _AppServer:
                     self._dispatch(wire_object(json.loads(line)))
         except (OSError, ValueError):
             log.warning("Codex App Server output became unreadable")
+        else:
+            self._output_drained = True
         finally:
             with self._lock:
                 self._closed = True
@@ -285,10 +333,20 @@ class _AppServer:
                     pending.set_result(frame)
             return
         method = frame.get("method")
-        if method not in ("item/completed", "turn/completed") or self.thread_id is None:
+        thread_id = self.thread_id
+        if (
+            method not in ("item/completed", "turn/completed", "thread/tokenUsage/updated")
+            or thread_id is None
+        ):
             return
-        params = wire_object(frame.get("params"))
-        if params.get("threadId") != self.thread_id:
+        raw_params = frame.get("params")
+        if not isinstance(raw_params, dict):
+            return
+        params = wire_object(raw_params)
+        if params.get("threadId") != thread_id:
+            return
+        if method == "thread/tokenUsage/updated":
+            self._observe_usage(params.get("tokenUsage"))
             return
         if method == "turn/completed":
             turn = wire_object(params.get("turn"))
@@ -586,12 +644,12 @@ class CodexDriver:
             response = app.call("thread/start", params, deadline)
             _verify_policy(response, params, request.profile.scope)
             thread_id = wire_text(wire_object(response.get("thread")).get("id"))
+            model = wire_text(response.get("model"))
             native = NativeSession(thread_id, app.process.pid)
         except BaseException:
             app.close()
             raise
-        app.thread_id = thread_id
-        app.note(DriverEvent("thread/configured"))
+        app.register_thread(thread_id, model)
         self._session = _Session(
             app, native, params, request.profile.scope, request.auth_file.with_name(_PROCESS_RECORD)
         )
@@ -710,6 +768,12 @@ class CodexDriver:
         if session is None or session.native != reference:
             return DriverInspection(False)
         return session.app.inspect()
+
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        session = self._session
+        if session is None or session.native != reference:
+            return False
+        return session.app.drain_usage(timeout_s)
 
     def probe(self, request: ProbeRequest) -> bool:
         session = self._active(request.session)

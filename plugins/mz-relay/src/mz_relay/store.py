@@ -202,6 +202,8 @@ class Event:
 class EventPage:
     events: list[Event]
     last_seq: int
+    # The newest retained sequence at the same read, even when the page ends earlier.
+    head: int
     # True when events after `since` were pruned, so a reader must reload its state.
     gap: bool
 
@@ -489,19 +491,21 @@ class Store:
             oldest = None if head_row[0] is None else int(head_row[0])
             newest = 0 if head_row[1] is None else int(head_row[1])
             if since is None:
-                return EventPage(events=[], last_seq=newest, gap=False)
+                return EventPage(events=[], last_seq=newest, head=newest, gap=False)
             if isinstance(since, bool) or not isinstance(since, int) or since < 0:
                 raise ValueError(f"since must be a non-negative int, got {since!r}")
             if since > newest:
                 # Only a recreated database counts backwards; the reader restarts at its head.
-                return EventPage(events=[], last_seq=newest, gap=True)
+                return EventPage(events=[], last_seq=newest, head=newest, gap=True)
             rows = self._conn.execute(
                 f"SELECT {EVENT_COLUMNS} FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
                 (since, limit),
             ).fetchall()
         events = [_event(row) for row in rows]
         gap = oldest is not None and since + 1 < oldest
-        return EventPage(events=events, last_seq=events[-1].seq if events else since, gap=gap)
+        return EventPage(
+            events=events, last_seq=events[-1].seq if events else since, head=newest, gap=gap
+        )
 
     def insert_message(
         self,

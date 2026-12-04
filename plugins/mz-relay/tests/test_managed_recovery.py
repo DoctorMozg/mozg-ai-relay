@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,13 +17,15 @@ from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.config import ManagedConfig, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, JobState, PresenceState, ProcessState
-from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState
+from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState, UsageSnapshot
 from mz_relay.managed.keeper_client import (
     KeeperClient,
     KeeperError,
     KeeperPhase,
     KeeperStatus,
     ProcessIdentity,
+    encode,
+    write_record,
 )
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest
 from mz_relay.presence import AttemptAuth
@@ -34,6 +36,7 @@ from test_managed_identity import managed_rig as managed_rig
 from test_managed_routing import configure_dispatch
 
 if TYPE_CHECKING:
+    from mz_relay.managed.attempts import AttemptStatus
     from mz_relay.managed.supervisor import ManagedSupervisor
 
 
@@ -127,6 +130,226 @@ def runtime(managed_rig: tuple[ServiceRig, ManagedIdentity]) -> Runtime:
         keepers,
         epochs,
         notified,
+    )
+
+
+def test_keeper_status_decodes_usage_fields_independently(tmp_path: Path) -> None:
+    state = KeeperStatus(AttemptRef.fresh("mzr-worker"), KeeperPhase.INTENT)
+    raw = asdict(state)
+    path = tmp_path / "status.json"
+    raw.pop("usage")
+    raw.pop("model")
+    write_record(path, encode(raw))
+    assert KeeperClient.read_status(path) == state
+
+    raw["model"] = "model-v1"
+    raw["usage"] = {
+        "input_tokens": 0,
+        "output_tokens": True,
+        "context_tokens": 2**63,
+        "context_capacity": 100,
+        "input_incomplete": True,
+        "output_incomplete": 1,
+        "unknown": "ignored",
+    }
+    write_record(path, encode(raw))
+    observed = KeeperClient.read_status(path)
+    assert observed == replace(
+        state,
+        model="model-v1",
+        usage=UsageSnapshot(input_tokens=0, context_capacity=100, input_incomplete=True),
+    )
+
+
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("foreign", [None, "keeper", "session", "process", "snapshot-keeper"])
+@pytest.mark.parametrize(
+    "sample",
+    [
+        UsageSnapshot(input_tokens=31, output_tokens=7),
+        UsageSnapshot(input_incomplete=True, output_incomplete=True),
+    ],
+)
+def test_recovery_records_final_usage_only_from_same_keeper_and_native(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: KeeperPhase,
+    foreign: str | None,
+    sample: UsageSnapshot,
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    current = ProcessIdentity.capture(os.getpid())
+    assert current is not None
+    dead = replace(current, birth_ticks=current.birth_ticks + 1)
+    keeper.state = replace(keeper.state, native_process=dead)
+    if foreign == "snapshot-keeper":
+        keeper.state = replace(
+            keeper.state, phase=phase, keeper=replace(current, pid=current.pid + 1), usage=sample
+        )
+
+    def inspect(self: FakeKeeper) -> KeeperStatus:
+        assert self is keeper
+        assert foreign != "snapshot-keeper"
+        observed = replace(self.state, phase=phase, usage=sample)
+        if foreign == "keeper":
+            return replace(observed, keeper=dead)
+        if foreign == "session":
+            return replace(observed, native=NativeSession("foreign-session"))
+        if foreign == "process":
+            return replace(observed, native_process=current)
+        self.state = observed
+        return observed
+
+    monkeypatch.setattr(FakeKeeper, "inspect", inspect)
+    recovered = make()
+    # Simulate the usage commit surviving an interrupted terminal attempt transition.
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(recovered.attempts, "transition", lambda *args: False)
+        recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == (
+        sample if foreign is None else UsageSnapshot()
+    )
+    recovered = make()
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == (
+        sample if foreign is None else UsageSnapshot()
+    )
+    assert recovered.status("first")[0].attempt.process_state is (
+        ProcessState.EXITED if foreign is None else ProcessState.RUNNING
+    )
+
+
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("case", ["clean", "incomplete", "foreign", "unverified", "wrong-pid"])
+def test_terminal_before_running_reconciliation(
+    runtime: Runtime, phase: KeeperPhase, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    before = supervisor.status("first")[0].attempt
+    assert before.process_state is ProcessState.STARTING
+    assert before.native_session_id is None
+    owner = keeper.state.keeper
+    assert owner is not None
+    dead = replace(owner, birth_ticks=owner.birth_ticks + 1)
+    native = NativeSession("same-session", dead.pid + (case == "wrong-pid"))
+    usage = (
+        UsageSnapshot(input_incomplete=True, output_incomplete=True)
+        if case == "incomplete"
+        else UsageSnapshot(31, 7)
+    )
+    keeper.state = replace(
+        keeper.state,
+        attempt=AttemptRef.fresh(ref.worker_id) if case == "foreign" else ref,
+        phase=phase,
+        native=native,
+        native_process=dead,
+        keeper=None if case == "unverified" else owner,
+        usage=usage,
+    )
+
+    verified = case in {"clean", "incomplete"}
+    if verified:
+        transition = supervisor.attempts.transition
+
+        def interrupted(old: AttemptStatus, new: AttemptStatus, now: float) -> bool:
+            if new.attempt.process_state is ProcessState.EXITED:
+                return False
+            return transition(old, new, now)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(supervisor.attempts, "transition", interrupted)
+            supervisor.reconcile("first")
+        assert supervisor.status("first")[0].attempt.process_state is ProcessState.STARTING
+        assert supervisor.records.lifetime_usage(ref.worker_id) == usage
+
+    for _ in range(2):
+        recovered = make()
+        recovered.reconcile("first")
+        after = recovered.status("first")[0].attempt
+        if not verified:
+            assert after.native_session_id is None
+            assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot()
+        else:
+            assert after.native_session_id == native.reference
+            assert after.process_state is ProcessState.EXITED
+            assert recovered.records.lifetime_usage(ref.worker_id) == usage
+        assert keeper.starts == 1
+
+
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("harness", [Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE])
+@pytest.mark.parametrize("has_evidence", [False, True])
+def test_initial_terminal_adoption_requires_process_evidence_for_supervised_harnesses(
+    runtime: Runtime,
+    phase: KeeperPhase,
+    harness: Harness,
+    has_evidence: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    prepare = FakeKeeper.prepare
+
+    def prepare_as_harness(keeper: FakeKeeper, request: LaunchRequest) -> AttemptAuth:
+        profile = replace(request.profile, harness=harness)
+        return prepare(keeper, replace(request, profile=profile))
+
+    monkeypatch.setattr(FakeKeeper, "prepare", prepare_as_harness)
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    usage = UsageSnapshot(31, 7)
+    owner = keeper.state.keeper
+    assert owner is not None
+    dead = replace(owner, birth_ticks=owner.birth_ticks + 1) if has_evidence else None
+    native = NativeSession("same-session", dead.pid if dead is not None else None)
+    keeper.state = replace(
+        keeper.state, phase=phase, native=native, native_process=dead, usage=usage
+    )
+
+    recovered = make()
+    recovered.reconcile("first")
+    after = recovered.status("first")[0].attempt
+    admissible = has_evidence or harness is Harness.OPENCODE
+    assert after.native_session_id == (native.reference if admissible else None)
+    expected = usage if admissible else UsageSnapshot()
+    assert recovered.records.lifetime_usage(ref.worker_id) == expected
+    assert keeper.starts == 1
+
+
+def test_reconcile_records_usage_from_the_bound_keeper_session(runtime: Runtime) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    snapshot = UsageSnapshot(input_tokens=12, output_tokens=4, context_tokens=6)
+    keeper.state = replace(keeper.state, usage=snapshot)
+
+    supervisor.reconcile("first")
+    recovered = make()
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot(
+        input_tokens=12, output_tokens=4
+    )
+
+    keeper.state = replace(
+        keeper.state,
+        native=NativeSession("different-session"),
+        usage=UsageSnapshot(input_tokens=100),
+    )
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot(
+        input_tokens=12, output_tokens=4
     )
 
 

@@ -29,7 +29,7 @@ from mz_relay.managed.contracts import (
     ProcessState,
     WorkspaceMode,
 )
-from mz_relay.managed.driver import LaunchRequest, ProbeState
+from mz_relay.managed.driver import LaunchRequest, ProbeState, incomplete_usage
 from mz_relay.managed.keeper_client import (
     KeeperClient,
     KeeperError,
@@ -41,6 +41,7 @@ from mz_relay.managed.keeper_client import (
 from mz_relay.managed.records import ManagedRecords, MutationScope
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prepare_workspace
+from mz_relay.roster import Harness
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
@@ -50,6 +51,8 @@ _STOPPED = frozenset(
         KeeperPhase.SPAWN_FAILED,
         KeeperPhase.START_FAILED,
         KeeperPhase.EXITED,
+        KeeperPhase.RELEASED,
+        KeeperPhase.STOPPED,
     }
 )
 
@@ -280,7 +283,9 @@ class ManagedSupervisor:
             else:
                 self._fail(project, row, "launch_preparation_failed", ProcessState.EXITED)
 
-    def _keeper_status(self, keeper: KeeperClient, row: AttemptStatus) -> KeeperStatus:
+    def _keeper_status(
+        self, keeper: KeeperClient, row: AttemptStatus
+    ) -> tuple[KeeperStatus, Harness]:
         ref = row.attempt.ref
         with keeper.open_directory() as directory:
             request = keeper.read_launch(directory)
@@ -300,20 +305,35 @@ class ManagedSupervisor:
                 raise
         if snapshot.attempt != ref:
             raise KeeperError("keeper attempt does not match")
+        if row.keeper_pid is not None and (
+            snapshot.keeper is None or snapshot.keeper.pid != row.keeper_pid
+        ):
+            raise KeeperError("keeper process no longer matches the bound attempt")
         expected = row.attempt.native_session_id
         if expected is not None and (
             snapshot.native is None or snapshot.native.reference != expected
         ):
             raise KeeperError("native session no longer matches")
+        harness = request.profile.harness
         if snapshot.phase is not KeeperPhase.RUNNING:
-            return snapshot
-        if snapshot.native_process is not None and _confirmed_dead(snapshot.native_process):
-            return replace(snapshot, phase=KeeperPhase.EXITED)
+            return snapshot, harness
+        process = snapshot.native_process
+        native_dead = process is not None and _confirmed_dead(process)
         if snapshot.keeper is None or not snapshot.keeper.is_current() or snapshot.native is None:
+            if native_dead:
+                usage = snapshot.usage
+                if harness in (Harness.CODEX, Harness.CLAUDE):
+                    usage = incomplete_usage(usage)
+                return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage), harness
             raise KeeperError("keeper process or native session is unverified")
-        if self.deps.closing(ref):
-            return snapshot
-        observed = self.deps.inspect(keeper, snapshot) if ref in self._probes else keeper.attach()
+        if self.deps.closing(ref) and not native_dead:
+            return snapshot, harness
+        # A live keeper can finalize cached usage even after its native PID has exited.
+        observed = (
+            self.deps.inspect(keeper, snapshot)
+            if native_dead or ref in self._probes
+            else keeper.attach()
+        )
         if (
             observed.attempt != ref
             or observed.keeper != snapshot.keeper
@@ -321,33 +341,22 @@ class ManagedSupervisor:
             or observed.native_process != snapshot.native_process
         ):
             raise KeeperError("keeper changed identity during observation")
-        return observed
+        if native_dead and observed.phase not in _STOPPED:
+            raise KeeperError("keeper did not finalize the dead native process")
+        return observed, harness
 
     def _observe(self, project: str, row: AttemptStatus) -> None:
         ref = row.attempt.ref
         now = self.deps.now()
         keeper = self.deps.keeper(ref)
         try:
-            state = self._keeper_status(keeper, row)
+            state, harness = self._keeper_status(keeper, row)
         except _SpawnNotRecorded:
             self._fail(project, row, "interrupted_before_spawn", ProcessState.LOST)
             return
         except (KeeperError, OSError, ValueError, KeyError):
             state = None
         if state is not None:
-            if state.phase in {KeeperPhase.RELEASED, KeeperPhase.STOPPED}:
-                process = state.native_process
-                if process is None or _confirmed_dead(process):
-                    self.finish_close(
-                        project,
-                        row,
-                        stopped=state.phase is KeeperPhase.STOPPED,
-                    )
-                else:
-                    self._fail(
-                        project, row, "native_transport_unresolved", row.attempt.process_state
-                    )
-                return
             if state.phase in {KeeperPhase.RELEASING, KeeperPhase.STOPPING}:
                 self._probes.pop(ref, None)
                 self._fail(project, row, "native_close_unresolved", row.attempt.process_state)
@@ -355,12 +364,40 @@ class ManagedSupervisor:
             if state.phase in _STOPPED:
                 process = state.native_process
                 if process is not None and not _confirmed_dead(process):
+                    self._record_usage(row, state)
                     self._probes.pop(ref, None)
                     self._fail(
                         project, row, "native_transport_unresolved", row.attempt.process_state
                     )
                 else:
-                    self._fail(project, row, state.phase, ProcessState.EXITED)
+                    native, owner = state.native, state.keeper
+                    if (
+                        row.attempt.native_state is NativeSessionState.UNBOUND
+                        and state.phase
+                        in (KeeperPhase.EXITED, KeeperPhase.STOPPED, KeeperPhase.RELEASED)
+                        and native is not None
+                        and owner is not None
+                        and (process is not None or harness not in (Harness.CODEX, Harness.CLAUDE))
+                        and native.pid == (process.pid if process is not None else None)
+                    ):
+                        # Bind first so reconciliation can resume after an interrupted ledger write.
+                        bound = replace(
+                            row,
+                            keeper_pid=owner.pid,
+                            attempt=replace(
+                                row.attempt,
+                                native_state=NativeSessionState.BOUND,
+                                native_session_id=native.reference,
+                            ),
+                        )
+                        if not self._save(project, row, bound):
+                            return
+                        row = bound
+                    self._record_usage(row, state)
+                    if state.phase in {KeeperPhase.RELEASED, KeeperPhase.STOPPED}:
+                        self.finish_close(project, row, stopped=state.phase is KeeperPhase.STOPPED)
+                    else:
+                        self._fail(project, row, state.phase, ProcessState.EXITED)
                 return
             owner, native = state.keeper, state.native
             if state.phase is KeeperPhase.RUNNING and owner and owner.is_current() and native:
@@ -374,8 +411,10 @@ class ManagedSupervisor:
                         native_session_id=native.reference,
                     ),
                 )
-                if not self.deps.closing(ref):
-                    self._save(project, row, self._readiness(keeper, running, state))
+                if not self.deps.closing(ref) and self._save(
+                    project, row, self._readiness(keeper, running, state)
+                ):
+                    self._record_usage(running, state)
                 return
         self._probes.pop(ref, None)
         if state is not None and state.phase is KeeperPhase.START_UNKNOWN:
@@ -385,6 +424,27 @@ class ManagedSupervisor:
         ):
             reason = row.reason if row.reason == "native_start_unknown" else "keeper_unverified"
             self._fail(project, row, reason, row.attempt.process_state)
+
+    def _record_usage(self, row: AttemptStatus, state: KeeperStatus) -> None:
+        native, usage = state.native, state.usage
+        ref = row.attempt.ref
+        if (
+            native is None
+            or usage is None
+            or (
+                usage.input_tokens is None
+                and usage.output_tokens is None
+                and not usage.input_incomplete
+                and not usage.output_incomplete
+            )
+            or ref != state.attempt
+            or row.attempt.native_session_id != native.reference
+        ):
+            return
+        try:
+            self.records.record_usage(ref, native, usage)
+        except RelayError as exc:
+            log.warning("could not record token usage for %s: %s", ref.worker_id, exc.code)
 
     def finish_close(self, project: str, row: AttemptStatus, *, stopped: bool) -> None:
         self._probes.pop(row.attempt.ref, None)

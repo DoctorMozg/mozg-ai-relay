@@ -157,6 +157,8 @@ class TestEventPages:
         assert (count, oldest) == (EVENTS_KEPT, 6)
         assert page.gap is True
         assert page.events[0].seq == 6
+        assert page.last_seq == 15
+        assert page.head == EVENTS_KEPT + 5
 
     def test_a_since_past_the_newest_event_resets_to_the_head(self, store: Store) -> None:
         queued(store, 1)
@@ -231,6 +233,22 @@ class TestMigration:
 
 
 class TestWatchOp:
+    def test_gap_reports_the_retained_head_separately_from_the_page_cursor(
+        self, rig: ServiceRig
+    ) -> None:
+        with raw(rig.paths.db) as conn:
+            conn.executemany(
+                "INSERT INTO events(seq, at, kind) VALUES (?, 0, 'message')",
+                [(20,), (21,), (22,)],
+            )
+            conn.commit()
+
+        result = rig.call(rig.hello(client="cli"), "watch", since=2, limit=1)
+
+        assert result["gap"] is True
+        assert result["last_seq"] == 20
+        assert result["head"] == 22
+
     def test_no_since_answers_the_head_at_once(self, rig: ServiceRig) -> None:
         conn, token = rig.connect("alice")
         rig.send(conn, token, "bob")
@@ -240,6 +258,8 @@ class TestWatchOp:
         assert result["events"] == []
         assert result["last_seq"] >= 2
         assert result["gap"] is False
+        assert result["stream_id"] == rig.call(rig.hello(client="cli"), "watch")["stream_id"]
+        assert "stream_id" not in rig.call(rig.hello(client="mcp"), "watch")
 
     def test_a_send_wakes_a_parked_watch_with_its_event(self, rig: ServiceRig) -> None:
         conn, token = rig.connect("alice")

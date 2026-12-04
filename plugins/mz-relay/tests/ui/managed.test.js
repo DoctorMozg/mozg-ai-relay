@@ -894,7 +894,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [] } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], relayState = {}, usageCards = {} } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -907,6 +907,8 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   const hiddenDetails = new Set();
   const boardEvents = new Map();
   let boardOverviewReads = 0;
+  let relayStateReads = 0;
+  let usageReads = 0;
   function emit(type, seq, data = { last_seq: seq }) {
     assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
     head = seq;
@@ -963,12 +965,22 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       return;
     }
     if (url.pathname === "/api/state") {
-      if (relayStateError) return json({ error: { message: "Relay state read failed" } }, 503);
+      relayStateReads++;
+      const failure = typeof relayStateError === "function" ? relayStateError() : relayStateError;
+      if (failure === true) return json({ error: { message: "Relay state read failed" } }, 503);
+      if (failure) return json({ error: failure.error }, failure.status);
       return json({
         status: { agents: [{ name: "roster-agent", online: true }], extensions: ["board", "notes"], pid: 42, version: "fixture" },
         peers: { agents: [{ name: "roster-agent", label: "personal", harness: "codex", role: "builder" }] },
-        log: { messages: [logRow()] }, held: { messages: [held] }, head,
+        log: { messages: [logRow()] }, held: { messages: [held] }, ...relayState, head,
       });
+    }
+    if (url.pathname === "/api/usage") {
+      usageReads++;
+      const ids = url.searchParams.getAll("worker_id");
+      const cards = typeof usageCards === "function" ? await usageCards() : usageCards;
+      return json({ usage: Object.fromEntries(ids.filter((id) => Object.hasOwn(cards, id))
+        .map((id) => [id, cards[id]])) });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
     if (url.pathname === "/api/ext/board/projects") {
@@ -1024,6 +1036,8 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
     boardOverviewReads: () => boardOverviewReads,
+    relayStateReads: () => relayStateReads,
+    usageReads: () => usageReads,
     commentOnBoard: (id, note) => {
       const seq = head + 1;
       const events = boardEvents.get(id) ?? [];
@@ -1127,6 +1141,185 @@ test("wires live App, scoped Board tickets, Notes, Relay and the managed action 
   await browser.evaluate(`(${action}).click()`);
   await until(() => requestsFor("atlas") > count, "the action slot to refresh its selected project");
 });
+
+test("renders exact worker usage and last-seen context at desktop and narrow widths", browserOnly, async (t) => {
+  const operatorAttempt = { ...attempt, worker_id: "mzr-dashboard-agent" };
+  const relayUsage = {
+    model: "relay-fixture-model", context_tokens: "0", context_capacity: null,
+    input_tokens: "9223372036854775807", output_tokens: null, context_current: true,
+  };
+  const operatorUsage = {
+    attempt_id: operatorAttempt.attempt_id, native_session_id: operatorAttempt.native_session_id,
+    model: "operator-fixture-model", context_tokens: null, context_capacity: "200000",
+    input_tokens: null, output_tokens: "0", context_current: true,
+  };
+  const { url, setSnapshot, emit, relayStateReads, usageReads } = await serveUi(t, {
+    relayState: {
+      status: {
+        agents: [{ name: "mzr-roster-agent", online: true }],
+        extensions: ["board", "notes"], pid: 42, version: "fixture",
+      },
+      peers: { agents: [
+        { name: "mzr-roster-agent", label: "personal", harness: "codex", role: "builder" },
+        { name: "Static", label: "personal", harness: "codex", role: "builder", usage: relayUsage },
+      ] },
+    },
+    usageCards: { "mzr-roster-agent": relayUsage, [operatorAttempt.worker_id]: operatorUsage },
+  });
+  setSnapshot(snapshot("atlas", {
+    workers: [worker(operatorAttempt.worker_id)],
+    attempts: [operatorAttempt],
+  }));
+
+  const browser = await openDashboard(t, url, `(() => {
+    const interval = window.setInterval.bind(window);
+    const clear = window.clearInterval.bind(window);
+    const scheduled = new Map();
+    let next = -1;
+    let hidden = false;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay !== 5000) return interval(callback, delay, ...args);
+      const id = next--;
+      scheduled.set(id, () => callback(...args));
+      return id;
+    };
+    window.clearInterval = (id) => { if (!scheduled.delete(id)) clear(id); };
+    Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+    window.usageTimers = () => scheduled.size;
+    window.usageTick = async (hide) => {
+      hidden = hide;
+      await Promise.all([...scheduled.values()].map((tick) => tick()));
+    };
+  })()`);
+  const facts = (scope) => `[...document.querySelectorAll('${scope} .worker-usage > div')]
+    .map(row => [row.firstElementChild.textContent, row.lastElementChild.textContent])`;
+  const relay = ".relay-view .agents";
+  const operator = ".managed-agent-graph";
+  const fits = (scope) => `(() => {
+    const usage = document.querySelector('${scope} .worker-usage');
+    return usage.getBoundingClientRect().width > 0 &&
+      usage.getBoundingClientRect().right <= innerWidth &&
+      [...usage.querySelectorAll('dt, dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1);
+  })()`;
+
+  for (const width of [1280, 390]) {
+    await browser.resize(width, 844);
+    await browser.evaluate(`${nav("dashboard")}.click()`);
+    await browser.until(`${facts(operator)}.length === 5`);
+    assert.deepEqual(await browser.evaluate(facts(operator)), [
+      ["Last seen model", "operator-fixture-model"],
+      ["Context", "Unavailable"],
+      ["Last seen capacity", "200,000"],
+      ["Lifetime input tokens", "Unavailable"],
+      ["Lifetime output tokens", "0"],
+    ]);
+    assert.ok(await browser.evaluate(fits(operator)));
+    await browser.until("usageTimers() === 1");
+
+    await browser.evaluate(`${nav("relay")}.click()`);
+    await browser.until(`${facts(relay)}.length === 5`);
+    assert.deepEqual(await browser.evaluate(facts(relay)), [
+      ["Model", "relay-fixture-model"],
+      ["Context", "0"],
+      ["Context capacity", "Unavailable"],
+      ["Lifetime input tokens", "9,223,372,036,854,775,807"],
+      ["Lifetime output tokens", "Unavailable"],
+    ]);
+    assert.ok(await browser.evaluate(fits(relay)));
+    await browser.until("usageTimers() === 1");
+  }
+
+  const before = relayStateReads();
+  const beforeUsage = usageReads();
+  await browser.evaluate("usageTick(true)");
+  assert.equal(relayStateReads(), before);
+  assert.equal(usageReads(), beforeUsage);
+  for (let seq = 21; seq < 26; seq++) emit("ext", seq, { kind: "ext", ext: "managed", seq });
+  await setTimeout(350);
+  assert.equal(relayStateReads(), before, "managed events leave the roster poll on its own cadence");
+  await browser.evaluate("usageTick(false)");
+  assert.equal(relayStateReads(), before);
+  assert.equal(usageReads(), beforeUsage + 1);
+
+  emit("presence", 26, { kind: "presence", seq: 26, agent: "mzr-roster-agent", online: false });
+  await browser.until(`${facts(relay)}[0]?.[0] === 'Last seen model'`);
+  assert.deepEqual((await browser.evaluate(facts(relay)))[1], ["Last seen context", "0"]);
+});
+
+for (const panel of ["relay", "dashboard"]) {
+  test(`${panel} Agents drops delayed context after the same worker reconnects`, browserOnly, async (t) => {
+    const name = "mzr-reconnecting";
+    const usage = (model) => ({ [name]: { model, context_current: true, input_tokens: "9" } });
+    const delayed = Promise.withResolvers();
+    const replacement = Promise.withResolvers();
+    t.after(() => { delayed.resolve({}); replacement.resolve({}); });
+    let next = usage("original-model");
+    const ui = await serveUi(t, {
+      catalogEmpty: true,
+      relayState: {
+        status: { agents: [{ name, online: true }], extensions: ["board"], pid: 42 },
+        peers: { agents: [{ name, label: "personal", harness: "codex", role: "builder" }] },
+      },
+      usageCards: () => next,
+    });
+    const browser = await openChrome(t, chrome);
+    await browser.navigate(ui.url);
+    await browser.until(`!!${nav(panel)} && document.querySelector('.stream.live') !== null`);
+    await browser.evaluate(`(() => {
+      const interval = window.setInterval.bind(window);
+      const fetch = window.fetch.bind(window);
+      window.usageSignals = [];
+      window.fetch = (path, init) => {
+        if (typeof path === 'string' && path.startsWith('/api/usage?')) window.usageSignals.push(init.signal);
+        return fetch(path, init);
+      };
+      Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay === 5000) { window.pollUsage = callback; return -1; }
+        return interval(callback, delay, ...args);
+      };
+    })()`);
+    await browser.evaluate(`${nav(panel)}.click()`);
+    const agents = panel === "relay" ? ".relay-view .agents" : ".managed-context .agents";
+    const facts = `document.querySelector('${agents} .worker-usage')?.textContent`;
+    await browser.until(`${facts}?.includes('original-model')`);
+    // Relay loads before timer instrumentation. Re-enter the panel to install the manual poll.
+    if (panel === "relay") {
+      await browser.evaluate(`${nav("dashboard")}.click()`);
+      await browser.until(`document.querySelector('.relay-view .worker-usage') === null`);
+      await browser.evaluate(`${nav("relay")}.click()`);
+      await browser.until(`${facts}?.includes('original-model')`);
+    }
+    const reads = ui.usageReads();
+    next = delayed.promise;
+    await browser.evaluate(`(() => {
+      window.delayedUsage = window.pollUsage();
+      window.heldUsageSignal = window.usageSignals.at(-1);
+    })()`);
+    await until(() => ui.usageReads() > reads, "the old lifecycle usage request");
+    next = replacement.promise;
+    if (panel === "relay") {
+      ui.emit("presence", 21, { kind: "presence", seq: 21, agent: name, online: false });
+      await browser.until(`!!document.querySelector('${agents} .dot.off')`);
+      await browser.until("window.heldUsageSignal?.aborted === true");
+      const offlineReads = ui.usageReads();
+      ui.emit("presence", 22, { kind: "presence", seq: 22, agent: name, online: true });
+      await browser.until(`!!document.querySelector('${agents} .dot.on')`);
+      await until(() => ui.usageReads() > offlineReads, "the replacement lifecycle usage request");
+    } else {
+      ui.emit("reset", 22);
+      await browser.until("window.heldUsageSignal?.aborted === true");
+      await until(() => ui.usageReads() > reads + 1, "a fresh usage request after the event gap");
+    }
+    await browser.until(`${facts}?.includes('Unavailable') && ${facts}?.includes('9')`);
+    delayed.resolve(usage("delayed-model"));
+    await browser.evaluate("window.delayedUsage");
+    assert.doesNotMatch(await browser.evaluate(facts), /original-model|delayed-model/);
+    replacement.resolve(usage("replacement-model"));
+    await browser.until(`${facts}?.includes('replacement-model')`);
+    assert.doesNotMatch(await browser.evaluate(facts), /original-model|delayed-model/);
+  });
+}
 
 test("renders activity first at both widths and opens inline work details from the keyboard", browserOnly, async (t) => {
   const { url, emit, setSnapshot } = await serveUi(t);
@@ -1460,6 +1653,57 @@ test("failed initial relay read cannot present an empty roster or timeline", bro
   await browser.evaluate(`${nav("dashboard")}.click()`);
   await browser.until(hasText(dashboard, /relay activity is unavailable/i));
   assert.equal(await browser.evaluate(hasText(dashboard, /No messages|0\/0 online/i)), false);
+});
+
+for (const [gap, cursor, head] of [["above head", 20, 2], ["below retained window", 2, 90]]) {
+  test(`hello with a cursor ${gap} refreshes core, Dashboard, work, decisions and Board once`, browserOnly, async (t) => {
+    const relayState = { stream_id: "original" };
+    const ui = await serveUi(t, { relayState });
+    const browser = await openDashboard(t, ui.url);
+    await browser.evaluate(`${nav("board")}.click()`);
+    await until(() => ui.boardOverviewReads() > 0, "initial Board overview");
+    await browser.until(`document.querySelector('.stream.live') !== null`);
+    await browser.evaluate(`(() => {
+      const fetch = window.fetch.bind(window);
+      window.streamReads = [];
+      window.fetch = (path, init) => {
+        window.streamReads.push(String(path));
+        return fetch(path, init);
+      };
+    })()`);
+
+    if (cursor > head) relayState.stream_id = "replacement";
+    ui.emit("hello", cursor, { last_seq: cursor, head, stream_id: relayState.stream_id, reset_pending: true });
+    ui.emit("reset", head, { last_seq: head, stream_id: relayState.stream_id });
+    const paths = ["/api/state", "/api/managed", "/api/work", "/api/managed/decision_list", "/api/ext/board/overview"];
+    await browser.until(`${JSON.stringify(paths)}.every(path => window.streamReads.includes(path))`);
+    await browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    const reads = await browser.evaluate("window.streamReads");
+    for (const path of paths) assert.equal(reads.filter((read) => read === path).length, 1, path);
+  });
+}
+
+test("Retry after repeated snapshot churn reloads core state without refreshing Board", browserOnly, async (t) => {
+  let failure;
+  const ui = await serveUi(t, { relayStateError: () => failure });
+  const browser = await openDashboard(t, ui.url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  await until(() => ui.boardOverviewReads() > 0, "initial Board overview");
+  await browser.until("document.querySelector('.stream.live') !== null");
+
+  failure = { status: 503, error: { code: "state_unstable", message: "Relay state changed" } };
+  const initial = ui.relayStateReads();
+  ui.emit("message", 21, { kind: "message", seq: 21, source: "fixture", id: "absent", status: "acked" });
+  const retry = "document.querySelector('.banner[role=alert] button')";
+  await browser.until(`${retry}?.textContent === 'Retry'`);
+  assert.equal(ui.relayStateReads(), initial + 2);
+  const overviewReads = ui.boardOverviewReads();
+
+  failure = undefined;
+  await browser.evaluate(`${retry}.click()`);
+  await until(() => ui.relayStateReads() === initial + 3, "explicit core retry");
+  await browser.until(`!${retry}`);
+  assert.equal(ui.boardOverviewReads(), overviewReads);
 });
 
 test("Board comments preserve the open ticket's priority draft without refreshing overview", browserOnly, async (t) => {

@@ -5,14 +5,16 @@ import { createManagedDashboard, ManagedView } from "./managed.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
 import { StatusValue } from "./status.js";
+import { useWorkerUsage, WorkerUsage } from "./usage.js";
 import {
   USER,
-  applyEvent,
   clockTime,
+  createRelayStateReader,
   emptyModel,
   filterMessages,
+  invalidateAgentUsage,
+  isStateChurn,
   mergeInbox,
-  modelFromState,
   viewTabs,
 } from "./view.js";
 import { WorkReport, watchWorkReports } from "./work.js";
@@ -22,11 +24,11 @@ const KINDS = ["request", "inform", "reply", "done"];
 const STREAM_EVENTS = ["message", "presence", "ext"];
 const REFRESH_MS = 250;
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const init = body === undefined
     ? {}
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-  const resp = await fetch(path, { ...init, credentials: "same-origin" });
+  const resp = await fetch(path, { ...init, credentials: "same-origin", signal });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw Object.assign(new Error(data.error?.message ?? `${resp.status} ${resp.statusText}`), {
@@ -64,7 +66,10 @@ function Body({ m }) {
     </div>`;
 }
 
-function Agents({ agents, work }) {
+function Agents({ agents, work, active = true, paused }) {
+  const usage = useWorkerUsage(api, agents.map(({ name, usageEpoch }) => ({
+    worker_id: name, usageEpoch,
+  })), active, paused);
   return html`
     <section class="panel">
       <h2>Agents <span class="count">${agents.filter((a) => a.online).length}/${agents.length} online</span></h2>
@@ -75,6 +80,7 @@ function Agents({ agents, work }) {
             <span class="name">${a.name}</span>
             <span class="tag label-${a.label}">${a.label}</span>
             <span class="muted">${a.harness} · ${a.role}</span>
+            <${WorkerUsage} usage=${usage.get(a.name)} online=${a.online} />
             <${WorkReport} report=${work.reports.get(a.name)} online=${a.online} now=${work.now} />
           </li>`)}
       </ul>
@@ -299,6 +305,7 @@ function App() {
   };
   const [stream, setStream] = useState("connecting");
   const [error, setError] = useState(null);
+  const [stateFailure, setStateFailure] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [tab, setTab] = useState("relay");
   const [dashboard] = useState(() => createManagedDashboard({ api }));
@@ -312,18 +319,25 @@ function App() {
   const timer = useRef(null);
   // The stream handler outlives renders, so it reads the newest model through a ref.
   const latest = useRef(model);
-  latest.current = model;
 
-  const reload = useCallback(async () => {
-    try {
-      setModel(modelFromState(await api("/api/state")));
+  const [stateReader] = useState(() => createRelayStateReader(
+    (signal) => api("/api/state", undefined, signal),
+    () => latest.current,
+    (fresh) => {
+      latest.current = fresh;
+      setModel(fresh);
       setRelayRead("ready");
+      setStateFailure(null);
       setError(null);
-    } catch (e) {
+    },
+    (e) => {
       setRelayRead((current) => current === "ready" ? current : "failed");
-      setError(e.message);
-    }
-  }, []);
+      const transient = isStateChurn(e);
+      setStateFailure(transient ? e.message : null);
+      if (!transient) setError(e.message);
+    },
+  ));
+  const reload = stateReader.reload;
   const reloadSoon = useCallback(() => {
     clearTimeout(timer.current);
     timer.current = setTimeout(reload, REFRESH_MS);
@@ -349,9 +363,13 @@ function App() {
     pullInbox();
     const workReports = watchWorkReports(api, setReports);
     const source = new EventSource("/api/events");
+    const invalidateUsage = () => {
+      latest.current = invalidateAgentUsage(latest.current);
+      setModel(latest.current);
+    };
     const onEvent = (e) => {
       const entry = JSON.parse(e.data);
-      const result = applyEvent(latest.current, entry);
+      const result = stateReader.observe(entry);
       latest.current = result.model;
       setModel(result.model);
       if (result.ext === "decisions") {
@@ -378,6 +396,11 @@ function App() {
     };
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
     source.addEventListener("reset", (event) => {
+      const { last_seq: head, stream_id: streamId } = JSON.parse(event.data);
+      latest.current = stateReader.reset(head, streamId);
+      if (latest.current.relay === null) setRelayRead("loading");
+      setModel(latest.current);
+      setStream("live");
       reload();
       workReports.refresh();
       refreshDecisions();
@@ -387,6 +410,14 @@ function App() {
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
     // Hello confirms relayd answered. Board reconciles through replay or a reset.
     source.addEventListener("hello", (event) => {
+      const { head, last_seq: cursor, stream_id: streamId, reset_pending: resetPending } = JSON.parse(event.data);
+      const { waitForReset, model: recreated } = stateReader.hello(head ?? cursor, streamId, cursor, resetPending);
+      if (waitForReset) return;
+      if (recreated) {
+        latest.current = recreated;
+        setModel(recreated);
+        setRelayRead("loading");
+      }
       setStream("live");
       reload();
       workReports.refresh();
@@ -394,10 +425,13 @@ function App() {
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
+      stateReader.invalidate();
+      invalidateUsage();
       setStream("reconnecting");
       dashboard.handleStreamEvent(event);
     };
     return () => {
+      stateReader.invalidate();
       clearTimeout(timer.current);
       source.close();
       workReports.stop();
@@ -435,6 +469,9 @@ function App() {
       </nav>
     </header>
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
+    ${stateFailure && html`<p class="banner error" role="alert">${stateFailure}
+      <button type="button" onClick=${() => { setStateFailure(null); reload(); }}>Retry</button>
+    </p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
         <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardIfEnabled} relayOverview=${relayRead !== "ready" ? html`
@@ -443,7 +480,7 @@ function App() {
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
-              <${Agents} agents=${model.agents} work=${work} />
+              <${Agents} agents=${model.agents} work=${work} paused=${stream !== "live"} />
               ${openBoardIfEnabled && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardIfEnabled} />`}
             </div>
           </div>`} />
@@ -454,7 +491,7 @@ function App() {
     <main class="relay-view" hidden=${tab !== "relay"}>
       <${Timeline} log=${model.log} agents=${model.agents} />
       <div class="col relay-roster">
-        <${Agents} agents=${model.agents} work=${work} />
+        <${Agents} agents=${model.agents} work=${work} active=${tab === "relay"} paused=${stream !== "live"} />
         <${Held} held=${model.held} decisions=${decisions} onChange=${reload}
           onOpenBoard=${openBoardIfEnabled} />
       </div>

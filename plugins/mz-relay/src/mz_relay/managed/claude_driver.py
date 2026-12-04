@@ -30,7 +30,10 @@ from mz_relay.managed.driver import (
     NativeSession,
     ProbeRequest,
     TurnActivity,
+    UsageSnapshot,
+    incomplete_usage,
     safe_identifier,
+    usage_count,
     wire_object,
 )
 from mz_relay.managed.keeper_client import private_directory, write_record
@@ -79,6 +82,8 @@ class _Turn:
     on_accept: Callable[[], None] | None = None
     replayed: bool = False
     done: bool = False
+    usage_result: bool = False
+    indexed_usage_result: int | None = None
     success: bool = False
     peers_id: str | None = None
     peers_ok: bool = False
@@ -99,9 +104,13 @@ class _Stream:
         self.control_reply: dict[str, object] | None = None
         self.model: str | None = None
         self.identity_verified = False
+        self.usage: UsageSnapshot | None = None
+        self.result_index = -1
         assert process.stdin is not None
         os.set_blocking(process.stdin.fileno(), False)
-        threading.Thread(target=self._read, daemon=True, name="claude-native-reader").start()
+        self.output_drained = False
+        self.reader = threading.Thread(target=self._read, daemon=True, name="claude-native-reader")
+        self.reader.start()
 
     def wait(self, ready: Callable[[], bool], deadline: float) -> None:
         with self.state:
@@ -196,10 +205,12 @@ class _Stream:
 
     def _read(self) -> None:
         assert self.process.stdout is not None
+        complete = True
         try:
             with self.process.stdout as output:
                 while raw := output.readline(_FRAME_BYTES + 1):
                     if len(raw) > _FRAME_BYTES:
+                        complete = False
                         log.warning("Claude native frame exceeds the observation limit")
                         while raw and not raw.endswith(b"\n"):
                             raw = output.readline(_FRAME_BYTES + 1)
@@ -210,9 +221,21 @@ class _Stream:
                             self._observe(frame)
                             self.state.notify_all()
                     except (ValueError, RecursionError):
+                        complete = False
                         log.debug("Claude returned a malformed native frame")
         except OSError:
             log.debug("Claude native output closed during read")
+        else:
+            with self.state:
+                turn = self.turn
+                if (
+                    self.identity_verified
+                    and turn is not None
+                    and turn.replayed
+                    and not (turn.done or turn.usage_result)
+                ):
+                    self.usage = incomplete_usage(self.usage)
+                self.output_drained = complete
         finally:
             with self.state:
                 self.closed = True
@@ -256,17 +279,20 @@ class _Stream:
             self._observe_content(wire_object(frame.get("message")), turn)
 
     def _observe_result(self, frame: dict[str, object], turn: _Turn | None) -> None:
+        if frame.get("isReplay", False) is not False:
+            return
         raw_id = frame.get("uuid")
-        if not isinstance(raw_id, str) or len(raw_id) != 36:
-            return
-        try:
-            result_id = UUID(raw_id)
-        except ValueError:
-            return
-        if result_id in self._result_ids:
-            return
-        # Remember early results too, so a repeat after input replay cannot finish a turn.
-        self._result_ids.add(result_id)
+        if raw_id is not None:
+            if not isinstance(raw_id, str) or len(raw_id) != 36:
+                return
+            try:
+                result_id = UUID(raw_id)
+            except ValueError:
+                return
+            if result_id in self._result_ids:
+                return
+            # Remember early results too, so a repeat after input replay cannot finish a turn.
+            self._result_ids.add(result_id)
         if turn is None or turn.done or not turn.replayed:
             return
         input_id = frame.get("user_message_uuid")
@@ -279,17 +305,72 @@ class _Stream:
         elif input_id != turn.token:
             return
         is_error, subtype = frame.get("is_error"), frame.get("subtype")
-        if (
-            not isinstance(is_error, bool)
-            or not isinstance(subtype, str)
-            or subtype not in _TERMINAL_RESULT_SUBTYPES
-        ):
+        valid = (
+            isinstance(is_error, bool)
+            and isinstance(subtype, str)
+            and subtype in _TERMINAL_RESULT_SUBTYPES
+        )
+        index = usage_count(frame.get("result_index"))
+        if index is not None and index <= self.result_index:
+            # A fuller copy can prove completion of this turn without adding the delta again.
+            if raw_id is None or index != self.result_index or index != turn.indexed_usage_result:
+                return
+        elif self.identity_verified and (raw_id is not None or index is not None):
+            if index is None or index != self.result_index + 1:
+                self.usage = incomplete_usage(self.usage)
+            if index is not None:
+                self.result_index = index
+            self._observe_usage(frame.get("model_usage_since_last_result") if valid else None)
+            turn.usage_result = valid
+            if valid:
+                turn.indexed_usage_result = index
+        # A numeric result can account for an exact input, but idle needs the UUID proof.
+        if not valid or raw_id is None:
             return
         turn.done = True
         self.turn_generation += 1
         turn.success = not is_error and subtype == "success"
         if not turn.success:
             self.events.append(DriverEvent("native_turn_failed"))
+
+    def _observe_usage(self, raw: object) -> None:
+        # In 2.1.332 the result writer drains this delta from the headless cost
+        # ledger. Both result.usage and modelUsage are running totals.
+        if isinstance(raw, dict) and not raw:
+            return
+        if not isinstance(raw, dict):
+            self.usage = UsageSnapshot(input_incomplete=True, output_incomplete=True)
+            return
+        # A gap cannot be repaired by a later delta. Keep each counter disabled
+        # independently once its session total becomes unknown.
+        previous = self.usage or UsageSnapshot(0, 0)
+        input_tokens = previous.input_tokens
+        output_tokens = previous.output_tokens
+        capacity = None
+        for model, entry in wire_object(raw).items():
+            counts = wire_object(entry) if isinstance(entry, dict) else {}
+            uncached = usage_count(counts.get("inputTokens"))
+            cached = usage_count(counts.get("cacheReadInputTokens"))
+            written = usage_count(counts.get("cacheCreationInputTokens"))
+            output = usage_count(counts.get("outputTokens"))
+            if input_tokens is None or uncached is None or cached is None or written is None:
+                input_tokens = None
+            else:
+                input_tokens = usage_count(input_tokens + uncached + cached + written)
+            output_tokens = (
+                usage_count(output_tokens + output)
+                if output_tokens is not None and output is not None
+                else None
+            )
+            if model == self.model:
+                capacity = usage_count(counts.get("contextWindow")) or None
+        self.usage = UsageSnapshot(
+            input_tokens,
+            output_tokens,
+            context_capacity=capacity,
+            input_incomplete=input_tokens is None,
+            output_incomplete=output_tokens is None,
+        )
 
     def _observe_content(self, message: dict[str, object], turn: _Turn) -> None:
         for block in _objects(message.get("content")):
@@ -492,7 +573,20 @@ class ClaudeDriver:
                 activity = TurnActivity(
                     stream.turn_generation, stream.turn is not None and not stream.turn.done
                 )
-            return DriverInspection(running, tuple(stream.events), activity)
+            return DriverInspection(
+                running,
+                tuple(stream.events),
+                activity=activity,
+                usage=stream.usage if stream.identity_verified else None,
+                model=stream.model if stream.identity_verified else None,
+            )
+
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        stream = self._stream
+        if stream is None or stream.reference != reference or stream.process.poll() is None:
+            return False
+        stream.reader.join(timeout_s)
+        return not stream.reader.is_alive() and stream.output_drained
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream

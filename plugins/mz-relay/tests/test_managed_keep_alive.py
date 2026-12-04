@@ -8,6 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
@@ -35,7 +36,14 @@ from mz_relay.managed.driver import (
     TurnActivity,
 )
 from mz_relay.managed.keeper import _Keeper
-from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import (
+    KeeperClient,
+    KeeperError,
+    KeeperIdentity,
+    KeeperPhase,
+    KeeperStatus,
+    ProcessIdentity,
+)
 from mz_relay.managed.resources import ResolvedResources
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.presence import AttemptAuth
@@ -187,6 +195,51 @@ def test_operator_stop_skips_expiry_even_during_a_turn(tmp_path: Path) -> None:
     assert driver.stops == 1
 
 
+@pytest.mark.parametrize("operation", ["release", "stop"])
+def test_close_refuses_changed_identity_before_control_and_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    keeper, driver = make_keeper(tmp_path, FakeClock()), Driver()
+    status = keeper.status
+    process = ProcessIdentity(321, 1, "00000000-0000-4000-8000-000000000000")
+    changed = replace(status, native_process=process)
+    keeper.update(changed)
+    client = KeeperClient(tmp_path, keeper.auth.attempt)
+    monkeypatch.setattr(client, "snapshot", lambda: changed)
+
+    close = partial(client.release, 0) if operation == "release" else client.stop
+    with pytest.raises(KeeperError, match="identity changed"):
+        close(expected=status.identity)
+
+    with pytest.raises(KeeperError, match="identity changed"):
+        keeper.dispatch(
+            driver,
+            {
+                "operation": operation,
+                "generation": 0,
+                "proof": "test-proof",
+                "attempt": asdict(keeper.auth.attempt),
+                "expected_identity": asdict(status.identity),
+            },
+        )
+    assert keeper.status.phase is KeeperPhase.RUNNING
+    assert driver.stops == 0
+
+
+def test_close_refuses_a_response_with_changed_native_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keeper = make_keeper(tmp_path, FakeClock())
+    state = keeper.status
+    client = KeeperClient(tmp_path, state.attempt)
+    changed = replace(state, phase=KeeperPhase.RUNNING, native=NativeSession("foreign-session"))
+    response = {"status": {**asdict(changed), "events": []}}
+    monkeypatch.setattr(client, "_call", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(KeeperError, match="identity changed in response"):
+        client.release(0, expected=state.identity)
+
+
 def test_stale_idle_offer_cannot_relabel_an_unexpected_exit(tmp_path: Path) -> None:
     clock = FakeClock()
     keeper, driver = make_keeper(tmp_path, clock), Driver()
@@ -263,15 +316,15 @@ class CloseClient(KeeperClient):
         self.deferred = 0
         self.stops = 0
 
-    def defer_idle(self) -> KeeperStatus:
+    def defer_idle(self, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
         self.deferred += 1
         return KeeperStatus(self.attempt, KeeperPhase.RUNNING)
 
-    def release(self, generation: int) -> KeeperStatus:
+    def release(self, generation: int, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
         self.releases.append(generation)
         return KeeperStatus(self.attempt, KeeperPhase.RELEASED)
 
-    def stop(self) -> KeeperStatus:
+    def stop(self, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
         self.stops += 1
         return KeeperStatus(self.attempt, KeeperPhase.STOPPED)
 

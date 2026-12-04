@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import DEFAULT_KEEP_ALIVE_S, HarnessProfile, ProfileScope
@@ -26,6 +26,11 @@ from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness, Label, ToolMode
 OBSERVATION_LIMIT = 32
 DELIVERY_BYTES = 256 * 1024  # Includes a formatted relay envelope and multibyte message text.
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9_.:@/-]+")
+
+
+def usage_count(value: object) -> int | None:
+    """Parse one optional native counter without coercing invalid data to zero."""
+    return value if type(value) is int and 0 <= value < 2**63 else None
 
 
 def safe_identifier(value: str, limit: int) -> bool:
@@ -103,21 +108,28 @@ class DriverEvent:
 
 @dataclass(frozen=True)
 class UsageSnapshot:
-    """Optional numeric telemetry, with absolute input/output counts for one native session."""
+    """Optional numeric telemetry with absolute counters for one native session.
+
+    An incomplete counter had a known observation gap, which a later delta cannot repair.
+    """
 
     input_tokens: int | None = None
     output_tokens: int | None = None
     context_tokens: int | None = None
     context_capacity: int | None = None
+    input_incomplete: bool = False
+    output_incomplete: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.input_incomplete) is not bool or type(self.output_incomplete) is not bool:
+            raise ValueError("usage completeness flags must be booleans")
         for count in (
             self.input_tokens,
             self.output_tokens,
             self.context_tokens,
             self.context_capacity,
         ):
-            if count is not None and (type(count) is not int or not 0 <= count < 2**63):
+            if count is not None and usage_count(count) is None:
                 raise ValueError("usage counts must be nonnegative signed 64-bit integers")
 
 
@@ -133,6 +145,25 @@ class DriverInspection:
     events: tuple[DriverEvent, ...] = ()
     activity: TurnActivity | None = None
     usage: UsageSnapshot | None = None
+    model: str | None = None
+
+
+def incomplete_usage(usage: UsageSnapshot | None) -> UsageSnapshot:
+    """Keep the last context sample when terminal totals cannot be established."""
+    return replace(
+        usage or UsageSnapshot(),
+        input_tokens=None,
+        output_tokens=None,
+        input_incomplete=True,
+        output_incomplete=True,
+    )
+
+
+@runtime_checkable
+class TerminalUsageDrain(Protocol):
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        """Prove the owned, exited session's observer decoded stdout through EOF."""
+        ...
 
 
 class DeliveryAcceptance(StrEnum):

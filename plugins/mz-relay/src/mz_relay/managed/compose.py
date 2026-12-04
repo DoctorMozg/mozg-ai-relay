@@ -27,6 +27,7 @@ from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegis
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.managed.usage_view import UsageCard, UsageObservation, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
 from mz_relay.service import RelayService
@@ -215,7 +216,7 @@ class ManagedRuntime:
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
         self._after_worker: dict[str, str] = {}
-        self._activity: dict[str, tuple[AttemptRef, tuple[DriverEvent, ...]]] = {}
+        self._activity: dict[str, UsageObservation] = {}
         self.supervisor = ManagedSupervisor(
             self.records,
             self.attempts,
@@ -245,6 +246,7 @@ class ManagedRuntime:
                 self._attempt_activity,
                 self._attestation_live,
                 self.archive,
+                self._usage_cards,
             )
         )
 
@@ -316,9 +318,19 @@ class ManagedRuntime:
     def _attestation_live(self, ref: AttemptRef) -> bool:
         return self._mcp_epoch(ref) is not None
 
-    def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
-        observed = self._activity.get(ref.worker_id)
-        return () if observed is None or observed[0] != ref else observed[1]
+    def _attempt_activity(self, row: AttemptStatus) -> tuple[DriverEvent, ...]:
+        attempt = row.attempt
+        observed = self._activity.get(attempt.ref.worker_id)
+        if (
+            observed is None
+            or not observed.current
+            or not observed.matches(attempt.ref, attempt.native_session_id, row.keeper_pid)
+        ):
+            return ()
+        return observed.snapshot.events
+
+    def _usage_cards(self, worker_ids: tuple[str, ...]) -> dict[str, UsageCard]:
+        return usage_cards(self.records, worker_ids, self._activity)
 
     def _online(self, ref: AttemptRef) -> bool:
         return ref.worker_id in self._deps.store.online_names({ref.worker_id: ref.attempt_id})
@@ -427,18 +439,55 @@ class ManagedRuntime:
             self._after_worker.pop(project, None)
         for row in page:
             attempt = row.attempt
-            if attempt.process_state is ProcessState.RUNNING:
-                try:
-                    keeper = self.keeper(attempt.ref)
-                    state = keeper.snapshot()
-                    if state.attempt != attempt.ref:
-                        raise KeeperError("keeper status does not match the current attempt")
-                    self._activity[attempt.ref.worker_id] = (attempt.ref, state.events)
-                    self._reconcile_close(keeper, state)
-                except (KeeperError, OSError, ValueError):
-                    log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
+            worker = attempt.ref.worker_id
+            seen = self._activity.get(worker)
+            if attempt.native_session_id is None:
+                self._activity.pop(worker, None)
+                continue
+            if seen is not None and not seen.matches(
+                attempt.ref, attempt.native_session_id, row.keeper_pid
+            ):
+                self._activity.pop(worker, None)
+                seen = None
+            if (
+                seen is not None
+                and seen.snapshot.phase
+                in {KeeperPhase.EXITED, KeeperPhase.STOPPED, KeeperPhase.RELEASED}
+                and attempt.process_state is not ProcessState.RUNNING
+            ):
+                continue
+            try:
+                keeper = self.keeper(attempt.ref)
+                observed = UsageObservation(keeper.snapshot())
+            except (KeeperError, OSError, ValueError):
+                if seen is not None:
+                    self._activity[worker] = replace(seen, current=False)
+                log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
+                continue
+            if observed.matches(attempt.ref, attempt.native_session_id, row.keeper_pid):
+                self._activity[worker] = observed
+                state = observed.snapshot
+                if (
+                    attempt.process_state is ProcessState.RUNNING
+                    and row.keeper_pid is not None
+                    and state.capabilities is not None
+                ):
+                    try:
+                        closed = self._reconcile_close(keeper, state)
+                    except (KeeperError, OSError, ValueError):
+                        self._activity[worker] = replace(observed, current=False)
+                        log.debug("keeper close unavailable for %s", attempt.ref.attempt_id)
+                    else:
+                        if closed is not None:
+                            if closed.identity == state.identity:
+                                self._activity[worker] = UsageObservation(closed)
+                            else:
+                                self._activity.pop(worker, None)
+            else:
+                self._activity.pop(worker, None)
+                log.debug("keeper activity identity changed for %s", attempt.ref.attempt_id)
 
-    def _reconcile_close(self, keeper: KeeperClient, state: KeeperStatus) -> None:
+    def _reconcile_close(self, keeper: KeeperClient, state: KeeperStatus) -> KeeperStatus | None:
         ref, store = state.attempt, self._deps.store
         close = store.managed_close(ref)
         generation = state.idle_generation
@@ -449,13 +498,15 @@ class ManagedRuntime:
                     store.reserve_managed_close(ref, now, generation=generation)
                 close = store.managed_close(ref)
             if close is None:
-                keeper.defer_idle()
-                return
+                keeper.defer_idle(expected=state.identity)
+                return None
         if close is None:
-            return
+            return None
         if close.generation is None and state.phase in {KeeperPhase.RUNNING, KeeperPhase.EXITED}:
-            keeper.stop()
-        elif close.generation is not None and state.phase is KeeperPhase.RUNNING:
-            result = keeper.release(close.generation)
+            return keeper.stop(expected=state.identity)
+        if close.generation is not None and state.phase is KeeperPhase.RUNNING:
+            result = keeper.release(close.generation, expected=state.identity)
             if result.phase is KeeperPhase.RUNNING:
                 store.cancel_idle_close(ref, close.generation)
+            return result
+        return None
