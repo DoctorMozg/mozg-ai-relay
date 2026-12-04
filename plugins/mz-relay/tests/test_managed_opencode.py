@@ -10,10 +10,12 @@ import time
 from collections.abc import Iterator
 from dataclasses import asdict, replace
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from mz_relay.identity import ManagedIdentity
+from mz_relay.managed import opencode_driver
 from mz_relay.managed.config import HarnessProfile, ProfileScope, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, SkillMode
 from mz_relay.managed.driver import (
@@ -48,7 +50,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 if sys.argv[1:] == ["--version"]:
     print("opencode " + os.environ.get("FAKE_OC_VERSION", "v2.4.2"))
@@ -99,6 +101,11 @@ class Handler(BaseHTTPRequestHandler):
             data = [{"id": p.parent.name, "path": str(p)} for root in config["skills"]
                     for p in Path(root).glob("*/SKILL.md")]
         elif path.endswith("/wait"):
+            if Path("null-wait").exists():
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data":null}')
+                return
             if Path("slow-response").exists():
                 self.send_response(200)
                 self.end_headers()
@@ -144,7 +151,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204 if code == 200 and data is None else code)
         self.end_headers()
         if data is not None:
-            self.wfile.write(json.dumps({"data": data}).encode())
+            envelope = {"data": data}
+            if path.endswith("/message"):
+                query = parse_qs(url.query)
+                offset = int(query.get("cursor", [0])[0])
+                limit = int(query.get("limit", [len(data) or 1])[0])
+                end = offset + limit
+                envelope["data"] = data[offset:end]
+                envelope["cursor"] = {"next": str(end)} if end < len(data) else {}
+            self.wfile.write(json.dumps(envelope).encode())
 
     do_GET = do_POST = handle_request
 
@@ -218,6 +233,8 @@ class IdleWire:
         self.receipt = "exact"
         self.waiting = False
         self.foreign = False
+        self.history_queries: list[dict[str, list[str]]] = []
+        self.cursor_override: object = None
 
     def __call__(
         self,
@@ -226,6 +243,8 @@ class IdleWire:
         *,
         body: dict[str, object] | None = None,
         deadline: float | None = None,
+        require_no_content: bool = False,
+        include_cursor: bool = False,
     ) -> object:
         assert self.session in path
         if path.endswith("/prompt"):
@@ -251,7 +270,22 @@ class IdleWire:
         if path.endswith("/inbox"):
             return self.inbox
         if "/message?" in path:
-            return [] if "type=assistant" in path else self.history
+            if "type=assistant" in path:
+                return []
+            assert include_cursor
+            query = parse_qs(urlsplit(path).query)
+            self.history_queries.append(query)
+            offset = int(query.get("cursor", ["0"])[0])
+            limit = int(query["limit"][0])
+            next_cursor = str(offset + limit) if offset + limit < len(self.history) else None
+            return {
+                "data": self.history[offset : offset + limit],
+                "cursor": {
+                    "next": self.cursor_override
+                    if self.cursor_override is not None
+                    else next_cursor
+                },
+            }
         return {
             "id": "ses_foreign" if self.foreign else self.session,
             "location": {"directory": str(self.workspace)},
@@ -388,6 +422,119 @@ def test_opencode_retains_unconfirmed_prompt_until_exact_history_accounts_for_it
     assert current.generation > idle.generation
 
 
+@pytest.mark.parametrize("receipt", ["exact", "lost", "malformed"])
+def test_opencode_defers_inputs_at_capacity_until_exact_history_frees_space(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    receipt: str,
+) -> None:
+    driver, keeper, native, clock, close = idle_opencode
+    monkeypatch.setattr(opencode_driver, "_MAX_PENDING_PROMPTS", 2)
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    native.receipt = receipt
+    expected = DeliveryAcceptance.ACCEPTED if receipt == "exact" else DeliveryAcceptance.UNKNOWN
+    for _ in range(2):
+        assert driver.deliver(delivery) is expected
+    pending = tuple(native.prompts)
+    native.receipt = "exact"
+    assert driver.deliver(delivery) is DeliveryAcceptance.REJECTED
+    assert tuple(native.prompts) == pending
+    native.settle(pending[-1])
+    clock.advance(600)
+    assert keeper.inspect(driver).idle_generation is None
+    close.assert_not_called()
+    native.settle(*pending)
+    assert driver.inspect(session).activity is not None
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+
+
+def test_opencode_accounts_for_a_settled_burst_across_history_pages(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+) -> None:
+    driver, keeper, native, clock, _ = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    for _ in range(64):
+        assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    native.settle(*native.prompts)
+    assert len(native.history) == 129
+    assert keeper.inspect(driver).idle_generation is None
+    assert native.history_queries == [
+        {"limit": ["128"], "order": ["desc"]},
+        {"limit": ["128"], "cursor": ["128"]},
+    ]
+    clock.advance(300)
+    assert keeper.inspect(driver).idle_generation is not None
+
+
+@pytest.mark.parametrize("cursor", [True, "2"])
+def test_opencode_malformed_or_repeated_history_cursor_cannot_prove_idle(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    cursor: object,
+) -> None:
+    driver, keeper, native, _, _ = idle_opencode
+    monkeypatch.setattr(opencode_driver, "_IDLE_HISTORY_LIMIT", 2)
+    session = keeper.status.native
+    assert session is not None
+    delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+    assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+    native.receipt = "malformed"
+    assert driver.deliver(delivery) is DeliveryAcceptance.UNKNOWN
+    native.settle(*native.prompts)
+    native.cursor_override = cursor
+    assert driver.inspect(session).activity is None
+    assert len(native.history_queries) == (1 if cursor is True else 2)
+    native.cursor_override = None
+    assert driver.inspect(session).activity is not None
+
+
+@pytest.mark.parametrize("status", [200, 204])
+def test_opencode_idle_wait_requires_http_no_content(
+    idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+) -> None:
+    driver, keeper, native, _, _ = idle_opencode
+    session = keeper.status.native
+    assert session is not None
+    assert driver.deliver(DeliveryRequest(session, "alice", "message-1", "task")) is (
+        DeliveryAcceptance.ACCEPTED
+    )
+    native.settle(native.prompts[-1])
+    response = MagicMock(status=status)
+    response.__enter__.return_value = response
+    response.read.return_value = b'{"data":null}'
+    connection = Mock(getresponse=Mock(return_value=response))
+    monkeypatch.setattr(opencode_driver, "HTTPConnection", Mock(return_value=connection))
+
+    def api(
+        method: str,
+        path: str,
+        *,
+        body: dict[str, object] | None = None,
+        deadline: float | None = None,
+        require_no_content: bool = False,
+        include_cursor: bool = False,
+    ) -> object:
+        if path.endswith("/wait"):
+            return OpenCodeDriver._api(
+                driver,
+                method,
+                path,
+                body=body,
+                deadline=deadline,
+                require_no_content=require_no_content,
+            )
+        return native(method, path, body=body, deadline=deadline, include_cursor=include_cursor)
+
+    monkeypatch.setattr(driver, "_api", api)
+    assert (driver.inspect(session).activity is not None) is (status == 204)
+
+
 def test_opencode_release_rechecks_generation_after_an_accepted_followup(
     idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
     monkeypatch: pytest.MonkeyPatch,
@@ -469,6 +616,10 @@ def test_opencode_reads_idle_witness_over_the_native_lease(
     activity = driver.inspect(session).activity
     assert activity is not None
     assert not activity.busy
+    null_wait = launch.workspace.path / "null-wait"
+    null_wait.touch()
+    assert driver.inspect(session).activity is None
+    null_wait.unlink()
     (launch.workspace.path / "native-inbox").write_text(json.dumps([prompt]))
     activity = driver.inspect(session).activity
     assert activity is not None

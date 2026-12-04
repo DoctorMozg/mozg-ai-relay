@@ -50,6 +50,8 @@ _BOOTSTRAP = f"Call {_PEERS} once with no arguments, then end this turn. Do not 
 _IO_S = 2.0
 _IDLE_IO_S = 0.35
 _IDLE_HISTORY_LIMIT = 128
+_IDLE_HISTORY_PAGES = 4
+_MAX_PENDING_PROMPTS = _IDLE_HISTORY_LIMIT
 _START_S = 15.0
 _MAX_RESPONSE = 4 * 1024 * 1024
 _READ_ACTIONS = ("read", "glob", "grep", "list", "skill", f"{_MCP}_*")
@@ -59,6 +61,10 @@ class _NativeError(RuntimeError):
     def __init__(self, status: int = 0) -> None:
         super().__init__(f"OpenCode V2 request failed (status {status})")
         self.status = status
+
+
+class _PromptBackpressure(_NativeError):
+    """The prompt was never submitted because its accounting could not be reserved."""
 
 
 def _message_time(message: dict[str, object], key: str) -> int | None:
@@ -78,11 +84,13 @@ def _completion(message: dict[str, object], idle_at: int) -> int | None:
     return completed if completed is not None and completed <= idle_at else None
 
 
-def _settled_prompts(history: list[object], latest: str) -> set[str]:
+def _settled_prompts(
+    history: Iterator[dict[str, object]], latest: str, pending: set[str]
+) -> set[str]:
     """Recognize the verified newest-first terminal history without retaining content."""
-    if len(history) < 3:
+    marker, assistant = next(history, None), next(history, None)
+    if marker is None or assistant is None:
         return set()
-    marker, assistant = map(wire_object, history[:2])
     idle_at = _message_time(marker, "created")
     if (
         marker.get("type") != "idle"
@@ -96,7 +104,7 @@ def _settled_prompts(history: list[object], latest: str) -> set[str]:
     if completed is None:
         return set()
     settled: set[str] = set()
-    for entry in map(wire_object, history[2:]):
+    for entry in history:
         kind = entry.get("type")
         if kind == "assistant":
             if completed is None:
@@ -113,6 +121,8 @@ def _settled_prompts(history: list[object], latest: str) -> set[str]:
             ):
                 break
             settled.add(message)
+            if pending <= settled:
+                break
             completed = None
         elif (
             kind != "idle"
@@ -345,6 +355,8 @@ class OpenCodeDriver:
         *,
         body: dict[str, object] | None = None,
         deadline: float | None = None,
+        require_no_content: bool = False,
+        include_cursor: bool = False,
     ) -> object:
         end = deadline if deadline is not None else time.monotonic() + _IO_S
         conn = HTTPConnection("127.0.0.1", self._port, timeout=_remaining(end))
@@ -375,13 +387,16 @@ class OpenCodeDriver:
                 _remaining(end)
                 if response.status == 204:
                     return None
+                if require_no_content:
+                    raise _NativeError(response.status)
                 if not 200 <= response.status < 300:
                     raise _NativeError(response.status)
                 raw = response.read(_MAX_RESPONSE + 1)
                 _remaining(end)
                 if len(raw) > _MAX_RESPONSE:
                     raise _NativeError()
-                return wire_object(json.loads(raw))["data"]
+                envelope = wire_object(json.loads(raw))
+                return envelope if include_cursor else envelope["data"]
         except TimeoutError:
             raise TimeoutError("OpenCode native operation timed out") from None
         except (OSError, HTTPException, KeyError, ValueError, RecursionError):
@@ -429,6 +444,8 @@ class OpenCodeDriver:
         *,
         deadline: float | None = None,
     ) -> None:
+        if len(self._pending_prompts) >= _MAX_PENDING_PROMPTS:
+            raise _PromptBackpressure()
         message = "msg_" + secrets.token_hex(16)
         body: dict[str, object] = {"id": message, "text": text, "delivery": "queue"}
         if self._preload:
@@ -460,6 +477,9 @@ class OpenCodeDriver:
             if not self._owns(request.session):
                 return DeliveryAcceptance.REJECTED
             self._prompt(request.session, request.body)
+        except _PromptBackpressure:
+            log.debug("OpenCode prompt deferred at the unresolved prompt limit")
+            return DeliveryAcceptance.REJECTED
         except _NativeError as error:
             if error.status in _PROMPT_REJECTED:
                 log.debug("OpenCode rejected native delivery with status %d", error.status)
@@ -521,18 +541,12 @@ class OpenCodeDriver:
             session = wire_object(self._api("GET", path, deadline=deadline))
             if not self._matches(session, reference.reference):
                 return None
-            if self._api("POST", self._wait_path(reference), deadline=deadline) is not None:
-                return None
+            self._api(
+                "POST", self._wait_path(reference), deadline=deadline, require_no_content=True
+            )
             if wire_items(self._api("GET", path + "/inbox", deadline=deadline)):
                 return TurnActivity(self._generation, True)
-            history = wire_items(
-                self._api(
-                    "GET",
-                    f"{path}/message?limit={_IDLE_HISTORY_LIMIT}&order=desc",
-                    deadline=deadline,
-                )
-            )
-            settled = _settled_prompts(history, latest)
+            settled = _settled_prompts(self._history(path, deadline), latest, self._pending_prompts)
         except (_NativeError, TimeoutError, ValueError):
             log.debug("OpenCode activity could not be verified")
             return None
@@ -540,6 +554,34 @@ class OpenCodeDriver:
         if latest not in settled or self._pending_prompts:
             return None
         return TurnActivity(self._generation, False)
+
+    def _history(self, path: str, deadline: float) -> Iterator[dict[str, object]]:
+        base = f"{path}/message?limit={_IDLE_HISTORY_LIMIT}"
+        query = "order=desc"
+        cursors: set[str] = set()
+        messages: set[str] = set()
+        for _ in range(_IDLE_HISTORY_PAGES):
+            page = wire_object(
+                self._api("GET", f"{base}&{query}", deadline=deadline, include_cursor=True)
+            )
+            cursor = wire_object(page.get("cursor")).get("next")
+            items = wire_items(page.get("data"))
+            if len(items) > _IDLE_HISTORY_LIMIT:
+                raise ValueError("OpenCode history page exceeded its requested limit")
+            if cursor is not None and (
+                not isinstance(cursor, str) or not cursor or len(cursor) > 2048 or cursor in cursors
+            ):
+                raise ValueError("OpenCode history returned an invalid or repeated cursor")
+            for entry in map(wire_object, items):
+                message = _message_id(entry)
+                if message is None or message in messages:
+                    raise ValueError("OpenCode history returned an invalid or repeated message")
+                messages.add(message)
+                yield entry
+            if cursor is None or not items:
+                return
+            cursors.add(cursor)
+            query = "cursor=" + quote(cursor, safe="")
 
     @contextmanager
     def idle_release(self, reference: NativeSession, generation: int) -> Iterator[bool]:
@@ -607,7 +649,7 @@ class OpenCodeDriver:
             try:
                 self._prompt(session, initial, deadline=deadline)
             except _NativeError as error:
-                if error.status in _PROMPT_REJECTED:
+                if isinstance(error, _PromptBackpressure) or error.status in _PROMPT_REJECTED:
                     self._initial = initial
                 raise
         return ready
