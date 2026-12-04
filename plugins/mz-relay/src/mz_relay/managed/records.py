@@ -19,6 +19,7 @@ from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProjectSpec, WorkerSpec
 from mz_relay.managed.driver import NativeSession, UsageSnapshot
+from mz_relay.managed.schedules import SCHEDULE_SCHEMA
 from mz_relay.managed.team_data import (
     TEAM_SCHEMA,
     ManagedWorker,
@@ -54,6 +55,31 @@ _USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
     output_tokens INTEGER CHECK(typeof(output_tokens) = 'integer' AND output_tokens >= 0
         OR output_tokens IS NULL),
     PRIMARY KEY(worker_id, native_session_id))"""
+
+_POOL_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS managed_worker_pools(
+        project TEXT NOT NULL REFERENCES managed_projects(project),
+        name TEXT NOT NULL, template_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
+        profile_id TEXT NOT NULL, role TEXT NOT NULL,
+        minimum INTEGER NOT NULL CHECK (minimum >= 0),
+        maximum INTEGER NOT NULL CHECK (maximum >= minimum),
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        PRIMARY KEY (project, name))""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_slots(
+        project TEXT NOT NULL, pool TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+        worker_id TEXT NOT NULL UNIQUE REFERENCES managed_workers(worker_id),
+        reservation_principal TEXT, reservation_operation TEXT,
+        PRIMARY KEY (project, pool, ordinal),
+        FOREIGN KEY (project, pool) REFERENCES managed_worker_pools(project, name),
+        FOREIGN KEY (reservation_principal, reservation_operation)
+            REFERENCES managed_mutations(principal, operation_id),
+        CHECK ((reservation_principal IS NULL) = (reservation_operation IS NULL)))""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_results(
+        principal TEXT NOT NULL, operation_id TEXT NOT NULL, workers TEXT NOT NULL,
+        PRIMARY KEY (principal, operation_id),
+        FOREIGN KEY (principal, operation_id)
+            REFERENCES managed_mutations(principal, operation_id))""",
+)
 
 
 @dataclass(frozen=True)
@@ -169,7 +195,7 @@ def migrate_managed(db: sqlite3.Connection) -> None:
     """Extend a migrated board without consuming its schema version."""
     with nullcontext() if db.in_transaction else transaction(db):
         db.execute("SELECT name FROM projects LIMIT 0")
-        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA):
+        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA, *SCHEDULE_SCHEMA, *_POOL_SCHEMA):
             db.execute(statement)
 
 

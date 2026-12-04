@@ -21,10 +21,10 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
-from mz_relay.managed.contracts import AttemptRef, ProcessState
+from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
-from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
 from mz_relay.paths import Paths
@@ -56,10 +56,14 @@ class _KeeperRoute:
     via = "keeper"
 
     def __init__(
-        self, legacy: HarnessAdapter | None, keeper: Callable[[AttemptRef], KeeperClient]
+        self,
+        legacy: HarnessAdapter | None,
+        keeper: Callable[[AttemptRef], KeeperClient],
+        closing: Callable[[AttemptRef], bool] = lambda _: False,
     ) -> None:
         self._legacy = legacy
         self._keeper = keeper
+        self._closing = closing
         self.exhausted_status = Status.FALLBACK if legacy is None else legacy.exhausted_status
 
     def validate_binding(
@@ -91,6 +95,11 @@ class _KeeperRoute:
         if job.attempt_id is None or not job.spec.name.startswith(MANAGED_PREFIX):
             return DeliveryResult(Outcome.UNREACHABLE, "missing current keeper attempt")
         ref = AttemptRef(job.spec.name, job.attempt_id)
+        if self._closing(ref):
+            outcome = (
+                Outcome.HANDED_OFF if job.message.status is Status.HANDED_OFF else Outcome.DEFERRED
+            )
+            return DeliveryResult(outcome, "keeper session is closing")
         envelope = job.message.envelope
         try:
             accepted = self._keeper(ref).deliver(envelope.id, job.text, source=envelope.source)
@@ -145,12 +154,17 @@ class _CoordinatedRecords(ManagedRecords):
 
 
 class _CoordinatedAttempts(AttemptRecords):
-    def __init__(self, records: ManagedRecords, lock: _ProjectGate) -> None:
+    def __init__(self, records: ManagedRecords, lock: _ProjectGate, store: Store) -> None:
         super().__init__(records)
         self._lock = lock
+        self._store = store
 
     def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
         with self._lock:
+            if update.job is JobState.RELEASED:
+                close = self._store.managed_close(update.attempt.ref)
+                if close is not None and close.generation is None:
+                    update = replace(update, job=JobState.STOPPED, reason=JobState.STOPPED.value)
             return super().transition(previous, update, now)
 
 
@@ -196,7 +210,7 @@ class ManagedRuntime:
         )
         self.records = _CoordinatedRecords(raw_records.board_db, self.archive)
         self.identity = ManagedIdentity(self.records, self._load)
-        self.attempts = _CoordinatedAttempts(self.records, self.project_lock)
+        self.attempts = _CoordinatedAttempts(self.records, self.project_lock, deps.store)
         self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
@@ -215,6 +229,8 @@ class ManagedRuntime:
                 notify=self._notify,
                 now=deps.clock.now,
                 online=self._online,
+                inspect=self._inspect_keeper,
+                closing=deps.store.managed_closing,
             ),
         )
         self.control = ProjectControl(
@@ -264,7 +280,12 @@ class ManagedRuntime:
         return self._deps.keeper_factory(self.keeper_root, ref)
 
     def adapters(self, legacy: Mapping[Harness, HarnessAdapter]) -> dict[Harness, HarnessAdapter]:
-        return {harness: _KeeperRoute(legacy.get(harness), self.keeper) for harness in Harness}
+        return {
+            harness: _KeeperRoute(
+                legacy.get(harness), self.keeper, self._deps.store.managed_closing
+            )
+            for harness in Harness
+        }
 
     @contextmanager
     def fence(self, worker: str) -> Iterator[str | None]:
@@ -302,6 +323,21 @@ class ManagedRuntime:
     def _online(self, ref: AttemptRef) -> bool:
         return ref.worker_id in self._deps.store.online_names({ref.worker_id: ref.attempt_id})
 
+    def _inspect_keeper(self, keeper: KeeperClient, state: KeeperStatus) -> KeeperStatus:
+        if state.capabilities is None or not state.capabilities.turn_activity:
+            return keeper.inspect()
+        ref = state.attempt
+        now = self._deps.clock.now()
+        with self.project_lock:
+            drained = not (
+                self._board_work_pending(ref, now)
+                or self._deps.store.managed_work_pending(ref, now)
+            )
+        return keeper.inspect_drained(drained)
+
+    def _board_work_pending(self, ref: AttemptRef, now: float) -> bool:
+        return self.attempts.has_live_claim(ref, now) or self.control.has_pending_handoff(ref)
+
     def _notify(self, actor: str) -> None:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
 
@@ -318,6 +354,8 @@ class ManagedRuntime:
     ) -> dict[str, object]:
         with self.project_lock:
             config = self.authorize_operator(proof)
+            if action == "stop":
+                return self._stop(arguments)
 
             def restart(approval: RestartApproval) -> str:
                 self.authorize_operator(proof)
@@ -328,6 +366,43 @@ class ManagedRuntime:
                     self._restart.reset(token)
 
             return self.control.operator(action, arguments, config, restart)
+
+    def _stop(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        project = arguments.get("project")
+        revision = arguments.get("expected_revision")
+        worker, attempt = arguments.get("worker_id"), arguments.get("attempt_id")
+        if (
+            set(arguments) != {"project", "expected_revision", "worker_id", "attempt_id"}
+            or not isinstance(project, str)
+            or type(revision) is not int
+            or revision < 0
+            or not isinstance(worker, str)
+            or not isinstance(attempt, str)
+        ):
+            raise RelayError(
+                "invalid_args", "stop requires the exact project, revision and attempt"
+            )
+        try:
+            ref = AttemptRef(worker, attempt)
+        except ValueError as exc:
+            raise RelayError("invalid_args", "invalid managed attempt") from exc
+        row = self.attempts.exact(project, revision, ref)
+        if row.job not in {JobState.RELEASED, JobState.STOPPED} and (
+            row.attempt.process_state is not ProcessState.RUNNING
+        ):
+            raise RelayError("conflict", "managed session is not running")
+        if row.job is JobState.RELEASED:
+            # The attempt is already closed. Record stop directly in its durable job state.
+            self.supervisor.finish_close(project, row, stopped=True)
+        else:
+            self._deps.store.reserve_managed_close(ref, self._deps.clock.now(), generation=None)
+        return {
+            "project_id": project,
+            "attempt_id": attempt,
+            "status": "stopping"
+            if row.attempt.process_state is ProcessState.RUNNING
+            else "stopped",
+        }
 
     def reconcile(self, service: RelayService) -> None:
         with self.project_lock:
@@ -354,7 +429,33 @@ class ManagedRuntime:
             attempt = row.attempt
             if attempt.process_state is ProcessState.RUNNING:
                 try:
-                    events = self.keeper(attempt.ref).snapshot().events
-                    self._activity[attempt.ref.worker_id] = (attempt.ref, events)
+                    keeper = self.keeper(attempt.ref)
+                    state = keeper.snapshot()
+                    if state.attempt != attempt.ref:
+                        raise KeeperError("keeper status does not match the current attempt")
+                    self._activity[attempt.ref.worker_id] = (attempt.ref, state.events)
+                    self._reconcile_close(keeper, state)
                 except (KeeperError, OSError, ValueError):
                     log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
+
+    def _reconcile_close(self, keeper: KeeperClient, state: KeeperStatus) -> None:
+        ref, store = state.attempt, self._deps.store
+        close = store.managed_close(ref)
+        generation = state.idle_generation
+        if close is None and state.phase is KeeperPhase.RUNNING and generation is not None:
+            with self.project_lock:
+                now = self._deps.clock.now()
+                if not self._board_work_pending(ref, now):
+                    store.reserve_managed_close(ref, now, generation=generation)
+                close = store.managed_close(ref)
+            if close is None:
+                keeper.defer_idle()
+                return
+        if close is None:
+            return
+        if close.generation is None and state.phase in {KeeperPhase.RUNNING, KeeperPhase.EXITED}:
+            keeper.stop()
+        elif close.generation is not None and state.phase is KeeperPhase.RUNNING:
+            result = keeper.release(close.generation)
+            if result.phase is KeeperPhase.RUNNING:
+                store.cancel_idle_close(ref, close.generation)

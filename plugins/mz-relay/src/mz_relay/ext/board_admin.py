@@ -6,13 +6,13 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from mz_relay.ext import board_data as data
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
-from mz_relay.managed.contracts import ProcessState
+from mz_relay.managed.contracts import AttemptRef, ProcessState
 from mz_relay.roster import USER_NAME
 
 log = logging.getLogger(__name__)
@@ -207,7 +207,14 @@ def _retire_revoked_claims(
             )
 
 
-def designate_worker(db: sqlite3.Connection, project: str, ticket: str, worker_id: str) -> None:
+def designate_worker(
+    db: sqlite3.Connection,
+    project: str,
+    ticket: str,
+    worker_id: str,
+    *,
+    admit: Callable[[AttemptRef], None] | None = None,
+) -> AttemptRef:
     """Designate an open ticket in the caller's board transaction."""
     from mz_relay.managed.team_data import current_attempt
 
@@ -226,14 +233,17 @@ def designate_worker(db: sqlite3.Connection, project: str, ticket: str, worker_i
         ProcessState.RUNNING,
     ):
         raise ExtensionError("not_allowed", f"{worker_id} has no active attempt")
+    if admit is not None:
+        admit(current.ref)
     if task["designated_worker"] == worker_id:
-        return
+        return current.ref
     if not db.execute(
         "UPDATE tasks SET designated_worker = ?, version = version + 1 "
         "WHERE id = ? AND state = 'open' AND version = ?",
         (worker_id, ticket, task["version"]),
     ).rowcount:
         raise ExtensionError("conflict", f"{ticket} changed while designating a worker")
+    return current.ref
 
 
 class BoardAdmin:

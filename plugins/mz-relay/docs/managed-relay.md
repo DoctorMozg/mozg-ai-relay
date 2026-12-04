@@ -183,7 +183,11 @@ After approval, call `project_dispatch` with the matching project, ticket, worke
 
 ## Restart or restore
 
-When an attempt exits or is lost, inspect its status and any retained work before using **Restart** in the Managed view. **Confirm restart** approves one replacement attempt for the selected worker, current attempt and project revision. A stale or already used approval fails. If the view has changed, refresh it and check the new attempt before confirming. `project_start` cannot replace an exited or lost attempt.
+Keeper-owned Codex and Claude sessions stay available for five minutes after verified idle and drained work. To override that interval, set a positive `keep_alive_s` in the worker's managed profile. Queued work and live ticket claims defer release. Once the keeper confirms release, status shows `released` and an authorized `project_start` can start a fresh attempt.
+
+The managed operator API supports `stop` with `project`, `expected_revision`, `worker_id` and `attempt_id`. It closes work admission for that attempt immediately. After the keeper verifies the stop, status shows `stopped` and a replacement needs explicit restart approval.
+
+When an attempt fails, is lost or is explicitly stopped, inspect its status and any retained work before using **Restart** in the Managed view. **Confirm restart** approves one replacement attempt for the selected worker, current attempt and project revision. A stale or already used approval fails. If the view has changed, refresh it and check the new attempt before confirming.
 
 `project_save` takes `project` and `operation_id` and returns a local `checkpoint_id`. `project_export` takes the same fields and returns an `export_id` for a portable archive. The operator can save a checkpoint, download an export, or select **Restore archive** from the Managed view.
 
