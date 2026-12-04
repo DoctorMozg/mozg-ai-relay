@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
@@ -29,6 +29,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    TurnActivity,
     safe_identifier,
     wire_object,
 )
@@ -40,6 +41,15 @@ from mz_relay.roster import Harness, ToolMode
 log = logging.getLogger(__name__)
 
 _VERSION = "2.1.332"
+_TERMINAL_RESULT_SUBTYPES = frozenset(
+    {
+        "success",
+        "error_during_execution",
+        "error_max_turns",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    }
+)
 _API_KEY = "ANTHROPIC_API_KEY"
 _PLUGIN = "managed-relay"
 _PEERS = "mcp__relay__peers"
@@ -82,6 +92,8 @@ class _Stream:
         self.operations = threading.Lock()
         self.events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
         self.turn: _Turn | None = None
+        self.turn_generation = 0
+        self._result_ids: set[UUID] = set()
         self.closed = False
         self.control_id: str | None = None
         self.control_reply: dict[str, object] | None = None
@@ -163,6 +175,7 @@ class _Stream:
         turn = _Turn(str(uuid4()), on_accept=on_accept)
         with self.state:
             self.turn = turn
+            self.turn_generation += 1
         try:
             self.send(
                 {
@@ -225,7 +238,12 @@ class _Stream:
                 self.events.append(DriverEvent("model", self.model))
             return
         turn = self.turn
-        if turn is None or frame.get("parent_tool_use_id") is not None:
+        if frame.get("parent_tool_use_id") is not None:
+            return
+        if kind == "result":
+            self._observe_result(frame, turn)
+            return
+        if turn is None:
             return
         if kind == "user" and frame.get("isReplay") is True and frame.get("uuid") == turn.token:
             if not turn.replayed and turn.on_accept is not None:
@@ -234,13 +252,44 @@ class _Stream:
             return
         if turn.done:
             return
-        if kind == "result":
-            turn.done = True
-            turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
-            if not turn.success:
-                self.events.append(DriverEvent("native_turn_failed"))
-        elif kind in ("user", "assistant"):
+        if kind in ("user", "assistant"):
             self._observe_content(wire_object(frame.get("message")), turn)
+
+    def _observe_result(self, frame: dict[str, object], turn: _Turn | None) -> None:
+        raw_id = frame.get("uuid")
+        if not isinstance(raw_id, str) or len(raw_id) != 36:
+            return
+        try:
+            result_id = UUID(raw_id)
+        except ValueError:
+            return
+        if result_id in self._result_ids:
+            return
+        # Remember early results too, so a repeat after input replay cannot finish a turn.
+        self._result_ids.add(result_id)
+        if turn is None or turn.done or not turn.replayed:
+            return
+        input_id = frame.get("user_message_uuid")
+        if "user_message_uuids" in frame:
+            inputs = frame["user_message_uuids"]
+            if not isinstance(inputs, list) or turn.token not in inputs:
+                return
+            if input_id is not None and input_id not in inputs:
+                return
+        elif input_id != turn.token:
+            return
+        is_error, subtype = frame.get("is_error"), frame.get("subtype")
+        if (
+            not isinstance(is_error, bool)
+            or not isinstance(subtype, str)
+            or subtype not in _TERMINAL_RESULT_SUBTYPES
+        ):
+            return
+        turn.done = True
+        self.turn_generation += 1
+        turn.success = not is_error and subtype == "success"
+        if not turn.success:
+            self.events.append(DriverEvent("native_turn_failed"))
 
     def _observe_content(self, message: dict[str, object], turn: _Turn) -> None:
         for block in _objects(message.get("content")):
@@ -381,7 +430,11 @@ class ClaudeDriver:
                 raise ValueError("Claude Code version is unsupported for managed streams")
             self._validated = profile
         return DriverCapabilities(
-            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+            native_preload=True,
+            delivery=True,
+            inspection=True,
+            readiness_probe=True,
+            turn_activity=True,
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -433,7 +486,13 @@ class ClaudeDriver:
         if stream is None or stream.reference != reference:
             return DriverInspection(False)
         with stream.state:
-            return DriverInspection(self.attach(reference), tuple(stream.events))
+            running = self.attach(reference)
+            activity = None
+            if running and stream.identity_verified:
+                activity = TurnActivity(
+                    stream.turn_generation, stream.turn is not None and not stream.turn.done
+                )
+            return DriverInspection(running, tuple(stream.events), activity)
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream

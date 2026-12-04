@@ -780,6 +780,7 @@ class RelayService:
             "team_save",
             "start",
             "restart",
+            "stop",
             "notes_add",
             "notes_delete",
         }:
@@ -1162,7 +1163,9 @@ class RelayService:
         me = self._caller(roster, args)
         limit = args.integer("limit", INBOX_LIMIT_MIN, INBOX_LIMIT_MAX, INBOX_LIMIT_DEFAULT)
         store = self._deps.store
-        pulled = store.pull_for(me.name, limit, self._deps.clock.now())
+        pulled = store.pull_for(
+            me.name, limit, self._deps.clock.now(), attempt_id=roster.attempts.get(me.name)
+        )
         messages = [self._rendered(roster, row) for row in pulled]
         awaiting: list[dict[str, object]] = [
             {
@@ -1352,6 +1355,13 @@ class RelayService:
         tool = args.text("tool")
         extensions, now = self._deps.extensions, self._deps.clock.now()
         access = self._managed_access(self._registration(args))
+        if (
+            access is not None
+            and tool.startswith("board_")
+            and extensions.mutates(tool)
+            and self._deps.store.managed_closing(access.attempt)
+        ):
+            raise AuthError("managed session is closing")
         result = extensions.call(me, tool, _object(args, "args"), now, access)
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
