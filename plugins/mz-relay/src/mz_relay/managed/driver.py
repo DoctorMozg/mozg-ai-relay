@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, cast, runtime_checkable
+from typing import Literal, Protocol, cast, runtime_checkable
 
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import DEFAULT_KEEP_ALIVE_S, HarnessProfile, ProfileScope
@@ -211,10 +211,14 @@ class DeliveryRequest:
 class ProbeState(StrEnum):
     BUSY = "busy"
     PENDING = "pending"
+    DEFERRED = "deferred"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     TIMED_OUT = "timed_out"
     UNSUPPORTED = "unsupported"
+
+
+type ProbeResult = bool | Literal[ProbeState.DEFERRED]
 
 
 @dataclass(frozen=True)
@@ -247,12 +251,13 @@ class HarnessDriver(Protocol):
 
     def inspect(self, reference: NativeSession) -> DriverInspection: ...
 
-    def probe(self, request: ProbeRequest) -> bool:
+    def probe(self, request: ProbeRequest) -> ProbeResult:
         """Have the native provider initialize, list tools and call peers on its MCP connection.
 
         Use native invocation or a controlled bootstrap turn. On refresh, renew the connection
         and handshake in the existing session. Respect the deadline and synchronize with other
-        driver methods, which can run while the probe is in flight. Relay attestation is separate.
+        driver methods, which can run while the probe is in flight. Return DEFERRED only when
+        refresh cannot yet proceed and no native change was made. Relay attestation is separate.
         """
         ...
 

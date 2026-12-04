@@ -16,8 +16,15 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from mz_relay.identity import ManagedIdentity
 from mz_relay.managed import opencode_driver
+from mz_relay.managed.attempts import AttemptStatus
 from mz_relay.managed.config import HarnessProfile, ProfileScope, load_managed_config
-from mz_relay.managed.contracts import AttemptRef, SkillMode
+from mz_relay.managed.contracts import (
+    AttemptRef,
+    JobState,
+    NativeSessionState,
+    ProcessState,
+    SkillMode,
+)
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DeliveryRequest,
@@ -25,12 +32,15 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    ProbeResult,
     ProbeState,
 )
 from mz_relay.managed.keeper import _Keeper
-from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus
 from mz_relay.managed.opencode_driver import OpenCodeDriver, _NativeError
 from mz_relay.managed.resources import ResolvedGuide, ResolvedResources, ResolvedSkill
+from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.managed.team_data import CurrentAttempt
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE, AttemptAuth
@@ -450,13 +460,13 @@ def test_opencode_defers_inputs_at_capacity_until_exact_history_frees_space(
     assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
 
 
-@pytest.mark.parametrize("fully_proven", [False, True])
+@pytest.mark.parametrize("case", ["later", "full", "unresolved", "mcp_failure"])
 def test_opencode_reconnect_at_full_prompt_ledger(
     idle_opencode: tuple[OpenCodeDriver, _Keeper, IdleWire, FakeClock, Mock],
     monkeypatch: pytest.MonkeyPatch,
-    fully_proven: bool,
+    case: str,
 ) -> None:
-    driver, keeper, native, _, _ = idle_opencode
+    driver, keeper, native, clock, _ = idle_opencode
     session = keeper.status.native
     assert session is not None
     capacity = opencode_driver._MAX_PENDING_PROMPTS
@@ -464,7 +474,8 @@ def test_opencode_reconnect_at_full_prompt_ledger(
     for _ in range(capacity):
         assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
     pending = tuple(native.prompts)
-    native.settle(*(pending if fully_proven else pending[1:]))
+    initially_settled = case in {"full", "mcp_failure"}
+    native.settle(*(pending if initially_settled else pending[1:]))
     reconnect_calls: list[str] = []
 
     def api(
@@ -481,7 +492,8 @@ def test_opencode_reconnect_at_full_prompt_ledger(
             reconnect_calls.append(path.rsplit("/", 1)[-1])
             return None
         if path == "/api/mcp":
-            return [{"name": "mz_relay", "status": {"status": "connected"}}]
+            status = "failed" if case == "mcp_failure" else "connected"
+            return [{"name": "mz_relay", "status": {"status": status}}]
         return native(
             method,
             path,
@@ -494,11 +506,98 @@ def test_opencode_reconnect_at_full_prompt_ledger(
     monkeypatch.setattr(driver, "_api", api)
     event = DriverEvent("tool.completed", opencode_driver._PEERS)
     monkeypatch.setattr(driver, "_tools", Mock(side_effect=[[], [("bootstrap-tool", event)]]))
-    assert driver.probe(ProbeRequest(session, time.monotonic() + 2, refresh=True)) is fully_proven
-    assert reconnect_calls == (["disconnect", "connect"] if fully_proven else [])
+
+    epoch = Mock(return_value="old-epoch")
+    client = Mock(spec=KeeperClient)
+    client.probe.side_effect = lambda: keeper.schedule_probe(driver, session, refresh=True)
+    supervisor = ManagedSupervisor(
+        Mock(),
+        Mock(),
+        SupervisorDeps(
+            config=Mock(),
+            worktree_root=keeper.request.workspace.path,
+            keeper=Mock(return_value=client),
+            set_credential=Mock(),
+            mcp_epoch=epoch,
+            authorize_restart=Mock(),
+            notify=Mock(),
+            monotonic=clock.now,
+        ),
+    )
+    row = AttemptStatus(
+        attempt=CurrentAttempt(
+            keeper.request.attempt,
+            0,
+            ProcessState.RUNNING,
+            NativeSessionState.BOUND,
+            session.reference,
+            str(keeper.request.workspace.path),
+        ),
+        job_id=None,
+        job=JobState.RUNNING,
+        reason=None,
+        stage=None,
+        owner=None,
+        deadline=None,
+        keeper_pid=None,
+        probe=ProbeState.SUCCEEDED,
+        ready_epoch=None,
+    )
+
+    def finish_probe(row: AttemptStatus) -> AttemptStatus:
+        assert row.probe is ProbeState.PENDING
+        assert keeper.probe is not None
+        keeper.probe.result.result(timeout=2)
+        keeper.settle_probe()
+        return supervisor._readiness(client, row, keeper.status)
+
+    row = finish_probe(supervisor._readiness(client, row, keeper.status))
+    if case == "mcp_failure":
+        assert row.job is JobState.FAILED
+        assert row.reason == "probe_failed"
+        assert native.prompts == list(pending)
+        clock.advance(30)
+        assert supervisor._readiness(client, row, keeper.status) == row
+        client.probe.assert_called_once()
+        return
+    if not initially_settled:
+        for attempt in (1, 2):
+            assert row.job is JobState.RUNNING
+            assert row.reason is None
+            assert row.probe is ProbeState.DEFERRED
+            assert reconnect_calls == []
+            assert native.prompts == list(pending)
+            clock.advance(0.5)
+            row = supervisor._readiness(client, row, keeper.status)
+            assert client.probe.call_count == attempt
+            if attempt == 2:
+                if case == "unresolved":
+                    clock.advance(28.5)
+                    row = supervisor._readiness(client, row, keeper.status)
+                    assert row.job is JobState.FAILED
+                    assert row.reason == "probe_timed_out"
+                    assert supervisor._readiness(client, row, keeper.status) == row
+                    assert client.probe.call_count == 2
+                    return
+                native.settle(*pending)
+            clock.advance(0.5)
+            row = finish_probe(supervisor._readiness(client, row, keeper.status))
+
+    assert epoch.return_value == "old-epoch"
+    assert row.probe is ProbeState.SUCCEEDED
+    assert row.job is JobState.RUNNING
+    assert row.ready_epoch is None
+    assert reconnect_calls == ["disconnect", "connect"]
     assert len(native.history_queries) > 1
     assert native.prompts[:capacity] == list(pending)
-    assert len(native.prompts) == capacity + int(fully_proven)
+    assert len(native.prompts) == capacity + 1
+
+    epoch.return_value = "fresh-epoch"
+    row = supervisor._readiness(client, row, keeper.status)
+    assert row.job is JobState.SUCCEEDED
+    assert row.ready_epoch == "fresh-epoch"
+    assert supervisor._readiness(client, row, keeper.status) == row
+    assert client.probe.call_count == (1 if initially_settled else 3)
 
 
 def test_opencode_accounts_for_a_settled_burst_across_history_pages(
@@ -726,8 +825,8 @@ def test_empty_start_and_refresh_use_same_session(launch: LaunchRequest, initial
 def check_start_and_refresh(
     launch: LaunchRequest, driver: OpenCodeDriver, session: NativeSession, initial: str
 ) -> None:
-    assert driver.probe(ProbeRequest(session, time.monotonic() + 4, False))
-    assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True))
+    assert driver.probe(ProbeRequest(session, time.monotonic() + 4, False)) is True
+    assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True)) is True
     calls = wire(launch)
     prompts = [body for _, path, body in calls if path == "/api/session/ses_worker/prompt"]
     assert len(prompts) == 2 + bool(initial)
@@ -747,7 +846,7 @@ def check_start_and_refresh(
     assert DriverEvent("tool.completed", "mz_relay_peers") in driver.inspect(session).events
     assert "FAKE-PROVIDER-TOKEN" not in repr(driver.inspect(session))
     (launch.workspace.path / "fail-probe").touch()
-    assert not driver.probe(ProbeRequest(session, time.monotonic() + 4, True))
+    assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True)) is False
 
 
 def test_probe_deadline_and_concurrent_delivery(
@@ -759,7 +858,7 @@ def test_probe_deadline_and_concurrent_delivery(
     with pytest.raises(TimeoutError):
         driver.probe(ProbeRequest(session, time.monotonic() + 0.04, False))
     previous_waits = sum(str(path).endswith("/wait") for _, path, _ in wire(launch))
-    result: list[bool] = []
+    result: list[ProbeResult] = []
     thread = threading.Thread(
         target=lambda: result.append(
             driver.probe(ProbeRequest(session, time.monotonic() + 4, True))
@@ -798,8 +897,8 @@ def test_explicit_initial_rejection_does_not_discard_prompt(launch: LaunchReques
     driver = OpenCodeDriver()
     session = driver.start(replace(launch, initial_prompt=prompt))
     try:
-        assert not driver.probe(ProbeRequest(session, time.monotonic() + 4, False))
-        assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True))
+        assert driver.probe(ProbeRequest(session, time.monotonic() + 4, False)) is False
+        assert driver.probe(ProbeRequest(session, time.monotonic() + 4, True)) is True
         submitted = [
             body.get("text")
             for _, path, body in wire(launch)
@@ -872,7 +971,7 @@ def test_live_managed_opencode_exact_profile(
         try:
             assert driver.attach(session)
             for refresh in (False, True):
-                assert driver.probe(ProbeRequest(session, time.monotonic() + 90, refresh))
+                assert driver.probe(ProbeRequest(session, time.monotonic() + 90, refresh)) is True
                 assert worker in rig.store.ready_names({worker: attempt.attempt_id})
             assert DriverEvent("tool.completed", "mz_relay_peers") in driver.inspect(session).events
             print(

@@ -32,6 +32,8 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    ProbeResult,
+    ProbeState,
     TurnActivity,
     safe_identifier,
     wire_items,
@@ -235,6 +237,7 @@ class OpenCodeDriver:
         self._generation = 0
         self._latest_prompt: str | None = None
         self._pending_prompts: set[str] = set()
+        self._refresh_waiting_for_settlement = False
 
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         if profile.harness is not Harness.OPENCODE or profile.account != "env":
@@ -598,7 +601,7 @@ class OpenCodeDriver:
         finally:
             self._transition.release()
 
-    def probe(self, request: ProbeRequest) -> bool:
+    def probe(self, request: ProbeRequest) -> ProbeResult:
         if not self._transition.acquire(timeout=_remaining(request.deadline)):
             raise TimeoutError("OpenCode probe could not acquire the session")
         try:
@@ -609,18 +612,20 @@ class OpenCodeDriver:
         finally:
             self._transition.release()
 
-    def _probe(self, request: ProbeRequest) -> bool:
+    def _probe(self, request: ProbeRequest) -> ProbeResult:
         session, deadline = request.session, request.deadline
         if not self._owns(session):
             return False
-        # Reconnect needs a bootstrap prompt. Reclaim space before touching MCP.
-        if (
-            request.refresh
-            and len(self._pending_prompts) >= _MAX_PENDING_PROMPTS
-            and self._activity(session, deadline=deadline) != TurnActivity(self._generation, False)
+        # Once deferred at capacity, partial settlement must not authorize a reconnect.
+        if request.refresh and (
+            self._refresh_waiting_for_settlement
+            or len(self._pending_prompts) >= _MAX_PENDING_PROMPTS
         ):
-            log.debug("OpenCode MCP reconnect deferred until pending prompts settle")
-            return False
+            if self._activity(session, deadline=deadline) != TurnActivity(self._generation, False):
+                self._refresh_waiting_for_settlement = True
+                log.debug("OpenCode MCP reconnect deferred until pending prompts settle")
+                return ProbeState.DEFERRED
+            self._refresh_waiting_for_settlement = False
         wait = self._wait_path(session)
         self._api("POST", wait, deadline=deadline)
         if request.refresh:
