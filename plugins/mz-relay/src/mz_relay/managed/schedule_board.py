@@ -20,6 +20,31 @@ ORIGINAL_VERSION = """(t.version=l.designation_version OR (
 ))"""
 
 
+# report() records the post-release version in the same transaction as Board's
+# authenticated release event. Only count version bumps after that event.
+RELEASED_VERSION = """(
+    l.outcome='released' AND t.state='open' AND t.designated_worker=a.worker_id
+    AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL
+    AND t.version>l.designation_version
+    AND EXISTS (
+        SELECT 1 FROM task_events released
+        WHERE released.task=t.id AND released.kind='released' AND released.actor=a.worker_id
+        AND released.id=(
+            SELECT min(id) FROM task_events WHERE task=t.id AND kind='released'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM task_events later WHERE later.task=t.id AND later.id>released.id
+            AND later.kind!='comment'
+            AND NOT (later.kind='reprioritized' AND later.actor='user')
+        )
+        AND t.version-l.designation_version=(
+            SELECT count(*) FROM task_events later WHERE later.task=t.id AND later.id>released.id
+            AND later.kind='reprioritized' AND later.actor='user'
+        )
+    )
+)"""
+
+
 def _installed(db: sqlite3.Connection) -> bool:
     return (
         db.execute(

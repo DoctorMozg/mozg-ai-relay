@@ -336,8 +336,12 @@ def test_schedule_pause_fences_already_queued_spawn(
             )
 
 
+@pytest.mark.parametrize(
+    "board_edit", ["none", "reprioritize", "reprioritize-twice", "reassign", "move-open"]
+)
 def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report(
     scenario: DispatchScenario,
+    board_edit: str,
 ) -> None:
     service = scenario.service
     rig = service.rig
@@ -369,6 +373,20 @@ def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report
     assert ticket not in {None, scenario.ticket, scenario.alternate_ticket}
     claimed = rig.call(conn, "ext_call", token=token, tool="board_claim", args={"project": "team"})
     assert claimed["id"] == ticket
+    cli = rig.hello(client="cli")
+
+    def change_ticket(action: str, **fields: object) -> None:
+        rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action=action,
+            args={"id": ticket, **fields},
+            operator_credential=OPERATOR,
+        )
+
+    if board_edit == "reprioritize-twice":
+        change_ticket("reprioritize", priority=20)
     rig.call(
         conn,
         "ext_call",
@@ -376,6 +394,24 @@ def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report
         tool="board_update",
         args={"id": ticket, "state": "open", "note": "Build failed."},
     )
+    if board_edit == "reassign":
+        change_ticket("reassign", agent=ref.worker_id)
+    elif board_edit == "move-open":
+        change_ticket("move", state="open")
+    if board_edit != "none":
+        change_ticket("reprioritize", priority=40)
+    if board_edit == "reprioritize-twice":
+        rig.call(
+            conn,
+            "ext_call",
+            token=token,
+            tool="board_comment",
+            args={"id": ticket, "comment": "Follow-up after release."},
+        )
+    with service.records.connect() as db:
+        before = db.execute(
+            "SELECT state, designated_worker, version FROM tasks WHERE id=?", (ticket,)
+        ).fetchone()
     service.runtime.reconcile(rig.service)
     (failed,) = service.runtime.schedules.records.list_runs(SCHEDULE)
     assert failed.state is RunState.FAILED
@@ -392,11 +428,16 @@ def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report
     assert run.ref.generation == 2
     with service.records.connect() as db:
         rows = db.execute(
-            "SELECT l.ticket_id,t.state FROM managed_schedule_tickets l "
+            "SELECT l.ticket_id,t.state,t.designated_worker,t.version "
+            "FROM managed_schedule_tickets l "
             "JOIN tasks t ON t.id=l.ticket_id "
             "ORDER BY generation"
         ).fetchall()
-        assert tuple(rows[0]) == (ticket, "cancelled")
+        assert rows[0]["ticket_id"] == ticket
+        if board_edit in {"reassign", "move-open"}:
+            assert tuple(rows[0])[1:] == tuple(before)
+        else:
+            assert rows[0]["state"] == "cancelled"
         assert rows[1]["ticket_id"] != ticket
         assert rows[1]["state"] == "open"
     with pytest.raises(RelayError, match="not in progress"):
@@ -407,6 +448,12 @@ def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report
             tool="board_update",
             args={"id": ticket, "state": "review", "note": "Late result."},
         )
+
+    if board_edit == "reassign":
+        replacement = rig.call(
+            conn, "ext_call", token=token, tool="board_claim", args={"id": ticket}
+        )
+        assert replacement["id"] == ticket
 
 
 def test_schedule_http_handler_reaches_authenticated_operator_service(

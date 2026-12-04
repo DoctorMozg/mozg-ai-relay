@@ -397,6 +397,7 @@ class ScheduleRuntime:
                        t.attempt_id AS claim_attempt, t.lease_until, t.version AS ticket_version,
                        {schedule_board.REASSIGNED} AS reassigned,
                        {schedule_board.ORIGINAL_VERSION} AS original_version,
+                       {schedule_board.RELEASED_VERSION} AS released_version,
                       a.is_current, a.process_state, a.worker_id AS attempt_worker,
                       j.job, j.reason,
                       d.run_id AS delivery_receipt, d.acceptance, d.retry_at
@@ -485,6 +486,7 @@ class ScheduleRuntime:
             and (
                 link["ticket_version"] == link["designation_version"]
                 or (run.state is RunState.STARTING and link["original_version"])
+                or (run.state is RunState.RUNNING and link["released_version"])
                 or (
                     run.state is RunState.RUNNING
                     and from_worker
