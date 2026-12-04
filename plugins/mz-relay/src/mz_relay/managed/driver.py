@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import HarnessProfile, ProfileScope
@@ -138,6 +138,24 @@ class DriverInspection:
     events: tuple[DriverEvent, ...] = ()
     usage: UsageSnapshot | None = None
     model: str | None = None
+
+
+def incomplete_usage(usage: UsageSnapshot | None) -> UsageSnapshot:
+    """Keep the last context sample when terminal totals cannot be established."""
+    return replace(
+        usage or UsageSnapshot(),
+        input_tokens=None,
+        output_tokens=None,
+        input_incomplete=True,
+        output_incomplete=True,
+    )
+
+
+@runtime_checkable
+class TerminalUsageDrain(Protocol):
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        """Prove the owned, exited session's observer decoded stdout through EOF."""
+        ...
 
 
 class DeliveryAcceptance(StrEnum):

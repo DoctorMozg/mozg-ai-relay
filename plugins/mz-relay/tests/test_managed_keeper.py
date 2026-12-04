@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import create_autospec
@@ -16,6 +18,8 @@ import pytest
 from mz_relay.envelope import Status
 from mz_relay.identity import ManagedIdentity
 from mz_relay.launcher import relay_command
+from mz_relay.managed import claude_driver, codex_driver
+from mz_relay.managed import keeper as keeper_module
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.driver import (
@@ -114,16 +118,20 @@ def test_keeper_captures_cached_usage_on_terminal_write(
     assert process is not None
     native = NativeSession("owned-session", process.pid)
     clean_stop = operation == "clean-stop"
+    usage = UsageSnapshot(input_tokens=42, output_tokens=3)
+    cached = harness in (Harness.CODEX, Harness.CLAUDE)
     state = KeeperStatus(
         client.attempt,
         KeeperPhase.EXITED if operation == "exited-stop" else KeeperPhase.RUNNING,
         native=native,
         native_process=process,
         capabilities=DriverCapabilities(inspection=True),
+        usage=usage if operation == "exited-stop" and cached else None,
     )
     keeper = _Keeper(tmp_path, state, request, auth)
-    driver = create_autospec(HarnessDriver, instance=True)
-    usage = UsageSnapshot(input_tokens=42, output_tokens=3)
+    driver = create_autospec(codex_driver.CodexDriver if cached else HarnessDriver, instance=True)
+    if cached:
+        driver.drain_usage.return_value = True
     driver.inspect.return_value = DriverInspection(True, usage=None if clean_stop else usage)
     driver.attach.return_value = True
 
@@ -165,12 +173,128 @@ def test_keeper_captures_cached_usage_on_terminal_write(
         KeeperPhase.STOPPED if control == "stop" and not rejected else KeeperPhase.EXITED
     )
     assert persisted.native_process == process
-    if harness in (Harness.CODEX, Harness.CLAUDE):
+    if cached and operation != "exited-stop":
+        driver.drain_usage.assert_called_once()
         driver.inspect.assert_called_once_with(native)
-        assert persisted.usage == usage
     else:
         driver.inspect.assert_not_called()
-        assert persisted.usage is None
+    assert persisted.usage == (usage if cached else None)
+
+
+@pytest.mark.parametrize("harness", [Harness.CODEX, Harness.CLAUDE])
+@pytest.mark.parametrize("time_out", [False, True])
+def test_terminal_usage_waits_for_frame_buffered_at_native_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: Harness, time_out: bool
+) -> None:
+    client = KeeperClient(tmp_path, AttemptRef.fresh("mzr-keeper-drain"))
+    request = request_for(client, tmp_path)
+    request = replace(request, profile=replace(request.profile, harness=harness))
+    frame: dict[str, object]
+    if harness is Harness.CODEX:
+        frame = {
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "owned",
+                "tokenUsage": {"total": {"inputTokens": 42, "outputTokens": 3}},
+            },
+        }
+    else:
+        frame = {
+            "type": "result",
+            "session_id": "owned",
+            "user_message_uuid": "turn",
+            "result_index": 0,
+            "subtype": "success",
+            "is_error": False,
+            "model_usage_since_last_result": {
+                "model": {
+                    "inputTokens": 42,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                    "outputTokens": 3,
+                }
+            },
+        }
+    command = [sys.executable, "-c", "import sys; sys.stdin.read(1); print(sys.argv[1])"]
+    blocked, release = threading.Event(), threading.Event()
+    loads = json.loads
+
+    def gated_loads(data: bytes | str) -> object:
+        if threading.current_thread().name in {"codex-app-server", "claude-native-reader"}:
+            blocked.set()
+            assert release.wait(5)
+        return loads(data)
+
+    monkeypatch.setattr(json, "loads", gated_loads)
+    monkeypatch.setattr(keeper_module, "_TERMINAL_USAGE_DRAIN_S", 0.03 if time_out else 1)
+    command.append(json.dumps(frame))
+    with (
+        subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        process = ProcessIdentity.capture(child.pid)
+        assert process is not None
+        native = NativeSession("owned", child.pid)
+        if harness is Harness.CODEX:
+            with monkeypatch.context() as spawn:
+                spawn.setattr(subprocess, "Popen", lambda *a, **kw: child)
+                app = codex_driver._AppServer(request, {})
+            app.register_thread(native.reference, "model")
+            codex = codex_driver.CodexDriver()
+            codex._session = codex_driver._Session(
+                app, native, {}, request.profile.scope, tmp_path / "native.json"
+            )
+            driver: codex_driver.CodexDriver | claude_driver.ClaudeDriver = codex
+        else:
+            stream = claude_driver._Stream(child, native)
+            stream.identity_verified = True
+            stream.turn = claude_driver._Turn("turn", replayed=True)
+            claude = claude_driver.ClaudeDriver()
+            claude._stream = stream
+            driver = claude
+        keeper = _Keeper(
+            tmp_path,
+            KeeperStatus(
+                client.attempt,
+                KeeperPhase.RUNNING,
+                native=native,
+                native_process=process,
+                capabilities=DriverCapabilities(inspection=True),
+                usage=UsageSnapshot(input_tokens=1),
+            ),
+            request,
+            AttemptAuth(client.attempt, "fixture-proof"),
+        )
+        try:
+            assert child.stdin is not None
+            os.write(child.stdin.fileno(), b"x")
+            assert blocked.wait(2)
+            assert child.wait(timeout=2) == 0
+            assert not driver.drain_usage(NativeSession("foreign", child.pid), 0)
+            terminal = pool.submit(keeper.inspect, driver)
+            if time_out:
+                usage = UsageSnapshot(input_incomplete=True, output_incomplete=True)
+                assert terminal.result(timeout=1).usage == usage
+            else:
+                with pytest.raises(TimeoutError):
+                    terminal.result(timeout=0.1)
+                release.set()
+                usage = UsageSnapshot(input_tokens=42, output_tokens=3)
+            frozen = terminal.result(timeout=2)
+            assert frozen.phase is KeeperPhase.EXITED
+            assert frozen.usage == usage
+            assert KeeperClient.read_status(tmp_path / "status.json") == frozen
+        finally:
+            release.set()
+            assert driver.drain_usage(native, 2)
+        assert keeper.inspect(driver) == frozen
+        keeper.dispatch(
+            driver,
+            {"attempt": asdict(client.attempt), "proof": "fixture-proof", "operation": "stop"},
+        )
+        assert KeeperClient.read_status(tmp_path / "status.json") == replace(
+            frozen, phase=KeeperPhase.STOPPED
+        )
 
 
 @pytest.mark.parametrize("prompt", ["", "Summarize this repository."])

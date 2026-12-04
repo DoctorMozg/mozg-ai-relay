@@ -28,6 +28,8 @@ from mz_relay.managed.driver import (
     NativeSession,
     ProbeRequest,
     ProbeState,
+    TerminalUsageDrain,
+    incomplete_usage,
     safe_identifier,
     wire_object,
     wire_text,
@@ -51,6 +53,7 @@ from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness
 
 log = logging.getLogger(__name__)
+_TERMINAL_USAGE_DRAIN_S = 0.5
 
 
 @dataclass(frozen=True)
@@ -178,17 +181,25 @@ class _Keeper:
         native, capabilities = state.native, state.capabilities
         if (
             self._has_cached_inspection()
+            and self.status.phase is KeeperPhase.RUNNING
             and native is not None
             and capabilities is not None
             and capabilities.inspection
         ):
+            view = None
             try:
-                # These drivers inspect their retained session without contacting the transport.
-                view = driver.inspect(native)
+                if isinstance(driver, TerminalUsageDrain) and driver.drain_usage(
+                    native, _TERMINAL_USAGE_DRAIN_S
+                ):
+                    view = driver.inspect(native)
             except Exception:
                 log.warning("final native inspection failed for %s", self.auth.attempt.attempt_id)
-            else:
+            if view is not None:
                 state = self._observation(view, phase)
+            else:
+                # A timed-out decoder may still hold the observation lock.
+                log.debug("terminal native usage unverified for %s", self.auth.attempt.attempt_id)
+                state = replace(state, usage=incomplete_usage(state.usage))
         self.update(state)
 
     def inspect(self, driver: HarnessDriver) -> KeeperStatus:
@@ -199,8 +210,12 @@ class _Keeper:
             self._terminal(driver, KeeperPhase.EXITED)
         elif state.capabilities is not None and state.capabilities.inspection:
             view = driver.inspect(self.native(driver))
-            phase = KeeperPhase.RUNNING if view.running else KeeperPhase.EXITED
-            self.update(self._observation(view, phase))
+            if view.running:
+                self.update(self._observation(view, KeeperPhase.RUNNING))
+            elif self._has_cached_inspection():
+                self._terminal(driver, KeeperPhase.EXITED)
+            else:
+                self.update(self._observation(view, KeeperPhase.EXITED))
         return self.status
 
     def safe(self, value: str) -> bool:

@@ -111,9 +111,11 @@ class _AppServer:
         self._events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
         self._usage: UsageSnapshot | None = None
         self._model: str | None = None
-        threading.Thread(
+        self._output_drained = False
+        self._reader = threading.Thread(
             target=self._read, args=(self.process.stdout,), name="codex-app-server", daemon=True
-        ).start()
+        )
+        self._reader.start()
 
     def notify(self, method: str, deadline: float) -> None:
         self._send({"method": method}, deadline)
@@ -161,6 +163,12 @@ class _AppServer:
             return DriverInspection(
                 self._running(), tuple(self._events), usage=self._usage, model=self._model
             )
+
+    def drain_usage(self, timeout_s: float) -> bool:
+        if self.process.poll() is None:
+            return False
+        self._reader.join(timeout_s)
+        return not self._reader.is_alive() and self._output_drained
 
     def _observe_usage(self, value: object) -> None:
         if not isinstance(value, dict):
@@ -257,6 +265,8 @@ class _AppServer:
                     self._dispatch(wire_object(json.loads(line)))
         except (OSError, ValueError):
             log.warning("Codex App Server output became unreadable")
+        else:
+            self._output_drained = True
         finally:
             with self._lock:
                 self._closed = True
@@ -709,6 +719,12 @@ class CodexDriver:
         if session is None or session.native != reference:
             return DriverInspection(False)
         return session.app.inspect()
+
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        session = self._session
+        if session is None or session.native != reference:
+            return False
+        return session.app.drain_usage(timeout_s)
 
     def probe(self, request: ProbeRequest) -> bool:
         session = self._active(request.session)

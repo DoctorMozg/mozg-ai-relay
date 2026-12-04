@@ -29,7 +29,7 @@ from mz_relay.managed.contracts import (
     ProcessState,
     WorkspaceMode,
 )
-from mz_relay.managed.driver import LaunchRequest, ProbeState
+from mz_relay.managed.driver import LaunchRequest, ProbeState, incomplete_usage
 from mz_relay.managed.keeper_client import (
     KeeperClient,
     KeeperError,
@@ -41,6 +41,7 @@ from mz_relay.managed.keeper_client import (
 from mz_relay.managed.records import ManagedRecords, MutationScope
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prepare_workspace
+from mz_relay.roster import Harness
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
@@ -289,7 +290,10 @@ class ManagedSupervisor:
         native_dead = process is not None and _confirmed_dead(process)
         if snapshot.keeper is None or not snapshot.keeper.is_current() or snapshot.native is None:
             if native_dead:
-                return replace(snapshot, phase=KeeperPhase.EXITED)
+                usage = snapshot.usage
+                if request.profile.harness in (Harness.CODEX, Harness.CLAUDE):
+                    usage = incomplete_usage(usage)
+                return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage)
             raise KeeperError("keeper process or native session is unverified")
         # A live keeper can finalize cached usage even after its native PID has exited.
         observed = keeper.inspect() if native_dead or ref in self._probes else keeper.attach()

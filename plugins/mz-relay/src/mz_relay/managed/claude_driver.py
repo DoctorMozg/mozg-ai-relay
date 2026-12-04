@@ -100,7 +100,9 @@ class _Stream:
         self.result_index = -1
         assert process.stdin is not None
         os.set_blocking(process.stdin.fileno(), False)
-        threading.Thread(target=self._read, daemon=True, name="claude-native-reader").start()
+        self.output_drained = False
+        self.reader = threading.Thread(target=self._read, daemon=True, name="claude-native-reader")
+        self.reader.start()
 
     def wait(self, ready: Callable[[], bool], deadline: float) -> None:
         with self.state:
@@ -194,10 +196,12 @@ class _Stream:
 
     def _read(self) -> None:
         assert self.process.stdout is not None
+        complete = True
         try:
             with self.process.stdout as output:
                 while raw := output.readline(_FRAME_BYTES + 1):
                     if len(raw) > _FRAME_BYTES:
+                        complete = False
                         log.warning("Claude native frame exceeds the observation limit")
                         while raw and not raw.endswith(b"\n"):
                             raw = output.readline(_FRAME_BYTES + 1)
@@ -208,9 +212,12 @@ class _Stream:
                             self._observe(frame)
                             self.state.notify_all()
                     except (ValueError, RecursionError):
+                        complete = False
                         log.debug("Claude returned a malformed native frame")
         except OSError:
             log.debug("Claude native output closed during read")
+        else:
+            self.output_drained = complete
         finally:
             with self.state:
                 self.closed = True
@@ -505,6 +512,13 @@ class ClaudeDriver:
                 usage=stream.usage if stream.identity_verified else None,
                 model=stream.model if stream.identity_verified else None,
             )
+
+    def drain_usage(self, reference: NativeSession, timeout_s: float) -> bool:
+        stream = self._stream
+        if stream is None or stream.reference != reference or stream.process.poll() is None:
+            return False
+        stream.reader.join(timeout_s)
+        return not stream.reader.is_alive() and stream.output_drained
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream
