@@ -147,12 +147,79 @@ def test_keeper_status_decodes_usage_fields_independently(tmp_path: Path) -> Non
         "output_tokens": True,
         "context_tokens": 2**63,
         "context_capacity": 100,
+        "input_incomplete": True,
+        "output_incomplete": 1,
         "unknown": "ignored",
     }
     write_record(path, encode(raw))
     observed = KeeperClient.read_status(path)
     assert observed == replace(
-        state, model="model-v1", usage=UsageSnapshot(input_tokens=0, context_capacity=100)
+        state,
+        model="model-v1",
+        usage=UsageSnapshot(input_tokens=0, context_capacity=100, input_incomplete=True),
+    )
+
+
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("foreign", [None, "keeper", "session", "process", "snapshot-keeper"])
+@pytest.mark.parametrize(
+    "sample",
+    [
+        UsageSnapshot(input_tokens=31, output_tokens=7),
+        UsageSnapshot(input_incomplete=True, output_incomplete=True),
+    ],
+)
+def test_recovery_records_final_usage_only_from_same_keeper_and_native(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: KeeperPhase,
+    foreign: str | None,
+    sample: UsageSnapshot,
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    current = ProcessIdentity.capture(os.getpid())
+    assert current is not None
+    dead = replace(current, birth_ticks=current.birth_ticks + 1)
+    keeper.state = replace(keeper.state, native_process=dead)
+    if foreign == "snapshot-keeper":
+        keeper.state = replace(
+            keeper.state, phase=phase, keeper=replace(current, pid=current.pid + 1), usage=sample
+        )
+
+    def inspect(self: FakeKeeper) -> KeeperStatus:
+        assert self is keeper
+        assert foreign != "snapshot-keeper"
+        observed = replace(self.state, phase=phase, usage=sample)
+        if foreign == "keeper":
+            return replace(observed, keeper=dead)
+        if foreign == "session":
+            return replace(observed, native=NativeSession("foreign-session"))
+        if foreign == "process":
+            return replace(observed, native_process=current)
+        self.state = observed
+        return observed
+
+    monkeypatch.setattr(FakeKeeper, "inspect", inspect)
+    recovered = make()
+    # Simulate the usage commit surviving an interrupted terminal attempt transition.
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(recovered.attempts, "transition", lambda *args: False)
+        recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == (
+        sample if foreign is None else UsageSnapshot()
+    )
+    recovered = make()
+    recovered.reconcile("first")
+    assert recovered.records.lifetime_usage(ref.worker_id) == (
+        sample if foreign is None else UsageSnapshot()
+    )
+    assert recovered.status("first")[0].attempt.process_state is (
+        ProcessState.EXITED if foreign is None else ProcessState.RUNNING
     )
 
 

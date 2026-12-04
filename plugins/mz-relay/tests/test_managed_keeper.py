@@ -8,8 +8,9 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import create_autospec
 
 import pytest
 from mz_relay.envelope import Status
@@ -17,17 +18,33 @@ from mz_relay.identity import ManagedIdentity
 from mz_relay.launcher import relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import AttemptRef
-from mz_relay.managed.driver import DeliveryAcceptance, LaunchRequest, ProbeState
+from mz_relay.managed.driver import (
+    DeliveryAcceptance,
+    DriverCapabilities,
+    DriverInspection,
+    HarnessDriver,
+    LaunchRequest,
+    NativeSession,
+    ProbeState,
+    UsageSnapshot,
+)
+from mz_relay.managed.keeper import _Keeper
 from mz_relay.managed.keeper_client import (
     KEEPER_COMMAND,
     KeeperClient,
     KeeperError,
     KeeperPhase,
+    KeeperStatus,
     ProcessIdentity,
 )
 from mz_relay.managed.resources import ResolvedResources
 from mz_relay.managed.workspace import PreparedWorkspace
-from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE, read_attempt_auth
+from mz_relay.presence import (
+    MANAGED_AUTH_FILE,
+    ORCHESTRATOR_AUTH_FILE,
+    AttemptAuth,
+    read_attempt_auth,
+)
 from mz_relay.roster import Harness, Label, ToolMode
 from relay_rig import ServiceRig, envelope, wait_until
 from test_managed_identity import add_worker, compose_service
@@ -76,6 +93,84 @@ def request_for(client: KeeperClient, workspace: Path, *, account: str = "ok") -
         initial_prompt="",
         probe_timeout_s=3.0,
     )
+
+
+@pytest.fixture
+def native_child() -> Iterator[subprocess.Popen[bytes]]:
+    with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+        yield child
+
+
+@pytest.mark.parametrize("harness", [Harness.CODEX, Harness.CLAUDE, Harness.OPENCODE])
+@pytest.mark.parametrize("operation", ["inspect", "attach", "stop", "clean-stop", "exited-stop"])
+def test_keeper_captures_cached_usage_on_terminal_write(
+    tmp_path: Path, native_child: subprocess.Popen[bytes], harness: Harness, operation: str
+) -> None:
+    client = KeeperClient(tmp_path, AttemptRef.fresh("mzr-keeper-test"))
+    request = request_for(client, tmp_path)
+    request = replace(request, profile=replace(request.profile, harness=harness))
+    auth = AttemptAuth(client.attempt, "test-proof")
+    process = ProcessIdentity.capture(native_child.pid)
+    assert process is not None
+    native = NativeSession("owned-session", process.pid)
+    clean_stop = operation == "clean-stop"
+    state = KeeperStatus(
+        client.attempt,
+        KeeperPhase.EXITED if operation == "exited-stop" else KeeperPhase.RUNNING,
+        native=native,
+        native_process=process,
+        capabilities=DriverCapabilities(inspection=True),
+    )
+    keeper = _Keeper(tmp_path, state, request, auth)
+    driver = create_autospec(HarnessDriver, instance=True)
+    usage = UsageSnapshot(input_tokens=42, output_tokens=3)
+    driver.inspect.return_value = DriverInspection(True, usage=None if clean_stop else usage)
+    driver.attach.return_value = True
+
+    def exit_child() -> None:
+        assert native_child.stdin is not None
+        native_child.stdin.close()
+        native_child.wait(timeout=2)
+
+    def stop(reference: NativeSession) -> None:
+        assert reference == native
+        exit_child()
+        driver.inspect.return_value = DriverInspection(False, usage=usage)
+
+    driver.stop.side_effect = stop
+    if not clean_stop:
+        exit_child()
+
+    control = "stop" if operation.endswith("stop") else operation
+    message: dict[str, object] = {
+        "attempt": asdict(client.attempt),
+        "proof": auth.credential,
+        "operation": control,
+    }
+    rejected = operation == "attach" or (operation == "stop" and harness == Harness.OPENCODE)
+    if rejected:
+        with pytest.raises(KeeperError, match="identity"):
+            keeper.dispatch(driver, message)
+    else:
+        keeper.dispatch(driver, message)
+
+    if clean_stop:
+        driver.attach.assert_called_once_with(native)
+        driver.stop.assert_called_once_with(native)
+    else:
+        driver.attach.assert_not_called()
+        driver.stop.assert_not_called()
+    persisted = KeeperClient.read_status(tmp_path / "status.json")
+    assert persisted.phase is (
+        KeeperPhase.STOPPED if control == "stop" and not rejected else KeeperPhase.EXITED
+    )
+    assert persisted.native_process == process
+    if harness in (Harness.CODEX, Harness.CLAUDE):
+        driver.inspect.assert_called_once_with(native)
+        assert persisted.usage == usage
+    else:
+        driver.inspect.assert_not_called()
+        assert persisted.usage is None
 
 
 @pytest.mark.parametrize("prompt", ["", "Summarize this repository."])

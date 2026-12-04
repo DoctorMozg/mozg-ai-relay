@@ -107,14 +107,21 @@ class DriverEvent:
 
 @dataclass(frozen=True)
 class UsageSnapshot:
-    """Optional numeric telemetry, with absolute input/output counts for one native session."""
+    """Optional numeric telemetry with absolute counters for one native session.
+
+    An incomplete counter had a known observation gap, which a later delta cannot repair.
+    """
 
     input_tokens: int | None = None
     output_tokens: int | None = None
     context_tokens: int | None = None
     context_capacity: int | None = None
+    input_incomplete: bool = False
+    output_incomplete: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.input_incomplete) is not bool or type(self.output_incomplete) is not bool:
+            raise ValueError("usage completeness flags must be booleans")
         for count in (
             self.input_tokens,
             self.output_tokens,

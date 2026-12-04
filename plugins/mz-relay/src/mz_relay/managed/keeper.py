@@ -21,6 +21,7 @@ from mz_relay.managed.driver import (
     OBSERVATION_LIMIT,
     DeliveryAcceptance,
     DeliveryRequest,
+    DriverInspection,
     DriverRegistry,
     HarnessDriver,
     LaunchRequest,
@@ -47,6 +48,7 @@ from mz_relay.managed.keeper_client import (
     write_record,
 )
 from mz_relay.presence import AttemptAuth
+from mz_relay.roster import Harness
 
 log = logging.getLogger(__name__)
 
@@ -146,31 +148,59 @@ class _Keeper:
             return
         self.update(replace(self.status, probe=state))
 
-    def native(self) -> NativeSession:
+    def native(self, driver: HarnessDriver) -> NativeSession:
         state = self.status
         if state.phase is not KeeperPhase.RUNNING or state.native is None:
             raise KeeperError("keeper has no running native session")
         if state.native_process is not None and not state.native_process.is_current():
-            self.update(replace(state, phase=KeeperPhase.EXITED))
+            self._terminal(driver, KeeperPhase.EXITED)
             raise KeeperError("native process identity is no longer current")
         return state.native
+
+    def _observation(self, view: DriverInspection, phase: KeeperPhase) -> KeeperStatus:
+        state = self.status
+        events = tuple(
+            event
+            for event in view.events[-OBSERVATION_LIMIT:]
+            if self.safe(event.kind) and (event.tool is None or self.safe(event.tool))
+        )
+        model = view.model if view.model is not None and self.safe(view.model) else None
+        usage = view.usage
+        if phase in (KeeperPhase.EXITED, KeeperPhase.STOPPED) and usage is None:
+            usage = state.usage
+        return replace(state, phase=phase, events=events, usage=usage, model=model)
+
+    def _has_cached_inspection(self) -> bool:
+        return self.request.profile.harness in (Harness.CODEX, Harness.CLAUDE)
+
+    def _terminal(self, driver: HarnessDriver, phase: KeeperPhase) -> None:
+        state = replace(self.status, phase=phase)
+        native, capabilities = state.native, state.capabilities
+        if (
+            self._has_cached_inspection()
+            and native is not None
+            and capabilities is not None
+            and capabilities.inspection
+        ):
+            try:
+                # These drivers inspect their retained session without contacting the transport.
+                view = driver.inspect(native)
+            except Exception:
+                log.warning("final native inspection failed for %s", self.auth.attempt.attempt_id)
+            else:
+                state = self._observation(view, phase)
+        self.update(state)
 
     def inspect(self, driver: HarnessDriver) -> KeeperStatus:
         state = self.status
         if state.phase is not KeeperPhase.RUNNING:
             return state
         if state.native_process is not None and not state.native_process.is_current():
-            self.update(replace(state, phase=KeeperPhase.EXITED))
+            self._terminal(driver, KeeperPhase.EXITED)
         elif state.capabilities is not None and state.capabilities.inspection:
-            view = driver.inspect(self.native())
-            events = tuple(
-                event
-                for event in view.events[-OBSERVATION_LIMIT:]
-                if self.safe(event.kind) and (event.tool is None or self.safe(event.tool))
-            )
+            view = driver.inspect(self.native(driver))
             phase = KeeperPhase.RUNNING if view.running else KeeperPhase.EXITED
-            model = view.model if view.model is not None and self.safe(view.model) else None
-            self.update(replace(state, phase=phase, events=events, usage=view.usage, model=model))
+            self.update(self._observation(view, phase))
         return self.status
 
     def safe(self, value: str) -> bool:
@@ -209,7 +239,7 @@ class _Keeper:
             except OSError:
                 log.exception("could not persist asynchronous native delivery receipt")
 
-        request = DeliveryRequest(self.native(), source, message_id, body, record_acceptance)
+        request = DeliveryRequest(self.native(driver), source, message_id, body, record_acceptance)
         directory.mkdir(mode=0o700, exist_ok=True)
         write_record(receipt, f"{digest} {DeliveryAcceptance.UNKNOWN.value}\n".encode())
         try:
@@ -233,24 +263,32 @@ class _Keeper:
         self.settle_probe()
         match message.get("operation"):
             case "attach":
-                if not driver.attach(self.native()):
+                if not driver.attach(self.native(driver)):
                     raise KeeperError("driver cannot attach the verified native session")
             case "inspect":
                 self.inspect(driver)
             case "deliver":
                 return {"delivery": self.deliver(driver, message).value}
             case "probe":
-                return {"probe": self.schedule_probe(driver, self.native(), refresh=True).value}
+                native = self.native(driver)
+                return {"probe": self.schedule_probe(driver, native, refresh=True).value}
             case "stop":
-                if self.status.phase is not KeeperPhase.EXITED:
-                    native = self.native()
+                process = self.status.native_process
+                cached_exit = (
+                    self.status.phase is KeeperPhase.RUNNING
+                    and self._has_cached_inspection()
+                    and process is not None
+                    and not process.is_current()
+                )
+                if self.status.phase is not KeeperPhase.EXITED and not cached_exit:
+                    native = self.native(driver)
                     if not driver.attach(native):
                         raise KeeperError("driver cannot confirm the session to stop")
                     driver.stop(native)
                 process = self.status.native_process
                 if process is not None and process.is_current():
                     raise KeeperError("native transport still running")
-                self.update(replace(self.status, phase=KeeperPhase.STOPPED))
+                self._terminal(driver, KeeperPhase.STOPPED)
             case _:
                 raise KeeperError("unknown keeper operation")
         return {"status": asdict(self.status)}

@@ -274,6 +274,10 @@ class ManagedSupervisor:
                 raise
         if snapshot.attempt != ref:
             raise KeeperError("keeper attempt does not match")
+        if row.keeper_pid is not None and (
+            snapshot.keeper is None or snapshot.keeper.pid != row.keeper_pid
+        ):
+            raise KeeperError("keeper process no longer matches the bound attempt")
         expected = row.attempt.native_session_id
         if expected is not None and (
             snapshot.native is None or snapshot.native.reference != expected
@@ -281,11 +285,14 @@ class ManagedSupervisor:
             raise KeeperError("native session no longer matches")
         if snapshot.phase is not KeeperPhase.RUNNING:
             return snapshot
-        if snapshot.native_process is not None and _confirmed_dead(snapshot.native_process):
-            return replace(snapshot, phase=KeeperPhase.EXITED)
+        process = snapshot.native_process
+        native_dead = process is not None and _confirmed_dead(process)
         if snapshot.keeper is None or not snapshot.keeper.is_current() or snapshot.native is None:
+            if native_dead:
+                return replace(snapshot, phase=KeeperPhase.EXITED)
             raise KeeperError("keeper process or native session is unverified")
-        observed = keeper.inspect() if ref in self._probes else keeper.attach()
+        # A live keeper can finalize cached usage even after its native PID has exited.
+        observed = keeper.inspect() if native_dead or ref in self._probes else keeper.attach()
         if (
             observed.attempt != ref
             or observed.keeper != snapshot.keeper
@@ -293,6 +300,8 @@ class ManagedSupervisor:
             or observed.native_process != snapshot.native_process
         ):
             raise KeeperError("keeper changed identity during observation")
+        if native_dead and observed.phase not in _STOPPED:
+            raise KeeperError("keeper did not finalize the dead native process")
         return observed
 
     def _observe(self, project: str, row: AttemptStatus) -> None:
@@ -348,7 +357,12 @@ class ManagedSupervisor:
         if (
             native is None
             or usage is None
-            or (usage.input_tokens is None and usage.output_tokens is None)
+            or (
+                usage.input_tokens is None
+                and usage.output_tokens is None
+                and not usage.input_incomplete
+                and not usage.output_incomplete
+            )
             or ref != state.attempt
             or row.attempt.native_session_id != native.reference
         ):

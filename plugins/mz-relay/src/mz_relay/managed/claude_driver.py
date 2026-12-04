@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
@@ -47,7 +47,6 @@ _PLUGIN = "managed-relay"
 _PEERS = "mcp__relay__peers"
 _READ_TOOLS = ("Read", "Glob", "Grep")
 _FRAME_BYTES = 1024 * 1024
-_RESULT_ID_LIMIT = 4096
 _RESULT_SUBTYPES = (
     "success",
     "error_during_execution",
@@ -98,7 +97,7 @@ class _Stream:
         self.model: str | None = None
         self.identity_verified = False
         self.usage: UsageSnapshot | None = None
-        self.result_ids: set[UUID] = set()
+        self.result_index = -1
         assert process.stdin is not None
         os.set_blocking(process.stdin.fileno(), False)
         threading.Thread(target=self._read, daemon=True, name="claude-native-reader").start()
@@ -252,32 +251,19 @@ class _Stream:
                 or frame.get("user_message_uuid", turn.token) != turn.token
             ):
                 return
-            result_id = frame.get("uuid")
-            identity = None
-            if isinstance(result_id, str) and len(result_id) == 36:
-                try:
-                    parsed = UUID(result_id)
-                    if str(parsed) == result_id.lower():
-                        identity = parsed
-                except ValueError:
-                    log.debug("Claude returned a malformed result UUID")
-            if identity in self.result_ids:
+            index = usage_count(frame.get("result_index"))
+            if index is not None and index <= self.result_index:
                 return
-            # Eviction would let an old result contribute again on a later turn.
-            if len(self.result_ids) < _RESULT_ID_LIMIT:
-                if identity is not None:
-                    self.result_ids.add(identity)
-                if turn.replayed and self.identity_verified:
-                    valid = (
-                        identity is not None
-                        and type(frame.get("is_error")) is bool
-                        and frame.get("subtype") in _RESULT_SUBTYPES
-                    )
-                    self._observe_usage(
-                        frame.get("model_usage_since_last_result") if valid else None
-                    )
+            subtype, is_error = frame.get("subtype"), frame.get("is_error")
+            if turn.replayed and self.identity_verified:
+                if index is None or index != self.result_index + 1:
+                    self.usage = UsageSnapshot(input_incomplete=True, output_incomplete=True)
+                if index is not None:
+                    self.result_index = index
+                valid = type(is_error) is bool and subtype in _RESULT_SUBTYPES
+                self._observe_usage(frame.get("model_usage_since_last_result") if valid else None)
             turn.done = True
-            turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
+            turn.success = is_error is False and subtype == "success"
             if not turn.success:
                 self.events.append(DriverEvent("native_turn_failed"))
         elif kind in ("user", "assistant"):
@@ -289,7 +275,7 @@ class _Stream:
         if isinstance(raw, dict) and not raw:
             return
         if not isinstance(raw, dict):
-            self.usage = UsageSnapshot()
+            self.usage = UsageSnapshot(input_incomplete=True, output_incomplete=True)
             return
         # A gap cannot be repaired by a later delta. Keep each counter disabled
         # independently once its session total becomes unknown.
@@ -314,7 +300,13 @@ class _Stream:
             )
             if model == self.model:
                 capacity = usage_count(counts.get("contextWindow")) or None
-        self.usage = UsageSnapshot(input_tokens, output_tokens, context_capacity=capacity)
+        self.usage = UsageSnapshot(
+            input_tokens,
+            output_tokens,
+            context_capacity=capacity,
+            input_incomplete=input_tokens is None,
+            output_incomplete=output_tokens is None,
+        )
 
     def _observe_content(self, message: dict[str, object], turn: _Turn) -> None:
         for block in _objects(message.get("content")):

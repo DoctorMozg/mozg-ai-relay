@@ -175,6 +175,47 @@ def test_concurrent_usage_writes_keep_the_highest_count_per_field(
     assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=9, output_tokens=5)
 
 
+def test_usage_gap_survives_restart_and_invalidates_only_its_field(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, next_session, other = usage_attempts
+    session = NativeSession("native-1")
+    records.record_usage(first, session, UsageSnapshot(input_tokens=2**63 - 1, output_tokens=4))
+    records.record_usage(first, session, UsageSnapshot(input_incomplete=True))
+
+    reopened = ManagedRecords(records.board_db)
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=18, output_tokens=9))
+    reopened.record_usage(
+        next_session, NativeSession("native-2"), UsageSnapshot(input_tokens=20, output_tokens=1)
+    )
+    reopened.record_usage(other, session, UsageSnapshot(input_tokens=7))
+
+    expected = UsageSnapshot(output_tokens=10, input_incomplete=True)
+    assert reopened.lifetime_usage(first.worker_id) == expected
+    assert reopened.lifetime_usage(other.worker_id) == UsageSnapshot(input_tokens=7)
+
+
+def test_usage_migration_keeps_existing_session_counts(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, *_ = usage_attempts
+    with records.connect() as db:
+        db.execute("DROP TABLE managed_session_usage")
+        db.execute(
+            """CREATE TABLE managed_session_usage(
+                worker_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
+                native_session_id TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+                PRIMARY KEY(worker_id, native_session_id))"""
+        )
+        db.execute(
+            "INSERT INTO managed_session_usage VALUES (?, 'native-1', 12, NULL)",
+            (first.worker_id,),
+        )
+        migrate_managed(db)
+        migrate_managed(db)
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=12)
+
+
 def test_usage_rejects_aggregate_overflow_without_committing(
     records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
 ) -> None:

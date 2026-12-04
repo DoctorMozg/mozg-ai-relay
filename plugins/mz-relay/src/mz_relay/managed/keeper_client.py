@@ -139,6 +139,8 @@ def _decode_status(raw: object) -> KeeperStatus:
             output_tokens=usage_count(fields.get("output_tokens")),
             context_tokens=usage_count(fields.get("context_tokens")),
             context_capacity=usage_count(fields.get("context_capacity")),
+            input_incomplete=fields.get("input_incomplete") is True,
+            output_incomplete=fields.get("output_incomplete") is True,
         )
     model = data.get("model")
     try:

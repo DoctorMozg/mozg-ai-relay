@@ -49,6 +49,8 @@ _USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
         OR input_tokens IS NULL),
     output_tokens INTEGER CHECK(typeof(output_tokens) = 'integer' AND output_tokens >= 0
         OR output_tokens IS NULL),
+    input_incomplete INTEGER NOT NULL DEFAULT 0 CHECK(input_incomplete IN (0, 1)),
+    output_incomplete INTEGER NOT NULL DEFAULT 0 CHECK(output_incomplete IN (0, 1)),
     PRIMARY KEY(worker_id, native_session_id))"""
 
 
@@ -138,6 +140,13 @@ def migrate_managed(db: sqlite3.Connection) -> None:
         db.execute("SELECT name FROM projects LIMIT 0")
         for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA):
             db.execute(statement)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(managed_session_usage)")}
+        for column in ("input_incomplete", "output_incomplete"):
+            if column not in columns:
+                db.execute(
+                    f"ALTER TABLE managed_session_usage ADD COLUMN {column} INTEGER "
+                    f"NOT NULL DEFAULT 0 CHECK({column} IN (0, 1))"
+                )
 
 
 def project_record(db: sqlite3.Connection, slug: str) -> ManagedProject | None:
@@ -201,18 +210,36 @@ class ManagedRecords:
             ).fetchone()
             if bound is None:
                 raise RelayError("conflict", "usage does not match the bound native session")
-            if usage.input_tokens is None and usage.output_tokens is None:
+            if (
+                usage.input_tokens is None
+                and usage.output_tokens is None
+                and not usage.input_incomplete
+                and not usage.output_incomplete
+            ):
                 return
             changed = db.execute(
-                """INSERT INTO managed_session_usage VALUES (?, ?, ?, ?)
+                """INSERT INTO managed_session_usage
+                    (worker_id, native_session_id, input_tokens, output_tokens,
+                     input_incomplete, output_incomplete) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(worker_id, native_session_id) DO UPDATE SET
                     input_tokens = COALESCE(MAX(input_tokens, excluded.input_tokens),
                         input_tokens, excluded.input_tokens),
                     output_tokens = COALESCE(MAX(output_tokens, excluded.output_tokens),
-                        output_tokens, excluded.output_tokens)
+                        output_tokens, excluded.output_tokens),
+                    input_incomplete = MAX(input_incomplete, excluded.input_incomplete),
+                    output_incomplete = MAX(output_incomplete, excluded.output_incomplete)
                 WHERE excluded.input_tokens > COALESCE(input_tokens, -1)
-                   OR excluded.output_tokens > COALESCE(output_tokens, -1)""",
-                (attempt.worker_id, session.reference, usage.input_tokens, usage.output_tokens),
+                   OR excluded.output_tokens > COALESCE(output_tokens, -1)
+                   OR excluded.input_incomplete > input_incomplete
+                   OR excluded.output_incomplete > output_incomplete""",
+                (
+                    attempt.worker_id,
+                    session.reference,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.input_incomplete,
+                    usage.output_incomplete,
+                ),
             ).rowcount
             if changed:
                 # Check the aggregate before commit so overflow cannot poison subsequent reads.
@@ -233,8 +260,16 @@ class ManagedRecords:
     def _lifetime_usage(db: sqlite3.Connection, worker_id: str) -> UsageSnapshot:
         try:
             row = db.execute(
-                "SELECT SUM(input_tokens), SUM(output_tokens) FROM managed_session_usage "
-                "WHERE worker_id = ?",
+                """WITH sessions AS (
+                    SELECT * FROM managed_session_usage WHERE worker_id = ?
+                ), gaps AS (
+                    SELECT MAX(input_incomplete) AS missing_input,
+                           MAX(output_incomplete) AS missing_output FROM sessions
+                )
+                SELECT SUM(CASE WHEN missing_input = 0 THEN input_tokens END),
+                       SUM(CASE WHEN missing_output = 0 THEN output_tokens END),
+                       MAX(missing_input), MAX(missing_output)
+                FROM gaps LEFT JOIN sessions ON TRUE""",
                 (worker_id,),
             ).fetchone()
         except sqlite3.OperationalError as exc:
@@ -242,7 +277,13 @@ class ManagedRecords:
                 raise
             log.warning("lifetime usage overflow for managed worker %s", worker_id)
             raise RelayError("invalid_args", "lifetime usage exceeds the integer limit") from exc
-        return UsageSnapshot(input_tokens=row[0], output_tokens=row[1])
+        input_incomplete, output_incomplete = bool(row[2]), bool(row[3])
+        return UsageSnapshot(
+            input_tokens=row[0],
+            output_tokens=row[1],
+            input_incomplete=input_incomplete,
+            output_incomplete=output_incomplete,
+        )
 
     def worker_specs(self, project: str) -> tuple[WorkerSpec, ...]:
         return tuple(worker.spec for worker in self.team(project) if worker.spec is not None)
