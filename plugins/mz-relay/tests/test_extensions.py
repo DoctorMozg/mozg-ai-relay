@@ -356,7 +356,7 @@ class TestRosterAndDiscovery:
         assert "nosuchext" in caplog.text
 
 
-CORE_TOOLS = {"send", "inbox", "ack", "peers"}
+CORE_TOOLS = {"send", "inbox", "ack", "peers", "work_report", "work_get"}
 BOARD_TOOLS = {"board_list", "board_get", "board_post", "board_claim", "board_update"}
 
 

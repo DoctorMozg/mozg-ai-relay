@@ -268,6 +268,16 @@ class Extensions:
             with loaded.lock:
                 loaded.db.close()
 
+    def can_read_board_project(self, project: str, *agents: str) -> bool:
+        """Check Board ACLs without running a tool or renewing or sweeping claims."""
+        from mz_relay.ext.board_data import access
+
+        board = self._loaded.get("board")
+        if board is None:
+            return False
+        with board.lock:
+            return all(access(board.db, project, agent) != "none" for agent in agents)
+
     def brief_lines(self, caller: AgentSpec) -> list[str]:
         """Each extension's brief line for this agent, in name order; empty ones are left out."""
         lines = (self._loaded[name].ext.brief(caller) for name in self.names())

@@ -19,7 +19,7 @@ from mz_relay.extensions import (
 )
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.roster import AgentSpec, ToolMode
-from mz_relay.store import Event
+from mz_relay.store import WORK_EVENT_SOURCE, Event
 
 log = logging.getLogger(__name__)
 
@@ -155,8 +155,11 @@ class Board:
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
-        # A comment refreshes the UI without sweeping expired claims.
-        if event.kind == "ext" and event.source == self.name and event.status == "comment":
+        # Report and comment updates leave Board leases alone.
+        if event.kind == "ext" and (
+            event.source == WORK_EVENT_SOURCE
+            or (event.source == self.name and event.status == "comment")
+        ):
             return
         # Other relay activity is a tick; leases need no thread of their own.
         with data.transaction(db):

@@ -11,10 +11,17 @@ from mz_relay.errors import ProtocolError
 
 PROTOCOL_VERSION = 1
 MAX_LINE_BYTES = 1_048_576
+WORK_SUMMARY_MAX_CHARS = 512
+WORK_REFERENCE_MAX_CHARS = 128
 
 # The per-line "v" stays readable across protocol bumps, so hello can still answer a mismatch.
 _ENVELOPE_VERSION = 1
 _RECV_BYTES = 65_536
+
+
+def valid_work_text(text: str, limit: int) -> bool:
+    """Reports use printable, non-blank single-line text."""
+    return 0 < len(text) <= limit and text.isprintable() and bool(text.strip())
 
 
 @dataclass(frozen=True)
