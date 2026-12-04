@@ -99,7 +99,7 @@ An empty list blocks every peer. A recipient with no entry keeps its existing ro
 
 - Static callers must send through their registered MCP connection with the matching `[orchestrators.<name>]` capability from `managed.toml`. A caller that needs only messaging can use empty `projects`, `profiles`, `repositories` and `actions` arrays. A static Pi caller using the native send tool cannot prove this capability. Managed callers use their current authenticated worker attempt.
 - Managed ticket dispatch requires the caller's existing dispatch grant and also checks the recipient's inbound list before creating the outbox entry and again when draining it.
-- To send or approve a held message to a restricted recipient as the operator, use `mz-relay send --operator NAME 'message'` or `mz-relay approve --operator ID`. The general web inbox send and approval controls cannot supply this proof.
+- To send a message to a restricted recipient or approve a held message for that recipient, sign in to the local web UI or use `mz-relay send --operator NAME 'message'` or `mz-relay approve --operator ID`. Both require a local operator capability configured in `managed.toml`. The UI reads the proof on the server and passes it to the daemon for validation.
 
 The list governs new sends and dispatch retries. Messages already in Relay's queue retain their status. A malformed roster edit leaves the last valid roster active. A local process that claims a static recipient's name can still register an inbox or delivery route for it. Managed recipients authenticate their registration. The policy assumes peer processes cannot read the operator's or another caller's credentials or modify Relay's local data.
 
