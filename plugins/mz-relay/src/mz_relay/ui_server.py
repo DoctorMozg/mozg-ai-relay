@@ -443,7 +443,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             )
             if since is None:
                 since = head
-            reset_pending = since > head or (initial is not None and initial.get("gap") is True)
+            reset_pending = since > head
+            if initial is not None and initial.get("gap") is True:
+                head = int(str(initial["head"]))
+                reset_pending = True
             # Only now is relayd known to answer; the page shows "live" on this event.
             self._event(
                 "hello",
@@ -471,7 +474,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 )
                 initial = None
                 if page.get("gap"):
-                    since = int(str(page["last_seq"]))
+                    since = int(str(page["head"]))
                     self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
                     continue
                 events = page.get("events")

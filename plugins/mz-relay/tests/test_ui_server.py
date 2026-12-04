@@ -22,6 +22,7 @@ from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.roster import USER_NAME
 from mz_relay.ui_server import (
+    KEEPALIVE_S,
     MAX_BODY_BYTES,
     UiConfig,
     UiServer,
@@ -336,19 +337,21 @@ class TestActions:
             assert raised.value.code == "state_unstable"
             assert samples == [10, 11, 11, 12, 12, 13]
 
-    @pytest.mark.parametrize(("cursor", "head"), [(90, 2), (2, 90)])
+    @pytest.mark.parametrize(("cursor", "head", "reset_head"), [(90, 2, 2), (2, 90, 120)])
     def test_stream_hello_announces_an_initial_resume_gap(
-        self, monkeypatch: pytest.MonkeyPatch, cursor: int, head: int
+        self, monkeypatch: pytest.MonkeyPatch, cursor: int, head: int, reset_head: int
     ) -> None:
         relay = Mock()
         pages = [{"last_seq": head, "stream_id": "fixture"}]
         if cursor <= head:
-            pages.append({"last_seq": head, "gap": True})
+            pages.append({"last_seq": 104, "head": reset_head, "gap": True})
+        event = {"kind": "message", "seq": reset_head + 1}
+        pages.append({"last_seq": reset_head + 1, "gap": False, "events": [event]})
         relay.call.side_effect = pages
         handler = object.__new__(_Handler)
         handler.server = Mock(spec=UiServer)
         handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
-        handler.server.stopping = Mock(is_set=Mock(return_value=True))
+        handler.server.stopping = Mock(is_set=Mock(side_effect=[False, True]))
         send = Mock()
         monkeypatch.setattr(handler, "_event", send)
 
@@ -357,14 +360,21 @@ class TestActions:
         expected_calls: list[tuple[str, dict[str, int]]] = [("watch", {})]
         if cursor <= head:
             expected_calls.append(("watch", {"since": cursor, "timeout_s": 0}))
+        expected_calls.append(("watch", {"since": reset_head, "timeout_s": KEEPALIVE_S}))
         assert [call.args for call in relay.call.call_args_list] == expected_calls
         assert [call.args for call in send.call_args_list] == [
             (
                 "hello",
-                {"last_seq": cursor, "head": head, "stream_id": "fixture", "reset_pending": True},
+                {
+                    "last_seq": cursor,
+                    "head": reset_head,
+                    "stream_id": "fixture",
+                    "reset_pending": True,
+                },
                 cursor,
             ),
-            ("reset", {"last_seq": head, "stream_id": "fixture"}, head),
+            ("reset", {"last_seq": reset_head, "stream_id": "fixture"}, reset_head),
+            ("message", event, reset_head + 1),
         ]
 
     def test_stream_replays_the_initial_page_and_still_resets_on_a_later_gap(
@@ -375,7 +385,7 @@ class TestActions:
         relay.call.side_effect = [
             {"last_seq": 4, "stream_id": "fixture"},
             {"last_seq": 3, "gap": False, "events": [event]},
-            {"last_seq": 90, "gap": True},
+            {"last_seq": 90, "head": 100, "gap": True},
         ]
         handler = object.__new__(_Handler)
         handler.server = Mock(spec=UiServer)
@@ -393,7 +403,7 @@ class TestActions:
                 2,
             ),
             ("message", event, 3),
-            ("reset", {"last_seq": 90, "stream_id": "fixture"}, 90),
+            ("reset", {"last_seq": 100, "stream_id": "fixture"}, 100),
         ]
 
     @pytest.mark.parametrize("later_batch_fails", [False, True])

@@ -1412,6 +1412,7 @@ class RelayService:
             "events": [_event_entry(event) for event in page.events],
             "last_seq": page.last_seq,
             "gap": page.gap,
+            **({"head": page.head} if page.gap else {}),
             **({"stream_id": self._stream_id} if since is None and conn.client == "cli" else {}),
         }
 
