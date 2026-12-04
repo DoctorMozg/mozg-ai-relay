@@ -38,11 +38,11 @@ from mz_relay.managed.keeper_client import KEEPER_COMMAND, KeeperError
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths, user_home
 from mz_relay.procs import run_in_group
-from mz_relay.relayd import DEFAULT_IDLE_EXIT_S, run_daemon
+from mz_relay.relayd import DEFAULT_IDLE_EXIT_S, relay_ui_config, run_daemon
 from mz_relay.roster import Harness, load_roster
 from mz_relay.service import CONTEXT_EXTEND_MAX, LOG_LIMIT_DEFAULT, LOG_LIMIT_MAX
 from mz_relay.tool_backend import MCP_HARNESSES, run_mcp
-from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
+from mz_relay.ui_server import UiServer, write_launch_page
 
 log = logging.getLogger(__name__)
 
@@ -696,11 +696,7 @@ class UserCommands:
             launcher.connect(client="cli").close()
         except RelayError as exc:
             return _fail(exc, EXIT_ERROR)
-        cfg = UiConfig(
-            connect=lambda: launcher.connect(client="cli"),
-            token=new_token(),
-            static=bundled_static(),
-        )
+        cfg = relay_ui_config(self._paths, lambda: launcher.connect(client="cli"))
         try:
             server = UiServer(cfg, port)
         except OSError as exc:
