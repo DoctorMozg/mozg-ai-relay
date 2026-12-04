@@ -80,7 +80,14 @@ class _Authority:
     profiles: frozenset[str]
     repositories: frozenset[str]
     actions: frozenset[ControlAction]
+    human_decisions: bool
     digest: bytes | None = field(repr=False)
+
+    def allows_project(self, project: str) -> bool:
+        return any(
+            project.startswith(pattern[:-1]) if pattern.endswith("*") else project == pattern
+            for pattern in self.projects
+        )
 
 
 @dataclass(frozen=True)
@@ -121,12 +128,27 @@ class ManagedConfig:
             and selection.action in authority.actions
             and selection.repo_alias in authority.repositories
             and selection.profile_ids <= authority.profiles
-            and any(
-                selection.project.startswith(pattern[:-1])
-                if pattern.endswith("*")
-                else selection.project == pattern
-                for pattern in authority.projects
-            )
+            and authority.allows_project(selection.project)
+        )
+
+    def allows_human_decisions(
+        self,
+        registration: Registration,
+        static_roster: Roster,
+        proof: str,
+        project: str | None = None,
+    ) -> bool:
+        agent = static_roster.agents.get(registration.name)
+        authority = self._orchestrators.get(registration.name)
+        return (
+            registration.online
+            and agent is not None
+            and agent.harness is registration.harness
+            and authority is not None
+            and authority.human_decisions
+            and bool(authority.projects)
+            and (project is None or authority.allows_project(project))
+            and _matches(proof, authority.digest)
         )
 
     def discover_actions(
@@ -320,7 +342,9 @@ class _ConfigParser:
 
     def authority(self, raw: object, known_profiles: Set[str], known_repos: Set[str]) -> _Authority:
         table = self.table(
-            raw, "orchestrators", "capability projects profiles repositories actions"
+            raw,
+            "orchestrators",
+            "capability projects profiles repositories actions human_decisions",
         )
         projects = frozenset(self.names(table.get("projects"), "projects"))
         for pattern in projects:
@@ -340,8 +364,16 @@ class _ConfigParser:
         )
         if ControlAction.RESTART in actions:
             raise ManagedConfigError("orchestrator actions cannot include operator restart")
+        human_decisions = table.get("human_decisions", False)
+        if not isinstance(human_decisions, bool):
+            raise ManagedConfigError("human_decisions must be a boolean")
         return _Authority(
-            projects, profiles, repositories, actions, self.capability(table.get("capability"))
+            projects,
+            profiles,
+            repositories,
+            actions,
+            human_decisions,
+            self.capability(table.get("capability")),
         )
 
     def parse(self, doc: dict[str, object]) -> ManagedConfig:

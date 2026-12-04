@@ -210,7 +210,7 @@ class TestMigration:
 
         with raw(db) as conn:
             version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        assert version == ("3",)
+        assert version == ("4",)
         assert statuses == [("message", "delivered")]
         assert kept is not None
 
