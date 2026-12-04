@@ -15,9 +15,16 @@ from functools import partial
 import pytest
 from mz_relay.delivery import Outcome
 from mz_relay.envelope import Status
+from mz_relay.ext import board_data
 from mz_relay.ids import new_id
 from mz_relay.managed.keeper_client import ProcessIdentity
-from mz_relay.message_wake import CODEX_QUEUE_RECEIPT, MAX_ATTEMPTS, RETRY_S
+from mz_relay.message_wake import (
+    BOARD_WAKE_PAGE_SIZE,
+    CODEX_QUEUE_RECEIPT,
+    MAX_ATTEMPTS,
+    RETRY_S,
+    WakeRecords,
+)
 from mz_relay.paths import Paths
 from mz_relay.protocol import PROTOCOL_VERSION, Request
 from mz_relay.relayd import DaemonConfig, RelayDaemon
@@ -48,16 +55,18 @@ class Daemon(RelayDaemon):
 
     listening: threading.Event
     run_delivery: bool
+    run_wake: bool
 
     def _serve_listeners(self) -> int:
         harness = next(iter(self._adapters))
         delivery = InThread(lambda: self._work(harness)) if self.run_delivery else None
-        wake = InThread(self._wake_messages)
+        wake = InThread(self._wake_messages) if self.run_wake else None
         self.listening.set()
         self._stop.wait()
         if delivery is not None:
             delivery.result()
-        wake.result()
+        if wake is not None:
+            wake.result()
         return 0
 
     def call(self, conn: ConnState, op: str, args: dict[str, object]) -> dict[str, object]:
@@ -103,6 +112,7 @@ class Rig:
         production: bool = False,
         board: bool = False,
         run_delivery: bool = True,
+        run_wake: bool = True,
     ) -> Iterator[Client]:
         if board:
             for name, contents in (
@@ -152,6 +162,7 @@ may_send_to = ["bob"]
         )
         daemon.listening = threading.Event()
         daemon.run_delivery = run_delivery
+        daemon.run_wake = run_wake
         self.running = daemon
         runner = InThread(daemon.serve_forever)
         try:
@@ -377,14 +388,15 @@ def test_exhausted_board_reservation_does_not_hide_later_ready_work(
                 rig.clock.advance(RETRY_S)
         rig.launcher.error = None
         rechecked: list[str] = []
-        read_operations = rig.running._board_wake_operations
+        admit = rig.running._board_wake_admission
 
-        def track_exact_recheck(spec: AgentSpec, operation: str | None) -> tuple[str, ...]:
-            if operation is not None:
-                rechecked.append(operation)
-            return read_operations(spec, operation)
+        @contextmanager
+        def track_exact_recheck(spec: AgentSpec, operation: str) -> Iterator[bool]:
+            rechecked.append(operation)
+            with admit(spec, operation) as eligible:
+                yield eligible
 
-        monkeypatch.setattr(rig.running._message_wake, "_board_work", track_exact_recheck)
+        monkeypatch.setattr(rig.running._message_wake, "_board_admission", track_exact_recheck)
         rig.board_action(
             client, "reserve", project="work", id=second, agent="bob", operation_id="second"
         )
@@ -395,6 +407,77 @@ def test_exhausted_board_reservation_does_not_hide_later_ready_work(
                 "first": MAX_ATTEMPTS,
                 "second": 1,
             }
+
+
+def test_board_wake_pages_past_blocked_and_exhausted_reservations(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll()
+    exhausted_pages = 64
+    high_count = (exhausted_pages + 1) * BOARD_WAKE_PAGE_SIZE
+    with rig.daemon(board=True, run_wake=False) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        prerequisite = rig.board_ticket()
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="ready"
+        )
+        with closing(sqlite3.connect(rig.paths.state_dir / "ext" / "board.db")) as board, board:
+            board.executemany(
+                """INSERT INTO tasks(id, project, n, title, body, acceptance, state, priority,
+                                     creator, designated_worker, created_at, updated_at)
+                   VALUES (?, 'work', ?, 'Higher priority', '', '', 'open', 10, 'cli', 'bob', 0, 0)
+                """,
+                ((f"high-{i}", i + 3) for i in range(high_count)),
+            )
+            board.executemany(
+                "INSERT INTO static_reservations(operation_id, ticket_id, worker) "
+                "VALUES (?, ?, 'bob')",
+                ((f"operation-{i}", f"high-{i}") for i in range(high_count)),
+            )
+            board.executemany(
+                "INSERT INTO task_deps(task, depends_on) VALUES (?, ?)",
+                ((f"high-{i}", prerequisite) for i in range(BOARD_WAKE_PAGE_SIZE)),
+            )
+        with closing(sqlite3.connect(rig.paths.db)) as relay, relay:
+            relay.executemany(
+                "INSERT INTO board_wake_attempts(operation_id, tries, changed_at) VALUES (?, ?, ?)",
+                ((f"operation-{i}", MAX_ATTEMPTS, rig.clock.now()) for i in range(high_count)),
+            )
+
+        checked: list[str] = []
+        probed: list[str] = []
+        ready = board_data.ready
+        claim = WakeRecords.claim_board
+
+        def track_ready(db: sqlite3.Connection, ticket_id: str) -> bool:
+            checked.append(ticket_id)
+            return ready(db, ticket_id)
+
+        def track_claim(
+            records: WakeRecords, name: str, operation: str, now: float, boot_id: str | None
+        ) -> bool:
+            probed.append(operation)
+            return claim(records, name, operation, now, boot_id)
+
+        monkeypatch.setattr(board_data, "ready", track_ready)
+        monkeypatch.setattr(WakeRecords, "claim_board", track_claim)
+        for page in range(exhausted_pages + 1):
+            checked.clear()
+            probed.clear()
+            rig.running.reconcile_wake()
+            start = page * BOARD_WAKE_PAGE_SIZE
+            numbers = range(start, start + BOARD_WAKE_PAGE_SIZE)
+            assert checked == [f"high-{i}" for i in numbers]
+            assert probed == ([f"operation-{i}" for i in numbers] if page else [])
+            assert not rig.launcher.calls
+
+        checked.clear()
+        probed.clear()
+        rig.running.reconcile_wake()
+        assert checked == [ticket, ticket]
+        assert probed == ["ready"]
+        assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
 
 
 def test_board_failure_does_not_delay_message_retry(rig: Rig) -> None:
@@ -464,7 +547,7 @@ def test_board_wake_rechecks_before_launch(
     rig: Rig, change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig.enroll(stopped=True)
-    with rig.daemon(board=True) as client:
+    with rig.daemon(board=True, run_wake=False) as client:
         rig.board_action(client, "create_project", name="work", default_access="write")
         prerequisite = rig.board_ticket()
         rig.board_action(client, "move", id=prerequisite, state="done")
@@ -472,43 +555,127 @@ def test_board_wake_rechecks_before_launch(
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
         )
-        read_work = rig.running._board_wake_operations
-        rechecked = threading.Event()
+        admit = rig.running._board_wake_admission
 
-        def change_before_start(spec: AgentSpec, operation: str | None) -> tuple[str, ...]:
-            if operation is not None:
-                if change == "revoke":
-                    rig.board_action(client, "revoke_reservation", operation_id=operation)
-                elif change == "dependency":
-                    rig.board_action(client, "move", id=prerequisite, state="open")
-                elif change == "grant":
-                    rig.board_action(
-                        client, "set_access", project="work", agent="bob", access="read"
-                    )
-                elif change == "roster":
-                    path = rig.paths.roster
-                    roster = path.read_text()
-                    path.write_text(
-                        roster.replace("[agents.bob]", '[agents.bob]\ntools = "read_only"')
-                    )
-                else:
-                    rig.enroll(stopped=True)
-                rechecked.set()
-            return read_work(spec, operation)
+        @contextmanager
+        def change_before_start(spec: AgentSpec, operation: str) -> Iterator[bool]:
+            assert operation == "reservation-1"
+            if change == "revoke":
+                rig.board_action(client, "revoke_reservation", operation_id=operation)
+            elif change == "dependency":
+                rig.board_action(client, "move", id=prerequisite, state="open")
+            elif change == "grant":
+                rig.board_action(client, "set_access", project="work", agent="bob", access="read")
+            elif change == "roster":
+                path = rig.paths.roster
+                roster = path.read_text()
+                path.write_text(roster.replace("[agents.bob]", '[agents.bob]\ntools = "read_only"'))
+            else:
+                rig.enroll(stopped=True)
+            with admit(spec, operation) as eligible:
+                yield eligible
 
-        monkeypatch.setattr(rig.running._message_wake, "_board_work", change_before_start)
+        monkeypatch.setattr(rig.running._message_wake, "_board_admission", change_before_start)
         rig.enroll()
         rig.running.reconcile_wake()
-        assert rechecked.wait(3)
-        assert wait_until(
-            lambda: (
-                (record := rig.running._store.wakes.get("bob")) is not None
-                and record.state == "failed"
-            ),
-            3,
-        )
+        record = rig.running._store.wakes.get("bob")
+        assert record is not None
+        assert record.state == "failed"
         rig.running.reconcile_wake()
         assert not rig.launcher.calls
+
+
+@pytest.mark.parametrize("after_launch", [False, True])
+def test_board_admission_error_preserves_retry_or_launch_receipt(
+    rig: Rig, after_launch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll()
+    with rig.daemon(board=True, run_wake=False) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        admit = rig.running._board_wake_admission
+
+        @contextmanager
+        def broken_admission(spec: AgentSpec, operation: str) -> Iterator[bool]:
+            if not after_launch:
+                raise sqlite3.OperationalError("could not open admission")
+            with admit(spec, operation) as eligible:
+                yield eligible
+            raise sqlite3.OperationalError("could not close admission")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(rig.running._message_wake, "_board_admission", broken_admission)
+            rig.running.reconcile_wake()
+
+        record = rig.running._store.wakes.get("bob")
+        assert record is not None
+        assert record.state == ("started" if after_launch else "failed")
+        assert len(rig.launcher.calls) == int(after_launch)
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == 1
+        with closing(sqlite3.connect(rig.paths.db)) as db:
+            assert db.execute("SELECT tries FROM board_wake_attempts").fetchone() == (1,)
+
+
+def test_board_spawn_serializes_with_revocation_without_holding_store(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.enroll()
+    with rig.daemon(board=True, run_wake=False) as client:
+        rig.board_action(client, "create_project", name="work", default_access="write")
+        ticket = rig.board_ticket()
+        rig.board_action(
+            client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
+        )
+        launch_entered = threading.Event()
+        allow_launch = threading.Event()
+        revoke_started = threading.Event()
+        order: list[str] = []
+
+        def launch(spec: AgentSpec, argv: tuple[str, ...]) -> ProcessIdentity:
+            launch_entered.set()
+            assert allow_launch.wait(5)
+            receipt = rig.launcher(spec, argv)
+            order.append("spawn")
+            return receipt
+
+        def revoke() -> None:
+            with rig.client("cli") as operator:
+                revoke_started.set()
+                rig.board_action(operator, "revoke_reservation", operation_id="reservation-1")
+                order.append("revoke")
+
+        monkeypatch.setattr(rig.running._message_wake, "_launch", launch)
+        wake = InThread(rig.running.reconcile_wake)
+        try:
+            assert launch_entered.wait(3)
+            board_db = rig.paths.state_dir / "ext" / "board.db"
+            with (
+                closing(sqlite3.connect(board_db, timeout=0)) as db,
+                pytest.raises(sqlite3.OperationalError, match="database is locked"),
+            ):
+                db.execute("BEGIN IMMEDIATE")
+            revocation = InThread(revoke)
+            assert revoke_started.wait(3)
+            record = InThread(lambda: rig.running._store.wakes.get("bob")).result(2)
+            assert record is not None
+            assert record.state == "dispatching"
+            assert not revocation.done()
+        finally:
+            allow_launch.set()
+            wake.result()
+        revocation.result()
+        assert order == ["spawn", "revoke"]
+        record = rig.running._store.wakes.get("bob")
+        assert record is not None
+        assert record.state == "started"
+        with closing(sqlite3.connect(board_db)) as db:
+            assert db.execute("SELECT active FROM static_reservations").fetchone() == (0,)
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == 1
 
 
 def test_offline_wake_deduplicates_and_survives_relay_restart(rig: Rig) -> None:

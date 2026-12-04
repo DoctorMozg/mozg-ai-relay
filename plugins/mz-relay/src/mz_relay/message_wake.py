@@ -8,8 +8,8 @@ import sqlite3
 import subprocess
 import threading
 import tomllib
-from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -27,6 +27,7 @@ MAX_ATTEMPTS = 3
 RETRY_S = 30.0
 REGISTRATION_S = 60.0
 CONFIG_LIMIT = 64 * 1024
+BOARD_WAKE_PAGE_SIZE = 32
 CODEX_QUEUE_RECEIPT = "Codex confirmed native enqueue"
 SCHEMA = """CREATE TABLE IF NOT EXISTS message_wakes (
     agent TEXT PRIMARY KEY, state TEXT NOT NULL,
@@ -65,6 +66,15 @@ _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt
 class WakeLauncher(Protocol):
     def __call__(self, spec: AgentSpec, argv: tuple[str, ...], /) -> ProcessIdentity:
         """Return the foreground process receipt. OSError means a known launch failure."""
+
+
+type BoardWakeCursor = tuple[int, str, int]
+
+
+@dataclass(frozen=True)
+class BoardWakePage:
+    operations: tuple[str, ...] = ()
+    after: BoardWakeCursor | None = None
 
 
 @dataclass(frozen=True)
@@ -397,13 +407,17 @@ class MessageWake:
         clock: Clock,
         launch: WakeLauncher,
         *,
-        board_work: Callable[[AgentSpec, str | None], tuple[str, ...]] | None = None,
+        board_work: Callable[[AgentSpec, BoardWakeCursor | None], BoardWakePage] | None = None,
+        board_admission: Callable[[AgentSpec, str], AbstractContextManager[bool]] | None = None,
     ) -> None:
         self._path = paths.config_dir / "wake.toml"
         self._records = records
         self._clock = clock
         self._launch = launch
         self._board_work = board_work
+        self._board_admission = board_admission
+        self._board_after: dict[str, BoardWakeCursor] = {}
+        self._board_worker = ""
         self._config_error = False
         current = ProcessIdentity.capture(os.getpid())
         self._boot_id = None if current is None else current.boot_id
@@ -423,6 +437,7 @@ class MessageWake:
         return enrolled
 
     def run_once(self, roster: Roster, stopping: Callable[[], bool]) -> None:
+        board_workers: dict[str, tuple[AgentSpec, Enrollment]] = {}
         for name, enrollment in self._config().items():
             if stopping():
                 return
@@ -443,7 +458,8 @@ class MessageWake:
             if enrollment.stopped:
                 continue
             if not self._records.claim(name, now, self._boot_id):
-                self._wake_board(spec, enrollment, now, stopping)
+                if self._board_work is not None and not self._records.online(name):
+                    board_workers[name] = (spec, enrollment)
                 continue
             if (
                 stopping()
@@ -454,32 +470,43 @@ class MessageWake:
                 self._records.cancel_before_spawn(name)
                 continue
             self._start(spec, enrollment.command)
+        if board_workers and not stopping():
+            # One raw page per pass, rotating over enrolled workers with no message launch.
+            name = min(board_workers, key=lambda worker: (worker <= self._board_worker, worker))
+            self._board_worker = name
+            spec, enrollment = board_workers[name]
+            self._wake_board(spec, enrollment, self._clock.now(), stopping)
 
     def _wake_board(
         self, spec: AgentSpec, enrollment: Enrollment, now: float, stopping: Callable[[], bool]
     ) -> None:
         read_work = self._board_work
-        if read_work is None:
+        admit = self._board_admission
+        if read_work is None or admit is None:
             return
-        for operation in read_work(spec, None):
+        page = read_work(spec, self._board_after.get(spec.name))
+        for operation in page.operations:
             if self._records.claim_board(spec.name, operation, now, self._boot_id):
                 break
         else:
+            if page.after is None:
+                self._board_after.pop(spec.name, None)
+            else:
+                self._board_after[spec.name] = page.after
             return
-        try:
-            allowed = (
-                read_work(spec, operation) == (operation,)
-                and self._config().get(spec.name) == enrollment
-                and not stopping()
-                and not self._records.online(spec.name)
-            )
-        except Exception:
+
+        @contextmanager
+        def admission() -> Iterator[bool]:
+            with admit(spec, operation) as eligible:
+                yield (
+                    eligible
+                    and self._config().get(spec.name) == enrollment
+                    and not stopping()
+                    and not self._records.online(spec.name)
+                )
+
+        if not self._start(spec, enrollment.command, admission=admission()):
             self._records.cancel_board_before_spawn(spec.name, operation)
-            raise
-        if not allowed:
-            self._records.cancel_board_before_spawn(spec.name, operation)
-            return
-        self._start(spec, enrollment.command)
 
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
         process = record.process
@@ -497,18 +524,38 @@ class MessageWake:
             self._records.transition(name, state, "unregistered", now, process=process)
             log.warning("message wake for %s started without a Relay registration", name)
 
-    def _start(self, spec: AgentSpec, argv: tuple[str, ...]) -> None:
+    def _start(
+        self,
+        spec: AgentSpec,
+        argv: tuple[str, ...],
+        *,
+        admission: AbstractContextManager[bool] | None = None,
+    ) -> bool:
+        attempted = False
+        process: ProcessIdentity | None = None
         try:
-            process = self._launch(spec, argv)
-        except OSError as exc:
-            self._records.transition(spec.name, "dispatching", "failed", self._clock.now())
-            log.warning("message wake for %s failed (%s)", spec.name, type(exc).__name__)
+            with admission if admission is not None else nullcontext(True) as eligible:
+                if not eligible:
+                    return False
+                attempted = True
+                process = self._launch(spec, argv)
         except Exception as exc:
-            self._records.transition(spec.name, "dispatching", "uncertain", self._clock.now())
-            log.warning(
-                "message wake for %s has an uncertain outcome (%s)", spec.name, type(exc).__name__
-            )
-        else:
+            if not attempted:
+                log.exception("Board wake admission failed for %s", spec.name)
+                return False
+            if process is not None:
+                log.exception("Board wake admission failed after launch for %s", spec.name)
+            elif isinstance(exc, OSError):
+                self._records.transition(spec.name, "dispatching", "failed", self._clock.now())
+                log.warning("message wake for %s failed (%s)", spec.name, type(exc).__name__)
+            else:
+                self._records.transition(spec.name, "dispatching", "uncertain", self._clock.now())
+                log.warning(
+                    "message wake for %s has an uncertain outcome (%s)",
+                    spec.name,
+                    type(exc).__name__,
+                )
+        if process is not None:
             self._records.transition(
                 spec.name,
                 "dispatching",
@@ -517,3 +564,4 @@ class MessageWake:
                 process=process,
             )
             log.info("message wake started for %s", spec.name)
+        return True

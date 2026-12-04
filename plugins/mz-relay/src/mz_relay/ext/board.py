@@ -36,7 +36,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 7
+    schema_version = 8
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -50,8 +50,8 @@ class Board:
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
         if from_version < 3:
             db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
-        if from_version < 6:
-            # The access-audit, reservation, and observation branches reused v4 and v5.
+        if from_version < 8:
+            # The branches reused Board versions, so look for each schema before installing it.
             db.execute("""CREATE TABLE IF NOT EXISTS board_access_changes(
                 id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
                 agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
@@ -64,8 +64,11 @@ class Board:
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_observations'"
             ).fetchone():
                 board_observation.migrate(db)
-        if from_version < 7:
             board_observation.migrate_receipts(db)
+            if not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='static_wake_order'"
+            ).fetchone():
+                db.execute(data.STATIC_WAKE_ORDER_INDEX)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
