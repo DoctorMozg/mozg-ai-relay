@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import cast
 
@@ -472,6 +472,16 @@ class AttemptRecords:
                 return False
             if update.attempt.ref != ref or update.job_id != previous.job_id:
                 raise ValueError("transition cannot change attempt or job identity")
+            if (
+                update.job is JobState.RELEASED
+                and previous.job is JobState.FAILED
+                and db.execute(
+                    "SELECT 1 FROM managed_pool_slots WHERE worker_id=?", (ref.worker_id,)
+                ).fetchone()
+                is not None
+            ):
+                # Close the process without turning the failure into an automatic retry.
+                update = replace(update, job=JobState.FAILED, reason=previous.reason)
             updated = update.attempt
             if previous.stage is LaunchStage.PREPARING and update.stage is LaunchStage.HANDED_OFF:
                 worker = worker_record(db, ref.worker_id)

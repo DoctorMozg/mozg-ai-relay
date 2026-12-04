@@ -383,6 +383,7 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             "minimum": spec.minimum,
             "maximum": spec.maximum,
             "enabled": spec.enabled,
+            "expected_revision": 0,
             "operation_id": new_id(),
         }
         cli = rig.hello(client="cli")
@@ -453,6 +454,19 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
         assert sum(member.starts for member in keepers.values()) == 2
         assert runtime.control.pools.slots(other) == ()
 
+        pooled = keepers[ref]
+        with pooled.open_directory() as directory:
+            credential = pooled.read_auth(directory).credential
+        conn = rig.hello()
+        pooled_token = register(
+            rig, conn, ref, cwd=str(rig.paths.config_dir), managed_credential=credential
+        )
+        rig.call(conn, "peers", token=pooled_token)
+        rig.call(conn, "mcp_ready", token=pooled_token)
+        pooled.state = replace(pooled.state, probe=ProbeState.SUCCEEDED)
+        runtime.reconcile(rig.service)
+        assert runtime.supervisor.pool_status(key).availability.ready == 1
+
         close = CloseClient(runtime.keeper_root, ref)
         offered = KeeperStatus(ref, KeeperPhase.RUNNING, idle_generation=3)
         runtime._reconcile_close(close, offered)
@@ -464,14 +478,29 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 "INSERT INTO tasks(id,project,n,title,body,acceptance,state,creator,created_at,"
                 "updated_at) VALUES (?, 'first', ?, 'title', 'body', 'test', 'open', "
                 "'alice', ?, ?)",
-                [(f"first-{number}", number, now, now) for number in (1, 2)],
+                [(f"first-{number}", number, now, now) for number in (1, 2, 3)],
             )
             db.execute(
                 "UPDATE tasks SET assignee=?, attempt_id=?, lease_until=?, state='in_progress' "
                 "WHERE id='first-1'",
                 (ref.worker_id, ref.attempt_id, now + 900),
             )
-        disabled = {**settings, "enabled": False, "operation_id": new_id()}
+        held = envelope(new_id(), to=ref.worker_id, at=now)
+        rig.store.insert_message(held, Status.HELD, now, next_attempt_at=None)
+        admitted = rig.call(
+            alice,
+            "managed_control",
+            token=token,
+            orchestrator_credential="alice-fixture-proof",
+            action="dispatch",
+            args={
+                "project": key.project,
+                "ticket_id": "first-3",
+                "worker_id": ref.worker_id,
+                "operation_id": new_id(),
+            },
+        )
+        disabled = {**settings, "enabled": False, "expected_revision": 1, "operation_id": new_id()}
         rig.call(
             cli,
             "managed_human",
@@ -479,6 +508,28 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             args=disabled,
             operator_credential="pool-operator-fixture",
         )
+        with pytest.raises(RelayError, match="draining"):
+            rig.call(cli, "decide", id=held.id, source=held.source, decision="approve")
+        blocked = rig.store.get(held.source, held.id)
+        assert blocked is not None
+        assert blocked.status is Status.HELD
+        assert (
+            rig.call(cli, "decide", id=held.id, source=held.source, decision="deny")["status"]
+            == Status.DENIED
+        )
+        ordinary = (
+            envelope(new_id(), to=ref.worker_id, kind="inform", at=now),
+            replace(envelope(new_id(), to=ref.worker_id, at=now), in_reply_to=new_id()),
+        )
+        for message in ordinary:
+            rig.store.insert_message(message, Status.HELD, now, next_attempt_at=None)
+            approved = rig.call(
+                cli, "decide", id=message.id, source=message.source, decision="approve"
+            )
+            assert approved["status"] == Status.QUEUED
+            assert rig.store.update(
+                message.source, message.id, StatusChange(Status.ACKED), now, expected=Status.QUEUED
+            )
         with pytest.raises(RelayError, match="draining"):
             rig.call(
                 alice,
@@ -502,17 +553,21 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 kind="request",
                 body="New work after disable",
             )
-        pooled = keepers[ref]
-        with pooled.open_directory() as directory:
-            credential = pooled.read_auth(directory).credential
-        conn = rig.hello()
-        pooled_token = register(
-            rig, conn, ref, cwd=str(rig.paths.config_dir), managed_credential=credential
-        )
         with pytest.raises(RelayError, match="draining"):
             rig.call(
                 conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-2"}
             )
+        with runtime.project_lock:
+            assert runtime.control.drain(rig.service.dispatch_to_worker)
+        assert (
+            rig.call(
+                conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
+            )["id"]
+            == "first-3"
+        )
+        assert rig.store.update(
+            "alice", admitted["message_id"], StatusChange(Status.ACKED), now, expected=Status.QUEUED
+        )
         rig.call(
             conn,
             "ext_call",
@@ -536,7 +591,9 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 db.execute("SELECT designated_worker FROM tasks WHERE id='first-2'").fetchone()[0]
                 is None
             )
-            db.execute("UPDATE tasks SET state='done', lease_until=NULL WHERE id='first-1'")
+            db.execute(
+                "UPDATE tasks SET state='done', lease_until=NULL WHERE id IN ('first-1','first-3')"
+            )
         runtime._reconcile_close(close, offered)
         assert close.releases == [3]
 

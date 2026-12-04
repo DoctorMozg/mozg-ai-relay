@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from itertools import chain, islice
 from typing import cast
@@ -14,16 +15,19 @@ from mz_relay.errors import RelayError
 from mz_relay.ext.board_admin import write_grant
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import new_id, valid_id
-from mz_relay.managed.attempts import AttemptRecords, StartResult
+from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, StartResult
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import AttemptRef, ControlAction, JobState, ProcessState
 from mz_relay.managed.records import ManagedRecords, MutationScope, _Mutation
-from mz_relay.managed.team_data import pool_allows_work, worker_record
+from mz_relay.managed.team_data import current_attempt, pool_allows_work, worker_record
 from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
 MAX_POOL_SLOTS = 64
 _LIVE = (ProcessState.STARTING, ProcessState.RUNNING)
+_OVERVIEW = """SELECT p.name,w.slot_key AS template_slot,substr(p.role,1,256) AS role,
+                     p.minimum,p.maximum,p.enabled,p.settings_revision
+              FROM managed_worker_pools p JOIN managed_workers w ON w.worker_id=p.template_id"""
 
 
 @dataclass(frozen=True)
@@ -72,6 +76,8 @@ class PoolSlot:
     process_state: ProcessState | None
     reserved: bool
     holding: bool
+    ready: bool = False
+    starting: bool = False
 
     @property
     def occupies_capacity(self) -> bool:
@@ -86,6 +92,36 @@ class PoolOverview:
     minimum: int
     maximum: int
     enabled: bool
+    settings_revision: int
+
+
+@dataclass(frozen=True)
+class PoolAvailability:
+    ready: int
+    starting: int
+    occupied: int
+    shortfall: int
+    at_capacity: bool
+    recovery_blocked: bool
+
+
+@dataclass(frozen=True)
+class PoolStatus:
+    settings: PoolOverview
+    slots: tuple[PoolSlot, ...]
+    availability: PoolAvailability
+
+
+def _overview(row: sqlite3.Row) -> PoolOverview:
+    return PoolOverview(
+        row["name"],
+        row["template_slot"],
+        row["role"],
+        row["minimum"],
+        row["maximum"],
+        bool(row["enabled"]),
+        row["settings_revision"],
+    )
 
 
 @dataclass(frozen=True)
@@ -189,6 +225,38 @@ def _cancel(db: sqlite3.Connection, worker_id: str) -> None:
     )
 
 
+def _health_slots(
+    db: sqlite3.Connection,
+    slots: tuple[PoolSlot, ...],
+    attested: Callable[[AttemptStatus], bool] | None,
+) -> tuple[PoolSlot, ...]:
+    checked: list[PoolSlot] = []
+    for slot in slots:
+        if slot.desired is PoolDesired.ACTIVE and slot.process_state in _LIVE:
+            attempt = current_attempt(db, slot.worker_id)
+            assert attempt is not None
+            row = AttemptRecords._hydrate(db, attempt)
+            ready = attested is not None and attested(row)
+            starting = row.job in {JobState.PENDING, JobState.RUNNING}
+            slot = replace(slot, ready=ready, starting=starting)
+        checked.append(slot)
+    return tuple(checked)
+
+
+def _released_slots(db: sqlite3.Connection, key: PoolKey) -> frozenset[str]:
+    return frozenset(
+        row["worker_id"]
+        for row in db.execute(
+            """SELECT a.worker_id FROM managed_pool_slots s
+               JOIN managed_attempts a USING(worker_id)
+               JOIN managed_launch_jobs j USING(attempt_id)
+               WHERE s.project=? AND s.pool=? AND a.is_current=1
+                 AND a.process_state=? AND j.job=?""",
+            (key.project, key.name, ProcessState.EXITED, JobState.RELEASED),
+        )
+    )
+
+
 class PoolRecords:
     """Manage durable desired capacity and reserve exact identities under the Board fence."""
 
@@ -196,22 +264,34 @@ class PoolRecords:
         self.records = records
 
     def configure(
-        self, key: PoolKey, spec: PoolSpec, *, scope: MutationScope, operation_id: str | None = None
-    ) -> None:
+        self,
+        key: PoolKey,
+        spec: PoolSpec,
+        *,
+        scope: MutationScope,
+        operation_id: str | None = None,
+        expected_revision: int | None = None,
+    ) -> int:
+        if expected_revision is not None and (
+            type(expected_revision) is not int or expected_revision < 0
+        ):
+            raise RelayError("invalid_args", "invalid pool settings revision")
         mutation = (
             None
             if operation_id is None
             else _Mutation.from_input(
-                scope, operation_id, ("pool_configure", key.project, key.name, asdict(spec))
+                scope,
+                operation_id,
+                ("pool_configure", key.project, key.name, asdict(spec), expected_revision),
             )
         )
         with self.records.connect() as db, transaction(db):
-            if mutation is not None and mutation.replay(db) is not None:
-                return
+            if mutation is not None and (replay := mutation.replay(db)) is not None:
+                return replay
             template = db.execute(
                 """SELECT w.worker_id, COALESCE(pool.profile_id, w.profile_id) AS profile_id,
                           COALESCE(pool.role, json_extract(w.launch_spec, '$.role')) AS role,
-                          m.repo_alias, m.revision
+                          m.repo_alias, COALESCE(pool.settings_revision, 0) AS settings_revision
                    FROM managed_workers w JOIN managed_projects m USING(project)
                    LEFT JOIN managed_worker_pools pool ON pool.project=w.project AND pool.name=?
                    WHERE w.project=? AND w.slot_key=?
@@ -227,11 +307,17 @@ class PoolRecords:
                 frozenset({template["profile_id"]}),
             )
             scope.require(selection)
+            current = int(template["settings_revision"])
+            if expected_revision is not None and current != expected_revision:
+                raise RelayError("conflict", f"pool settings revision is {current}")
             row = db.execute(
-                """INSERT INTO managed_worker_pools VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO managed_worker_pools(
+                       project,name,template_id,profile_id,role,minimum,maximum,enabled
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(project, name) DO UPDATE SET minimum=excluded.minimum,
-                       maximum=excluded.maximum, enabled=excluded.enabled
-                   WHERE template_id=excluded.template_id RETURNING name""",
+                       maximum=excluded.maximum, enabled=excluded.enabled,
+                       settings_revision=managed_worker_pools.settings_revision+1
+                   WHERE template_id=excluded.template_id RETURNING settings_revision""",
                 (
                     key.project,
                     key.name,
@@ -245,10 +331,12 @@ class PoolRecords:
             ).fetchone()
             if row is None:
                 raise RelayError("conflict", "the pool template, role and profile are fixed")
+            revision = int(row["settings_revision"])
             _retire_excess(db, key, _pool(db, key))
             if mutation is not None:
-                mutation.record(db, selection, template["revision"])
+                mutation.record(db, selection, revision)
         log.info("configured managed pool %s/%s", key.project, key.name)
+        return revision
 
     def slots(self, key: PoolKey) -> tuple[PoolSlot, ...]:
         with self.records.connect() as db:
@@ -259,22 +347,41 @@ class PoolRecords:
     def overview(self, project: str, after: str, limit: int) -> tuple[PoolOverview, ...]:
         with self.records.connect() as db:
             return tuple(
-                PoolOverview(
-                    row["name"],
-                    row["slot_key"],
-                    row["role"],
-                    row["minimum"],
-                    row["maximum"],
-                    bool(row["enabled"]),
-                )
+                _overview(row)
                 for row in db.execute(
-                    """SELECT p.name,w.slot_key,substr(p.role,1,256) AS role,
-                              p.minimum,p.maximum,p.enabled
-                       FROM managed_worker_pools p JOIN managed_workers w
-                         ON w.worker_id=p.template_id
-                       WHERE p.project=? AND p.name>? ORDER BY p.name LIMIT ?""",
+                    f"{_OVERVIEW} WHERE p.project=? AND p.name>? ORDER BY p.name LIMIT ?",
                     (project, after, limit),
                 )
+            )
+
+    def status(self, key: PoolKey, attested: Callable[[AttemptStatus], bool]) -> PoolStatus:
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            pool = _pool(db, key)
+            settings = _overview(
+                db.execute(
+                    f"{_OVERVIEW} WHERE p.project=? AND p.name=?", (key.project, key.name)
+                ).fetchone()
+            )
+            slots = _health_slots(db, _slots(db, key, pool), attested)
+            ready = sum(slot.ready for slot in slots)
+            starting = sum(slot.starting for slot in slots)
+            occupied = sum(slot.occupies_capacity for slot in slots)
+            shortfall = max(0, pool.minimum - ready) if pool.enabled and not pool.archived else 0
+            recovery_blocked = shortfall > starting and not self._select(
+                pool, slots, None, reusable=_released_slots(db, key), runtime=True
+            )
+            return PoolStatus(
+                settings,
+                slots,
+                PoolAvailability(
+                    ready=ready,
+                    starting=starting,
+                    occupied=occupied,
+                    shortfall=shortfall,
+                    at_capacity=occupied >= pool.maximum,
+                    recovery_blocked=recovery_blocked,
+                ),
             )
 
     def selection(self, key: PoolKey) -> ControlSelection:
@@ -292,7 +399,7 @@ class PoolRecords:
                 )
             )
 
-    def protect_idle(self, ref: AttemptRef) -> bool:
+    def protect_idle(self, ref: AttemptRef, attested: Callable[[AttemptStatus], bool]) -> bool:
         """Protect the active floor and let draining ticket owners finish their reports."""
         with self.records.connect() as db:
             db.execute("BEGIN")
@@ -303,12 +410,8 @@ class PoolRecords:
                 return False
             key = PoolKey(row["project"], row["pool"])
             pool = _pool(db, key)
-            slots = _slots(db, key, pool)
-            warm = [
-                slot.worker_id
-                for slot in slots
-                if slot.desired is PoolDesired.ACTIVE and slot.occupies_capacity
-            ][: pool.minimum]
+            slots = _health_slots(db, _slots(db, key, pool), attested)
+            warm = [slot.worker_id for slot in slots if slot.ready][: pool.minimum]
             if ref.worker_id in warm:
                 return True
             return (
@@ -329,6 +432,7 @@ class PoolRecords:
         scope: MutationScope,
         owner: str,
         count: int | None = None,
+        attested: Callable[[AttemptStatus], bool] | None = None,
     ) -> StartResult:
         """Allocate exact identities and queue their starts in one Board transaction."""
         self._validate_count(count)
@@ -351,18 +455,10 @@ class PoolRecords:
                 return StartResult((), False)
             self._require_template(db, pool)
             slots = _slots(db, key, pool)
-            reusable = frozenset(
-                row["worker_id"]
-                for row in db.execute(
-                    """SELECT a.worker_id FROM managed_pool_slots s
-                       JOIN managed_attempts a USING(worker_id)
-                       JOIN managed_launch_jobs j USING(attempt_id)
-                       WHERE s.project=? AND s.pool=? AND a.is_current=1
-                         AND a.process_state=? AND j.job=?""",
-                    (key.project, key.name, ProcessState.EXITED, JobState.RELEASED),
-                )
-            )
-            ordinals = self._select(pool, slots, count, reusable=reusable)
+            if count is None:
+                slots = _health_slots(db, slots, attested)
+            reusable = _released_slots(db, key)
+            ordinals = self._select(pool, slots, count, reusable=reusable, runtime=True)
             if not ordinals:
                 return StartResult((), False)
             mutation.record(db, selection, pool.revision)
@@ -473,6 +569,7 @@ class PoolRecords:
         count: int | None,
         *,
         reusable: frozenset[str] = frozenset(),
+        runtime: bool = False,
     ) -> tuple[int, ...]:
         # Enforce the allocation limit even for settings stored before validation.
         ceiling = min(pool.maximum, MAX_POOL_SLOTS)
@@ -488,8 +585,11 @@ class PoolRecords:
         total = len(available) + max(0, ceiling - len(slots))
         if count is not None and count > min(free, total):
             raise RelayError("conflict", "insufficient managed pool capacity")
-        occupied = sum(slot.occupies_capacity for slot in eligible)
-        needed = min(free, total, max(0, pool.minimum - occupied)) if count is None else count
+        provisioned = sum(
+            (slot.ready or slot.starting) if runtime else slot.occupies_capacity
+            for slot in eligible
+        )
+        needed = min(free, total, max(0, pool.minimum - provisioned)) if count is None else count
         return tuple(islice(chain(available, range(len(slots) + 1, ceiling + 1)), needed))
 
     @staticmethod

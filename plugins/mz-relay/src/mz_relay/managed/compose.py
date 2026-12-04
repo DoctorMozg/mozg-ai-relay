@@ -341,7 +341,7 @@ class ManagedRuntime:
         return (
             self.attempts.has_live_claim(ref, now)
             or self.control.has_pending_handoff(ref)
-            or self.control.pools.protect_idle(ref)
+            or self.supervisor.protect_pool_idle(ref)
         )
 
     def allows_new_work(self, worker: str) -> bool:

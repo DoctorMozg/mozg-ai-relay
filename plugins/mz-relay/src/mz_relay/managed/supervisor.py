@@ -38,7 +38,7 @@ from mz_relay.managed.keeper_client import (
     ProcessIdentity,
     read_record,
 )
-from mz_relay.managed.pool_records import PoolKey, PoolRecords
+from mz_relay.managed.pool_records import PoolKey, PoolRecords, PoolStatus
 from mz_relay.managed.records import ManagedRecords, MutationScope
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prepare_workspace
@@ -121,6 +121,7 @@ class ManagedSupervisor:
         self._pump = Lock()
         self._reconcile_after: dict[str, str] = {}
         self._probes: dict[AttemptRef, _Probe] = {}
+        self._pools = PoolRecords(records)
 
     def scale_pool(
         self,
@@ -130,12 +131,23 @@ class ManagedSupervisor:
         scope: MutationScope,
         count: int | None = None,
     ) -> tuple[str, ...]:
-        result = PoolRecords(self.records).queue(
-            key, operation_id=operation_id, scope=scope, owner=self._owner, count=count
+        result = self._pools.queue(
+            key,
+            operation_id=operation_id,
+            scope=scope,
+            owner=self._owner,
+            count=count,
+            attested=self._ready,
         )
         if result.created:
             self.deps.notify(key.project)
         return result.jobs
+
+    def pool_status(self, key: PoolKey) -> PoolStatus:
+        return self._pools.status(key, self._ready)
+
+    def protect_pool_idle(self, ref: AttemptRef) -> bool:
+        return self._pools.protect_idle(ref, self._ready)
 
     def start_team(
         self, project: str, revision: int, *, operation_id: str, scope: MutationScope
@@ -195,6 +207,8 @@ class ManagedSupervisor:
         observed = self._probes.get(ref)
         return (
             row.job is JobState.SUCCEEDED
+            and row.attempt.process_state is ProcessState.RUNNING
+            and row.probe is ProbeState.SUCCEEDED
             and not self.deps.closing(ref)
             and observed is not None
             and observed.done

@@ -332,6 +332,52 @@ def test_approved_pool_restart_cannot_overbook_or_ignore_disable(runtime: Runtim
     assert keepers[old].starts == 1
 
 
+def test_pool_floor_provisions_spare_after_failed_probe_and_surfaces_full_shortfall(
+    runtime: Runtime,
+) -> None:
+    make, _, keepers, epochs, _ = runtime
+    supervisor = make()
+    key = PoolKey("first", "build")
+    pools = PoolRecords(supervisor.records)
+    pools.configure(key, PoolSpec(WORKER.slot_key, 1, 2), scope=SCOPE)
+    supervisor.scale_pool(key, operation_id="initial-floor", scope=SCOPE)
+    supervisor.reconcile(key.project)
+    (first,) = supervisor.status(key.project)
+    assert supervisor.scale_pool(key, operation_id="pending-floor", scope=SCOPE) == ()
+    keepers[first.attempt.ref].state = replace(
+        keepers[first.attempt.ref].state, probe=ProbeState.FAILED
+    )
+    supervisor.reconcile(key.project)
+    (spare_job,) = supervisor.scale_pool(key, operation_id="recovery-floor", scope=SCOPE)
+    supervisor.reconcile(key.project)
+    spare = next(
+        row.attempt.ref for row in supervisor.status(key.project) if row.job_id == spare_job
+    )
+    keepers[spare].state = replace(keepers[spare].state, probe=ProbeState.SUCCEEDED)
+    supervisor.reconcile(key.project)
+    availability = supervisor.pool_status(key).availability
+    assert availability.occupied == 2
+    assert availability.ready == 0
+    assert availability.shortfall == 1
+    assert supervisor.scale_pool(key, operation_id="full-floor", scope=SCOPE) == ()
+    epochs[spare] = "attested-spare"
+    supervisor.reconcile(key.project)
+    assert supervisor.pool_status(key).availability.ready == 1
+    assert sum(keeper.starts for keeper in keepers.values()) == 2
+    keepers[first.attempt.ref].state = replace(
+        keepers[first.attempt.ref].state, phase=KeeperPhase.RELEASED
+    )
+    after_restart = make()
+    after_restart.reconcile(key.project)
+    failed = next(
+        row for row in after_restart.status(key.project) if row.attempt.ref == first.attempt.ref
+    )
+    assert failed.attempt.process_state is ProcessState.EXITED
+    assert failed.job is JobState.FAILED
+    assert after_restart.scale_pool(key, operation_id="closed-failure", scope=SCOPE) == ()
+    assert sum(keeper.starts for keeper in keepers.values()) == 2
+
+
 def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> None:
     make, rig, keepers, epochs, _ = runtime
     first = make()

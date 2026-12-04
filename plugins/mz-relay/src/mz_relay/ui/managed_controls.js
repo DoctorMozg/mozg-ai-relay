@@ -54,7 +54,8 @@ function validReceipt(name, body, result) {
       return result.revision === body.expected_revision
         && Array.isArray(result.jobs) && result.jobs.every(relayId);
     case "pool_configure":
-      return result.pool === body.pool && Array.isArray(result.slots);
+      return result.pool === body.pool && Array.isArray(result.slots)
+        && result.settings_revision === body.expected_revision + 1;
     case "pool_scale":
       return result.pool === body.pool && Array.isArray(result.jobs)
         && result.jobs.length === body.count && result.jobs.every(relayId);
@@ -501,18 +502,36 @@ function downloadArchive(result) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const newPool = () => ({ name: "", template_slot: "", minimum: 1, maximum: 4, enabled: true });
+const newPool = () => ({
+  name: "", template_slot: "", minimum: 1, maximum: 4, enabled: true, settings_revision: 0,
+});
+
+export function poolSettingsView(draft, listed, observed) {
+  const latest = (observed?.settings_revision ?? -1) >= (listed?.settings_revision ?? 0)
+    ? observed : listed;
+  return {
+    latest,
+    settings: draft ?? latest ?? newPool(),
+    stale: Boolean(draft && latest && draft.settings_revision !== latest.settings_revision),
+  };
+}
 
 function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
   const [page, setPage] = useState(null);
   const [after, setAfter] = useState(null);
   const [templates, setTemplates] = useState([]);
   const [selected, setSelected] = useState("");
-  const [slots, setSlots] = useState(null);
-  const [settings, setSettings] = useState(newPool);
+  const [details, setDetails] = useState(null);
+  const [draft, setDraft] = useState(null);
   const [count, setCount] = useState(1);
   const [error, setError] = useState(null);
   const existing = Boolean(selected);
+  const listed = page?.pools.find(({ name }) => name === selected);
+  const current = details?.settings?.name === selected ? details : null;
+  const { latest, settings, stale } = poolSettingsView(draft, listed, current?.settings);
+  const slots = current?.slots;
+  const availability = current?.availability;
+  const edit = (fields) => setDraft({ ...settings, ...fields });
 
   useEffect(() => {
     let current = true;
@@ -529,35 +548,38 @@ function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
       (problem) => { if (current) setError(problem); },
     );
     return () => { current = false; };
-  }, [api, projectId, after, state.result]);
+  }, [api, projectId, after, state.result, snapshot]);
   useEffect(() => {
     if (!selected) return;
     let current = true;
     api(actionUrl("pool_status"), { project: projectId, pool: selected }).then(
-      (result) => { if (current) setSlots(result.slots); },
+      (result) => { if (current) setDetails(result); },
       (problem) => { if (current) setError(problem); },
     );
     return () => { current = false; };
-  }, [api, projectId, selected, state.result, snapshot?.watch_seq]);
+  }, [api, projectId, selected, state.result, snapshot]);
 
   function choose(name) {
-    const pool = page?.pools.find((item) => item.name === name);
     setSelected(name);
-    setSettings(pool ?? newPool());
-    setSlots(null);
+    setDraft(null);
+    setDetails(null);
     setError(null);
   }
 
   async function save(event) {
     event.preventDefault();
-    const { name, template_slot, minimum, maximum, enabled } = settings;
-    const result = await controls.configurePool({ pool: name, template_slot, minimum, maximum, enabled });
+    if (stale || (existing && !latest)) return;
+    const { name, template_slot, minimum, maximum, enabled, settings_revision } = settings;
+    const result = await controls.configurePool({
+      pool: name, template_slot, minimum, maximum, enabled, expected_revision: settings_revision,
+    });
     if (!result) return;
     if (!existing) {
       setSelected(result.pool);
       setAfter(null);
     }
-    setSlots(result.slots);
+    setDraft(null);
+    setDetails(result);
   }
 
   return html`
@@ -576,9 +598,9 @@ function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
       </div>
       <form class="managed-action-row" onSubmit=${save}>
         <label>Name <input required pattern="[a-z][a-z0-9-]{0,31}" disabled=${existing || state.pending}
-          value=${settings.name} onInput=${(event) => setSettings({ ...settings, name: event.currentTarget.value })} /></label>
+          value=${settings.name} onInput=${(event) => edit({ name: event.currentTarget.value })} /></label>
         <label>Template <select required value=${settings.template_slot} disabled=${existing || state.pending}
-          onChange=${(event) => setSettings({ ...settings, template_slot: event.currentTarget.value })}>
+          onChange=${(event) => edit({ template_slot: event.currentTarget.value })}>
           <option value="">Choose a team slot</option>
           ${existing && !templates.some(({ slot_key }) => slot_key === settings.template_slot)
             && html`<option>${settings.template_slot}</option>`}
@@ -586,26 +608,38 @@ function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
         </select></label>
         <label>Minimum <input type="number" required min="0" max=${settings.maximum} value=${settings.minimum}
           disabled=${state.pending}
-          onInput=${(event) => setSettings({ ...settings, minimum: event.currentTarget.valueAsNumber })} /></label>
+          onInput=${(event) => edit({ minimum: event.currentTarget.valueAsNumber })} /></label>
         <label>Maximum <input type="number" required min=${settings.minimum} max="64" value=${settings.maximum}
           disabled=${state.pending}
-          onInput=${(event) => setSettings({ ...settings, maximum: event.currentTarget.valueAsNumber })} /></label>
+          onInput=${(event) => edit({ maximum: event.currentTarget.valueAsNumber })} /></label>
         <label><input type="checkbox" checked=${settings.enabled} disabled=${state.pending}
-          onChange=${(event) => setSettings({ ...settings, enabled: event.currentTarget.checked })} /> Enabled</label>
-        <button type="submit" disabled=${state.pending}>Save pool</button>
+          onChange=${(event) => edit({ enabled: event.currentTarget.checked })} /> Enabled</label>
+        <button type="submit" disabled=${state.pending || stale || (existing && !latest)}>Save pool</button>
       </form>
+      ${stale && html`<p role="status">Pool settings changed while you were editing.
+        <button type="button" disabled=${state.pending} onClick=${() => setDraft(null)}>Discard draft and reload settings</button></p>`}
       ${existing && html`
+        ${availability && html`<p>${availability.ready} ready · ${availability.starting} starting
+          · ${availability.occupied} of ${current.settings.maximum} slots occupied.
+          ${availability.shortfall > 0 && (availability.at_capacity
+            ? "The pool is at capacity and below its ready minimum."
+            : `Ready workers needed: ${availability.shortfall}.`)}
+          ${availability.recovery_blocked && !availability.at_capacity
+            && " No eligible slots are available for automatic recovery."}
+        </p>`}
         <form class="managed-action-row" onSubmit=${(event) => {
           event.preventDefault();
           controls.scalePool(selected, count);
         }}>
           <label>Additional workers <input type="number" required min="1" max="64" value=${count}
             disabled=${state.pending} onInput=${(event) => setCount(event.currentTarget.valueAsNumber)} /></label>
-          <button type="submit" disabled=${state.pending || !page?.pools.find(({ name }) => name === selected)?.enabled}>Scale up</button>
+          <button type="submit" disabled=${state.pending || !latest?.enabled
+            || availability?.at_capacity}>Scale up</button>
         </form>
         ${slots?.length > 0 && html`<ul>${slots.map((slot) => html`<li key=${slot.worker_id}>
           <code>${slot.worker_id}</code> · ${slot.desired}
           · ${slot.process_state ?? (slot.reserved ? "reserved" : "unstarted")}
+          ${slot.ready && " · ready"}
           ${slot.holding && " · holds a ticket"}
         </li>`)}</ul>`}`}
       ${error && html`<p role="alert" class="error">${error.message}</p>`}

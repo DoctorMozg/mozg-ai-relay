@@ -10,7 +10,7 @@ from typing import TypedDict
 
 from mz_relay.clock import iso_utc
 from mz_relay.ext import board_observation
-from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
+from mz_relay.extensions import ExtArgs, ExtensionError, ManagedAccess, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
@@ -496,6 +496,28 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
         and worker.spec is not None
         and WorkerAction.CLAIM in worker.spec.grants.actions
         and access(db, project, worker_id) == "write"
+    )
+
+
+def has_admitted_dispatch(
+    db: sqlite3.Connection, task: sqlite3.Row, access: ManagedAccess | None
+) -> bool:
+    if access is None or task["designated_worker"] != access.attempt.worker_id:
+        return False
+    return (
+        db.execute(
+            "SELECT 1 FROM managed_dispatch_outbox WHERE project=? AND ticket_id=? "
+            "AND worker_id=? AND attempt_id=? AND designation_version=? "
+            "AND state='processed' LIMIT 1",
+            (
+                access.project,
+                task["id"],
+                access.attempt.worker_id,
+                access.attempt.attempt_id,
+                task["version"],
+            ),
+        ).fetchone()
+        is not None
     )
 
 

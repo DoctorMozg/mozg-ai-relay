@@ -324,7 +324,8 @@ class Board:
         db, me = call.db, call.caller
         with data.transaction(db):
             self._tick(call, WorkerAction.CLAIM)
-            if call.managed is not None and not pool_allows_work(db, me.name):
+            draining = call.managed is not None and not pool_allows_work(db, me.name)
+            if draining and task_id is None:
                 raise ExtensionError("conflict", "managed pool worker is draining")
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
@@ -339,6 +340,8 @@ class Board:
                     raise ExtensionError("conflict", f"{task_id} is {task['state']}{holder}")
                 if not data.ready(db, task_id):
                     raise ExtensionError("conflict", f"{task_id} waits on unfinished dependencies")
+                if draining and not data.has_admitted_dispatch(db, task, call.managed):
+                    raise ExtensionError("conflict", "managed pool worker is draining")
             else:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")

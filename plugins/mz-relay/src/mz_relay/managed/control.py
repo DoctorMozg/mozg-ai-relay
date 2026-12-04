@@ -42,7 +42,6 @@ from mz_relay.managed.team_data import (
     EFFECTIVE_WORKER_SELECT,
     _worker,
     current_attempt,
-    pool_allows_work,
     team_records,
     worker_record,
 )
@@ -496,7 +495,6 @@ class ProjectControl:
             or active.ref.attempt_id != row["attempt_id"]
             or active.process_state not in {ProcessState.STARTING, ProcessState.RUNNING}
             or not board_data.may_claim(db, project, worker)
-            or not pool_allows_work(db, worker)
         ):
             return "dispatch_recipient_ineligible"
         try:
@@ -536,7 +534,12 @@ class ProjectControl:
             try:
                 send(
                     ProjectDispatch(
-                        row["principal"], row["project"], row["worker_id"], message_id, row["body"]
+                        row["principal"],
+                        row["project"],
+                        row["worker_id"],
+                        message_id,
+                        row["body"],
+                        attempt_id=row["attempt_id"],
                     )
                 )
             except (OSError, sqlite3.OperationalError) as exc:
@@ -735,6 +738,7 @@ class ProjectControl:
         if action in {"pool_configure", "pool_status"}:
             key = PoolKey(args.text("project"), args.text("pool"))
             project = self._project(key.project)
+            saved_revision = None
             if action == "pool_configure":
                 if arguments.keys() != {
                     "project",
@@ -744,6 +748,7 @@ class ProjectControl:
                     "maximum",
                     "enabled",
                     "operation_id",
+                    "expected_revision",
                 } or not isinstance(arguments["enabled"], bool):
                     raise RelayError("invalid_args", "pool configuration requires exact settings")
                 spec = PoolSpec(
@@ -760,16 +765,24 @@ class ProjectControl:
                         and selection.repo_alias == project.spec.repo_alias
                     ),
                 )
-                self.pools.configure(
-                    key, spec, scope=scope, operation_id=args.message_id("operation_id")
+                saved_revision = self.pools.configure(
+                    key,
+                    spec,
+                    scope=scope,
+                    operation_id=args.message_id("operation_id"),
+                    expected_revision=args.integer("expected_revision", 0, _MAX_REVISION),
                 )
             elif arguments.keys() != {"project", "pool"}:
                 raise RelayError("invalid_args", "pool status requires a project and pool")
+            status = self.deps.supervisor.pool_status(key)
             return {
                 "project_id": key.project,
                 "revision": project.revision,
                 "pool": key.name,
-                "slots": [asdict(slot) for slot in self.pools.slots(key)],
+                "settings": asdict(status.settings),
+                "slots": [asdict(slot) for slot in status.slots],
+                "availability": asdict(status.availability),
+                **({"settings_revision": saved_revision} if saved_revision is not None else {}),
             }
         if action == "list":
             limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)

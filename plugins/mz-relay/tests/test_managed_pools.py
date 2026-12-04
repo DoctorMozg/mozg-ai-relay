@@ -12,7 +12,7 @@ from mz_relay.managed.archive_data import _archive_worker, _worker_wire
 from mz_relay.managed.attempts import AttemptRecords
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProcessState
 from mz_relay.managed.pool_records import PoolDesired, PoolKey, PoolRecords, PoolSpec
-from mz_relay.managed.records import ManagedRecords, MutationScope
+from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from test_managed_records import PROJECT, WORKER, Authority
 from test_managed_records import authority as authority
 from test_managed_records import board_db as board_db
@@ -51,6 +51,63 @@ def test_pool_bounds_explicit_allocations(pools: PoolRecords, scope: MutationSco
     assert pools.slots(BUILD) == ()
     reserved = pools.reserve(BUILD, operation_id="reserve-too-many", count=64, scope=scope)
     assert len(set(reserved)) == 64
+
+
+def test_pool_configuration_compares_revision_and_replays_without_undoing_disable(
+    pools: PoolRecords, scope: MutationScope
+) -> None:
+    enabled = PoolSpec(WORKER.slot_key, 1, 2)
+    assert (
+        pools.configure(
+            BUILD, enabled, scope=scope, expected_revision=0, operation_id="create-settings"
+        )
+        == 1
+    )
+    assert (
+        pools.configure(
+            BUILD,
+            replace(enabled, enabled=False),
+            scope=scope,
+            expected_revision=1,
+            operation_id="disable-settings",
+        )
+        == 2
+    )
+    with pytest.raises(RelayError, match="settings revision"):
+        pools.configure(
+            BUILD,
+            replace(enabled, maximum=3),
+            scope=scope,
+            expected_revision=1,
+            operation_id="stale-settings",
+        )
+    assert (
+        pools.configure(
+            BUILD, enabled, scope=scope, expected_revision=0, operation_id="create-settings"
+        )
+        == 1
+    )
+    (current,) = pools.overview(PROJECT.slug, "", 3)
+    assert not current.enabled
+    assert current.settings_revision == 2
+    assert current.maximum == 2
+
+
+def test_pool_settings_revision_migrates_existing_disabled_pool(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    spec = PoolSpec(WORKER.slot_key, 1, 3, enabled=False)
+    pools.configure(BUILD, spec, scope=scope)
+    with records.connect() as db:
+        db.execute("ALTER TABLE managed_worker_pools DROP COLUMN settings_revision")
+        migrate_managed(db)
+        migrate_managed(db)
+    (pool,) = pools.overview(PROJECT.slug, "", 2)
+    assert not pool.enabled
+    assert pool.settings_revision == 1
+    assert (pool.minimum, pool.maximum) == (1, 3)
+    with pytest.raises(RelayError, match="settings revision"):
+        pools.configure(BUILD, replace(spec, enabled=True), scope=scope, expected_revision=0)
 
 
 def test_pool_reservations_use_separate_identities_and_leave_templates_intact(
