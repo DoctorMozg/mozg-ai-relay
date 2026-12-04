@@ -432,7 +432,11 @@ class RelayService:
         return self._brief(roster, spec)
 
     def _brief(self, roster: Roster, spec: AgentSpec) -> str:
-        peers = [roster.agents[name] for name in sorted(spec.may_send_to) if name in roster.agents]
+        peers = [
+            roster.agents[name]
+            for name in sorted(spec.may_send_to)
+            if name in roster.agents and roster.allows_inbound(name, spec.name)
+        ]
         omitted = bool(roster.projects) and len(peers) > BRIEF_PEER_LIMIT
         if roster.projects:
             peers = [_peer_preview(peer) for peer in peers[:BRIEF_PEER_LIMIT]]
@@ -594,7 +598,9 @@ class RelayService:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
         self._notify()
 
-    def _static_mcp(self, conn: ConnState, args: _Args) -> Registration:
+    def _static_mcp(
+        self, conn: ConnState, args: _Args, *, action: str = "managed control"
+    ) -> Registration:
         reg = self._registration(args)
         if (
             conn.client != "mcp"
@@ -603,7 +609,7 @@ class RelayService:
             or reg.name.startswith(MANAGED_PREFIX)
             or not reg.online
         ):
-            raise AuthError("managed control requires the registered static MCP connection")
+            raise AuthError(f"{action} requires the registered static MCP connection")
         return reg
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
@@ -737,11 +743,36 @@ class RelayService:
 
     def _send(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
-        return self._send_from(roster, self._caller(roster, args), args)
+        source = self._caller(roster, args)
+        to = args.text("to")
+        roster.require_inbound(to, source.name)
+        if to in roster.inbound and not source.name.startswith(MANAGED_PREFIX):
+            reg = self._static_mcp(conn, args, action="restricted peer send")
+            proof = args.optional_text("orchestrator_credential")
+            config = None if proof is None else load_managed_config(self._deps.paths)
+            if (
+                config is None
+                or proof is None
+                or reg.harness is not source.harness
+                or not config.authenticates_orchestrator(source.name, proof)
+            ):
+                log.info("inbound capability check refused %s -> %s", source.name, to)
+                raise AuthError(
+                    "restricted peer send requires the caller's orchestrator capability"
+                )
+        return self._send_from(roster, source, args)
+
+    def _require_operator_proof(self, args: _Args) -> None:
+        proof = args.optional_text("operator_credential")
+        config = None if proof is None else load_managed_config(self._deps.paths)
+        if config is None or proof is None or config.authorize_operator(proof) is None:
+            raise AuthError("restricted route requires the operator capability")
 
     def _send_as_user(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "send_as_user")
         roster = self.effective_roster()
+        if args.text("to") in roster.inbound:
+            self._require_operator_proof(args)
         result = self._send_from(roster, UserSender(may_send_to=frozenset(roster.agents)), args)
         self._notify()
         return result
@@ -757,6 +788,7 @@ class RelayService:
             source = self._deps.roster.current().agents.get(dispatch.source)
             if source is None:
                 raise AuthError("project dispatch requires a static orchestrator")
+            roster.require_inbound(dispatch.worker, source.name)
             args = _Args(
                 "project_dispatch",
                 {
@@ -845,7 +877,10 @@ class RelayService:
     ) -> dict[str, object]:
         env = row.envelope
         requested = args.raw("to")
-        if any(
+        restricted = env.to in roster.inbound
+        if restricted and requested != env.to:
+            raise PolicyViolation("not_allowed", "inbound policy requires the original recipient")
+        if restricted or any(
             isinstance(name, str) and name.startswith(MANAGED_PREFIX)
             for name in (env.source, env.to, requested)
         ):
@@ -867,7 +902,7 @@ class RelayService:
                     )
                 )
             ):
-                raise EnvelopeError("managed send id belongs to a different message")
+                raise EnvelopeError("send id belongs to a different message")
         log.info("send %s from %s repeats a stored message", env.id, env.source)
         return self._send_result(roster, row, dedupe=True)
 
@@ -921,7 +956,11 @@ class RelayService:
                 {
                     **spec.card(),
                     "online": name in online,
-                    "may_receive_from_me": me is not None and name in me.may_send_to,
+                    "may_receive_from_me": (
+                        me is not None
+                        and name in me.may_send_to
+                        and roster.allows_inbound(name, me.name)
+                    ),
                 }
             )
         result: dict[str, object] = {"agents": agents}
@@ -1166,6 +1205,8 @@ class RelayService:
             raise NotFound("not_found", f"no message {msg_id} from {source}")
         now = self._deps.clock.now()
         if decision == "approve":
+            if row.envelope.to in self._deps.roster.current().inbound:
+                self._require_operator_proof(args)
             change = StatusChange(Status.QUEUED, next_attempt_at=now)
         else:
             change = StatusChange(Status.DENIED, reason=reason)

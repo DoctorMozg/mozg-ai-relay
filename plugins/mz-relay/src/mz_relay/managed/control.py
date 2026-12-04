@@ -238,6 +238,7 @@ class ProjectControl:
             call.scope, operation, (selection.action, slug, ticket, worker)
         )
         with self.records.connect() as db, board_data.transaction(db):
+            self.deps.roster.current().require_inbound(worker, principal)
             row = db.execute(
                 "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
                 (principal, operation),

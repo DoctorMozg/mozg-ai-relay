@@ -34,7 +34,7 @@ from mz_relay.protocol import MAX_LINE_BYTES
 from mz_relay.roster import USER_NAME, Harness, Label
 from mz_relay.store import StatusChange, Store
 from mz_relay.ui_server import MAX_BODY_BYTES
-from relay_rig import BIN, PROC_WAIT_S, reap, running_daemon, wait_until
+from relay_rig import BIN, PROC_WAIT_S, envelope, reap, running_daemon, wait_until
 from test_managed_archive import destination as destination
 from test_managed_archive import isolated_fixture_git as isolated_fixture_git
 from test_managed_archive import sql_rows
@@ -47,6 +47,7 @@ MANAGED = "/api/managed"
 CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "op-create"}
 NOTE = {"project": "team", "title": "Decision", "body": "Keep the relay local"}
 URL_PATTERN = re.compile(r"http://127\.0\.0\.1:[0-9]+/\?token=[\w-]+")
+FORGED_OPERATOR_PROOF = "browser-proof"
 
 
 @dataclass
@@ -176,12 +177,21 @@ class DaemonUi:
             assert b'content="0;url=/"' in html
         self.browser.cookie = cookie.split(";", 1)[0]
 
-    def assert_clean_logs(self) -> None:
+    def assert_clean_logs(self, *, standalone: bool = False) -> None:
         assert self.process.returncode is not None
-        for capture in (self.stdout, self.stderr):
-            output = capture.read_text()
-            assert OPERATOR not in output
-            assert self.token not in output
+        stdout, stderr = self.stdout.read_text(), self.stderr.read_text()
+        forbidden = (self.browser.cookie, OPERATOR, FORGED_OPERATOR_PROOF)
+        if any(value and (value in stdout or value in stderr) for value in forbidden):
+            pytest.fail("UI output contained the session cookie or an operator proof")
+        if standalone:
+            launch = f"mz-relay UI: http://127.0.0.1:{self.browser.port}/?token={self.token}\n"
+            lines = stdout.splitlines(keepends=True)
+            if lines.count(launch) != 1:
+                pytest.fail("standalone UI did not print exactly one expected sign-in line")
+            lines.remove(launch)
+            stdout = "".join(lines)
+        if self.token in stdout or self.token in stderr:
+            pytest.fail("UI diagnostics contained the sign-in token")
 
 
 def home_for(files: ManagedFiles, env: Mapping[str, str]) -> Home:
@@ -623,6 +633,74 @@ def test_ui_startup_failure_respects_daemon_ownership(
         cleanup.assert_not_called()
     else:
         cleanup.assert_called_once_with()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])
+def test_bound_operator_browser_routes(
+    managed_home: Home, managed_files: ManagedFiles, operator_tty: int, standalone: bool
+) -> None:
+    managed_home.paths.roster.write_text(managed_files.roster + '\n[inbound]\nbob = ["alice"]\n')
+    if standalone:
+        managed_home.connect(managed_home.start()).close()
+    operator_key = managed_files.config.with_name("operator.key")
+    with launch_ui(managed_home, operator_tty, standalone=standalone) as ui:
+        browser = ui.browser
+        send = {"to": "bob", "body": "Browser operator request"}
+        now = time.time()
+        approved, still_held, ordinary = new_id(), new_id(), new_id()
+        with closing(Store(managed_home.paths.db)) as store:
+            for msg_id, recipient in ((approved, "bob"), (still_held, "bob"), (ordinary, "alice")):
+                store.insert_message(
+                    envelope(msg_id, to=recipient, at=now), Status.HELD, now, next_attempt_at=None
+                )
+            approve = {"source": "alice", "id": approved, "decision": "approve"}
+            browser.expect(401, "/api/send", send)
+            browser.expect(401, "/api/decide", approve)
+            ui.sign_in()
+            foreign = {"Origin": "http://other.example"}
+            browser.expect(403, "/api/send", send, headers=foreign)
+            browser.expect(403, "/api/decide", approve, headers=foreign)
+            assert browser.ok("/api/send", send)["status"] == "queued"
+            # A browser field cannot replace the locally loaded proof.
+            browser_proof = {"operator_credential": FORGED_OPERATOR_PROOF}
+            assert browser.ok("/api/decide", {**approve, **browser_proof})["status"] == "queued"
+
+            approve = {**approve, "id": still_held}
+            before = store.get("alice", still_held)
+            assert before is not None
+            assert before.status is Status.HELD
+            user_ids = {
+                row.envelope.id for row in store.log(None, 10) if row.envelope.source == USER_NAME
+            }
+            operator_key.write_text("invalid proof\n")
+            # Sending loads the managed roster. Approval checks the stored recipient.
+            denied_send = browser.expect(403, "/api/send", send)
+            denied_approval = browser.expect(403, "/api/decide", approve)
+            assert wire_object(denied_send["error"])["code"] == "managed_config_invalid"
+            assert wire_object(denied_approval["error"])["code"] == "bad_token"
+
+            operator_key.unlink()
+            for path, payload in (("/api/send", send), ("/api/decide", approve)):
+                denied = browser.expect(403, path, {**payload, **browser_proof})
+                assert wire_object(denied["error"])["code"] == "bad_token"
+
+            managed_files.config.unlink()
+            for path, payload in (("/api/send", send), ("/api/decide", approve)):
+                denied = browser.expect(403, path, payload)
+                assert wire_object(denied["error"])["code"] == "bad_token"
+            assert {
+                row.envelope.id for row in store.log(None, 10) if row.envelope.source == USER_NAME
+            } == user_ids
+            assert store.get("alice", still_held) == before
+
+            assert browser.ok("/api/send", {**send, "to": "alice"})["status"] == "queued"
+            assert browser.ok("/api/decide", {**approve, "id": ordinary})["status"] == "queued"
+            deny = {**approve, "decision": "deny", "reason": "Keep this held request out"}
+            assert browser.ok("/api/decide", deny)["status"] == "denied"
+            result = store.get("alice", still_held)
+            assert result is not None
+            assert result.reason == deny["reason"]
+    ui.assert_clean_logs(standalone=standalone)
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])

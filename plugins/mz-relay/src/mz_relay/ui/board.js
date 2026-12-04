@@ -98,7 +98,7 @@ function Card({ task, onOpen }) {
 
 function Drawer({ id, projectId, available, api, agents, act, tick, onClose, entryFocus }) {
   const [result, setResult] = useState(null);
-  const [priority, setPriority] = useState("");
+  const [priorityDraft, setPriorityDraft] = useState(null);
   const [reason, setReason] = useState("");
   const heading = useRef(null);
   const needsFocus = useRef(true);
@@ -112,7 +112,6 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
         return;
       }
       setResult({ detail });
-      setPriority(String(detail.task.priority));
     }, (error) => {
       if (current) setResult(error.status === 404 || error.code === "not_found"
         ? { missing: true }
@@ -123,6 +122,12 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
   const missing = !available || result?.missing;
   const detail = !missing && result?.detail;
   const t = detail?.task;
+  const priority = priorityDraft ?? String(t?.priority ?? "");
+  const savePriority = async () => {
+    if (await act("reprioritize", { id, priority: Number(priority) })) {
+      setPriorityDraft((draft) => draft === priorityDraft ? null : draft);
+    }
+  };
   const settled = missing || Boolean(result);
   useLayoutEffect(() => {
     if (!settled) return;
@@ -160,8 +165,8 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
       </div>
       <div class="actions">
         <input type="number" min="-100" max="100" aria-label="Priority" value=${priority}
-          onInput=${(e) => setPriority(e.target.value)} />
-        <button onClick=${() => act("reprioritize", { id, priority: Number(priority) })}>Set priority</button>
+          onInput=${(e) => setPriorityDraft(e.target.value)} />
+        <button onClick=${savePriority}>Set priority</button>
       </div>
       ${t.state !== "cancelled" && html`
         <div class="actions">

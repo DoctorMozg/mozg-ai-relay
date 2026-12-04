@@ -13,7 +13,7 @@ from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
-from mz_relay.errors import IdentityError, PathError, RosterError
+from mz_relay.errors import IdentityError, PathError, PolicyViolation, RosterError
 from mz_relay.paths import expand_home
 
 log = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ POLICY_RANGES: Mapping[str, tuple[int, int]] = {
     "default_ttl_s": (60, 604800),
 }
 POLICY_KEYS = frozenset({"hold_corporate_to_personal", *POLICY_RANGES})
-TOP_LEVEL_KEYS = frozenset({"version", "policy", "extensions", "agents"})
+TOP_LEVEL_KEYS = frozenset({"version", "policy", "extensions", "agents", "inbound"})
 EXTENSION_KEYS = frozenset({"enabled"})
 EXTENSION_NAME_RE = re.compile(r"[a-z][a-z0-9]{0,15}")
 COMMON_AGENT_KEYS = frozenset(
@@ -112,6 +112,16 @@ class Roster:
     attempts: Mapping[str, str] = field(default_factory=dict)
     projects: Mapping[str, str] = field(default_factory=dict)
     attempt_scope: Callable[[str], AbstractContextManager[str | None]] | None = None
+    inbound: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def allows_inbound(self, recipient: str, caller: str) -> bool:
+        allowed = self.inbound.get(recipient)
+        return allowed is None or caller in allowed
+
+    def require_inbound(self, recipient: str, caller: str) -> None:
+        if not self.allows_inbound(recipient, caller):
+            log.info("inbound policy refused %s -> %s", caller, recipient)
+            raise PolicyViolation("not_allowed", f"inbound policy refuses {caller} -> {recipient}")
 
     def fence_for(self, name: str) -> AbstractContextManager[str | None]:
         if self.attempt_scope is None or not name.startswith(MANAGED_PREFIX):
@@ -147,7 +157,38 @@ class _RosterParser:
         names = frozenset(agents_table)
         agents = {name: self.parse_agent(name, raw, names) for name, raw in agents_table.items()}
         extensions = self.parse_extensions(self.table(doc, "extensions", required=False))
-        return Roster(agents=MappingProxyType(agents), policy=policy, extensions=extensions)
+        inbound = self.parse_inbound(self.table(doc, "inbound", required=False), names)
+        return Roster(
+            agents=MappingProxyType(agents),
+            policy=policy,
+            extensions=extensions,
+            inbound=MappingProxyType(inbound),
+        )
+
+    def parse_inbound(
+        self, raw: Mapping[str, object], names: frozenset[str]
+    ) -> dict[str, frozenset[str]]:
+        # Managed worker IDs come from the Board and may be configured before registration.
+        def valid_name(name: str) -> bool:
+            return name in names or (
+                name.startswith(MANAGED_PREFIX)
+                and len(name) > len(MANAGED_PREFIX)
+                and NAME_RE.fullmatch(name) is not None
+            )
+
+        result: dict[str, frozenset[str]] = {}
+        for recipient, callers in raw.items():
+            key = f"inbound.{recipient}"
+            if not valid_name(recipient):
+                raise self.error(key, f"{key} must name a roster agent or managed worker ID")
+            if not isinstance(callers, list) or not all(
+                isinstance(caller, str) and valid_name(caller) for caller in callers
+            ):
+                raise self.error(key, f"{key} must list roster names or managed worker IDs")
+            if recipient in callers or len(set(callers)) != len(callers):
+                raise self.error(key, f"{key} must contain distinct caller names other than itself")
+            result[recipient] = frozenset(callers)
+        return result
 
     def parse_extensions(self, raw: Mapping[str, object]) -> tuple[str, ...]:
         unknown = sorted(set(raw) - EXTENSION_KEYS)
