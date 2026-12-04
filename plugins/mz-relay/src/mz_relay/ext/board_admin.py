@@ -216,7 +216,7 @@ def designate_worker(
     admit: Callable[[AttemptRef], None] | None = None,
 ) -> AttemptRef:
     """Designate an open ticket in the caller's board transaction."""
-    from mz_relay.managed.team_data import current_attempt
+    from mz_relay.managed.team_data import current_attempt, pool_allows_work
 
     if not db.in_transaction:
         raise ValueError("designating a worker requires a board transaction")
@@ -227,6 +227,8 @@ def designate_worker(
         raise ExtensionError("conflict", f"{ticket} must be open to designate a worker")
     if not data.managed_project(db, project) or not data.may_claim(db, project, worker_id):
         raise ExtensionError("not_allowed", f"{worker_id} is not eligible to claim in {project}")
+    if not pool_allows_work(db, worker_id):
+        raise ExtensionError("conflict", "managed pool worker is draining")
     current = current_attempt(db, worker_id)
     if current is None or current.process_state not in (
         ProcessState.STARTING,

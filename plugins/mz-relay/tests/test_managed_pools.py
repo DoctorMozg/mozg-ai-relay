@@ -9,6 +9,7 @@ from threading import Barrier
 import pytest
 from mz_relay.errors import RelayError
 from mz_relay.managed.archive_data import _archive_worker, _worker_wire
+from mz_relay.managed.attempts import AttemptRecords
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProcessState
 from mz_relay.managed.pool_records import PoolDesired, PoolKey, PoolRecords, PoolSpec
 from mz_relay.managed.records import ManagedRecords, MutationScope
@@ -379,3 +380,93 @@ def test_pool_mutations_authorize_exact_actions_and_replay_scope(pools: PoolReco
         pools.reserve(BUILD, operation_id="guarded-start", count=1, scope=editor)
     assert no_replay.value.code == "not_allowed"
     assert pools.reserve(BUILD, operation_id="guarded-start", count=1, scope=starter) == (reserved,)
+
+
+def test_pool_scale_materializes_exact_jobs_without_team_start_bypass(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    attempts = AttemptRecords(records)
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 1, 2), scope=scope)
+    jobs = pools.queue(BUILD, count=2, operation_id="queue-pair", scope=scope, owner="relay")
+    restarted = PoolRecords(ManagedRecords(records.board_db))
+    assert (
+        restarted.queue(BUILD, count=2, operation_id="queue-pair", scope=scope, owner="other").jobs
+        == jobs.jobs
+    )
+    assert len(jobs.jobs) == 2
+    members = attempts.status(PROJECT.slug)
+    assert {member.job_id for member in members} == set(jobs.jobs)
+    assert len({member.attempt.ref.worker_id for member in members}) == 2
+    assert {member.attempt.process_state for member in members} == {ProcessState.STARTING}
+    for member in members:
+        worker_id = member.attempt.ref.worker_id
+        worker = records.worker(worker_id)
+        assert worker is not None
+        assert worker.spec == replace(WORKER, slot_key=worker_id)
+        with pytest.raises(RelayError):
+            attempts.start_worker(
+                PROJECT.slug,
+                0,
+                worker_id=worker_id,
+                operation_id="bypass-start",
+                scope=scope,
+                owner="relay",
+            )
+    assert len(records.team(PROJECT.slug)) == 2
+    with pytest.raises(RelayError, match="insufficient"):
+        pools.queue(BUILD, count=1, operation_id="queue-extra", scope=scope, owner="relay")
+    assert len(attempts.status(PROJECT.slug)) == 2
+
+
+def test_pool_scale_checks_selected_scope_before_allocation(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    attempts = AttemptRecords(records)
+    pools.configure(REVIEW, PoolSpec(REVIEWER.slot_key, 0, 1), scope=scope)
+    limited = MutationScope(
+        "planner",
+        lambda selected: (
+            selected.project == PROJECT.slug
+            and selected.profile_ids == frozenset({WORKER.profile_id})
+        ),
+    )
+    with pytest.raises(RelayError, match="not authorized"):
+        pools.queue(REVIEW, count=1, operation_id="queue-review", scope=limited, owner="relay")
+    assert pools.slots(REVIEW) == ()
+    assert attempts.status(PROJECT.slug) == ()
+    assert pools.queue(
+        REVIEW, count=1, operation_id="queue-review", scope=scope, owner="relay"
+    ).created
+
+
+def test_pool_scale_concurrent_jobs_include_starting_and_draining_in_cap(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    attempts = AttemptRecords(records)
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 0, 4), scope=scope)
+    barrier = Barrier(2)
+
+    def scale(operation: str) -> tuple[str, ...]:
+        separate = PoolRecords(ManagedRecords(records.board_db))
+        barrier.wait(timeout=5)
+        return separate.queue(
+            BUILD, count=3, operation_id=operation, scope=scope, owner="relay"
+        ).jobs
+
+    successes = []
+    errors = []
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        requests = [executor.submit(scale, f"parallel-{number}") for number in (1, 2)]
+        for request in requests:
+            try:
+                successes.append(request.result(timeout=10))
+            except RelayError as refused:
+                errors.append(refused.code)
+    (jobs,) = successes
+    assert errors == ["conflict"]
+    assert len(jobs) == 3
+    assert {row.job_id for row in attempts.status(PROJECT.slug)} == set(jobs)
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 1, 2), scope=scope)
+    assert sum(slot.occupies_capacity for slot in pools.slots(BUILD)) == 3
+    with pytest.raises(RelayError, match="insufficient"):
+        pools.queue(BUILD, count=1, operation_id="must-wait", scope=scope, owner="relay")

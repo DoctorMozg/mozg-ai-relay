@@ -21,6 +21,7 @@ from mz_relay.extensions import (
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
 from mz_relay.managed.contracts import WorkerAction
+from mz_relay.managed.team_data import pool_allows_work
 from mz_relay.roster import AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
 
@@ -323,6 +324,8 @@ class Board:
         db, me = call.db, call.caller
         with data.transaction(db):
             self._tick(call, WorkerAction.CLAIM)
+            if call.managed is not None and not pool_allows_work(db, me.name):
+                raise ExtensionError("conflict", "managed pool worker is draining")
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
                 if data.retire_ineligible_reservations(

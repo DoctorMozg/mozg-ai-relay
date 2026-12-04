@@ -807,6 +807,8 @@ class RelayService:
             "create",
             "team_save",
             "start",
+            "pool_configure",
+            "pool_scale",
             "restart",
             "stop",
             "notes_add",
@@ -966,14 +968,28 @@ class RelayService:
         due = now if decision.status is Status.QUEUED else None
         # A held done closes only once the user approves it; see _decide.
         closes = req.kind is Kind.DONE and decision.status is not Status.HELD
+        runtime = self._deps.runtime
+        managed_request = (
+            runtime is not None
+            and req.to.startswith(MANAGED_PREFIX)
+            and req.kind is Kind.REQUEST
+            and req.in_reply_to is None
+        )
         try:
-            store.insert_message(
-                env,
-                decision.status,
-                now,
-                next_attempt_at=due,
-                close_by=source.name if closes else None,
-            )
+            # Keep a new work request ordered against pool disable, including send-as-user.
+            with self.project_lock() if managed_request else nullcontext():
+                if managed_request and runtime is not None and not runtime.allows_new_work(req.to):
+                    raced = store.get(source.name, msg_id)
+                    if raced is not None:
+                        return self._send_replay(roster, source, args, raced)
+                    raise RelayError("conflict", "managed pool worker is draining")
+                store.insert_message(
+                    env,
+                    decision.status,
+                    now,
+                    next_attempt_at=due,
+                    close_by=source.name if closes else None,
+                )
         except DuplicateMessage:
             # A concurrent resend of the same id won the insert; answer as its dedupe.
             raced = store.get(source.name, msg_id)

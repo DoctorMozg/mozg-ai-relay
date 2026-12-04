@@ -28,6 +28,7 @@ from mz_relay.managed.contracts import (
     WorkerSpec,
 )
 from mz_relay.managed.driver import DriverEvent, wire_items, wire_text
+from mz_relay.managed.pool_records import MAX_POOL_SLOTS, PoolKey, PoolRecords, PoolSpec
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -38,8 +39,10 @@ from mz_relay.managed.records import (
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import (
     _WORKER_SELECT,
+    EFFECTIVE_WORKER_SELECT,
     _worker,
     current_attempt,
+    pool_allows_work,
     team_records,
     worker_record,
 )
@@ -68,6 +71,12 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
         "workers": {"type": "array", "items": {"type": "object"}},
     },
     ControlAction.START: {**_PROJECT, **_REVISION, **_WRITE},
+    ControlAction.POOL_SCALE: {
+        **_PROJECT,
+        **_WRITE,
+        "pool": _STRING,
+        "count": {"type": "integer", "minimum": 1, "maximum": MAX_POOL_SLOTS},
+    },
     ControlAction.STATUS: {**_PROJECT, **_PAGE_FIELDS},
     ControlAction.DISPATCH: {
         **_PROJECT,
@@ -93,6 +102,7 @@ _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
     ControlAction.TEAM_SAVE: "Replace the desired worker team at the specified revision.",
     ControlAction.START: "Queue missing worker attempts for the authorized project revision.",
+    ControlAction.POOL_SCALE: "Start additional exact workers in a configured project pool.",
     ControlAction.STATUS: "Read a bounded snapshot of a managed project.",
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
     ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
@@ -145,6 +155,7 @@ class ProjectControl:
     def __init__(self, deps: ControlDeps) -> None:
         self.deps = deps
         self.records = deps.records
+        self.pools = PoolRecords(self.records)
         with self.records.connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS managed_dispatch_outbox(
                 message_id TEXT PRIMARY KEY, principal TEXT NOT NULL, operation_id TEXT NOT NULL,
@@ -194,13 +205,15 @@ class ProjectControl:
                 raise RelayError("invalid_args", str(exc)) from exc
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
+        if action is ControlAction.POOL_SCALE:
+            return self.pools.selection(PoolKey(slug, args.text("pool")))
         project = self._project(slug)
         if action in {ControlAction.STATUS, ControlAction.SAVE, ControlAction.EXPORT}:
             with self.records.connect() as db:
                 profiles = frozenset(
                     row["profile_id"]
                     for row in db.execute(
-                        "SELECT DISTINCT profile_id FROM managed_workers "
+                        f"SELECT DISTINCT profile_id FROM ({EFFECTIVE_WORKER_SELECT}) "
                         "WHERE project=? AND profile_id IS NOT NULL",
                         (slug,),
                     )
@@ -233,6 +246,18 @@ class ProjectControl:
             return self.deps.archive.save(call, operation)
         if action is ControlAction.SET_ACCESS:
             return self._set_access(call, operation)
+        if action is ControlAction.POOL_SCALE:
+            key = PoolKey(slug, args.text("pool"))
+            count = args.integer("count", 1, MAX_POOL_SLOTS)
+            jobs = self.deps.supervisor.scale_pool(
+                key, operation_id=operation, scope=call.scope, count=count
+            )
+            return {
+                "project_id": slug,
+                "pool": key.name,
+                "jobs": list(jobs),
+                "revision": self._project(slug).revision,
+            }
         if action is ControlAction.CREATE:
             assert call.selection.repo_alias is not None
             spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
@@ -471,6 +496,7 @@ class ProjectControl:
             or active.ref.attempt_id != row["attempt_id"]
             or active.process_state not in {ProcessState.STARTING, ProcessState.RUNNING}
             or not board_data.may_claim(db, project, worker)
+            or not pool_allows_work(db, worker)
         ):
             return "dispatch_recipient_ineligible"
         try:
@@ -570,7 +596,8 @@ class ProjectControl:
             workers = db.execute(
                 "SELECT worker_id,slot_key,profile_id,"
                 "json_extract(launch_spec,'$.harness') AS harness,"
-                "substr(json_extract(launch_spec,'$.role'),1,?) AS role FROM managed_workers "
+                "substr(json_extract(launch_spec,'$.role'),1,?) AS role "
+                f"FROM ({EFFECTIVE_WORKER_SELECT}) "
                 "WHERE project=? AND profile_id IS NOT NULL AND worker_id>? "
                 "ORDER BY worker_id LIMIT ?",
                 (_STATUS_PREVIEW_CHARS, slug, after or "", limit + 1),
@@ -693,6 +720,57 @@ class ProjectControl:
         restart: Callable[[RestartApproval], str],
     ) -> dict[str, object]:
         args = _Args(action, arguments)
+        if action == "pool_list":
+            if arguments.keys() - {"project", "after", "limit"}:
+                raise RelayError("invalid_args", "invalid pool list arguments")
+            project = self._project(args.text("project"))
+            limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
+            after = args.optional_text("after") or ""
+            pools = self.pools.overview(project.spec.slug, after, limit + 1)
+            return {
+                "project_id": project.spec.slug,
+                "pools": [asdict(pool) for pool in pools[:limit]],
+                "next_cursor": pools[limit - 1].name if len(pools) > limit else None,
+            }
+        if action in {"pool_configure", "pool_status"}:
+            key = PoolKey(args.text("project"), args.text("pool"))
+            project = self._project(key.project)
+            if action == "pool_configure":
+                if arguments.keys() != {
+                    "project",
+                    "pool",
+                    "template_slot",
+                    "minimum",
+                    "maximum",
+                    "enabled",
+                    "operation_id",
+                } or not isinstance(arguments["enabled"], bool):
+                    raise RelayError("invalid_args", "pool configuration requires exact settings")
+                spec = PoolSpec(
+                    args.text("template_slot"),
+                    args.integer("minimum", 0, MAX_POOL_SLOTS),
+                    args.integer("maximum", 0, MAX_POOL_SLOTS),
+                    arguments["enabled"],
+                )
+                scope = MutationScope(
+                    "user",
+                    lambda selection: (
+                        selection.action is ControlAction.TEAM_SAVE
+                        and selection.project == key.project
+                        and selection.repo_alias == project.spec.repo_alias
+                    ),
+                )
+                self.pools.configure(
+                    key, spec, scope=scope, operation_id=args.message_id("operation_id")
+                )
+            elif arguments.keys() != {"project", "pool"}:
+                raise RelayError("invalid_args", "pool status requires a project and pool")
+            return {
+                "project_id": key.project,
+                "revision": project.revision,
+                "pool": key.name,
+                "slots": [asdict(slot) for slot in self.pools.slots(key)],
+            }
         if action == "list":
             limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
             after = args.optional_text("after") or ""

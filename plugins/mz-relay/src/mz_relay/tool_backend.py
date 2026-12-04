@@ -56,6 +56,7 @@ CONTROL_TOOLS = {
         ControlAction.CREATE,
         ControlAction.TEAM_SAVE,
         ControlAction.START,
+        ControlAction.POOL_SCALE,
         ControlAction.STATUS,
         ControlAction.DISPATCH,
         ControlAction.SAVE,

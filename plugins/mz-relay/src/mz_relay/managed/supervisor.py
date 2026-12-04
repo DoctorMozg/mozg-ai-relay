@@ -38,6 +38,7 @@ from mz_relay.managed.keeper_client import (
     ProcessIdentity,
     read_record,
 )
+from mz_relay.managed.pool_records import PoolKey, PoolRecords
 from mz_relay.managed.records import ManagedRecords, MutationScope
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prepare_workspace
@@ -121,6 +122,21 @@ class ManagedSupervisor:
         self._reconcile_after: dict[str, str] = {}
         self._probes: dict[AttemptRef, _Probe] = {}
 
+    def scale_pool(
+        self,
+        key: PoolKey,
+        *,
+        operation_id: str,
+        scope: MutationScope,
+        count: int | None = None,
+    ) -> tuple[str, ...]:
+        result = PoolRecords(self.records).queue(
+            key, operation_id=operation_id, scope=scope, owner=self._owner, count=count
+        )
+        if result.created:
+            self.deps.notify(key.project)
+        return result.jobs
+
     def start_team(
         self, project: str, revision: int, *, operation_id: str, scope: MutationScope
     ) -> tuple[str, ...]:
@@ -199,8 +215,16 @@ class ManagedSupervisor:
             for row in page:
                 if row.attempt.process_state in DEAD or row.stage is None:
                     continue
-                if row.stage is LaunchStage.QUEUED and row.owner == self._owner:
-                    self._launch(project, row)
+                if row.stage is LaunchStage.QUEUED:
+                    queued = (
+                        row
+                        if row.owner == self._owner
+                        else self.attempts.adopt_queued_pool(row, self._owner)
+                    )
+                    if queued is None:
+                        self._fail(project, row, "interrupted_before_launch", ProcessState.LOST)
+                    else:
+                        self._launch(project, queued)
                 elif row.stage is LaunchStage.HANDED_OFF:
                     self._observe(project, row)
                 else:
@@ -273,7 +297,11 @@ class ManagedSupervisor:
             if not self._save(project, row, handed_off):
                 return
             row = handed_off
-            keeper.start()
+            with self.attempts.spawn_admission(ref) as allowed:
+                if allowed:
+                    keeper.start()
+            if not allowed:
+                self.finish_close(project, row, stopped=False)
         except (RelayError, OSError, ValueError):
             if row.stage is LaunchStage.HANDED_OFF:
                 self._observe(project, row)
