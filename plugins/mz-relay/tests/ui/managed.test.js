@@ -894,7 +894,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -955,6 +955,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       return;
     }
     if (url.pathname === "/api/state") {
+      if (relayStateError) return json({ error: { message: "Relay state read failed" } }, 503);
       return json({
         status: { agents: [{ name: "roster-agent", online: true }], extensions: ["board", "notes"], pid: 42, version: "fixture" },
         peers: { agents: [{ name: "roster-agent", label: "personal", harness: "codex", role: "builder" }] },
@@ -962,6 +963,17 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
+    if (url.pathname === "/api/ext/board/projects") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { after } = JSON.parse(Buffer.concat(chunks));
+      const next = boardProjects.findIndex((name) => !after || name > after);
+      const page = next < 0 ? [] : boardProjects.slice(next, next + 1);
+      return json({
+        projects: page.map(boardProject),
+        next_cursor: next >= 0 && next + 1 < boardProjects.length ? page[0] : null,
+      });
+    }
     if (url.pathname === "/api/ext/board/overview") return json({ projects: boardProjects.map(boardProject), tasks: boards });
     if (url.pathname === "/api/ext/board/task") {
       const chunks = [];
@@ -1390,6 +1402,7 @@ test("renders explicit inbox and other-channel receipts and leaves unknown sende
 
 for (const [label, catalogError, notice, controls] of [
   ["setup", { status: 404, error: { code: "managed_setup_required" } }, /managed\.toml/i, false],
+  ["lost sign-in", { status: 401, error: { message: "not signed in" } }, /reopen.*sign-in/i, false],
   ["permission denied", { status: 403, error: { code: "bad_token", message: "operator capability required" } }, /operator capability required/i, false],
   ["failed request", { status: 503, error: { code: "daemon_unavailable", message: "relay fixture offline" } }, /relay fixture offline.*retry/is, false],
   ["empty catalog", null, /no managed projects yet/i, true],
@@ -1414,3 +1427,16 @@ for (const [label, catalogError, notice, controls] of [
     }
   });
 }
+
+test("failed initial relay read cannot present an empty roster or timeline", browserOnly, async (t) => {
+  const ui = await serveUi(t, {
+    catalogError: { status: 404, error: { code: "managed_setup_required" } },
+    relayStateError: true,
+  });
+  const browser = await openChrome(t, chrome);
+  await browser.navigate(ui.url);
+  await browser.until(`!!${nav("dashboard")}`);
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(hasText(dashboard, /relay activity is unavailable/i));
+  assert.equal(await browser.evaluate(hasText(dashboard, /No messages|0\/0 online/i)), false);
+});

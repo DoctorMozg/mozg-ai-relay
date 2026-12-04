@@ -526,6 +526,27 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     browser.expect(404, f"{MANAGED}/unlisted", {})
 
 
+def test_dashboard_board_catalog_contains_only_project_summaries(signed_in_ui: DaemonUi) -> None:
+    browser = signed_in_ui.browser
+    route = "/api/ext/board/projects"
+    browser.ok(
+        "/api/ext/board/create_project",
+        {"name": "atlas", "title": "Atlas", "default_access": "none"},
+    )
+    browser.expect(401, route, {}, headers={"Cookie": ""})
+    result = browser.ok(route, {})
+    assert result == {
+        "text": "1 projects",
+        "projects": [{"name": "atlas", "title": "Atlas", "archived": False}],
+        "next_cursor": None,
+    }
+    assert browser.ok(route, {"after": "atlas"}) == {
+        "text": "0 projects",
+        "projects": [],
+        "next_cursor": None,
+    }
+
+
 def test_missing_managed_configuration_is_distinct_from_invalid_credentials(
     signed_in_ui: DaemonUi, managed_files: ManagedFiles
 ) -> None:

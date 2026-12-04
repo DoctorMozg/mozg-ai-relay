@@ -69,15 +69,17 @@ export function createManagedDashboard({ api }) {
 
   function resetForAccessError(error) {
     const needsSetup = error.code === "managed_setup_required";
-    const denied = error.status === 401 || error.code === "bad_token" || error.code === "managed_config_invalid";
-    if (!needsSetup && !denied) return false;
+    const signedOut = error.status === 401;
+    const denied = error.code === "bad_token" || error.code === "managed_config_invalid";
+    if (!needsSetup && !denied && !signedOut) return false;
+    const status = needsSetup ? "setup" : signedOut ? "signed-out" : "denied";
     ++catalogRequest;
     ++snapshotGeneration;
     pendingCatalogPage = false;
     pendingActionProject = null;
     update({
-      status: needsSetup ? "setup" : "denied",
-      catalogRebuildError: denied ? { ...readError(error, reconcile), status: "denied" } : null,
+      status,
+      catalogRebuildError: needsSetup ? null : { ...readError(error, reconcile), status },
       catalogPageError: null, projectError: null,
       projects: [], projectId: null, projectCursor: null, snapshot: null,
       catalogLoaded: false, loadingProjects: false, loadingWorkers: false, missingProjectId: null,
@@ -648,6 +650,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
       ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
       ${state.error && html`<p role="alert" class="error">
+        ${status === "signed-out" ? "Your relay browser session ended. Reopen the launcher’s sign-in page. " : ""}
         ${status === "denied" ? "Managed access denied. Check the local operator capability. " : ""}${state.error.message}
         <button disabled=${state.retrying} onClick=${dashboard.retry}>Retry</button></p>`}
       ${status === "setup" && html`

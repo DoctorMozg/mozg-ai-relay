@@ -13,6 +13,7 @@ from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 from mz_relay.managed.contracts import ProcessState
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+PROJECT_PAGE_SIZE = 100
 
 
 def insert_project(
@@ -138,6 +139,7 @@ class BoardAdmin:
             HumanAction("approve", self.approve),
             HumanAction("cancel", self.cancel),
             HumanAction("overview", self.overview, mutates=False),
+            HumanAction("projects", self.projects, mutates=False),
             HumanAction("task", self.task_detail, mutates=False),
         ]
 
@@ -259,6 +261,22 @@ class BoardAdmin:
                 call.db, task["id"], call.now, "user", "cancelled", args.optional_text("reason")
             )
         return {"text": f"cancelled {task['id']}"}
+
+    def projects(self, call: HumanCall) -> dict[str, object]:
+        """A bounded project catalog for surfaces that do not render tickets or grants."""
+        after = board_args(call.args, {"after"}).optional_text("after")
+        if after is not None and PROJECT_RE.fullmatch(after) is None:
+            raise ExtensionError("invalid_args", "invalid Board project cursor")
+        rows = call.db.execute(
+            "SELECT name, title, archived FROM projects WHERE name > ? ORDER BY name LIMIT ?",
+            (after or "", PROJECT_PAGE_SIZE + 1),
+        ).fetchall()
+        projects = [
+            {"name": row["name"], "title": row["title"], "archived": bool(row["archived"])}
+            for row in rows[:PROJECT_PAGE_SIZE]
+        ]
+        cursor = projects[-1]["name"] if len(rows) > PROJECT_PAGE_SIZE else None
+        return {"text": f"{len(projects)} projects", "projects": projects, "next_cursor": cursor}
 
     def overview(self, call: HumanCall) -> dict[str, object]:
         """Every project with its grants and tasks; the user sees all, whatever the access."""

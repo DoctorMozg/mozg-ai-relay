@@ -241,7 +241,18 @@ function DashboardBoard({ tick, onOpenBoard }) {
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let current = true;
-    api("/api/ext/board/overview", {}).then(({ projects }) => {
+    async function readProjects() {
+      const projects = [];
+      let after = null;
+      do {
+        const page = await api("/api/ext/board/projects", after ? { after } : {});
+        if (!current) return projects;
+        projects.push(...page.projects);
+        after = page.next_cursor;
+      } while (after);
+      return projects;
+    }
+    readProjects().then((projects) => {
       if (!current) return;
       setProjects(projects);
       setError(null);
@@ -271,6 +282,7 @@ function DashboardBoard({ tick, onOpenBoard }) {
 
 function App() {
   const [model, setModel] = useState(emptyModel);
+  const [relayRead, setRelayRead] = useState("loading");
   const [inbox, setInbox] = useState([]);
   const [stream, setStream] = useState("connecting");
   const [error, setError] = useState(null);
@@ -289,8 +301,10 @@ function App() {
   const reload = useCallback(async () => {
     try {
       setModel(modelFromState(await api("/api/state")));
+      setRelayRead("ready");
       setError(null);
     } catch (e) {
+      setRelayRead((current) => current === "ready" ? current : "failed");
       setError(e.message);
     }
   }, []);
@@ -378,7 +392,9 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} onOpenBoard=${openBoardFromDashboard} relayOverview=${html`
+        <${ManagedView} controller=${dashboard} onOpenBoard=${openBoardFromDashboard} relayOverview=${relayRead !== "ready" ? html`
+          <p role="status" class="panel muted">${relayRead === "loading" ? "Loading relay activity…" : "Relay activity is unavailable."}</p>
+        ` : html`
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
