@@ -21,6 +21,7 @@ from relay_rig import ServiceRig, running_daemon
 from test_managed_control import (
     OPERATOR,
     ORCHESTRATOR,
+    TICKET,
     ManagedFiles,
     call,
     catalog,
@@ -70,6 +71,105 @@ def set_grant(
         token=token,
         orchestrator_credential=ORCHESTRATOR,
     )
+
+
+def operator_grant(rig: ServiceRig, project: str, access: str, *, agent: str | None = None) -> None:
+    rig.call(
+        rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="set_access",
+        args={"project": project, "agent": agent, "access": access},
+    )
+
+
+def post_board_ticket(rig: ServiceRig, connection: ConnState, token: str, project: str) -> str:
+    task_id = rig.call(
+        connection,
+        "ext_call",
+        token=token,
+        tool="board_post",
+        args={"project": project, **TICKET},
+    )["id"]
+    assert isinstance(task_id, str)
+    return task_id
+
+
+def claim_board_ticket(rig: ServiceRig, connection: ConnState, token: str, task_id: str) -> None:
+    assert (
+        rig.call(connection, "ext_call", token=token, tool="board_claim", args={"id": task_id})[
+            "id"
+        ]
+        == task_id
+    )
+
+
+def task_state(records: ManagedRecords, task_id: str) -> tuple[object, ...]:
+    with records.connect() as db:
+        result = db.execute(
+            "SELECT state, assignee, attempt_id, lease_until, designated_worker, version "
+            "FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        assert result is not None
+        return tuple(result)
+
+
+@pytest.mark.parametrize("via_operator", [False, True], ids=["delegated", "operator"])
+def test_board_only_default_demotion_retires_only_inherited_claims_and_designations(
+    board_only_grants: tuple[ServiceRig, ManagedRecords], via_operator: bool
+) -> None:
+    rig, records = board_only_grants
+    alice, alice_token = rig.connect("alice")
+    bob, bob_token = rig.connect("bob")
+    carol, carol_token = rig.connect("carol")
+    for project in (BOARD_PROJECT, "outside"):
+        operator_grant(rig, project, "write")
+    operator_grant(rig, BOARD_PROJECT, "write", agent="carol")
+    inherited = post_board_ticket(rig, alice, alice_token, BOARD_PROJECT)
+    explicit = post_board_ticket(rig, alice, alice_token, BOARD_PROJECT)
+    outside = post_board_ticket(rig, alice, alice_token, "outside")
+    designated = post_board_ticket(rig, alice, alice_token, BOARD_PROJECT)
+    retained_designation = post_board_ticket(rig, alice, alice_token, BOARD_PROJECT)
+    claim_board_ticket(rig, bob, bob_token, inherited)
+    claim_board_ticket(rig, carol, carol_token, explicit)
+    claim_board_ticket(rig, bob, bob_token, outside)
+    with records.connect() as db:
+        db.executemany(
+            "UPDATE tasks SET designated_worker=? WHERE id=?",
+            [("bob", designated), ("carol", retained_designation)],
+        )
+    unaffected = {
+        task: task_state(records, task) for task in (explicit, outside, retained_designation)
+    }
+    claimed = task_state(records, inherited)
+    assert claimed[:3] == ("in_progress", "bob", None)
+    assert claimed[3] is not None
+    if via_operator:
+        operator_grant(rig, BOARD_PROJECT, "read")
+    else:
+        set_grant(
+            rig,
+            alice,
+            alice_token,
+            {"project": BOARD_PROJECT, "access": "read", "operation_id": "demote-default"},
+        )
+
+    assert task_state(records, inherited)[:5] == ("open", None, None, None, None)
+    assert task_state(records, designated)[:5] == ("open", None, None, None, None)
+    assert {task: task_state(records, task) for task in unaffected} == unaffected
+    with records.connect() as db:
+        assert [
+            tuple(row)
+            for row in db.execute("SELECT task, actor FROM task_events WHERE kind='claim_revoked'")
+        ] == [(inherited, "user" if via_operator else "alice")]
+        assert tuple(
+            db.execute(
+                "SELECT actor, agent, access FROM board_access_changes "
+                "WHERE project=? ORDER BY id DESC LIMIT 1",
+                (BOARD_PROJECT,),
+            ).fetchone()
+        ) == ("user" if via_operator else "alice", None, "read")
 
 
 def test_board_only_access_discovery_mutation_and_replay(
@@ -147,30 +247,64 @@ def test_board_only_access_rejects_unscoped_or_unbound_callers(
         assert default[0] == "none"
 
 
-def test_board_only_access_rolls_back_grant_and_audit_when_replay_persistence_fails(
+def test_board_only_explicit_revocation_and_replay_are_atomic_with_the_lease(
     board_only_grants: tuple[ServiceRig, ManagedRecords],
 ) -> None:
     rig, records = board_only_grants
     alice, token = rig.connect("alice")
+    bob, bob_token = rig.connect("bob")
+    operator_grant(rig, BOARD_PROJECT, "write", agent="alice")
+    operator_grant(rig, BOARD_PROJECT, "write", agent="bob")
+    operator_grant(rig, "outside", "write")
+    affected = post_board_ticket(rig, alice, token, BOARD_PROJECT)
+    designated = post_board_ticket(rig, alice, token, BOARD_PROJECT)
+    outside = post_board_ticket(rig, alice, token, "outside")
+    claim_board_ticket(rig, bob, bob_token, affected)
+    claim_board_ticket(rig, bob, bob_token, outside)
+    before = task_state(records, affected)
+    other_lease = task_state(records, outside)
+    assert before[:3] == ("in_progress", "bob", None)
+    assert before[3] is not None
     args = {
         "project": BOARD_PROJECT,
         "agent": "bob",
-        "access": "write",
+        "access": "read",
         "operation_id": "retry-grant",
     }
-    # Use the public path first so the regression catches a missing Board-only access path.
-    assert set_grant(rig, alice, token, {**args, "agent": "carol", "operation_id": "baseline"})
     with records.connect() as db:
+        db.execute("UPDATE tasks SET designated_worker='bob' WHERE id=?", (designated,))
         db.execute(
             "CREATE TRIGGER fail_grant_replay BEFORE INSERT ON board_grant_mutations "
             "WHEN NEW.operation_id='retry-grant' "
             "BEGIN SELECT RAISE(ABORT, 'fixture replay failure'); END"
         )
+    old_designation = task_state(records, designated)
+    assert old_designation[4] == "bob"
     with pytest.raises(sqlite3.IntegrityError, match="fixture replay failure"):
         set_grant(rig, alice, token, args)
+    assert task_state(records, affected) == before
+    assert task_state(records, designated) == old_designation
+    assert task_state(records, outside) == other_lease
     with records.connect() as db:
-        assert db.execute("SELECT 1 FROM grants WHERE agent='bob'").fetchone() is None
-        assert db.execute("SELECT 1 FROM board_access_changes WHERE agent='bob'").fetchone() is None
+        assert (
+            db.execute(
+                "SELECT access FROM grants WHERE project=? AND agent='bob'", (BOARD_PROJECT,)
+            ).fetchone()[0]
+            == "write"
+        )
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT actor, access FROM board_access_changes WHERE project=? AND agent='bob'",
+                (BOARD_PROJECT,),
+            )
+        ] == [("user", "write")]
+        assert (
+            db.execute(
+                "SELECT 1 FROM task_events WHERE task=? AND kind='claim_revoked'", (affected,)
+            ).fetchone()
+            is None
+        )
         assert (
             db.execute(
                 "SELECT 1 FROM board_grant_mutations WHERE operation_id='retry-grant'"
@@ -178,13 +312,36 @@ def test_board_only_access_rolls_back_grant_and_audit_when_replay_persistence_fa
             is None
         )
         db.execute("DROP TRIGGER fail_grant_replay")
+
     committed = set_grant(rig, alice, token, args)
+    assert task_state(records, affected)[:5] == ("open", None, None, None, None)
+    assert task_state(records, designated)[:5] == ("open", None, None, None, None)
+    assert task_state(records, outside) == other_lease
+    operator_grant(rig, BOARD_PROJECT, "write", agent="bob")
+    claim_board_ticket(rig, bob, bob_token, affected)
+    fresh = task_state(records, affected)
+    assert fresh[:3] == ("in_progress", "bob", None)
     assert set_grant(rig, alice, token, args) == committed
+    with pytest.raises(RelayError) as changed:
+        set_grant(rig, alice, token, {**args, "access": "none"})
+    assert changed.value.code == "conflict"
+    assert task_state(records, affected) == fresh
+    assert task_state(records, outside) == other_lease
     with records.connect() as db:
-        assert (
-            db.execute("SELECT COUNT(*) FROM board_access_changes WHERE agent='bob'").fetchone()[0]
-            == 1
-        )
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT actor, access FROM board_access_changes "
+                "WHERE project=? AND agent='bob' ORDER BY id",
+                (BOARD_PROJECT,),
+            )
+        ] == [("user", "write"), ("alice", "read"), ("user", "write")]
+        assert [
+            row["actor"]
+            for row in db.execute(
+                "SELECT actor FROM task_events WHERE task=? AND kind='claim_revoked'", (affected,)
+            )
+        ] == ["alice"]
 
 
 def test_board_only_access_shares_operation_ids_with_managed_grants(

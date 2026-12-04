@@ -391,11 +391,7 @@ class Board:
         grants = data.require_managed(call, project, action)
         data.reclaim(call.db, call.now)
         if scope is None:
-            call.db.execute(
-                "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
-                "AND attempt_id IS NULL",
-                (call.now + data.LEASE_S, call.caller.name),
-            )
+            data.renew_static_claims(call.db, call.caller.name, call.now)
         elif (
             grants is not None
             and scope.permits(WorkerAction.CLAIM)

@@ -212,6 +212,15 @@ class TestReadyQueue:
 
 
 class TestLeases:
+    def test_default_change_leaves_an_unaffected_operator_assignment(self, b: BoardRig) -> None:
+        task = b.post()
+        b.human("set_access", project="web", agent="bob", access="read")
+        b.human("reassign", id=task, agent="bob")
+
+        b.human("set_access", project="web", access="read")
+
+        assert b.state(task) == "in_progress"
+
     def test_an_expired_claim_goes_back_to_open_and_the_creator_hears_of_it(
         self, b: BoardRig
     ) -> None:
@@ -234,6 +243,31 @@ class TestLeases:
         b.rig.clock.advance(LEASE_S - 10)
 
         assert "in_progress" in b.text("alice", "get", id=task)
+
+    @pytest.mark.parametrize("access", ["read", "none"])
+    def test_a_stale_claim_renews_only_while_the_holder_can_write(
+        self, b: BoardRig, access: str
+    ) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        b.rig.clock.advance(10)
+        b.tool("bob", "list")
+        renewed = b.rig.clock.now() + LEASE_S
+        path = b.rig.paths.state_dir / "ext" / "board.db"
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
+                renewed,
+            )
+            # Reproduce a stale lease already persisted before grant changes retired claims.
+            db.execute("INSERT INTO grants VALUES ('web', 'bob', ?)", (access,))
+            b.rig.clock.advance(10)
+            b.tool("bob", "list")
+            assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
+                renewed,
+            )
+        b.rig.clock.advance(LEASE_S)
+        b.tool("alice", "list")
+        assert b.state(task) == "open"
 
     def test_relay_activity_alone_sweeps_expired_claims(self, b: BoardRig) -> None:
         task = b.post()
@@ -279,6 +313,15 @@ class TestReview:
 
         assert f"{task} came back from review: no test for the empty form" in b.text("bob", "list")
         assert "in_progress" in b.text("alice", "get", id=task)
+
+    def test_rejection_does_not_restore_a_revoked_static_claim(self, b: BoardRig) -> None:
+        task = b.post()
+        b.tool("bob", "claim", id=task)
+        b.tool("bob", "update", id=task, state="review")
+        b.human("set_access", project="web", agent="bob", access="read")
+
+        b.tool("dave", "review", id=task, decision="reject", note="Needs a test")
+        assert b.state(task) == "open"
 
     def test_only_the_holder_updates_a_task(self, b: BoardRig) -> None:
         task = b.post()
