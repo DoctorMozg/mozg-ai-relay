@@ -71,6 +71,9 @@ class KeeperPhase(StrEnum):
     START_FAILED = "start_failed"
     START_UNKNOWN = "start_unknown"
     RUNNING = "running"
+    RELEASING = "releasing"
+    STOPPING = "stopping"
+    RELEASED = "released"
     EXITED = "exited"
     STOPPED = "stopped"
 
@@ -122,6 +125,7 @@ class KeeperStatus:
     events: tuple[DriverEvent, ...] = ()
     usage: UsageSnapshot | None = None
     model: str | None = None
+    idle_generation: int | None = None
 
 
 def _construct[T](constructor: Callable[..., T], raw: object) -> T:
@@ -144,6 +148,9 @@ def _decode_status(raw: object) -> KeeperStatus:
         )
     model = data.get("model")
     try:
+        generation = data.get("idle_generation")
+        if generation is not None and (type(generation) is not int or generation < 0):
+            raise ValueError("invalid idle generation")
         return KeeperStatus(
             _construct(AttemptRef, data["attempt"]),
             KeeperPhase(wire_text(data["phase"])),
@@ -160,6 +167,7 @@ def _decode_status(raw: object) -> KeeperStatus:
                 _construct(DriverEvent, event)
                 for event in wire_items(data["events"])[:OBSERVATION_LIMIT]
             ),
+            idle_generation=generation,
             usage=usage,
             model=model if isinstance(model, str) and safe_identifier(model, 80) else None,
         )
@@ -431,11 +439,20 @@ class KeeperClient:
     def inspect(self) -> KeeperStatus:
         return self._status_operation("inspect")
 
+    def inspect_drained(self, drained: bool) -> KeeperStatus:
+        return self._status_operation("inspect", drained=drained)
+
     def stop(self) -> KeeperStatus:
         status = self.snapshot()
         if status.phase is KeeperPhase.STOPPED:
             return status
         return self._status_operation("stop")
+
+    def release(self, generation: int) -> KeeperStatus:
+        return self._status_operation("release", generation=generation)
+
+    def defer_idle(self) -> KeeperStatus:
+        return self._status_operation("defer_idle")
 
     def probe(self) -> ProbeState:
         """Request a fresh probe. BUSY means the previous call is still in flight."""
@@ -447,8 +464,8 @@ class KeeperClient:
         reply = self._call("deliver", source=source, message_id=message_id, body=body)
         return DeliveryAcceptance(wire_text(reply["delivery"]))
 
-    def _status_operation(self, operation: str) -> KeeperStatus:
-        status = _decode_status(self._call(operation)["status"])
+    def _status_operation(self, operation: str, **args: object) -> KeeperStatus:
+        status = _decode_status(self._call(operation, **args)["status"])
         if status.attempt != self.attempt:
             raise KeeperError("unexpected keeper attempt in response")
         return status

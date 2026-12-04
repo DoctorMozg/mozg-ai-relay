@@ -31,6 +31,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    TurnActivity,
     UsageSnapshot,
     safe_identifier,
     usage_count,
@@ -112,6 +113,12 @@ class _AppServer:
         self._usage: UsageSnapshot | None = None
         self._model: str | None = None
         self._output_drained = False
+        self._turn_lock = threading.Lock()
+        self._turns: set[str] = set()
+        self._early_completions: deque[str] = deque(maxlen=OBSERVATION_LIMIT)
+        self._submitting = False
+        self._turn_unknown = False
+        self._turn_generation = 0
         self._reader = threading.Thread(
             target=self._read, args=(self.process.stdout,), name="codex-app-server", daemon=True
         )
@@ -151,6 +158,36 @@ class _AppServer:
             self.thread_id = thread_id
             self._events.append(DriverEvent("thread/configured"))
 
+    def start_turn(self, params: Wire, deadline: float) -> Wire:
+        with self._turn_lock:
+            with self._lock:
+                self._submitting = True
+                self._turn_generation += 1
+            turn_id = None
+            definitive_refusal = False
+            try:
+                result = self.call("turn/start", params, deadline)
+                candidate = wire_object(result.get("turn")).get("id")
+                if isinstance(candidate, str) and safe_identifier(candidate, 256):
+                    turn_id = candidate
+                return result
+            except _Unsent:
+                definitive_refusal = True
+                raise
+            except _Rejected as exc:
+                definitive_refusal = exc.definitive
+                raise
+            finally:
+                with self._lock:
+                    if turn_id is not None:
+                        if turn_id not in self._early_completions:
+                            self._turns.add(turn_id)
+                    elif not definitive_refusal:
+                        self._turn_unknown = True
+                    self._early_completions.clear()
+                    self._submitting = False
+                    self._turn_generation += 1
+
     def _running(self) -> bool:
         return not self._closed and self._input_usable and self.process.poll() is None
 
@@ -160,8 +197,10 @@ class _AppServer:
 
     def inspect(self) -> DriverInspection:
         with self._lock:
+            busy = self._submitting or self._turn_unknown or bool(self._turns)
+            activity = TurnActivity(self._turn_generation, busy)
             return DriverInspection(
-                self._running(), tuple(self._events), usage=self._usage, model=self._model
+                self._running(), tuple(self._events), activity, usage=self._usage, model=self._model
             )
 
     def drain_usage(self, timeout_s: float) -> bool:
@@ -310,9 +349,17 @@ class _AppServer:
             self._observe_usage(params.get("tokenUsage"))
             return
         if method == "turn/completed":
-            status = wire_object(params.get("turn")).get("status")
+            turn = wire_object(params.get("turn"))
+            status, turn_id = turn.get("status"), turn.get("id")
             if isinstance(status, str) and status in {"completed", "interrupted", "failed"}:
-                self.note(DriverEvent(f"turn/{status}"))
+                with self._lock:
+                    self._events.append(DriverEvent(f"turn/{status}"))
+                    if isinstance(turn_id, str) and safe_identifier(turn_id, 256):
+                        if turn_id in self._turns:
+                            self._turns.remove(turn_id)
+                            self._turn_generation += 1
+                        elif self._submitting:
+                            self._early_completions.append(turn_id)
             return
         item = wire_object(params.get("item"))
         tool = item.get("tool")
@@ -549,7 +596,11 @@ class CodexDriver:
         ):
             raise CodexDriverError("Codex profile executable or model is invalid")
         return DriverCapabilities(
-            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+            native_preload=True,
+            delivery=True,
+            inspection=True,
+            readiness_probe=True,
+            turn_activity=True,
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -659,8 +710,7 @@ class CodexDriver:
             if not self._initial:
                 return self._initial_ready.is_set()
             try:
-                result = session.app.call(
-                    "turn/start",
+                result = session.app.start_turn(
                     {"threadId": session.native.reference, "input": self._initial},
                     deadline,
                 )
@@ -691,8 +741,7 @@ class CodexDriver:
         if session is None or not self._initial_ready.is_set():
             return DeliveryAcceptance.REJECTED
         try:
-            result = session.app.call(
-                "turn/start",
+            result = session.app.start_turn(
                 {
                     "threadId": request.session.reference,
                     "input": [{"type": "text", "text": request.body}],

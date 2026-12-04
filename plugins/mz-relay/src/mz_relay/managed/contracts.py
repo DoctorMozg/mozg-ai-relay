@@ -34,6 +34,7 @@ class ControlAction(StrEnum):
     DISPATCH = "dispatch"
     SAVE = "save"
     EXPORT = "export"
+    SET_ACCESS = "set_access"
     RESTART = "restart"
 
 
@@ -65,6 +66,8 @@ class JobState(StrEnum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    RELEASED = "released"
+    STOPPED = "stopped"
 
 
 class TicketState(StrEnum):

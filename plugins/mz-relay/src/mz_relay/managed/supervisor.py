@@ -51,6 +51,7 @@ _STOPPED = frozenset(
         KeeperPhase.SPAWN_FAILED,
         KeeperPhase.START_FAILED,
         KeeperPhase.EXITED,
+        KeeperPhase.RELEASED,
         KeeperPhase.STOPPED,
     }
 )
@@ -70,6 +71,10 @@ class SupervisorDeps:
     now: Callable[[], float] = time.time
     monotonic: Callable[[], float] = time.monotonic
     online: Callable[[AttemptRef], bool] = lambda _: False
+    inspect: Callable[[KeeperClient, KeeperStatus], KeeperStatus] = lambda keeper, _: (
+        keeper.inspect()
+    )
+    closing: Callable[[AttemptRef], bool] = lambda _: False
 
 
 @dataclass
@@ -129,6 +134,28 @@ class ManagedSupervisor:
             self.deps.notify(project)
         return result.jobs
 
+    def start_worker(
+        self,
+        project: str,
+        revision: int,
+        *,
+        worker_id: str,
+        operation_id: str,
+        scope: MutationScope,
+    ) -> str:
+        result = self.attempts.start_worker(
+            project,
+            revision,
+            worker_id=worker_id,
+            operation_id=operation_id,
+            scope=scope,
+            owner=self._owner,
+        )
+        if result.created:
+            self.deps.notify(project)
+        (job,) = result.jobs
+        return job
+
     def restart_attempt(self, approval: RestartApproval) -> str:
         if not isinstance(approval, RestartApproval) or not self.deps.authorize_restart(approval):
             raise RelayError("not_allowed", "valid operator restart approval required")
@@ -155,6 +182,7 @@ class ManagedSupervisor:
         observed = self._probes.get(ref)
         return (
             row.job is JobState.SUCCEEDED
+            and not self.deps.closing(ref)
             and observed is not None
             and observed.done
             and row.ready_epoch is not None
@@ -298,8 +326,14 @@ class ManagedSupervisor:
                     usage = incomplete_usage(usage)
                 return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage), harness
             raise KeeperError("keeper process or native session is unverified")
+        if self.deps.closing(ref) and not native_dead:
+            return snapshot, harness
         # A live keeper can finalize cached usage even after its native PID has exited.
-        observed = keeper.inspect() if native_dead or ref in self._probes else keeper.attach()
+        observed = (
+            self.deps.inspect(keeper, snapshot)
+            if native_dead or ref in self._probes
+            else keeper.attach()
+        )
         if (
             observed.attempt != ref
             or observed.keeper != snapshot.keeper
@@ -323,6 +357,10 @@ class ManagedSupervisor:
         except (KeeperError, OSError, ValueError, KeyError):
             state = None
         if state is not None:
+            if state.phase in {KeeperPhase.RELEASING, KeeperPhase.STOPPING}:
+                self._probes.pop(ref, None)
+                self._fail(project, row, "native_close_unresolved", row.attempt.process_state)
+                return
             if state.phase in _STOPPED:
                 process = state.native_process
                 if process is not None and not _confirmed_dead(process):
@@ -335,7 +373,8 @@ class ManagedSupervisor:
                     native, owner = state.native, state.keeper
                     if (
                         row.attempt.native_state is NativeSessionState.UNBOUND
-                        and state.phase in (KeeperPhase.EXITED, KeeperPhase.STOPPED)
+                        and state.phase
+                        in (KeeperPhase.EXITED, KeeperPhase.STOPPED, KeeperPhase.RELEASED)
                         and native is not None
                         and owner is not None
                         and (process is not None or harness not in (Harness.CODEX, Harness.CLAUDE))
@@ -355,7 +394,10 @@ class ManagedSupervisor:
                             return
                         row = bound
                     self._record_usage(row, state)
-                    self._fail(project, row, state.phase, ProcessState.EXITED)
+                    if state.phase in {KeeperPhase.RELEASED, KeeperPhase.STOPPED}:
+                        self.finish_close(project, row, stopped=state.phase is KeeperPhase.STOPPED)
+                    else:
+                        self._fail(project, row, state.phase, ProcessState.EXITED)
                 return
             owner, native = state.keeper, state.native
             if state.phase is KeeperPhase.RUNNING and owner and owner.is_current() and native:
@@ -369,7 +411,9 @@ class ManagedSupervisor:
                         native_session_id=native.reference,
                     ),
                 )
-                if self._save(project, row, self._readiness(keeper, running, state)):
+                if not self.deps.closing(ref) and self._save(
+                    project, row, self._readiness(keeper, running, state)
+                ):
                     self._record_usage(running, state)
                 return
         self._probes.pop(ref, None)
@@ -401,6 +445,21 @@ class ManagedSupervisor:
             self.records.record_usage(ref, native, usage)
         except RelayError as exc:
             log.warning("could not record token usage for %s: %s", ref.worker_id, exc.code)
+
+    def finish_close(self, project: str, row: AttemptStatus, *, stopped: bool) -> None:
+        self._probes.pop(row.attempt.ref, None)
+        job = JobState.STOPPED if stopped else JobState.RELEASED
+        self._save(
+            project,
+            row,
+            replace(
+                row,
+                attempt=replace(row.attempt, process_state=ProcessState.EXITED),
+                job=job,
+                reason=job.value,
+                ready_epoch=None,
+            ),
+        )
 
     def _readiness(
         self, keeper: KeeperClient, row: AttemptStatus, state: KeeperStatus

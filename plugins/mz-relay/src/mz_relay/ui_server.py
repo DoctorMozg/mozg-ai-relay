@@ -45,6 +45,7 @@ MANAGED_ACTIONS = frozenset(
         "team_save",
         "start",
         "restart",
+        "stop",
         "save",
         "export",
         "download",

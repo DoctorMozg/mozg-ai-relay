@@ -19,6 +19,7 @@ from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProjectSpec, WorkerSpec
 from mz_relay.managed.driver import NativeSession, UsageSnapshot
+from mz_relay.managed.schedules import SCHEDULE_SCHEMA
 from mz_relay.managed.team_data import (
     TEAM_SCHEMA,
     ManagedWorker,
@@ -41,6 +42,10 @@ _SCHEMA = (
         project TEXT NOT NULL REFERENCES managed_projects(project), repo_alias TEXT NOT NULL,
         profile_ids TEXT NOT NULL, input_hash TEXT NOT NULL, revision INTEGER NOT NULL,
         PRIMARY KEY(principal, operation_id))""",
+    """CREATE TABLE IF NOT EXISTS board_grant_mutations(
+        principal TEXT NOT NULL, operation_id TEXT NOT NULL,
+        project TEXT NOT NULL REFERENCES projects(name), input_hash TEXT NOT NULL,
+        PRIMARY KEY(principal, operation_id))""",
 )
 _USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
     worker_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
@@ -52,6 +57,31 @@ _USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
     input_incomplete INTEGER NOT NULL DEFAULT 0 CHECK(input_incomplete IN (0, 1)),
     output_incomplete INTEGER NOT NULL DEFAULT 0 CHECK(output_incomplete IN (0, 1)),
     PRIMARY KEY(worker_id, native_session_id))"""
+
+_POOL_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS managed_worker_pools(
+        project TEXT NOT NULL REFERENCES managed_projects(project),
+        name TEXT NOT NULL, template_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
+        profile_id TEXT NOT NULL, role TEXT NOT NULL,
+        minimum INTEGER NOT NULL CHECK (minimum >= 0),
+        maximum INTEGER NOT NULL CHECK (maximum >= minimum),
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        PRIMARY KEY (project, name))""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_slots(
+        project TEXT NOT NULL, pool TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal > 0),
+        worker_id TEXT NOT NULL UNIQUE REFERENCES managed_workers(worker_id),
+        reservation_principal TEXT, reservation_operation TEXT,
+        PRIMARY KEY (project, pool, ordinal),
+        FOREIGN KEY (project, pool) REFERENCES managed_worker_pools(project, name),
+        FOREIGN KEY (reservation_principal, reservation_operation)
+            REFERENCES managed_mutations(principal, operation_id),
+        CHECK ((reservation_principal IS NULL) = (reservation_operation IS NULL)))""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_results(
+        principal TEXT NOT NULL, operation_id TEXT NOT NULL, workers TEXT NOT NULL,
+        PRIMARY KEY (principal, operation_id),
+        FOREIGN KEY (principal, operation_id)
+            REFERENCES managed_mutations(principal, operation_id))""",
+)
 
 
 @dataclass(frozen=True)
@@ -99,10 +129,16 @@ class _Mutation:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return cls(scope, operation_id, sha256(encoded).hexdigest())
 
-    def replay(self, db: sqlite3.Connection) -> int | None:
-        row = db.execute(
-            "SELECT * FROM managed_mutations WHERE principal = ? AND operation_id = ?",
-            (self.scope.principal, self.operation_id),
+    def _replay(self, db: sqlite3.Connection) -> sqlite3.Row | None:
+        # A principal's operation IDs are shared across both project kinds.
+        key = (self.scope.principal, self.operation_id)
+        row: sqlite3.Row | None = db.execute(
+            "SELECT action, project, repo_alias, profile_ids, input_hash, revision "
+            "FROM managed_mutations WHERE principal=? AND operation_id=? "
+            "UNION ALL "
+            "SELECT ?, project, NULL, '[]', input_hash, NULL "
+            "FROM board_grant_mutations WHERE principal=? AND operation_id=?",
+            (*key, ControlAction.SET_ACCESS, *key),
         ).fetchone()
         if row is None:
             return None
@@ -115,8 +151,31 @@ class _Mutation:
         self.scope.require(selection)
         if row["input_hash"] != self.input_hash:
             raise RelayError("conflict", "operation ID already used with different input")
-        log.debug("replayed managed %s on %s", selection.action, selection.project)
+        log.debug("replayed %s on %s", selection.action, selection.project)
+        return row
+
+    def replay(self, db: sqlite3.Connection) -> int | None:
+        row = self._replay(db)
+        if row is None:
+            return None
+        if row["revision"] is None:
+            raise RelayError("conflict", "operation ID belongs to a Board-only project")
         return int(row["revision"])
+
+    def replay_board_grant(self, db: sqlite3.Connection) -> bool:
+        row = self._replay(db)
+        if row is None:
+            return False
+        if row["revision"] is not None:
+            raise RelayError("conflict", "operation ID belongs to a managed project")
+        return True
+
+    def record_board_grant(self, db: sqlite3.Connection, project: str) -> None:
+        db.execute(
+            "INSERT INTO board_grant_mutations(principal, operation_id, project, input_hash) "
+            "VALUES (?, ?, ?, ?)",
+            (self.scope.principal, self.operation_id, project, self.input_hash),
+        )
 
     def record(self, db: sqlite3.Connection, selection: ControlSelection, revision: int) -> None:
         db.execute(
@@ -138,7 +197,7 @@ def migrate_managed(db: sqlite3.Connection) -> None:
     """Extend a migrated board without consuming its schema version."""
     with nullcontext() if db.in_transaction else transaction(db):
         db.execute("SELECT name FROM projects LIMIT 0")
-        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA):
+        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA, *SCHEDULE_SCHEMA, *_POOL_SCHEMA):
             db.execute(statement)
         columns = {row[1] for row in db.execute("PRAGMA table_info(managed_session_usage)")}
         for column in ("input_incomplete", "output_incomplete"):
@@ -371,6 +430,7 @@ class ManagedRecords:
             scope.require(selection)
             if current.revision != expected_revision:
                 raise RelayError("conflict", f"managed team revision is {current.revision}")
+            preserve_grants: frozenset[str] = frozenset()
             if removed_slots is not None:
                 # Match the patch against the same revision and transaction that commits it.
                 existing = {
@@ -382,7 +442,8 @@ class ManagedRecords:
                     raise RelayError("invalid_args", "cannot remove an unknown worker slot")
                 kept = [spec for slot, spec in existing.items() if slot not in removed | changed]
                 ordered = ordered_workers([*kept, *ordered])
-            save_workers(db, project, ordered)
+                preserve_grants = frozenset(worker.slot_key for worker in kept)
+            save_workers(db, project, ordered, preserve_board_grants_for=preserve_grants)
             revision = expected_revision + 1
             db.execute(
                 "UPDATE managed_projects SET revision=? WHERE project=?", (revision, project)

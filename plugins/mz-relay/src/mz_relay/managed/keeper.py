@@ -29,6 +29,7 @@ from mz_relay.managed.driver import (
     ProbeRequest,
     ProbeState,
     TerminalUsageDrain,
+    TurnActivity,
     incomplete_usage,
     safe_identifier,
     wire_object,
@@ -64,7 +65,13 @@ class _Probe:
 
 class _Keeper:
     def __init__(
-        self, directory: Path, status: KeeperStatus, request: LaunchRequest, auth: AttemptAuth
+        self,
+        directory: Path,
+        status: KeeperStatus,
+        request: LaunchRequest,
+        auth: AttemptAuth,
+        *,
+        now: Callable[[], float] = time.monotonic,
     ) -> None:
         self.directory = directory
         self.status = status
@@ -72,6 +79,8 @@ class _Keeper:
         self.auth = auth
         self.probe: _Probe | None = None
         self.native_launch_attempted = False
+        self._now = now
+        self._idle: tuple[int, float] | None = None
 
     def update(self, status: KeeperStatus) -> None:
         if status != self.status:
@@ -121,7 +130,8 @@ class _Keeper:
         result: Future[tuple[ProbeState, float]] = Future()
         request = ProbeRequest(native, deadline, refresh)
         self.probe = _Probe(deadline, result)
-        self.update(replace(self.status, probe=ProbeState.PENDING))
+        self._idle = None
+        self.update(replace(self.status, probe=ProbeState.PENDING, idle_generation=None))
 
         def run() -> None:
             try:
@@ -151,7 +161,7 @@ class _Keeper:
             return
         self.update(replace(self.status, probe=state))
 
-    def native(self, driver: HarnessDriver) -> NativeSession:
+    def native(self, driver: HarnessDriver | None = None) -> NativeSession:
         state = self.status
         if state.phase is not KeeperPhase.RUNNING or state.native is None:
             raise KeeperError("keeper has no running native session")
@@ -169,19 +179,23 @@ class _Keeper:
         )
         model = view.model if view.model is not None and self.safe(view.model) else None
         usage = view.usage
-        if phase in (KeeperPhase.EXITED, KeeperPhase.STOPPED) and usage is None:
+        terminal = phase in {KeeperPhase.EXITED, KeeperPhase.STOPPED, KeeperPhase.RELEASED}
+        if usage is None and terminal:
             usage = state.usage
-        return replace(state, phase=phase, events=events, usage=usage, model=model)
+        return replace(
+            state, phase=phase, events=events, usage=usage, model=model, idle_generation=None
+        )
 
     def _has_cached_inspection(self) -> bool:
         return self.request.profile.harness in (Harness.CODEX, Harness.CLAUDE)
 
-    def _terminal(self, driver: HarnessDriver, phase: KeeperPhase) -> None:
-        state = replace(self.status, phase=phase)
+    def _terminal(self, driver: HarnessDriver | None, phase: KeeperPhase) -> None:
+        state = replace(self.status, phase=phase, idle_generation=None)
         native, capabilities = state.native, state.capabilities
         if (
             self._has_cached_inspection()
-            and self.status.phase is KeeperPhase.RUNNING
+            and self.status.phase
+            in {KeeperPhase.RUNNING, KeeperPhase.RELEASING, KeeperPhase.STOPPING}
             and native is not None
             and capabilities is not None
             and capabilities.inspection
@@ -202,7 +216,7 @@ class _Keeper:
                 state = replace(state, usage=incomplete_usage(state.usage))
         self.update(state)
 
-    def inspect(self, driver: HarnessDriver) -> KeeperStatus:
+    def inspect(self, driver: HarnessDriver, *, drained: bool = True) -> KeeperStatus:
         state = self.status
         if state.phase is not KeeperPhase.RUNNING:
             return state
@@ -211,12 +225,72 @@ class _Keeper:
         elif state.capabilities is not None and state.capabilities.inspection:
             view = driver.inspect(self.native(driver))
             if view.running:
-                self.update(self._observation(view, KeeperPhase.RUNNING))
+                probe_ready = (
+                    not state.capabilities.readiness_probe or state.probe is ProbeState.SUCCEEDED
+                )
+                activity = (
+                    view.activity
+                    if drained and state.capabilities.turn_activity and probe_ready
+                    else None
+                )
+                self.update(
+                    replace(
+                        self._observation(view, KeeperPhase.RUNNING),
+                        idle_generation=self._observe_idle(activity),
+                    )
+                )
             elif self._has_cached_inspection():
                 self._terminal(driver, KeeperPhase.EXITED)
             else:
                 self.update(self._observation(view, KeeperPhase.EXITED))
         return self.status
+
+    def _observe_idle(self, activity: TurnActivity | None) -> int | None:
+        if activity is None or activity.busy:
+            self._idle = None
+            return None
+        now = self._now()
+        if self._idle is None or self._idle[0] != activity.generation:
+            self._idle = (activity.generation, now)
+        return (
+            activity.generation
+            if now - self._idle[1] >= self.request.profile.keep_alive_s
+            else None
+        )
+
+    def release(self, driver: HarnessDriver, generation: int) -> None:
+        state = self.inspect(driver)
+        if state.phase is KeeperPhase.RUNNING and state.idle_generation == generation:
+            self._close(driver, idle=True)
+
+    def _close(self, driver: HarnessDriver, *, idle: bool) -> None:
+        phase = self.status.phase
+        if phase in {KeeperPhase.RELEASED, KeeperPhase.STOPPED}:
+            return
+        process = self.status.native_process
+        if phase is KeeperPhase.EXITED:
+            if process is not None and process.is_current():
+                raise KeeperError("native transport still running")
+        else:
+            cached_exit = (
+                not idle
+                and phase is KeeperPhase.RUNNING
+                and self._has_cached_inspection()
+                and process is not None
+                and not process.is_current()
+            )
+            native = self.status.native if cached_exit else self.native(driver)
+            if native is None or (not cached_exit and not driver.attach(native)):
+                raise KeeperError("driver cannot confirm the session to stop")
+            closing = KeeperPhase.RELEASING if idle else KeeperPhase.STOPPING
+            # A crash after this receipt is an unresolved close, never a clean release.
+            self.update(replace(self.status, phase=closing, idle_generation=None))
+            if not cached_exit:
+                driver.stop(native)
+            if process is not None and process.is_current():
+                raise KeeperError("native transport still running")
+        final = KeeperPhase.RELEASED if idle else KeeperPhase.STOPPED
+        self._terminal(driver, final)
 
     def safe(self, value: str) -> bool:
         return safe_identifier(value, 80) and self.auth.credential not in value
@@ -281,36 +355,29 @@ class _Keeper:
                 if not driver.attach(self.native(driver)):
                     raise KeeperError("driver cannot attach the verified native session")
             case "inspect":
-                self.inspect(driver)
+                self.inspect(driver, drained=message.get("drained") is True)
             case "deliver":
                 return {"delivery": self.deliver(driver, message).value}
             case "probe":
-                native = self.native(driver)
-                return {"probe": self.schedule_probe(driver, native, refresh=True).value}
+                state = self.schedule_probe(driver, self.native(driver), refresh=True)
+                return {"probe": state.value}
+            case "defer_idle":
+                self._idle = None
+                self.update(replace(self.status, idle_generation=None))
+            case "release":
+                generation = message.get("generation")
+                if type(generation) is not int or generation < 0:
+                    raise KeeperError("invalid idle release generation")
+                self.release(driver, generation)
             case "stop":
-                process = self.status.native_process
-                cached_exit = (
-                    self.status.phase is KeeperPhase.RUNNING
-                    and self._has_cached_inspection()
-                    and process is not None
-                    and not process.is_current()
-                )
-                if self.status.phase is not KeeperPhase.EXITED and not cached_exit:
-                    native = self.native(driver)
-                    if not driver.attach(native):
-                        raise KeeperError("driver cannot confirm the session to stop")
-                    driver.stop(native)
-                process = self.status.native_process
-                if process is not None and process.is_current():
-                    raise KeeperError("native transport still running")
-                self._terminal(driver, KeeperPhase.STOPPED)
+                self._close(driver, idle=False)
             case _:
                 raise KeeperError("unknown keeper operation")
         return {"status": asdict(self.status)}
 
 
 def _serve(keeper: _Keeper, listener: socket.socket, driver: HarnessDriver) -> None:
-    while keeper.status.phase is not KeeperPhase.STOPPED:
+    while keeper.status.phase not in {KeeperPhase.STOPPED, KeeperPhase.RELEASED}:
         keeper.settle_probe()
         listener.settimeout(0.05 if keeper.status.probe is ProbeState.PENDING else None)
         try:

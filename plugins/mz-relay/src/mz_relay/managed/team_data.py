@@ -207,17 +207,29 @@ def current_attempt(db: sqlite3.Connection, worker_id: str) -> CurrentAttempt | 
     )
 
 
-def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec, ...]) -> None:
-    """Replace desired slots and their board grants in the caller's write transaction."""
+def save_workers(
+    db: sqlite3.Connection,
+    project: str,
+    workers: tuple[WorkerSpec, ...],
+    *,
+    preserve_board_grants_for: frozenset[str] = frozenset(),
+) -> None:
+    """Replace desired slots and update grants in the caller's write transaction."""
     desired = {worker.slot_key: worker for worker in workers}
     identities: dict[str, str] = {}
     rows = db.execute(
-        "SELECT w.*, a.process_state FROM managed_workers w LEFT JOIN managed_attempts a "
-        "ON a.worker_id = w.worker_id AND a.is_current = 1 WHERE w.project = ?",
+        "SELECT w.*, a.process_state, s.worker_id IS NOT NULL AS pooled "
+        "FROM managed_workers w LEFT JOIN managed_attempts a "
+        "ON a.worker_id = w.worker_id AND a.is_current = 1 "
+        "LEFT JOIN managed_pool_slots s ON s.worker_id=w.worker_id WHERE w.project = ?",
         (project,),
     ).fetchall()
     for row in rows:
         slot, worker_id = row["slot_key"], row["worker_id"]
+        if row["pooled"]:
+            if slot in desired:
+                raise RelayError("conflict", f"{slot} is reserved for a managed pool")
+            continue
         identities[slot] = worker_id
         worker = desired.get(slot)
         if row["process_state"] in (ProcessState.STARTING, ProcessState.RUNNING) and (
@@ -254,4 +266,6 @@ def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec
                 worker_id,
             ),
         )
-        write_grant(db, project, worker_id, _board_access(worker.grants))
+        # An untouched worker's effective access may come from the project default.
+        if worker.slot_key not in preserve_board_grants_for:
+            write_grant(db, project, worker_id, _board_access(worker.grants))

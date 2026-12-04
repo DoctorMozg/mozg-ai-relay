@@ -181,6 +181,22 @@ The name must equal the roster's `codex_thread`. relayd resolves the name to the
 > [!TIP]
 > A first start in a folder Codex does not trust can stop at a trust prompt (seen in the demo's workdir), and changed hooks stop at a hook review. Answer both in the TUI before `/rename`.
 
+#### Move a running Codex session to another Relay identity
+
+The source and destination must be static roster entries under the same Codex home. The destination must have no active registration or conflicting thread binding. The command uses the local Relay operator capability. Put a separate, randomly generated reconnect proof in an owner-only UTF-8 text file (mode `0600` or `0400`) and pass its absolute path from the operator terminal.
+
+```bash
+mz-relay codex-cutover SOURCE DESTINATION NATIVE_ID --proof-file /absolute/path
+```
+
+If the result of the initial cutover is uncertain, retry only the exact same command with the same proof. Keep the source, destination, native ID, and proof unchanged. Existing Relay records keep their original attribution.
+
+1. In the configuration used by the process that owns the MCP server, set `MZ_RELAY_NAME` to `DESTINATION`. Ensure the fresh `mz-relay` MCP process receives `CODEX_THREAD_ID` for the approved thread and `MZ_RELAY_CODEX_RECONNECT_FILE` pointing to the same proof file. With a shared app-server, configure the app-server's MCP settings and environment. An export in the operator shell only reaches children of that shell.
+1. In the owning app-server, call `config/mcpServer/reload` and confirm that the host started a fresh MCP process for the thread. For a host that starts MCP locally, restart the MCP server through that host.
+1. Check that the fresh MCP initialization instructions identify the session as `DESTINATION` with its expected role. Use `mcpServerStatus/list` for the target thread to check its refreshed tools, then send a test message to `DESTINATION` and verify it reaches the same native session.
+
+Treat the live T3 check as pending until these checks pass on the actual host.
+
 ### Pi
 
 ```bash
@@ -289,6 +305,20 @@ codex_thread = "reviewer"
 | `codex_bin`         | codex only            | `codex`          | absolute path or `PATH` name                                                  |
 
 A leading `~` expands against the passwd home. A session that matches no agent, or several equally, fails to register with `identity_unresolved` or `identity_ambiguous`. Set `relay_name` or `MZ_RELAY_NAME`, or give each agent a distinct `cwd`.
+
+### Wake an offline static session
+
+To enable message wake, create an owner-only `wake.toml` (mode `0600` or `0400`) next to `roster.toml`. Enroll a static Codex or Claude agent that has a `cwd` in the roster. Use the absolute path to a trusted foreground resume command and provide its fixed arguments.
+
+```toml
+[agents.reviewer]
+command = ["/home/me/bin/resume-reviewer"]
+stopped = false
+```
+
+The command runs from the roster's `cwd` with `MZ_RELAY_NAME` and that harness's account directory. It should stay in its original process group, register with Relay under the enrolled name, and handle either native delivery or an inbox pull. Its standard input and output are detached. The command and arguments come from operator configuration. Messages keep their original Relay delivery and expiration rules.
+
+Set `stopped = true` before ending a session you want to keep offline. Relay reloads the wake config during reconciliation. `mz-relay status` shows wake progress and `relayd.log` records launch failures. Relay retries a known failure up to three total attempts for pending work. If it loses the launch receipt, it reports `uncertain` and fences automatic launches for the rest of that host boot. You can still resume the session manually after checking that no copy is running.
 
 ## Messages and etiquette
 

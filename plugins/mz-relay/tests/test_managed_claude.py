@@ -50,6 +50,7 @@ import pathlib
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 if sys.argv[1:] == ["--version"]:
     print("2.1.332 (Claude Code)")
@@ -185,7 +186,7 @@ try:
                  "is_error": mode == "error" or result.get("isError", False)}
             ]})
         emit(type="result", subtype="success", is_error=False, session_id=session,
-             result_index=result_index)
+             uuid=str(uuid4()), user_message_uuid=frame["uuid"], result_index=result_index)
         result_index += 1
 finally:
     if mcp.poll() is None:
@@ -605,7 +606,7 @@ def test_inspect_counts_only_accepted_terminal_deltas(
         unindexed = first.copy()
         del unindexed["result_index"]
         stream._observe({**unindexed, "session_id": "foreign"})
-        stream._observe({**unindexed, "user_message_uuid": str(uuid4())})
+        stream._observe({**unindexed, "uuid": str(uuid4()), "user_message_uuid": str(uuid4())})
         stream._observe({**unindexed, "parent_tool_use_id": "child"})
         stream._observe({**unindexed, "isReplay": True})
         stream._observe(
@@ -754,6 +755,23 @@ def test_inspect_unusable_result_preserves_turn_completion(
         assert usage is not None
         assert usage.input_incomplete
         assert usage.output_incomplete
+
+
+def test_indexed_usage_without_result_uuid_does_not_prove_idle(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        result = _usage_result(stream)
+        _ack_usage_turn(stream, result)
+        del result["uuid"]
+        stream._observe(result)
+        observed = driver.inspect(stream.reference)
+
+    assert observed.usage == UsageSnapshot(34, 22, None, 200000)
+    assert observed.activity is not None
+    assert observed.activity.busy
 
 
 def test_inspect_marks_both_counters_incomplete_after_result_index_gap(
