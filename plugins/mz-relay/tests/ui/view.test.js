@@ -2,13 +2,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { createUsageReader, formatTokenCount, usageForAttempt, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
+import { createUsageReader, formatTokenCount, usageForAttempt, usageForScope, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
 import {
   accessOf,
   applyEvent,
   boardColumns,
   emptyModel,
   filterMessages,
+  invalidateAgentUsage,
   mergeInbox,
   modelFromState,
   statusTone,
@@ -42,6 +43,20 @@ describe("modelFromState", () => {
     assert.deepEqual(built.agents, [{ name: "bob", label: "personal", role: "builder", online: true }]);
     assert.equal(built.head, 12);
     assert.deepEqual(built.relay, { pid: 7, version: "0.1.1" });
+  });
+
+  test("snapshot refreshes preserve observed lifecycle epochs and detect new transitions", () => {
+    const name = "mzr-worker";
+    const state = (online, head) => ({
+      status: { agents: [{ name, online }] }, peers: { agents: [{ name }] },
+      log: { messages: [] }, held: { messages: [] }, head,
+    });
+    const first = modelFromState(state(true, 10));
+    const offline = applyEvent(first, { kind: "presence", agent: name, online: false, seq: 11 }).model;
+    assert.deepEqual(modelFromState(state(true, 10), offline).agents, offline.agents);
+    const online = modelFromState(state(true, 12), offline);
+    assert.notEqual(online.agents[0].usageEpoch, first.agents[0].usageEpoch);
+    assert.deepEqual(modelFromState(state(true, 13), online).agents, online.agents);
   });
 });
 
@@ -86,6 +101,61 @@ test("late or invalidated optional responses cannot overwrite newer telemetry", 
   pending[2]({ usage: { "mzr-worker": { input_tokens: "10" } } });
   await abandoned;
   assert.deepEqual(updates, [new Map([["mzr-worker", { input_tokens: "9" }]])]);
+});
+
+test("same-worker offline/online invalidates current context before a delayed usage reply", async () => {
+  const name = "mzr-worker";
+  const before = model({ agents: [{ name, online: true }] });
+  const old = before.agents[0];
+  const scope = (agent) => JSON.stringify([[agent.name, null, null, agent.usageEpoch]]);
+  const prior = { model: "old", context_tokens: "2", context_current: true, input_tokens: "9" };
+  let visible = prior;
+  let respond;
+  const reader = createUsageReader(() => new Promise((resolve) => { respond = resolve; }),
+    (cards) => { visible = cards.get(name); });
+  const pending = reader.refresh([name]);
+
+  const offline = applyEvent(before, { kind: "presence", agent: name, online: false, seq: 1 }).model;
+  const online = applyEvent(offline, { kind: "presence", agent: name, online: true, seq: 2 }).model;
+  assert.notEqual(online.agents[0].usageEpoch, old.usageEpoch);
+  const sample = { scope: scope(old), cards: new Map([[name, prior]]) };
+  for (const changed of [online, invalidateAgentUsage(before)]) {
+    const masked = usageForScope(sample, scope(changed.agents[0])).get(name);
+    assert.equal(masked.model, null);
+    assert.equal(masked.context_tokens, null);
+    assert.equal(masked.context_current, false);
+    assert.equal(masked.input_tokens, "9");
+  }
+  reader.invalidate();
+  respond({ usage: { [name]: { ...prior, model: "delayed" } } });
+  await pending;
+  assert.equal(visible, prior);
+});
+
+test("invalidating a held telemetry request releases its transport before replacement", async () => {
+  const name = "mzr-worker";
+  let occupied = false;
+  let started = false;
+  const updates = [];
+  const read = async (_path, signal) => {
+    if (occupied) throw new Error("old transport is still occupied");
+    if (started) return { usage: { [name]: { model: "new" } } };
+    started = true;
+    occupied = true;
+    if (signal) {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      occupied = false;
+    }
+    return { usage: { [name]: { model: "old" } } };
+  };
+  const oldReader = createUsageReader(read, (usage) => updates.push(usage));
+  const old = oldReader.refresh([name]);
+  oldReader.invalidate();
+  await old;
+  assert.equal(occupied, false);
+  assert.deepEqual(updates, []);
+  await oldReader.refresh([name]);
+  assert.deepEqual(updates, [new Map([[name, { model: "new" }]])]);
 });
 
 test("changed attempts and native sessions suppress last-seen context but retain lifetime totals", () => {

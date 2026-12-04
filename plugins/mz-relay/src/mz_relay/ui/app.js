@@ -12,6 +12,7 @@ import {
   clockTime,
   emptyModel,
   filterMessages,
+  invalidateAgentUsage,
   mergeInbox,
   modelFromState,
   viewTabs,
@@ -65,8 +66,10 @@ function Body({ m }) {
     </div>`;
 }
 
-function Agents({ agents, work, active = true }) {
-  const usage = useWorkerUsage(api, agents.map(({ name }) => ({ worker_id: name })), active);
+function Agents({ agents, work, active = true, paused }) {
+  const usage = useWorkerUsage(api, agents.map(({ name, usageEpoch }) => ({
+    worker_id: name, usageEpoch,
+  })), active, paused);
   return html`
     <section class="panel">
       <h2>Agents <span class="count">${agents.filter((a) => a.online).length}/${agents.length} online</span></h2>
@@ -315,11 +318,12 @@ function App() {
   const timer = useRef(null);
   // The stream handler outlives renders, so it reads the newest model through a ref.
   const latest = useRef(model);
-  latest.current = model;
 
   const reload = useCallback(async () => {
     try {
-      setModel(modelFromState(await api("/api/state")));
+      const state = await api("/api/state");
+      latest.current = modelFromState(state, latest.current);
+      setModel(latest.current);
       setRelayRead("ready");
       setError(null);
     } catch (e) {
@@ -352,6 +356,10 @@ function App() {
     pullInbox();
     const workReports = watchWorkReports(api, setReports);
     const source = new EventSource("/api/events");
+    const invalidateUsage = () => {
+      latest.current = invalidateAgentUsage(latest.current);
+      setModel(latest.current);
+    };
     const onEvent = (e) => {
       const entry = JSON.parse(e.data);
       const result = applyEvent(latest.current, entry);
@@ -381,6 +389,7 @@ function App() {
     };
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
     source.addEventListener("reset", (event) => {
+      invalidateUsage();
       reload();
       workReports.refresh();
       refreshDecisions();
@@ -397,6 +406,7 @@ function App() {
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
+      invalidateUsage();
       setStream("reconnecting");
       dashboard.handleStreamEvent(event);
     };
@@ -446,7 +456,7 @@ function App() {
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
-              <${Agents} agents=${model.agents} work=${work} />
+              <${Agents} agents=${model.agents} work=${work} paused=${stream !== "live"} />
               ${openBoardIfEnabled && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardIfEnabled} />`}
             </div>
           </div>`} />
@@ -457,7 +467,7 @@ function App() {
     <main class="relay-view" hidden=${tab !== "relay"}>
       <${Timeline} log=${model.log} agents=${model.agents} />
       <div class="col relay-roster">
-        <${Agents} agents=${model.agents} work=${work} active=${tab === "relay"} />
+        <${Agents} agents=${model.agents} work=${work} active=${tab === "relay"} paused=${stream !== "live"} />
         <${Held} held=${model.held} decisions=${decisions} onChange=${reload}
           onOpenBoard=${openBoardIfEnabled} />
       </div>

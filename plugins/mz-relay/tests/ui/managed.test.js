@@ -976,8 +976,9 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     if (url.pathname === "/api/usage") {
       usageReads++;
       const ids = url.searchParams.getAll("worker_id");
-      return json({ usage: Object.fromEntries(ids.filter((id) => Object.hasOwn(usageCards, id))
-        .map((id) => [id, usageCards[id]])) });
+      const cards = typeof usageCards === "function" ? await usageCards() : usageCards;
+      return json({ usage: Object.fromEntries(ids.filter((id) => Object.hasOwn(cards, id))
+        .map((id) => [id, cards[id]])) });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
     if (url.pathname === "/api/ext/board/projects") {
@@ -1242,6 +1243,81 @@ test("renders exact worker usage and last-seen context at desktop and narrow wid
   await browser.until(`${facts(relay)}[0]?.[0] === 'Last seen model'`);
   assert.deepEqual((await browser.evaluate(facts(relay)))[1], ["Last seen context", "0"]);
 });
+
+for (const panel of ["relay", "dashboard"]) {
+  test(`${panel} Agents drops delayed context after the same worker reconnects`, browserOnly, async (t) => {
+    const name = "mzr-reconnecting";
+    const usage = (model) => ({ [name]: { model, context_current: true, input_tokens: "9" } });
+    const delayed = Promise.withResolvers();
+    const replacement = Promise.withResolvers();
+    t.after(() => { delayed.resolve({}); replacement.resolve({}); });
+    let next = usage("original-model");
+    const ui = await serveUi(t, {
+      catalogEmpty: true,
+      relayState: {
+        status: { agents: [{ name, online: true }], extensions: ["board"], pid: 42 },
+        peers: { agents: [{ name, label: "personal", harness: "codex", role: "builder" }] },
+      },
+      usageCards: () => next,
+    });
+    const browser = await openChrome(t, chrome);
+    await browser.navigate(ui.url);
+    await browser.until(`!!${nav(panel)} && document.querySelector('.stream.live') !== null`);
+    await browser.evaluate(`(() => {
+      const interval = window.setInterval.bind(window);
+      const fetch = window.fetch.bind(window);
+      window.usageSignals = [];
+      window.fetch = (path, init) => {
+        if (typeof path === 'string' && path.startsWith('/api/usage?')) window.usageSignals.push(init.signal);
+        return fetch(path, init);
+      };
+      Object.defineProperty(document, 'visibilityState', { get: () => 'visible' });
+      window.setInterval = (callback, delay, ...args) => {
+        if (delay === 5000) { window.pollUsage = callback; return -1; }
+        return interval(callback, delay, ...args);
+      };
+    })()`);
+    await browser.evaluate(`${nav(panel)}.click()`);
+    const agents = panel === "relay" ? ".relay-view .agents" : ".managed-context .agents";
+    const facts = `document.querySelector('${agents} .worker-usage')?.textContent`;
+    await browser.until(`${facts}?.includes('original-model')`);
+    // Relay loads before timer instrumentation. Re-enter the panel to install the manual poll.
+    if (panel === "relay") {
+      await browser.evaluate(`${nav("dashboard")}.click()`);
+      await browser.until(`document.querySelector('.relay-view .worker-usage') === null`);
+      await browser.evaluate(`${nav("relay")}.click()`);
+      await browser.until(`${facts}?.includes('original-model')`);
+    }
+    const reads = ui.usageReads();
+    next = delayed.promise;
+    await browser.evaluate(`(() => {
+      window.delayedUsage = window.pollUsage();
+      window.heldUsageSignal = window.usageSignals.at(-1);
+    })()`);
+    await until(() => ui.usageReads() > reads, "the old lifecycle usage request");
+    next = replacement.promise;
+    if (panel === "relay") {
+      ui.emit("presence", 21, { kind: "presence", seq: 21, agent: name, online: false });
+      await browser.until(`!!document.querySelector('${agents} .dot.off')`);
+      await browser.until("window.heldUsageSignal?.aborted === true");
+      const offlineReads = ui.usageReads();
+      ui.emit("presence", 22, { kind: "presence", seq: 22, agent: name, online: true });
+      await browser.until(`!!document.querySelector('${agents} .dot.on')`);
+      await until(() => ui.usageReads() > offlineReads, "the replacement lifecycle usage request");
+    } else {
+      ui.emit("reset", 22);
+      await browser.until("window.heldUsageSignal?.aborted === true");
+      await until(() => ui.usageReads() > reads + 1, "a fresh usage request after the event gap");
+    }
+    await browser.until(`${facts}?.includes('Unavailable') && ${facts}?.includes('9')`);
+    delayed.resolve(usage("delayed-model"));
+    await browser.evaluate("window.delayedUsage");
+    assert.doesNotMatch(await browser.evaluate(facts), /original-model|delayed-model/);
+    replacement.resolve(usage("replacement-model"));
+    await browser.until(`${facts}?.includes('replacement-model')`);
+    assert.doesNotMatch(await browser.evaluate(facts), /original-model|delayed-model/);
+  });
+}
 
 test("renders activity first at both widths and opens inline work details from the keyboard", browserOnly, async (t) => {
   const { url, emit, setSnapshot } = await serveUi(t);

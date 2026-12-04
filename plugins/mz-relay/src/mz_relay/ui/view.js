@@ -34,13 +34,22 @@ export function emptyModel() {
 }
 
 // The /api/state answer as the model: roster cards from peers, online flags from status.
-export function modelFromState(state) {
+export function modelFromState(state, previous = emptyModel()) {
   const online = new Map(state.status.agents.map((a) => [a.name, a.online]));
+  const prior = new Map(previous.agents.map((card) => [card.name, card]));
+  let usageEpoch = previous.usageEpoch ?? 0;
+  const agents = state.peers.agents.map((card) => {
+    const old = prior.get(card.name);
+    const flag = old && state.head < previous.head ? old.online : online.get(card.name) ?? card.online;
+    if (!card.name.startsWith("mzr-")) return { ...card, online: flag };
+    return { ...card, online: flag, usageEpoch: old && old.online === flag ? old.usageEpoch : ++usageEpoch };
+  });
   return {
-    agents: state.peers.agents.map((card) => ({ ...card, online: online.get(card.name) ?? card.online })),
+    agents,
+    usageEpoch,
     log: state.log.messages,
     held: state.held.messages,
-    head: state.head,
+    head: Math.max(previous.head, state.head ?? 0),
     relay: { pid: state.status.pid, version: state.status.version },
     extensions: state.status.extensions ?? [],
   };
@@ -48,12 +57,26 @@ export function modelFromState(state) {
 
 const sameMessage = (a, b) => a.source === b.source && a.id === b.id;
 
+export function invalidateAgentUsage(model) {
+  let usageEpoch = model.usageEpoch ?? 0;
+  const agents = model.agents.map((card) => card.name.startsWith("mzr-")
+    ? { ...card, usageEpoch: ++usageEpoch }
+    : card);
+  return { ...model, agents, usageEpoch };
+}
+
 // Applies one stream event; `refresh` asks for a reload when the event names rows the model lacks.
 export function applyEvent(model, event) {
   const head = Math.max(model.head, event.seq ?? 0);
   if (event.kind === "presence") {
-    const agents = model.agents.map((a) => (a.name === event.agent ? { ...a, online: event.online } : a));
-    return { model: { ...model, agents, head }, refresh: false, inbox: false };
+    let usageEpoch = model.usageEpoch ?? 0;
+    const agents = model.agents.map((a) => {
+      if (a.name !== event.agent || a.online === event.online) return a;
+      return a.name.startsWith("mzr-")
+        ? { ...a, online: event.online, usageEpoch: ++usageEpoch }
+        : { ...a, online: event.online };
+    });
+    return { model: { ...model, agents, head, usageEpoch }, refresh: false, inbox: false };
   }
   if (event.kind === "ext") {
     return { model: { ...model, head }, refresh: false, inbox: false, ext: event.ext };
