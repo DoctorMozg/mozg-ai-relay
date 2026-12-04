@@ -47,6 +47,10 @@ _RUN_PAGE = 16
 _DELIVERY_RETRY_S = 5
 _MAX_DELIVERY_TRIES = 3
 _UNREACHABLE = "unreachable"
+# probe_timed_out is eligible for a fresh probe on the same attempt.
+_TERMINAL_READINESS_FAILURES = frozenset(
+    {"registration_timeout", "probe_failed", "probe_unsupported"}
+)
 _DELIVERY_FAILURES = {
     DeliveryAcceptance.UNSUPPORTED: "The assigned Keeper does not support scheduled delivery.",
     DeliveryAcceptance.REJECTED: "The assigned Keeper repeatedly rejected scheduled delivery.",
@@ -383,8 +387,9 @@ class ScheduleRuntime:
     def _settle(self, db: sqlite3.Connection, run: ScheduleRun) -> bool:
         link = db.execute(
             """SELECT l.*, t.state AS ticket_state, t.designated_worker, t.assignee,
-                      t.attempt_id AS claim_attempt,
-                      a.is_current, a.process_state, j.reason,
+                      t.attempt_id AS claim_attempt, t.lease_until,
+                      a.is_current, a.process_state, a.worker_id AS attempt_worker,
+                      j.job, j.reason,
                       d.run_id AS delivery_receipt, d.acceptance, d.retry_at
                FROM managed_schedule_tickets l JOIN tasks t ON t.id=l.ticket_id
                LEFT JOIN managed_schedule_deliveries d USING(run_id, generation)
@@ -441,10 +446,20 @@ class ScheduleRuntime:
             and state == "open"
             and link["assignee"] is None
             and link["claim_attempt"] is None
-            and link["retry_at"] is None
-            and link["acceptance"] in _DELIVERY_FAILURES
+            and link["lease_until"] is None
         ):
-            reason = _DELIVERY_FAILURES[link["acceptance"]]
+            if link["retry_at"] is None and link["acceptance"] in _DELIVERY_FAILURES:
+                reason = _DELIVERY_FAILURES[link["acceptance"]]
+            elif (
+                link["delivery_receipt"] is None
+                and link["attempt_worker"] == run.worker_id
+                and link["process_state"] == ProcessState.RUNNING
+                and link["job"] == JobState.FAILED
+                and link["reason"] in _TERMINAL_READINESS_FAILURES
+            ):
+                reason = f"The assigned managed attempt did not become ready ({link['reason']})."
+            else:
+                return False
         else:
             return False
         advance_run(db, run.ref, failure, now, detail=reason)

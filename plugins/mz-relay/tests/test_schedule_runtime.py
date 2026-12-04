@@ -733,3 +733,97 @@ def test_paused_schedule_does_not_backfill_after_definitive_delivery_failure(
     assert later.ref.generation == 1
     assert later.due_slot == rig.clock.now()
     assert delivery.call_args.args[0] == f"{later.ref.run_id}-1"
+
+
+@pytest.mark.parametrize(
+    ("probe", "elapsed", "receipt", "terminal_reason"),
+    [
+        (ProbeState.SUCCEEDED, 31, False, "registration_timeout"),
+        (ProbeState.FAILED, 0, False, "probe_failed"),
+        (ProbeState.UNSUPPORTED, 0, False, "probe_unsupported"),
+        (ProbeState.SUCCEEDED, 0, False, None),
+        (ProbeState.TIMED_OUT, 31, False, None),
+        (ProbeState.SUCCEEDED, 31, True, None),
+    ],
+    ids=[
+        "registration",
+        "failed-probe",
+        "unsupported-probe",
+        "awaiting-registration",
+        "retrying-probe",
+        "unknown-delivery",
+    ],
+)
+def test_first_delivery_settles_only_definitive_readiness_failures(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    monkeypatch: pytest.MonkeyPatch,
+    probe: ProbeState,
+    elapsed: int,
+    receipt: bool,
+    terminal_reason: str | None,
+) -> None:
+    runtime, rig = scenario.service.runtime, scenario.service.rig
+    worker = scenario.target.worker_id
+    fake = OfflineRuntime(managed_files)
+    monkeypatch.setattr(runtime, "_deps", replace(runtime._deps, keeper_factory=fake.keeper))
+    monkeypatch.setattr(
+        runtime.supervisor, "deps", replace(runtime.supervisor.deps, monotonic=rig.clock.now)
+    )
+    with scenario.service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    configure(scenario)
+    rig.clock.advance(60)
+    runtime.reconcile(rig.service)
+    runtime.reconcile(rig.service)
+    ref, keeper = next(item for item in fake.keepers.items() if item[0].worker_id == worker)
+    (initial,) = runtime.schedules.records.list_runs(SCHEDULE)
+    if receipt:
+        with scenario.service.records.connect() as db:
+            db.execute(
+                "INSERT INTO managed_schedule_deliveries(run_id,generation,acceptance,tries) "
+                "VALUES (?,1,'unknown',1)",
+                (initial.ref.run_id,),
+            )
+    keeper.state = replace(keeper.state, probe=probe)
+    if elapsed:
+        rig.clock.advance(elapsed)
+    runtime.supervisor.reconcile("team")
+    team = scenario.service.records.project("team")
+    assert team is not None
+    attempt = runtime.attempts.exact("team", team.revision, ref)
+    assert attempt.attempt.process_state is ProcessState.RUNNING
+    if terminal_reason is not None:
+        assert attempt.reason == terminal_reason
+    runtime.reconcile(rig.service)
+    (run,) = runtime.schedules.records.list_runs(SCHEDULE)
+    assert run.ref == initial.ref
+    assert run.state is (RunState.STARTING if terminal_reason is None else RunState.START_FAILED)
+    with scenario.service.records.connect() as db:
+        assert db.execute("SELECT count(*) FROM managed_schedule_deliveries").fetchone()[0] == int(
+            receipt
+        )
+        ticket_state = db.execute(
+            "SELECT t.state FROM tasks t JOIN managed_schedule_tickets l ON t.id=l.ticket_id "
+            "WHERE l.run_id=? AND l.generation=1",
+            (run.ref.run_id,),
+        ).fetchone()[0]
+    assert ticket_state == ("open" if terminal_reason is None else "cancelled")
+    assert keeper.deliveries == []
+    assert keeper.starts == 1
+    assert (
+        runtime.attempts.exact("team", team.revision, ref).attempt.process_state
+        is ProcessState.RUNNING
+    )
+    if terminal_reason is not None:
+        assert run.detail is not None
+        assert terminal_reason in run.detail
+        if terminal_reason == "registration_timeout":
+            rig.clock.advance(60)
+            runtime.reconcile(rig.service)
+            later, previous = runtime.schedules.records.list_runs(SCHEDULE)
+            assert previous == run
+            assert later.ref.run_id != run.ref.run_id
+        else:
+            retry = operator(scenario, "schedule_retry", run_id=run.ref.run_id, generation=1)
+            assert retry["ref"] == {"run_id": run.ref.run_id, "generation": 2}
