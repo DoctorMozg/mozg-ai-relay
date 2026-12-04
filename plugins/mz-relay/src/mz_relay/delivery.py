@@ -211,11 +211,20 @@ class DeliveryEngine:
     def recover(self) -> int:
         """Recover rows a previous daemon left DELIVERING; run once at daemon start."""
         store, now = self._deps.store, self._deps.clock.now()
+        static_codex = {
+            spec.name
+            for spec in self._deps.roster().agents.values()
+            if spec.harness is Harness.CODEX and not spec.name.startswith(MANAGED_PREFIX)
+        }
         for row in store.with_status(frozenset({Status.DELIVERING})):
-            if row.reason == CODEX_NATIVE_CLAIM:
-                self._write(
-                    row, self._interrupted_codex_claim(now), Status.DELIVERING, "Codex recovery"
-                )
+            # Older daemons claimed static Codex work without recording native queue intent.
+            legacy_codex = row.reason is None and row.envelope.to in static_codex
+            if row.reason != CODEX_NATIVE_CLAIM and not legacy_codex:
+                continue
+            if self._write(
+                row, self._interrupted_codex_claim(now), Status.DELIVERING, "Codex recovery"
+            ):
+                log.info("retained interrupted Codex claim for %s", row.envelope.id)
         return store.requeue_inflight(now)
 
     @staticmethod

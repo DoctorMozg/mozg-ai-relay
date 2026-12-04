@@ -38,6 +38,7 @@ from codex_rig import (
 from mz_relay.adapters.codex import QUEUED_RE, CodexAdapter
 from mz_relay.client import RelayClient
 from mz_relay.delivery import (
+    CODEX_INTERRUPTED,
     CODEX_NATIVE_CLAIM,
     DeliveryJob,
     DeliveryResult,
@@ -680,6 +681,39 @@ class TestEngine:
 
         assert rig.row(msg_id).status is Status.HANDED_OFF
         assert rig.store.pull_for("reviewer", 1, rig.t0) == []
+        assert codex.calls() == []
+
+    @pytest.mark.parametrize("unique_thread", [True, False])
+    def test_restart_retains_a_legacy_native_claim(
+        self, make_engine: MakeEngine, codex: CodexRig, unique_thread: bool
+    ) -> None:
+        rig = make_engine()
+        msg_id = rig.queue("reviewer")
+        assert rig.store.update(
+            "alice",
+            msg_id,
+            StatusChange(Status.DELIVERING, lease_until=rig.t0 + 120),
+            rig.t0,
+            expected=Status.QUEUED,
+        )
+        append_rollout(codex.rollout, user_line(job_text(msg_id)))
+        if not unique_thread:
+            codex.index(index_line(NATIVE_ID, "reviewer"), index_line(OTHER_NATIVE_ID, "reviewer"))
+
+        assert rig.engine.recover() == 0
+        row = rig.row(msg_id)
+        assert (row.status, row.reason) == (Status.HANDED_OFF, CODEX_INTERRUPTED)
+        assert rig.store.pull_for("reviewer", 1, rig.t0) == []
+        rig.engine.run_once(Harness.CODEX)
+
+        if unique_thread:
+            row = rig.row(msg_id)
+            assert (row.status, row.via) == (Status.DELIVERED, "codex")
+        else:
+            assert rig.row(msg_id).status is Status.HANDED_OFF
+            rig.at(row.envelope.ttl_s + 1)
+            assert rig.engine.sweep() == 1
+            assert rig.row(msg_id).status is Status.EXPIRED
         assert codex.calls() == []
 
     def test_a_slow_codex_does_not_hold_up_a_pi_delivery(self, make_engine: MakeEngine) -> None:
