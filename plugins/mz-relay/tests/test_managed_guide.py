@@ -81,11 +81,18 @@ def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
     )
     assert [skill.path for skill in resources.skills] == [catalog_skill]
 
+    sample_actions = {
+        ControlAction.CREATE,
+        ControlAction.TEAM_SAVE,
+        ControlAction.START,
+        ControlAction.STATUS,
+        ControlAction.DISPATCH,
+        ControlAction.SAVE,
+        ControlAction.EXPORT,
+    }
     for action in ControlAction:
         selection = ControlSelection(action, "demo-team", "local", profiles)
-        assert config.allows_orchestrator("planner", selection) is (
-            action not in {ControlAction.RESTART, ControlAction.SET_ACCESS}
-        )
+        assert config.allows_orchestrator("planner", selection) is (action in sample_actions)
     assert not config.allows_orchestrator(
         "planner", ControlSelection(ControlAction.START, "another-team", "local", profiles)
     )
