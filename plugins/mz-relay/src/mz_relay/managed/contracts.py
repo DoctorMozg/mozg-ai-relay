@@ -30,6 +30,7 @@ class ControlAction(StrEnum):
     CREATE = "create"
     TEAM_SAVE = "team_save"
     START = "start"
+    POOL_SCALE = "pool_scale"
     STATUS = "status"
     DISPATCH = "dispatch"
     SAVE = "save"

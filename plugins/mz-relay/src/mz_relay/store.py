@@ -739,6 +739,19 @@ class Store:
     def managed_closing(self, ref: AttemptRef) -> bool:
         return self.managed_close(ref) is not None
 
+    def managed_wake_mail(self, worker: str, now: float) -> dict[tuple[str, str], Status]:
+        """Return unexpired inbox work without acquiring delivery or reading message bodies."""
+        with self._lock:
+            return {
+                (row["source"], row["id"]): Status(row["status"])
+                for row in self._conn.execute(
+                    """SELECT source,id,status FROM messages
+                       WHERE recipient=? AND created_at + ttl_s >= ?
+                       AND status IN ('queued','fallback','delivering','handed_off','leased')""",
+                    (worker, now),
+                )
+            }
+
     def managed_work_pending(self, ref: AttemptRef, now: float) -> bool:
         with self._lock:
             return self._conn.execute(_MANAGED_PENDING, (ref.worker_id, now)).fetchone() is not None

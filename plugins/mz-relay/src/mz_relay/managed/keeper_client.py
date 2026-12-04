@@ -295,6 +295,8 @@ def read_frame(sock: socket.socket) -> dict[str, object]:
 def _request_bytes(request: LaunchRequest) -> bytes:
     data = asdict(request)
     data.pop("auth_file")
+    if request.executable_identity is None:
+        data.pop("executable_identity")
     return encode(data)
 
 

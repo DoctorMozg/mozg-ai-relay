@@ -25,7 +25,13 @@ log = logging.getLogger(__name__)
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 EVENT_BATCH = 200
 EVENT_WAIT_S = 1.0
-BOARD_RESERVATION_ACTIONS = frozenset({"reserve", "revoke_reservation"})
+BOARD_RESERVATION_ACTIONS = frozenset(
+    {
+        "reserve",
+        "revoke_reservation",
+        "repair_managed_reservation",
+    }
+)
 CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS mz_ext_cursor("
     "id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
@@ -54,6 +60,7 @@ class ManagedAccess:
     project: str
     attempt: AttemptRef
     grants: GrantSet
+    dispatch_is_admitted: Callable[[sqlite3.Row], bool] | None = None
 
     def permits(self, action: WorkerAction | None, *, write: bool = False) -> bool:
         if action is None:

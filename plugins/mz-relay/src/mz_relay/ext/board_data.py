@@ -10,7 +10,7 @@ from typing import TypedDict
 
 from mz_relay.clock import iso_utc
 from mz_relay.ext import board_observation
-from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
+from mz_relay.extensions import ExtArgs, ExtensionError, ManagedAccess, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
@@ -247,6 +247,113 @@ def ready(db: sqlite3.Connection, task_id: str) -> bool:
         f"{UNFINISHED_DEPENDENCIES} AND d.task = ?",
         (task_id,),
     ).fetchone()
+
+
+def wake_owners_available(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_list WHERE name='managed_board_wake_owners' "
+            "AND schema IN ('main','board')"
+        ).fetchone()
+        is not None
+    )
+
+
+def live_wake_ticket(db: sqlite3.Connection, attempt: AttemptRef) -> sqlite3.Row | None:
+    if not wake_owners_available(db):
+        return None
+    task: sqlite3.Row | None = db.execute(
+        """SELECT t.* FROM managed_board_wake_owners o
+           JOIN managed_board_wakes w ON w.reservation_id=o.reservation_id
+           JOIN tasks t ON t.id=o.ticket_id AND t.id=w.ticket_id AND t.project=w.project
+           JOIN managed_attempts a ON a.attempt_id=w.attempt_id AND a.worker_id=w.worker_id
+           WHERE w.attempt_id=? AND w.worker_id=? AND w.state='admitted'
+           AND a.is_current=1 AND a.process_state IN ('starting','running')
+           AND t.state='open' AND t.assignee IS NULL AND t.designated_worker=w.worker_id
+           AND t.version=w.designation_version""",
+        (attempt.attempt_id, attempt.worker_id),
+    ).fetchone()
+    if task is None or not may_claim(db, task["project"], attempt.worker_id):
+        return None
+    return task if ready(db, task["id"]) else None
+
+
+def require_wake_claim(
+    db: sqlite3.Connection, ticket: str, attempt: AttemptRef | None
+) -> str | None:
+    if not wake_owners_available(db):
+        return None
+    owner = db.execute(
+        "SELECT reservation_id FROM managed_board_wake_owners WHERE ticket_id=?", (ticket,)
+    ).fetchone()
+    if owner is None:
+        return None
+    live = None if attempt is None else live_wake_ticket(db, attempt)
+    if live is None or live["id"] != ticket:
+        raise ExtensionError("conflict", "ticket requires its exact admitted managed attempt")
+    return str(owner["reservation_id"])
+
+
+def record_wake_claim(db: sqlite3.Connection, reservation_id: str) -> None:
+    if not db.execute(
+        """UPDATE managed_board_wakes AS w SET state='claimed'
+           WHERE reservation_id=? AND state='admitted' AND EXISTS (
+               SELECT 1 FROM tasks t WHERE t.id=w.ticket_id AND t.project=w.project
+               AND t.state='in_progress'
+               AND t.assignee=w.worker_id AND t.attempt_id=w.attempt_id)""",
+        (reservation_id,),
+    ).rowcount:
+        raise ExtensionError("conflict", "managed reservation changed while claiming")
+
+
+def recover_legacy_wake_owner(db: sqlite3.Connection, reservation_id: str) -> bool:
+    """Recover a version advance explained exclusively by audited priority changes."""
+    # Early events omitted the reservation ID. A unique wake and anchor for this
+    # principal/worker pair are required to tie the subsequent history to this receipt.
+    return bool(
+        db.execute(
+            """INSERT OR IGNORE INTO managed_board_wake_owners(ticket_id, reservation_id)
+           SELECT t.id, w.reservation_id FROM managed_board_wakes w
+           JOIN tasks t ON t.id=w.ticket_id AND t.project=w.project
+           JOIN task_events anchor ON anchor.task=t.id AND anchor.kind='managed_start_reserved'
+                 AND anchor.actor=w.principal AND anchor.note=w.worker_id
+           WHERE w.reservation_id=? AND w.state IN ('pending','admitted','failed')
+             AND NOT EXISTS (SELECT 1 FROM managed_board_wake_owners o WHERE o.ticket_id=t.id)
+             AND t.state='open' AND t.assignee IS NULL AND t.attempt_id IS NULL
+             AND t.lease_until IS NULL AND t.designated_worker=w.worker_id
+             AND t.version>w.designation_version
+             AND (SELECT count(*) FROM managed_board_wakes same
+                   WHERE same.ticket_id=w.ticket_id AND same.principal=w.principal
+                     AND same.worker_id=w.worker_id)=1
+             AND (SELECT count(*) FROM task_events same
+                   WHERE same.task=anchor.task AND same.kind=anchor.kind
+                     AND same.actor=anchor.actor AND same.note=anchor.note)=1
+             AND NOT EXISTS (SELECT 1 FROM task_events newer
+                   WHERE newer.task=t.id AND newer.id>anchor.id
+                     AND newer.kind NOT IN ('reprioritized','comment'))
+             AND (SELECT count(*) FROM task_events newer
+                   WHERE newer.task=t.id AND newer.id>anchor.id
+                     AND newer.kind='reprioritized')=t.version-w.designation_version""",
+            (reservation_id,),
+        ).rowcount
+    )
+
+
+def clear_wake_designation(db: sqlite3.Connection, ticket: str, reservation_id: str) -> bool:
+    return bool(
+        db.execute(
+            """UPDATE tasks SET designated_worker=NULL, version=version+1
+           WHERE id=? AND state='open' AND assignee IS NULL AND attempt_id IS NULL
+             AND lease_until IS NULL AND EXISTS (
+                 SELECT 1 FROM managed_board_wake_owners o JOIN managed_board_wakes w
+                   ON w.reservation_id=o.reservation_id
+                 WHERE o.ticket_id=tasks.id AND o.reservation_id=?
+                   AND w.ticket_id=tasks.id AND w.project=tasks.project
+                   AND w.worker_id=tasks.designated_worker
+                   AND w.state IN ('pending','admitted','failed'))""",
+            (ticket, reservation_id),
+        ).rowcount
+    )
 
 
 def can_reserve_for(db: sqlite3.Connection, project: str, worker: AgentSpec) -> bool:
@@ -497,6 +604,29 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
         and WorkerAction.CLAIM in worker.spec.grants.actions
         and access(db, project, worker_id) == "write"
     )
+
+
+def has_admitted_dispatch(
+    db: sqlite3.Connection, task: sqlite3.Row, access: ManagedAccess | None
+) -> bool:
+    if (
+        access is None
+        or access.dispatch_is_admitted is None
+        or task["designated_worker"] != access.attempt.worker_id
+    ):
+        return False
+    outbox = db.execute(
+        "SELECT * FROM managed_dispatch_outbox WHERE project=? AND ticket_id=? "
+        "AND worker_id=? AND attempt_id=? AND designation_version=? AND state='processed'",
+        (
+            access.project,
+            task["id"],
+            access.attempt.worker_id,
+            access.attempt.attempt_id,
+            task["version"],
+        ),
+    )
+    return any(map(access.dispatch_is_admitted, outbox))
 
 
 def task_text(

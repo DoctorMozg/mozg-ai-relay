@@ -266,6 +266,7 @@ class OpenCodeDriver:
     def start(self, request: LaunchRequest) -> NativeSession:
         if self._process is not None:
             raise ValueError("OpenCode lease has already been started")
+        request.check_executable()
         self.validate(request.profile)
         if request.auth_file is None:
             raise ValueError("OpenCode launch requires an attempt capability file")
@@ -288,6 +289,7 @@ class OpenCodeDriver:
         self._authorization = "Basic " + base64.b64encode(f"opencode:{password}".encode()).decode()
         self._workspace = request.workspace.path
         self._initial = request.initial_prompt
+        request.check_executable()
         process = subprocess.Popen(
             [
                 request.profile.executable,

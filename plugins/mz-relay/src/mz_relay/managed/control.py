@@ -19,6 +19,7 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
 from mz_relay.managed.archive_data import decode_worker, worker_definition
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
+from mz_relay.managed.board_wakes import BoardWakes
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
     AttemptRef,
@@ -28,6 +29,7 @@ from mz_relay.managed.contracts import (
     WorkerSpec,
 )
 from mz_relay.managed.driver import DriverEvent, wire_items, wire_text
+from mz_relay.managed.pool_records import MAX_POOL_SLOTS, PoolKey, PoolRecords, PoolSpec
 from mz_relay.managed.records import (
     ManagedProject,
     ManagedRecords,
@@ -38,6 +40,7 @@ from mz_relay.managed.records import (
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import (
     _WORKER_SELECT,
+    EFFECTIVE_WORKER_SELECT,
     _worker,
     current_attempt,
     team_records,
@@ -69,6 +72,12 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
         "workers": {"type": "array", "items": {"type": "object"}},
     },
     ControlAction.START: {**_PROJECT, **_REVISION, **_WRITE},
+    ControlAction.POOL_SCALE: {
+        **_PROJECT,
+        **_WRITE,
+        "pool": _STRING,
+        "count": {"type": "integer", "minimum": 1, "maximum": MAX_POOL_SLOTS},
+    },
     ControlAction.STATUS: {**_PROJECT, **_PAGE_FIELDS},
     ControlAction.DISPATCH: {
         **_PROJECT,
@@ -89,11 +98,13 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
 _REQUIRED = {
     ControlAction.STATUS: ("project",),
     ControlAction.DISPATCH: ("project", "operation_id", "worker_id", "ticket_id"),
+    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
     ControlAction.TEAM_SAVE: "Replace the desired worker team at the specified revision.",
     ControlAction.START: "Queue missing worker attempts for the authorized project revision.",
+    ControlAction.POOL_SCALE: "Start additional exact workers in a configured project pool.",
     ControlAction.STATUS: "Read a bounded snapshot of a managed project.",
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
     ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
@@ -102,10 +113,6 @@ _DESCRIPTIONS = {
         "Set Board access for an agent or, if agent is omitted, the project default. "
         "Use inherit to clear an agent override."
     ),
-}
-_REQUIRED = {
-    ControlAction.STATUS: ("project",),
-    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 
 
@@ -147,6 +154,8 @@ class ProjectControl:
     def __init__(self, deps: ControlDeps) -> None:
         self.deps = deps
         self.records = deps.records
+        self.board_wakes = BoardWakes(deps)
+        self.pools = PoolRecords(self.records)
         with self.records.connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS managed_dispatch_outbox(
                 message_id TEXT PRIMARY KEY, principal TEXT NOT NULL, operation_id TEXT NOT NULL,
@@ -173,7 +182,8 @@ class ProjectControl:
     def has_pending_handoff(self, ref: AttemptRef) -> bool:
         with self.records.connect() as db:
             return (
-                db.execute(
+                self.board_wakes.has_pending(db, ref)
+                or db.execute(
                     "SELECT 1 FROM managed_dispatch_outbox WHERE attempt_id=? AND state='pending' "
                     "LIMIT 1",
                     (ref.attempt_id,),
@@ -196,13 +206,15 @@ class ProjectControl:
                 raise RelayError("invalid_args", str(exc)) from exc
             return ControlSelection(action, spec.slug, spec.repo_alias)
         slug = args.text("project")
+        if action is ControlAction.POOL_SCALE:
+            return self.pools.selection(PoolKey(slug, args.text("pool")))
         project = self._project(slug)
         if action in {ControlAction.STATUS, ControlAction.SAVE, ControlAction.EXPORT}:
             with self.records.connect() as db:
                 profiles = frozenset(
                     row["profile_id"]
                     for row in db.execute(
-                        "SELECT DISTINCT profile_id FROM managed_workers "
+                        f"SELECT DISTINCT profile_id FROM ({EFFECTIVE_WORKER_SELECT}) "
                         "WHERE project=? AND profile_id IS NOT NULL",
                         (slug,),
                     )
@@ -235,6 +247,18 @@ class ProjectControl:
             return self.deps.archive.save(call, operation)
         if action is ControlAction.SET_ACCESS:
             return self._set_access(call, operation)
+        if action is ControlAction.POOL_SCALE:
+            key = PoolKey(slug, args.text("pool"))
+            count = args.integer("count", 1, MAX_POOL_SLOTS)
+            jobs = self.deps.supervisor.scale_pool(
+                key, operation_id=operation, scope=call.scope, count=count
+            )
+            return {
+                "project_id": slug,
+                "pool": key.name,
+                "jobs": list(jobs),
+                "revision": self._project(slug).revision,
+            }
         if action is ControlAction.CREATE:
             assert call.selection.repo_alias is not None
             spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
@@ -341,31 +365,45 @@ class ProjectControl:
                 "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
                 (principal, operation),
             ).fetchone()
-            if decision_id is not None or self.deps.config().requires_dispatch_approval(principal):
-                # Replay uses the already committed attempt even after that attempt exits.
-                if row is None:
-                    current = current_attempt(db, worker)
-                    attempt = None if current is None else current.ref.attempt_id
-                else:
-                    attempt = row["attempt_id"]
-                approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
-                if not self.deps.store.decisions.approves_dispatch(
-                    approval, decision_id=decision_id
-                ):
-                    raise RelayError(
-                        "not_allowed", "dispatch requires a matching approved decision"
-                    )
+            wake = db.execute(
+                "SELECT * FROM managed_board_wakes WHERE principal=? AND operation_id=?",
+                (principal, operation),
+            ).fetchone()
+            current = current_attempt(db, worker) if row is None and wake is None else None
+            # An approval tied to an old attempt cannot authorize a new session.
+            if row is not None:
+                attempt = row["attempt_id"]
+            elif current is not None and current.process_state in {
+                ProcessState.STARTING,
+                ProcessState.RUNNING,
+            }:
+                attempt = current.ref.attempt_id
+            else:
+                attempt = None
+            approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
+            if (
+                decision_id is not None or self.deps.config().requires_dispatch_approval(principal)
+            ) and not self.deps.store.decisions.approves_dispatch(
+                approval, decision_id=decision_id
+            ):
+                raise RelayError("not_allowed", "dispatch requires a matching approved decision")
             if mutation.replay(db) is None:
                 call.scope.require(selection)
                 previous = board_data.any_task(db, ticket)
                 if previous["project"] == slug and previous["designated_worker"] is not None:
                     raise RelayError("conflict", "ticket already has a designated worker")
+                project = project_record(db, slug)
+                assert project is not None
+                if attempt is None:
+                    mutation.record(db, selection, project.revision)
+                    wake = self.board_wakes.reserve(
+                        db, approval, selection, project.revision, decision_id
+                    )
+                    return self.board_wakes.card(wake)
                 admitted_attempt = designate_worker(
                     db, slug, ticket, worker, admit=self._admit_dispatch
                 )
                 version = board_data.any_task(db, ticket)["version"]
-                project = project_record(db, slug)
-                assert project is not None
                 msg_id = new_id()
                 mutation.record(db, selection, project.revision)
                 row = db.execute(
@@ -388,6 +426,8 @@ class ProjectControl:
                     ),
                 ).fetchone()
                 log.info("queued managed dispatch %s for %s", msg_id, ticket)
+            elif wake is not None:
+                return self.board_wakes.card(wake)
             elif row is None:
                 raise RelayError("conflict", "operation ID already used")
         return self._dispatch_card(row)
@@ -412,6 +452,19 @@ class ProjectControl:
         ) != (row["worker_id"], Kind.REQUEST, row["body"], None, row["message_id"], 0):
             return None
         return stored
+
+    def dispatch_is_admitted(self, row: sqlite3.Row) -> bool:
+        # Processing the outbox also succeeds for a message still awaiting human approval.
+        stored = self._committed_dispatch(row)
+        return stored is not None and stored.status in {
+            Status.QUEUED,
+            Status.DELIVERING,
+            Status.HANDED_OFF,
+            Status.DELIVERED,
+            Status.FALLBACK,
+            Status.LEASED,
+            Status.ACKED,
+        }
 
     def _dispatch_card(self, row: sqlite3.Row, *, operator: bool = False) -> dict[str, object]:
         stored = self._committed_dispatch(row)
@@ -512,7 +565,12 @@ class ProjectControl:
             try:
                 send(
                     ProjectDispatch(
-                        row["principal"], row["project"], row["worker_id"], message_id, row["body"]
+                        row["principal"],
+                        row["project"],
+                        row["worker_id"],
+                        message_id,
+                        row["body"],
+                        attempt_id=row["attempt_id"],
                     )
                 )
             except (OSError, sqlite3.OperationalError) as exc:
@@ -572,7 +630,8 @@ class ProjectControl:
             workers = db.execute(
                 "SELECT worker_id,slot_key,profile_id,"
                 "json_extract(launch_spec,'$.harness') AS harness,"
-                "substr(json_extract(launch_spec,'$.role'),1,?) AS role FROM managed_workers "
+                "substr(json_extract(launch_spec,'$.role'),1,?) AS role "
+                f"FROM ({EFFECTIVE_WORKER_SELECT}) "
                 "WHERE project=? AND profile_id IS NOT NULL AND worker_id>? "
                 "ORDER BY worker_id LIMIT ?",
                 (_STATUS_PREVIEW_CHARS, slug, after or "", limit + 1),
@@ -709,6 +768,67 @@ class ProjectControl:
             ):
                 raise RelayError("invalid_args", "invalid usage worker IDs")
             return {"usage": self.deps.usage(worker_ids)}
+        if action == "pool_list":
+            if arguments.keys() - {"project", "after", "limit"}:
+                raise RelayError("invalid_args", "invalid pool list arguments")
+            project = self._project(args.text("project"))
+            limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
+            after = args.optional_text("after") or ""
+            pools = self.pools.overview(project.spec.slug, after, limit + 1)
+            return {
+                "project_id": project.spec.slug,
+                "pools": [asdict(pool) for pool in pools[:limit]],
+                "next_cursor": pools[limit - 1].name if len(pools) > limit else None,
+            }
+        if action in {"pool_configure", "pool_status"}:
+            key = PoolKey(args.text("project"), args.text("pool"))
+            project = self._project(key.project)
+            saved_revision = None
+            if action == "pool_configure":
+                if arguments.keys() != {
+                    "project",
+                    "pool",
+                    "template_slot",
+                    "minimum",
+                    "maximum",
+                    "enabled",
+                    "operation_id",
+                    "expected_revision",
+                } or not isinstance(arguments["enabled"], bool):
+                    raise RelayError("invalid_args", "pool configuration requires exact settings")
+                spec = PoolSpec(
+                    args.text("template_slot"),
+                    args.integer("minimum", 0, MAX_POOL_SLOTS),
+                    args.integer("maximum", 0, MAX_POOL_SLOTS),
+                    arguments["enabled"],
+                )
+                scope = MutationScope(
+                    "user",
+                    lambda selection: (
+                        selection.action is ControlAction.TEAM_SAVE
+                        and selection.project == key.project
+                        and selection.repo_alias == project.spec.repo_alias
+                    ),
+                )
+                saved_revision = self.pools.configure(
+                    key,
+                    spec,
+                    scope=scope,
+                    operation_id=args.message_id("operation_id"),
+                    expected_revision=args.integer("expected_revision", 0, _MAX_REVISION),
+                )
+            elif arguments.keys() != {"project", "pool"}:
+                raise RelayError("invalid_args", "pool status requires a project and pool")
+            status = self.deps.supervisor.pool_status(key)
+            return {
+                "project_id": key.project,
+                "revision": project.revision,
+                "pool": key.name,
+                "settings": asdict(status.settings),
+                "slots": [asdict(slot) for slot in status.slots],
+                "availability": asdict(status.availability),
+                **({"settings_revision": saved_revision} if saved_revision is not None else {}),
+            }
         if action == "list":
             limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
             after = args.optional_text("after") or ""

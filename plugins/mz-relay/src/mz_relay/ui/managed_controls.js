@@ -53,6 +53,12 @@ function validReceipt(name, body, result) {
     case "start":
       return result.revision === body.expected_revision
         && Array.isArray(result.jobs) && result.jobs.every(relayId);
+    case "pool_configure":
+      return result.pool === body.pool && Array.isArray(result.slots)
+        && result.settings_revision === body.expected_revision + 1;
+    case "pool_scale":
+      return result.pool === body.pool && Array.isArray(result.jobs)
+        && result.jobs.length === body.count && result.jobs.every(relayId);
     case "save": return relayId(result.checkpoint_id);
     case "export": return relayId(result.export_id);
     case "restore":
@@ -194,7 +200,7 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     if (name === "create" || name === "restore") {
       await context.refreshProjects?.();
       if (epoch === generation) await context.selectProject?.(result.project_id);
-    } else if (name === "team_save" || name === "start" || name === "restart") {
+    } else if (["team_save", "start", "restart", "pool_configure", "pool_scale"].includes(name)) {
       await context.refresh?.();
     }
     return epoch === generation || name === "create" || name === "restore" ? result : null;
@@ -272,6 +278,12 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
     start(revision = savedRevision) {
       if (!project() || revision == null || revision < savedRevision) return null;
       return send("start", { project: project(), expected_revision: revision });
+    },
+    configurePool(settings) {
+      return project() && send("pool_configure", { ...settings, project: project() });
+    },
+    scalePool(pool, count) {
+      return project() && send("pool_scale", { project: project(), pool, count });
     },
     saveCheckpoint: () => project() && send("save", { project: project() }),
     exportArchive: () => project() && send("export", { project: project() }),
@@ -453,7 +465,7 @@ function RestartDialog({ approval, controls, pending, error }) {
 const pendingText = {
   create: "Creating project…", team_save: "Saving team…", start: "Starting team…",
   restart: "Restarting worker…", save: "Saving checkpoint…", export: "Exporting archive…",
-  restore: "Restoring archive…",
+  restore: "Restoring archive…", pool_configure: "Saving pool…", pool_scale: "Starting workers…",
 };
 
 function ActionResult({ state }) {
@@ -464,6 +476,10 @@ function ActionResult({ state }) {
   if (action === "team_save") return html`<p role="status">Team saved at revision ${result.revision}.</p>`;
   if (action === "start") return html`<p role="status">Start queued at revision ${result.revision}.</p>`;
   if (action === "restart") return html`<p role="status">Restart queued.</p>`;
+  if (action === "pool_configure") return html`<p role="status">Pool saved.</p>`;
+  if (action === "pool_scale") {
+    return html`<p role="status">Queued ${result.jobs.length} worker starts.</p>`;
+  }
   if (action === "export") return html`<p role="status">Archive ready.
     ${result.git?.dirty && " Dirty changes were excluded."}
     ${result.git?.untracked && " Untracked files were excluded."}
@@ -484,6 +500,150 @@ function downloadArchive(result) {
   link.download = `${result.project_id}-${result.export_id}.json`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const newPool = () => ({
+  name: "", template_slot: "", minimum: 1, maximum: 4, enabled: true, settings_revision: 0,
+});
+
+export function poolSettingsView(draft, listed, observed) {
+  const latest = (observed?.settings_revision ?? -1) >= (listed?.settings_revision ?? 0)
+    ? observed : listed;
+  return {
+    latest,
+    settings: draft ?? latest ?? newPool(),
+    stale: Boolean(draft && latest && draft.settings_revision !== latest.settings_revision),
+  };
+}
+
+function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
+  const [page, setPage] = useState(null);
+  const [after, setAfter] = useState(null);
+  const [templates, setTemplates] = useState([]);
+  const [selected, setSelected] = useState("");
+  const [details, setDetails] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [count, setCount] = useState(1);
+  const [error, setError] = useState(null);
+  const existing = Boolean(selected);
+  const listed = page?.pools.find(({ name }) => name === selected);
+  const current = details?.settings?.name === selected ? details : null;
+  const { latest, settings, stale } = poolSettingsView(draft, listed, current?.settings);
+  const slots = current?.slots;
+  const availability = current?.availability;
+  const edit = (fields) => setDraft({ ...settings, ...fields });
+
+  useEffect(() => {
+    let current = true;
+    controls.loadTeam(projectId).then(
+      (result) => { if (current && result) setTemplates(result.workers); },
+      (problem) => { if (current) setError(problem); },
+    );
+    return () => { current = false; };
+  }, [controls, projectId]);
+  useEffect(() => {
+    let current = true;
+    api(actionUrl("pool_list"), { project: projectId, ...(after ? { after } : {}) }).then(
+      (result) => { if (current) setPage(result); },
+      (problem) => { if (current) setError(problem); },
+    );
+    return () => { current = false; };
+  }, [api, projectId, after, state.result, snapshot]);
+  useEffect(() => {
+    if (!selected) return;
+    let current = true;
+    api(actionUrl("pool_status"), { project: projectId, pool: selected }).then(
+      (result) => { if (current) setDetails(result); },
+      (problem) => { if (current) setError(problem); },
+    );
+    return () => { current = false; };
+  }, [api, projectId, selected, state.result, snapshot]);
+
+  function choose(name) {
+    setSelected(name);
+    setDraft(null);
+    setDetails(null);
+    setError(null);
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    if (stale || (existing && !latest)) return;
+    const { name, template_slot, minimum, maximum, enabled, settings_revision } = settings;
+    const result = await controls.configurePool({
+      pool: name, template_slot, minimum, maximum, enabled, expected_revision: settings_revision,
+    });
+    if (!result) return;
+    if (!existing) {
+      setSelected(result.pool);
+      setAfter(null);
+    }
+    setDraft(null);
+    setDetails(result);
+  }
+
+  return html`
+    <section class="panel managed-action-panel" aria-label="Worker pools">
+      <div class="managed-section-heading"><h2>Worker pools</h2>
+        <button type="button" disabled=${state.pending} onClick=${close}>Close</button></div>
+      <div class="managed-action-row">
+        <label>Pool <select value=${selected} disabled=${state.pending}
+          onChange=${(event) => choose(event.currentTarget.value)}>
+          <option value="">New pool</option>
+          ${existing && !page?.pools.some(({ name }) => name === selected) && html`<option>${selected}</option>`}
+          ${page?.pools.map(({ name, role }) => html`<option value=${name}>${name} (${role})</option>`)}
+        </select></label>
+        ${after && html`<button type="button" onClick=${() => setAfter(null)}>First page</button>`}
+        ${page?.next_cursor && html`<button type="button" onClick=${() => setAfter(page.next_cursor)}>More pools</button>`}
+      </div>
+      <form class="managed-action-row" onSubmit=${save}>
+        <label>Name <input required pattern="[a-z][a-z0-9-]{0,31}" disabled=${existing || state.pending}
+          value=${settings.name} onInput=${(event) => edit({ name: event.currentTarget.value })} /></label>
+        <label>Template <select required value=${settings.template_slot} disabled=${existing || state.pending}
+          onChange=${(event) => edit({ template_slot: event.currentTarget.value })}>
+          <option value="">Choose a team slot</option>
+          ${existing && !templates.some(({ slot_key }) => slot_key === settings.template_slot)
+            && html`<option>${settings.template_slot}</option>`}
+          ${templates.map(({ slot_key, role }) => html`<option value=${slot_key}>${slot_key} (${role})</option>`)}
+        </select></label>
+        <label>Minimum <input type="number" required min="0" max=${settings.maximum} value=${settings.minimum}
+          disabled=${state.pending}
+          onInput=${(event) => edit({ minimum: event.currentTarget.valueAsNumber })} /></label>
+        <label>Maximum <input type="number" required min=${settings.minimum} max="64" value=${settings.maximum}
+          disabled=${state.pending}
+          onInput=${(event) => edit({ maximum: event.currentTarget.valueAsNumber })} /></label>
+        <label><input type="checkbox" checked=${settings.enabled} disabled=${state.pending}
+          onChange=${(event) => edit({ enabled: event.currentTarget.checked })} /> Enabled</label>
+        <button type="submit" disabled=${state.pending || stale || (existing && !latest)}>Save pool</button>
+      </form>
+      ${stale && html`<p role="status">Pool settings changed while you were editing.
+        <button type="button" disabled=${state.pending} onClick=${() => setDraft(null)}>Discard draft and reload settings</button></p>`}
+      ${existing && html`
+        ${availability && html`<p>${availability.ready} ready · ${availability.starting} starting
+          · ${availability.occupied} of ${current.settings.maximum} slots occupied.
+          ${availability.shortfall > 0 && (availability.at_capacity
+            ? "The pool is at capacity and below its ready minimum."
+            : `Ready workers needed: ${availability.shortfall}.`)}
+          ${availability.recovery_blocked && !availability.at_capacity
+            && " No eligible slots are available for automatic recovery."}
+        </p>`}
+        <form class="managed-action-row" onSubmit=${(event) => {
+          event.preventDefault();
+          controls.scalePool(selected, count);
+        }}>
+          <label>Additional workers <input type="number" required min="1" max="64" value=${count}
+            disabled=${state.pending} onInput=${(event) => setCount(event.currentTarget.valueAsNumber)} /></label>
+          <button type="submit" disabled=${state.pending || !latest?.enabled
+            || availability?.at_capacity}>Scale up</button>
+        </form>
+        ${slots?.length > 0 && html`<ul>${slots.map((slot) => html`<li key=${slot.worker_id}>
+          <code>${slot.worker_id}</code> · ${slot.desired}
+          · ${slot.process_state ?? (slot.reserved ? "reserved" : "unstarted")}
+          ${slot.ready && " · ready"}
+          ${slot.holding && " · holds a ticket"}
+        </li>`)}</ul>`}`}
+      ${error && html`<p role="alert" class="error">${error.message}</p>`}
+    </section>`;
 }
 
 export function ManagedActions({ api, controls, state, projectId, snapshot, loading }) {
@@ -585,6 +745,7 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
         <button type="button" disabled=${loading || state.pending} onClick=${() => open("create")}>New project</button>
         ${projectId && html`
           <button type="button" disabled=${state.pending} onClick=${() => open("team")}>Edit team</button>
+          <button type="button" disabled=${state.pending} onClick=${() => open("pools")}>Worker pools</button>
           <button type="button" disabled=${startDisabled}
             onClick=${() => controls.start(panel === "team" ? editor?.revision : undefined)}>Start team</button>
           <button type="button" disabled=${state.pending} onClick=${() => open(panel === "notes" ? null : "notes")}>Notes</button>`}
@@ -625,6 +786,9 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
           </div>
         </form>`}
       ${panel === "notes" && projectId && html`<${Notes} key=${projectId} api=${api} projectId=${projectId} />`}
+      ${panel === "pools" && projectId && html`<${WorkerPools} key=${projectId}
+        api=${api} controls=${controls} projectId=${projectId} state=${state}
+        snapshot=${snapshot} close=${() => open(null)} />`}
       ${state.approval && html`<${RestartDialog} approval=${state.approval} controls=${controls}
         pending=${state.pending} error=${restartError} />`}
     </div>`;

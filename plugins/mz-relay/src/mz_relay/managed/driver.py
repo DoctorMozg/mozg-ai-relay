@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from os import stat_result
 from pathlib import Path
 from typing import Literal, Protocol, cast, runtime_checkable
 
@@ -52,6 +53,25 @@ class DriverCapabilities:
 
 
 @dataclass(frozen=True)
+class ExecutableIdentity:
+    device: int
+    inode: int
+    ctime_ns: int
+
+    @classmethod
+    def from_stat(cls, value: stat_result) -> ExecutableIdentity:
+        return cls(value.st_dev, value.st_ino, value.st_ctime_ns)
+
+    @classmethod
+    def from_wire(cls, value: object) -> ExecutableIdentity:
+        record = wire_object(value)
+        device, inode, ctime_ns = (record[key] for key in ("device", "inode", "ctime_ns"))
+        if type(device) is not int or type(inode) is not int or type(ctime_ns) is not int:
+            raise ValueError("invalid keeper executable identity")
+        return cls(device, inode, ctime_ns)
+
+
+@dataclass(frozen=True)
 class LaunchRequest:
     attempt: AttemptRef
     profile: HarnessProfile
@@ -60,6 +80,7 @@ class LaunchRequest:
     initial_prompt: str = field(default="", repr=False)
     probe_timeout_s: float = 30.0
     auth_file: Path | None = field(default=None, repr=False)
+    executable_identity: ExecutableIdentity | None = None
 
     def __post_init__(self) -> None:
         if not self.attempt.worker_id.startswith(MANAGED_PREFIX):
@@ -77,6 +98,14 @@ class LaunchRequest:
             raise ValueError("probe timeout must be in (0, 300] seconds")
         if self.auth_file is not None and not self.auth_file.is_absolute():
             raise ValueError("attempt capability path must be absolute")
+
+    def check_executable(self) -> None:
+        expected = self.executable_identity
+        if expected is None:
+            return  # Older keeper launch facts have no executable stamp.
+        # Keep the original launch path for scripts that resolve resources relative to it.
+        if ExecutableIdentity.from_stat(self.profile.executable.stat()) != expected:
+            raise ValueError("prepared managed executable changed")
 
     def auth_environment(self) -> dict[str, str]:
         """Pass only to the managed native process and its MCP transport."""
@@ -350,4 +379,9 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
         initial_prompt=wire_text(req["initial_prompt"]),
         probe_timeout_s=float(timeout),
         auth_file=auth_file,
+        executable_identity=(
+            ExecutableIdentity.from_wire(req["executable_identity"])
+            if "executable_identity" in req
+            else None
+        ),
     )

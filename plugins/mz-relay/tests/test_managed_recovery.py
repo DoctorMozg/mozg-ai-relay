@@ -15,6 +15,7 @@ from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
+from mz_relay.managed.attempts import RestartApproval
 from mz_relay.managed.config import ManagedConfig, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, JobState, PresenceState, ProcessState
 from mz_relay.managed.driver import LaunchRequest, NativeSession, ProbeState, UsageSnapshot
@@ -27,6 +28,7 @@ from mz_relay.managed.keeper_client import (
     encode,
     write_record,
 )
+from mz_relay.managed.pool_records import PoolKey, PoolRecords, PoolSpec
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest
 from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness
@@ -36,7 +38,7 @@ from test_managed_identity import managed_rig as managed_rig
 from test_managed_routing import configure_dispatch
 
 if TYPE_CHECKING:
-    from mz_relay.managed.attempts import AttemptStatus
+    from mz_relay.managed.attempts import AttemptStatus, PreparedLaunch
     from mz_relay.managed.supervisor import ManagedSupervisor
 
 
@@ -209,7 +211,9 @@ def test_recovery_records_final_usage_only_from_same_keeper_and_native(
     recovered = make()
     # Simulate the usage commit surviving an interrupted terminal attempt transition.
     with monkeypatch.context() as interrupted:
-        interrupted.setattr(recovered.attempts, "transition", lambda *args: False)
+        interrupted.setattr(
+            recovered.attempts, "transition", lambda old, new, now, *, prepared=None: False
+        )
         recovered.reconcile("first")
     assert recovered.records.lifetime_usage(ref.worker_id) == (
         sample if foreign is None else UsageSnapshot()
@@ -260,10 +264,16 @@ def test_terminal_before_running_reconciliation(
     if verified:
         transition = supervisor.attempts.transition
 
-        def interrupted(old: AttemptStatus, new: AttemptStatus, now: float) -> bool:
+        def interrupted(
+            old: AttemptStatus,
+            new: AttemptStatus,
+            now: float,
+            *,
+            prepared: PreparedLaunch | None = None,
+        ) -> bool:
             if new.attempt.process_state is ProcessState.EXITED:
                 return False
-            return transition(old, new, now)
+            return transition(old, new, now, prepared=prepared)
 
         with monkeypatch.context() as patch:
             patch.setattr(supervisor.attempts, "transition", interrupted)
@@ -354,8 +364,6 @@ def test_reconcile_records_usage_from_the_bound_keeper_session(runtime: Runtime)
 
 
 def test_restart_does_not_replay_queued_launch(runtime: Runtime) -> None:
-    from mz_relay.managed.attempts import RestartApproval
-
     make, _, keepers, _, notified = runtime
     first = make()
     (job,) = first.start_team("first", 0, operation_id="start-first", scope=SCOPE)
@@ -458,6 +466,147 @@ def test_exact_start_reuses_supervisor_queue_after_confirmed_release(runtime: Ru
         == new_job
     )
     assert notified == [JobState.PENDING]
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["disable-reenable", "cancel"])
+def test_pool_spawn_rechecks_admission_after_keeper_preparation(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    pools, key = PoolRecords(supervisor.records), PoolKey("first", "build")
+    spec = PoolSpec(WORKER.slot_key, 0, 1)
+    pools.configure(key, spec, scope=SCOPE)
+    operation_id = "pool-launch"
+    supervisor.scale_pool(key, operation_id=operation_id, scope=SCOPE, count=1)
+    (queued,) = supervisor.status(key.project)
+
+    def invalidate(ref: AttemptRef, credential: str) -> None:
+        installed(ref, credential)
+        if cancel:
+            pools.cancel(key, ref.worker_id, operation_id=operation_id, scope=SCOPE)
+        else:
+            pools.configure(key, replace(spec, enabled=False), scope=SCOPE)
+            pools.configure(key, spec, scope=SCOPE)
+
+    installed = supervisor.deps.set_credential
+    monkeypatch.setattr(supervisor, "deps", replace(supervisor.deps, set_credential=invalidate))
+    supervisor.reconcile(key.project)
+    (cancelled,) = supervisor.status(key.project)
+    assert cancelled.attempt.ref == queued.attempt.ref
+    assert cancelled.job is JobState.RELEASED
+    assert keepers[queued.attempt.ref].starts == 0
+    assert not pools.slots(key)[0].reserved
+
+
+@pytest.mark.parametrize(
+    "phase", [KeeperPhase.RELEASED, KeeperPhase.STOPPED, KeeperPhase.EXITED, KeeperPhase.RELEASING]
+)
+def test_pool_recovers_queued_intent_and_only_reuses_released_slot(
+    runtime: Runtime, phase: KeeperPhase
+) -> None:
+    make, _, keepers, _, _ = runtime
+    first = make()
+    key = PoolKey("first", "build")
+    pools = PoolRecords(first.records)
+    pools.configure(key, PoolSpec(WORKER.slot_key, 1, 1), scope=SCOPE)
+    (job,) = first.scale_pool(key, operation_id="pool-first", scope=SCOPE, count=1)
+    recovered = make()
+    recovered.reconcile(key.project)
+    (started,) = recovered.status(key.project)
+    keeper = keepers[started.attempt.ref]
+    assert started.job_id == job
+    assert keeper.starts == 1
+    keeper.state = replace(keeper.state, phase=phase)
+    recovered.reconcile(key.project)
+    jobs = recovered.scale_pool(key, operation_id="pool-floor", scope=SCOPE)
+    (current,) = recovered.status(key.project)
+    assert current.attempt.ref.worker_id == started.attempt.ref.worker_id
+    if phase is KeeperPhase.RELEASED:
+        assert jobs == (current.job_id,)
+        assert current.attempt.ref != started.attempt.ref
+    else:
+        assert jobs == ()
+        assert current.attempt.ref == started.attempt.ref
+    assert keeper.starts == 1
+
+
+def test_approved_pool_restart_cannot_overbook_or_ignore_disable(runtime: Runtime) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    key = PoolKey("first", "build")
+    pools = PoolRecords(supervisor.records)
+    spec = PoolSpec(WORKER.slot_key, 0, 2)
+    pools.configure(key, spec, scope=SCOPE)
+    supervisor.scale_pool(key, operation_id="run-two-pool", scope=SCOPE, count=2)
+    supervisor.reconcile(key.project)
+    first, second = pools.slots(key)
+    old = next(ref for ref in keepers if ref.worker_id == first.worker_id)
+    keepers[old].state = replace(keepers[old].state, phase=KeeperPhase.STOPPED)
+    supervisor.reconcile(key.project)
+    approval = RestartApproval("approved-1", key.project, old, 0)
+    pools.configure(key, replace(spec, maximum=1), scope=SCOPE)
+    assert pools.slots(key)[1].worker_id == second.worker_id
+    assert pools.slots(key)[1].occupies_capacity
+    with pytest.raises(RelayError, match="cannot admit"):
+        supervisor.restart_attempt(approval)
+    pools.configure(key, replace(spec, enabled=False), scope=SCOPE)
+    with pytest.raises(RelayError, match="cannot admit"):
+        supervisor.restart_attempt(approval)
+    pools.configure(key, spec, scope=SCOPE)
+    job = supervisor.restart_attempt(approval)
+    ref = next(row.attempt.ref for row in supervisor.status(key.project) if row.job_id == job)
+    assert ref.worker_id == old.worker_id
+    assert ref != old
+    supervisor.reconcile(key.project)
+    assert keepers[ref].starts == 1
+    assert keepers[old].starts == 1
+
+
+def test_pool_floor_provisions_spare_after_failed_probe_and_surfaces_full_shortfall(
+    runtime: Runtime,
+) -> None:
+    make, _, keepers, epochs, _ = runtime
+    supervisor = make()
+    key = PoolKey("first", "build")
+    pools = PoolRecords(supervisor.records)
+    pools.configure(key, PoolSpec(WORKER.slot_key, 1, 2), scope=SCOPE)
+    supervisor.scale_pool(key, operation_id="initial-floor", scope=SCOPE)
+    supervisor.reconcile(key.project)
+    (first,) = supervisor.status(key.project)
+    assert supervisor.scale_pool(key, operation_id="pending-floor", scope=SCOPE) == ()
+    keepers[first.attempt.ref].state = replace(
+        keepers[first.attempt.ref].state, probe=ProbeState.FAILED
+    )
+    supervisor.reconcile(key.project)
+    (spare_job,) = supervisor.scale_pool(key, operation_id="recovery-floor", scope=SCOPE)
+    supervisor.reconcile(key.project)
+    spare = next(
+        row.attempt.ref for row in supervisor.status(key.project) if row.job_id == spare_job
+    )
+    keepers[spare].state = replace(keepers[spare].state, probe=ProbeState.SUCCEEDED)
+    supervisor.reconcile(key.project)
+    availability = supervisor.pool_status(key).availability
+    assert availability.occupied == 2
+    assert availability.ready == 0
+    assert availability.shortfall == 1
+    assert supervisor.scale_pool(key, operation_id="full-floor", scope=SCOPE) == ()
+    epochs[spare] = "attested-spare"
+    supervisor.reconcile(key.project)
+    assert supervisor.pool_status(key).availability.ready == 1
+    assert sum(keeper.starts for keeper in keepers.values()) == 2
+    keepers[first.attempt.ref].state = replace(
+        keepers[first.attempt.ref].state, phase=KeeperPhase.RELEASED
+    )
+    after_restart = make()
+    after_restart.reconcile(key.project)
+    failed = next(
+        row for row in after_restart.status(key.project) if row.attempt.ref == first.attempt.ref
+    )
+    assert failed.attempt.process_state is ProcessState.EXITED
+    assert failed.job is JobState.FAILED
+    assert after_restart.scale_pool(key, operation_id="closed-failure", scope=SCOPE) == ()
+    assert sum(keeper.starts for keeper in keepers.values()) == 2
 
 
 def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> None:

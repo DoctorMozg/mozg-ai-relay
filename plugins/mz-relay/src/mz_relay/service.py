@@ -189,6 +189,7 @@ class ProjectDispatch:
     worker: str
     message_id: str
     body: str
+    attempt_id: str | None = None
 
 
 class _Args:
@@ -808,8 +809,14 @@ class RelayService:
             "create",
             "team_save",
             "start",
+            "pool_configure",
+            "pool_scale",
             "restart",
             "stop",
+            "schedule_create",
+            "schedule_pause",
+            "schedule_resume",
+            "schedule_retry",
             "notes_add",
             "notes_delete",
         }:
@@ -893,7 +900,9 @@ class RelayService:
 
     def dispatch_to_worker(self, dispatch: ProjectDispatch) -> dict[str, object]:
         """Enqueue an internal dispatch through the same current route and message policy."""
-        with self._attempt_fence(dispatch.worker):
+        with self._attempt_fence(dispatch.worker) as attempt:
+            if dispatch.attempt_id is not None and dispatch.attempt_id != attempt:
+                raise PolicyViolation("not_allowed", "dispatch attempt is no longer current")
             roster = self.effective_roster()
             if roster.projects.get(dispatch.worker) != dispatch.project:
                 raise PolicyViolation(
@@ -912,11 +921,27 @@ class RelayService:
                     "body": dispatch.body,
                 },
             )
-            result = self._send_from(roster, roster.get(source.name), args)
+            result = self._send_from(
+                roster,
+                roster.get(source.name),
+                args,
+                admitted_dispatch=dispatch.attempt_id is not None,
+            )
         self._notify()
         return result
 
-    def _send_from(self, roster: Roster, source: Sender, args: _Args) -> dict[str, object]:
+    def _managed_root_request(self, env: Envelope) -> bool:
+        # Informs and continuations of existing contexts keep their ordinary message policy.
+        return (
+            self._deps.runtime is not None
+            and env.to.startswith(MANAGED_PREFIX)
+            and env.kind is Kind.REQUEST
+            and env.in_reply_to is None
+        )
+
+    def _send_from(
+        self, roster: Roster, source: Sender, args: _Args, *, admitted_dispatch: bool = False
+    ) -> dict[str, object]:
         msg_id = args.text("id")
         store = self._deps.store
         stored = store.get(source.name, msg_id)
@@ -967,14 +992,23 @@ class RelayService:
         due = now if decision.status is Status.QUEUED else None
         # A held done closes only once the user approves it; see _decide.
         closes = req.kind is Kind.DONE and decision.status is not Status.HELD
+        runtime = self._deps.runtime
+        managed_request = self._managed_root_request(env) and not admitted_dispatch
         try:
-            store.insert_message(
-                env,
-                decision.status,
-                now,
-                next_attempt_at=due,
-                close_by=source.name if closes else None,
-            )
+            # Keep a new work request ordered against pool disable, including send-as-user.
+            with self.project_lock() if managed_request else nullcontext():
+                if managed_request and runtime is not None and not runtime.allows_new_work(req.to):
+                    raced = store.get(source.name, msg_id)
+                    if raced is not None:
+                        return self._send_replay(roster, source, args, raced)
+                    raise RelayError("conflict", "managed pool worker is draining")
+                store.insert_message(
+                    env,
+                    decision.status,
+                    now,
+                    next_attempt_at=due,
+                    close_by=source.name if closes else None,
+                )
         except DuplicateMessage:
             # A concurrent resend of the same id won the insert; answer as its dedupe.
             raced = store.get(source.name, msg_id)
@@ -1319,19 +1353,31 @@ class RelayService:
         row = store.get(source, msg_id)
         if row is None:
             raise NotFound("not_found", f"no message {msg_id} from {source}")
-        now = self._deps.clock.now()
-        if decision == "approve":
-            if row.envelope.to in self._deps.roster.current().inbound:
-                self._require_operator_proof(args)
-            change = StatusChange(Status.QUEUED, next_attempt_at=now)
-        else:
-            change = StatusChange(Status.DENIED, reason=reason)
-        closes = decision == "approve" and row.envelope.kind is Kind.DONE
-        write = store.update_closing_context if closes else store.update
-        if not write(source, msg_id, change, now, expected=Status.HELD):
-            current = store.get(source, msg_id)
-            status = row.status if current is None else current.status
-            raise NotFound("not_held", f"message {msg_id} is {status}, not held")
+        approve = decision == "approve"
+        managed_request = approve and self._managed_root_request(row.envelope)
+        with self.project_lock() if managed_request else nullcontext():
+            now = self._deps.clock.now()
+            if approve:
+                if row.envelope.to in self._deps.roster.current().inbound:
+                    self._require_operator_proof(args)
+                runtime = self._deps.runtime
+                if managed_request and runtime is not None:
+                    current = store.get(source, msg_id)
+                    if (
+                        current is not None
+                        and current.status is Status.HELD
+                        and not runtime.allows_new_work(row.envelope.to)
+                    ):
+                        raise RelayError("conflict", "managed pool worker is draining")
+                change = StatusChange(Status.QUEUED, next_attempt_at=now)
+            else:
+                change = StatusChange(Status.DENIED, reason=reason)
+            closes = approve and row.envelope.kind is Kind.DONE
+            write = store.update_closing_context if closes else store.update
+            if not write(source, msg_id, change, now, expected=Status.HELD):
+                current = store.get(source, msg_id)
+                status = row.status if current is None else current.status
+                raise NotFound("not_held", f"message {msg_id} is {status}, not held")
         log.info("user decided %s on %s from %s", decision, msg_id, source)
         self._notify()
         return {"id": msg_id, "status": change.status.value}
@@ -1393,6 +1439,9 @@ class RelayService:
             and self._deps.store.managed_closing(access.attempt)
         ):
             raise AuthError("managed session is closing")
+        runtime = self._deps.runtime
+        if tool == "board_claim" and access is not None and runtime is not None:
+            access = replace(access, dispatch_is_admitted=runtime.control.dispatch_is_admitted)
         static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
         planner = (
             self._planner_scope(conn, args, reg, roster) if tool in PLANNER_NOTICE_TOOLS else None
@@ -1531,6 +1580,8 @@ class RelayService:
         ready = store.ready_names(roster.attempts)
         stored = store.counts()
         wakes = store.wakes.states(self._deps.clock.now())
+        if self._deps.runtime is not None:
+            wakes.update(self._deps.runtime.inbox_wake.statuses())
         with self._conn_lock:
             connections = len(self._connections)
         return {

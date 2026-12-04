@@ -85,6 +85,7 @@ def _cumulative_count(value: object, previous: int | None) -> int | None:
 
 class _AppServer:
     def __init__(self, request: LaunchRequest, env: dict[str, str]) -> None:
+        request.check_executable()
         try:
             self.process = subprocess.Popen(
                 [str(request.profile.executable), "app-server", "--listen", "stdio://"],

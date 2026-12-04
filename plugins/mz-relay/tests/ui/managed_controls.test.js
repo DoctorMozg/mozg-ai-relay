@@ -103,6 +103,42 @@ test("sends only authorized aliases and the complete saved worker setup", async 
   await saving;
 });
 
+test("saves explicit pool bounds and retries the same exact scale operation", async () => {
+  const { controls, request, projectRefreshes } = await rig();
+  const spec = {
+    pool: "review", template_slot: "reviewer", minimum: 1, maximum: 4,
+    enabled: true, expected_revision: 0,
+  };
+  const saving = controls.configurePool(spec);
+  (await request("pool_configure", { ...spec, project: "atlas", operation_id: "operation-1" }))
+    .resolve({ project_id: "atlas", pool: "review", revision: 7, settings_revision: 1, slots: [] });
+  assert.equal((await saving).pool, "review");
+
+  const args = { project: "atlas", pool: "review", count: 2, operation_id: "operation-2" };
+  const scaling = controls.scalePool("review", 2);
+  (await request("pool_scale", args)).reject(new TypeError("connection interrupted"));
+  await scaling;
+  assert.equal(controls.getState().canRetry, true);
+  const retrying = controls.retry();
+  const jobs = ["job-pool-1", "job-pool-2"];
+  (await request("pool_scale", args)).resolve({ project_id: "atlas", pool: "review", revision: 7, jobs });
+  assert.deepEqual((await retrying).jobs, jobs);
+  assert.deepEqual(projectRefreshes, ["atlas", "atlas"]);
+});
+
+test("uses watched pool settings without rebasing a stale draft", async () => {
+  const { poolSettingsView } = await controlsModule();
+  const original = { name: "review", minimum: 1, maximum: 4, enabled: true, settings_revision: 1 };
+  const draft = { ...original, maximum: 5 };
+  const disabled = { ...original, enabled: false, settings_revision: 2 };
+  assert.deepEqual(poolSettingsView(draft, disabled, original), {
+    latest: disabled, settings: draft, stale: true,
+  });
+  assert.deepEqual(poolSettingsView(null, original, disabled), {
+    latest: disabled, settings: disabled, stale: false,
+  });
+});
+
 test("replays saved-revision writes after daemon unavailability and rejected fetches", async () => {
   const { controls, request, show, loadCatalog } = await rig();
   await loadCatalog();

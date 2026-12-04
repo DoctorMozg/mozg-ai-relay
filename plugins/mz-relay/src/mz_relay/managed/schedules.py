@@ -64,6 +64,22 @@ SCHEDULE_SCHEMA = (
     "ON managed_schedules(next_due_slot, schedule_id) WHERE enabled = 1",
     "CREATE UNIQUE INDEX IF NOT EXISTS managed_schedule_active "
     f"ON managed_schedule_runs(schedule_id) WHERE state IN ({_ACTIVE})",
+    """CREATE TABLE IF NOT EXISTS managed_schedule_tickets(
+        run_id TEXT NOT NULL REFERENCES managed_schedule_runs(run_id),
+        generation INTEGER NOT NULL, ticket_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+        attempt_id TEXT NOT NULL REFERENCES managed_attempts(attempt_id),
+        revision INTEGER NOT NULL, designation_version INTEGER NOT NULL,
+        owns_start INTEGER NOT NULL CHECK(owns_start IN (0, 1)),
+        launch_blocked INTEGER NOT NULL DEFAULT 0 CHECK(launch_blocked IN (0, 1)),
+        report TEXT, outcome TEXT CHECK(outcome IN ('submitted', 'released')),
+        PRIMARY KEY(run_id, generation))""",
+    """CREATE INDEX IF NOT EXISTS managed_schedule_attempt
+        ON managed_schedule_tickets(attempt_id)""",
+    """CREATE TABLE IF NOT EXISTS managed_schedule_deliveries(
+        run_id TEXT NOT NULL, generation INTEGER NOT NULL, acceptance TEXT, retry_at REAL,
+        PRIMARY KEY(run_id, generation),
+        FOREIGN KEY(run_id, generation) REFERENCES managed_schedule_tickets(run_id, generation)
+    )""",
 )
 
 _RUN_SELECT = """
@@ -179,6 +195,29 @@ def _page_limit(limit: int) -> None:
         raise RelayError("invalid_args", f"schedule page limit must be 1 to {MAX_PAGE}")
 
 
+def advance_run(
+    db: sqlite3.Connection, ref: RunRef, state: RunState, now: float, *, detail: str | None = None
+) -> ScheduleRun | None:
+    """Apply a generation-fenced transition inside the caller's Board transaction."""
+    if not db.in_transaction:
+        raise ValueError("scheduled run transition requires a Board transaction")
+    if not isinstance(ref, RunRef) or not isinstance(state, RunState):
+        raise RelayError("invalid_args", "invalid schedule run transition")
+    previous = _PREVIOUS.get(state)
+    if previous is None:
+        return None
+    has_outcome = state in {RunState.START_FAILED, RunState.SUCCEEDED, RunState.FAILED}
+    if (has_outcome and not _text(detail)) or (not has_outcome and detail is not None):
+        raise RelayError("invalid_args", "terminal outcomes require valid bounded detail")
+    changed = db.execute(
+        "UPDATE managed_schedule_runs SET state=?, detail=?, updated_at=max(updated_at, ?), "
+        "last_start_failure=CASE WHEN ?='start_failed' THEN ? ELSE last_start_failure END "
+        "WHERE run_id=? AND generation=? AND state=?",
+        (state, detail, now, state, detail, ref.run_id, ref.generation, previous),
+    )
+    return _read_run(db, ref.run_id) if changed.rowcount else None
+
+
 class ScheduleRecords:
     """Records for already-authorized schedules. Lifecycle callers own actual starts."""
 
@@ -226,12 +265,25 @@ class ScheduleRecords:
             if enabled:
                 due = max(due, math.ceil(now) + schedule.spec.interval_s)
             else:
-                # Starting is already admitted. Only unstarted reservations can be cancelled.
+                # Leave handed-off work active, and fence queued starts even if resumed later.
                 db.execute(
                     "UPDATE managed_schedule_runs SET state='cancelled', detail='schedule paused', "
                     "updated_at=max(updated_at, ?) WHERE schedule_id=? AND state='pending'",
                     (now, schedule_id),
                 )
+                if db.execute(
+                    "SELECT 1 FROM managed_schedule_tickets WHERE owns_start=1 LIMIT 1"
+                ).fetchone():
+                    db.execute(
+                        """UPDATE managed_schedule_tickets AS l SET launch_blocked=1
+                           WHERE l.owns_start=1 AND EXISTS (
+                               SELECT 1 FROM managed_schedule_runs r
+                               JOIN managed_launch_jobs j ON j.attempt_id=l.attempt_id
+                               WHERE r.run_id=l.run_id AND r.generation=l.generation
+                               AND r.schedule_id=? AND r.state='starting'
+                               AND j.stage IN ('queued','preparing'))""",
+                        (schedule_id,),
+                    )
             db.execute(
                 "UPDATE managed_schedules SET enabled=?, next_due_slot=? WHERE schedule_id=?",
                 (enabled, due, schedule_id),
@@ -314,26 +366,10 @@ class ScheduleRecords:
         self, ref: RunRef, state: RunState, *, detail: str | None = None
     ) -> ScheduleRun | None:
         """Accept one legal transition from the matching generation."""
-        if not isinstance(ref, RunRef) or not isinstance(state, RunState):
-            raise RelayError("invalid_args", "invalid schedule run transition")
-        previous = _PREVIOUS.get(state)
-        if previous is None:
-            return None
-        has_outcome = state in {RunState.START_FAILED, RunState.SUCCEEDED, RunState.FAILED}
-        if (has_outcome and not _text(detail)) or (not has_outcome and detail is not None):
-            raise RelayError("invalid_args", "terminal outcomes require valid bounded detail")
         with self._records.connect() as db, transaction(db):
-            changed = db.execute(
-                "UPDATE managed_schedule_runs SET state=?, detail=?, "
-                "updated_at=max(updated_at, ?), "
-                "last_start_failure=CASE WHEN ?='start_failed' THEN ? ELSE last_start_failure END "
-                "WHERE run_id=? AND generation=? AND state=?",
-                (state, detail, self._now(), state, detail, ref.run_id, ref.generation, previous),
-            )
-            if not changed.rowcount:
-                return None
-            run = _read_run(db, ref.run_id)
-        log.info("scheduled run %s generation %d is %s", ref.run_id, ref.generation, state)
+            run = advance_run(db, ref, state, self._now(), detail=detail)
+        if run is not None:
+            log.info("scheduled run %s generation %d is %s", ref.run_id, ref.generation, state)
         return run
 
     def retry_run(self, failed_ref: RunRef) -> ScheduleRun:

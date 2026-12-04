@@ -66,6 +66,7 @@ _POOL_SCHEMA = (
         minimum INTEGER NOT NULL CHECK (minimum >= 0),
         maximum INTEGER NOT NULL CHECK (maximum >= minimum),
         enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        settings_revision INTEGER NOT NULL DEFAULT 1 CHECK (settings_revision >= 1),
         PRIMARY KEY (project, name))""",
     """CREATE TABLE IF NOT EXISTS managed_pool_slots(
         project TEXT NOT NULL, pool TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK (ordinal > 0),
@@ -206,6 +207,13 @@ def migrate_managed(db: sqlite3.Connection) -> None:
                     f"ALTER TABLE managed_session_usage ADD COLUMN {column} INTEGER "
                     f"NOT NULL DEFAULT 0 CHECK({column} IN (0, 1))"
                 )
+        if not db.execute(
+            "SELECT 1 FROM pragma_table_info('managed_worker_pools') WHERE name='settings_revision'"
+        ).fetchone():
+            db.execute(
+                "ALTER TABLE managed_worker_pools ADD COLUMN settings_revision "
+                "INTEGER NOT NULL DEFAULT 1 CHECK (settings_revision >= 1)"
+            )
 
 
 def project_record(db: sqlite3.Connection, slug: str) -> ManagedProject | None:

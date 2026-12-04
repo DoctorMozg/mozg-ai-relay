@@ -320,6 +320,31 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     return workspace
 
 
+def verify_prepared_workspace(request: WorkspaceRequest, workspace: PreparedWorkspace) -> None:
+    """Verify the prepared checkout against its source without changing any Git state."""
+    repo = request.repository
+    if (
+        _common_dir(repo) != workspace.common_dir
+        or _commit(repo, request.spec.base_ref or "HEAD") != workspace.base_commit
+    ):
+        raise WorkspaceError("prepared repository binding changed", workspace.path)
+    if request.spec.mode is WorkspaceMode.CURRENT:
+        if workspace.path != repo or _working_ref(repo) != workspace.working_ref:
+            raise WorkspaceError("prepared checkout changed", workspace.path)
+        return
+    attempt, root = request.attempt, request.worktree_root
+    if attempt is None or root is None:
+        raise WorkspaceError("prepared worktree has no attempt or configured root", workspace.path)
+    ref = f"refs/heads/mz-relay/{attempt.worker_id}/{attempt.attempt_id}"
+    if (
+        workspace.path != root / f"{attempt.worker_id}.{attempt.attempt_id}"
+        or workspace.working_ref != ref
+        or not _matches_worktree(repo, workspace, ref)
+        or _commit(workspace.path, "HEAD") != workspace.base_commit
+    ):
+        raise WorkspaceError("prepared worktree changed", workspace.path)
+
+
 def inspect_workspace(workspace: PreparedWorkspace) -> WorkspaceView:
     """Read live state and return a bounded list of Git status entries."""
     path = workspace.path

@@ -45,6 +45,10 @@ MANAGED_ACTIONS = frozenset(
         "create",
         "team_save",
         "start",
+        "pool_configure",
+        "pool_list",
+        "pool_scale",
+        "pool_status",
         "restart",
         "stop",
         "save",
@@ -56,6 +60,11 @@ MANAGED_ACTIONS = frozenset(
         "notes_delete",
         "profiles",
         "repositories",
+        "schedule_create",
+        "schedule_pause",
+        "schedule_resume",
+        "schedule_runs",
+        "schedule_retry",
         *OPERATOR_ACTIONS,
     }
 )
