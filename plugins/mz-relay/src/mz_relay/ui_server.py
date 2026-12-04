@@ -378,12 +378,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
+            # The UI replays events that can overlap these individual reads.
+            head = relay.call("watch", {})["last_seq"]
             return {
                 "status": relay.call("status", {}),
                 "peers": {"agents": peer_cards(relay.call)},
                 "held": relay.call("held", {}),
                 "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
-                "head": relay.call("watch", {})["last_seq"],
+                "head": head,
             }
 
     def _agent_usage(self, names: list[str]) -> dict[str, object]:

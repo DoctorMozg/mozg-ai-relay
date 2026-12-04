@@ -7,6 +7,7 @@ import {
   accessOf,
   applyEvent,
   boardColumns,
+  createRelayStateReader,
   emptyModel,
   filterMessages,
   invalidateAgentUsage,
@@ -27,6 +28,79 @@ const row = (id, extra = {}) => ({
 });
 
 const model = (extra = {}) => ({ ...emptyModel(), ...extra });
+
+function stateReadFixture() {
+  const requests = [];
+  const errors = [];
+  let current = emptyModel();
+  const reader = createRelayStateReader(() => {
+    const request = Promise.withResolvers();
+    requests.push(request);
+    return request.promise;
+  }, () => current, (fresh) => { current = fresh; }, (error) => errors.push(error));
+  return {
+    reader, requests, errors, current: () => current,
+    observe: (event) => {
+      const result = reader.observe(event);
+      current = result.model;
+      return result;
+    },
+    reset: (head) => { current = reader.reset(head); },
+  };
+}
+
+const stateRows = (head, messages, held = [], name = "mzr-worker") => ({
+  head, status: { agents: [{ name, online: true }] }, peers: { agents: [{ name }] },
+  log: { messages }, held: { messages: held },
+});
+
+test("equal-head state cannot restore an acknowledged message to log or held", async () => {
+  const { reader, requests, current, observe } = stateReadFixture();
+  const held = row("m1", { status: "held" });
+  const initial = reader.reload();
+  requests[0].resolve(stateRows(6, [held], [held]));
+  await initial;
+  const pending = reader.reload();
+  assert.equal(observe({ kind: "message", seq: 7, ...held, status: "acked" }).refresh, true);
+  assert.equal(observe({ kind: "ext", seq: 8, ext: "board", action: "comment" }).ext, "board");
+  requests[1].resolve(stateRows(7, [held], [held]));
+  await pending;
+  assert.equal(current().log[0].status, "acked");
+  assert.deepEqual(current().held, []);
+  assert.equal(current().head, 8);
+});
+
+test("reverse state completions cannot overwrite a newer snapshot", async () => {
+  const { reader, requests, current, errors } = stateReadFixture();
+  const old = reader.reload();
+  const olderFailure = reader.reload();
+  const fresh = reader.reload();
+  requests[2].resolve(stateRows(7, [row("m2")]));
+  await fresh;
+  requests[1].reject(new Error("old failure"));
+  requests[0].resolve(stateRows(7, [row("m1")]));
+  await Promise.all([old, olderFailure]);
+  assert.equal(current().log[0].id, "m2");
+  assert.deepEqual(errors, []);
+});
+
+test("a lower-head reset clears old identity and discards its pending state read", async () => {
+  const { reader, requests, current, reset } = stateReadFixture();
+  const first = reader.reload();
+  requests[0].resolve(stateRows(90, [row("m1")]));
+  await first;
+  const old = reader.reload();
+  reset(2);
+  assert.equal(current().head, 2);
+  assert.deepEqual(current().agents, []);
+  const fresh = reader.reload();
+  requests[2].resolve(stateRows(3, [row("m2")], [], "mzr-recreated"));
+  await fresh;
+  requests[1].resolve(stateRows(99, [row("m1")]));
+  await old;
+  assert.equal(current().head, 3);
+  assert.equal(current().agents[0].name, "mzr-recreated");
+});
 
 describe("modelFromState", () => {
   test("takes roster cards from peers and online flags from status", () => {

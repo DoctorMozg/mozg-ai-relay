@@ -347,6 +347,7 @@ class TestActions:
         status, core = send.call_args.args
         assert status == HTTPStatus.OK
         assert "usage" not in core
+        assert relay.call.call_args_list[0].args == ("watch", {})
         managed.assert_not_called()
 
         handler.path = usage_path

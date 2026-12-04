@@ -65,6 +65,47 @@ export function invalidateAgentUsage(model) {
   return { ...model, agents, usageEpoch };
 }
 
+export function createRelayStateReader(read, current, publish, onError) {
+  let pending;
+  return {
+    async reload() {
+      const request = { head: current().head, events: new Map() };
+      pending = request;
+      try {
+        const state = await read();
+        if (pending !== request || state.head < request.head) return;
+        let model = modelFromState(state, current());
+        for (const event of request.events.values()) {
+          if (event.seq >= state.head) model = applyEvent(model, event).model;
+        }
+        publish(model);
+      } catch (error) {
+        if (pending === request) onError(error);
+      } finally {
+        if (pending === request) pending = undefined;
+      }
+    },
+    observe(event) {
+      if (pending && event.kind !== "ext") {
+        const key = event.kind === "presence" ? [event.kind, event.agent] : [event.kind, event.source, event.id];
+        pending.events.set(JSON.stringify(key), event);
+      }
+      return applyEvent(current(), event);
+    },
+    reset(head) {
+      pending = undefined;
+      const model = current();
+      if (head < model.head) {
+        return { ...emptyModel(), usageEpoch: model.usageEpoch, head };
+      }
+      return { ...invalidateAgentUsage(model), head };
+    },
+    invalidate() {
+      pending = undefined;
+    },
+  };
+}
+
 // Applies one stream event; `refresh` asks for a reload when the event names rows the model lacks.
 export function applyEvent(model, event) {
   const head = Math.max(model.head, event.seq ?? 0);
@@ -84,8 +125,9 @@ export function applyEvent(model, event) {
   const known = model.log.some((m) => sameMessage(m, event));
   const log = model.log.map((m) => (sameMessage(m, event) ? { ...m, status: event.status } : m));
   const touchesHeld = event.status === "held" || model.held.some((m) => sameMessage(m, event));
+  const held = event.status === "held" ? model.held : model.held.filter((m) => !sameMessage(m, event));
   return {
-    model: { ...model, log, head },
+    model: { ...model, log, held, head },
     refresh: !known || touchesHeld,
     inbox: event.to === USER && event.status === "queued",
   };

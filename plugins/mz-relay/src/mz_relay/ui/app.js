@@ -8,13 +8,12 @@ import { StatusValue } from "./status.js";
 import { useWorkerUsage, WorkerUsage } from "./usage.js";
 import {
   USER,
-  applyEvent,
   clockTime,
+  createRelayStateReader,
   emptyModel,
   filterMessages,
   invalidateAgentUsage,
   mergeInbox,
-  modelFromState,
   viewTabs,
 } from "./view.js";
 import { WorkReport, watchWorkReports } from "./work.js";
@@ -319,18 +318,21 @@ function App() {
   // The stream handler outlives renders, so it reads the newest model through a ref.
   const latest = useRef(model);
 
-  const reload = useCallback(async () => {
-    try {
-      const state = await api("/api/state");
-      latest.current = modelFromState(state, latest.current);
-      setModel(latest.current);
+  const [stateReader] = useState(() => createRelayStateReader(
+    () => api("/api/state"),
+    () => latest.current,
+    (fresh) => {
+      latest.current = fresh;
+      setModel(fresh);
       setRelayRead("ready");
       setError(null);
-    } catch (e) {
+    },
+    (e) => {
       setRelayRead((current) => current === "ready" ? current : "failed");
       setError(e.message);
-    }
-  }, []);
+    },
+  ));
+  const reload = stateReader.reload;
   const reloadSoon = useCallback(() => {
     clearTimeout(timer.current);
     timer.current = setTimeout(reload, REFRESH_MS);
@@ -362,7 +364,7 @@ function App() {
     };
     const onEvent = (e) => {
       const entry = JSON.parse(e.data);
-      const result = applyEvent(latest.current, entry);
+      const result = stateReader.observe(entry);
       latest.current = result.model;
       setModel(result.model);
       if (result.ext === "decisions") {
@@ -389,7 +391,10 @@ function App() {
     };
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
     source.addEventListener("reset", (event) => {
-      invalidateUsage();
+      const { last_seq: head } = JSON.parse(event.data);
+      if (head < latest.current.head) setRelayRead("loading");
+      latest.current = stateReader.reset(head);
+      setModel(latest.current);
       reload();
       workReports.refresh();
       refreshDecisions();
@@ -406,11 +411,13 @@ function App() {
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
+      stateReader.invalidate();
       invalidateUsage();
       setStream("reconnecting");
       dashboard.handleStreamEvent(event);
     };
     return () => {
+      stateReader.invalidate();
       clearTimeout(timer.current);
       source.close();
       workReports.stop();
