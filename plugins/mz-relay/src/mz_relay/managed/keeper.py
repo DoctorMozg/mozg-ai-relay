@@ -349,6 +349,10 @@ class _Keeper:
             or not hmac.compare_digest(proof, self.auth.credential)
         ):
             raise KeeperError("keeper control authentication failed")
+        if "expected_identity" in message and message["expected_identity"] != asdict(
+            self.status.identity
+        ):
+            raise KeeperError("keeper control identity changed before dispatch")
         self.settle_probe()
         match message.get("operation"):
             case "attach":

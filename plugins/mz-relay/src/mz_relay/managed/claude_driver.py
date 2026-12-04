@@ -83,6 +83,7 @@ class _Turn:
     replayed: bool = False
     done: bool = False
     usage_result: bool = False
+    indexed_usage_result: int | None = None
     success: bool = False
     peers_id: str | None = None
     peers_ok: bool = False
@@ -311,14 +312,18 @@ class _Stream:
         )
         index = usage_count(frame.get("result_index"))
         if index is not None and index <= self.result_index:
-            return
-        if self.identity_verified and (raw_id is not None or index is not None):
+            # A fuller copy can prove completion of this turn without adding the delta again.
+            if raw_id is None or index != self.result_index or index != turn.indexed_usage_result:
+                return
+        elif self.identity_verified and (raw_id is not None or index is not None):
             if index is None or index != self.result_index + 1:
                 self.usage = incomplete_usage(self.usage)
             if index is not None:
                 self.result_index = index
             self._observe_usage(frame.get("model_usage_since_last_result") if valid else None)
             turn.usage_result = valid
+            if valid:
+                turn.indexed_usage_result = index
         # A numeric result can account for an exact input, but idle needs the UUID proof.
         if not valid or raw_id is None:
             return

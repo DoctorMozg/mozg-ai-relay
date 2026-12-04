@@ -318,9 +318,14 @@ class ManagedRuntime:
     def _attestation_live(self, ref: AttemptRef) -> bool:
         return self._mcp_epoch(ref) is not None
 
-    def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
-        observed = self._activity.get(ref.worker_id)
-        if observed is None or not observed.current or observed.snapshot.attempt != ref:
+    def _attempt_activity(self, row: AttemptStatus) -> tuple[DriverEvent, ...]:
+        attempt = row.attempt
+        observed = self._activity.get(attempt.ref.worker_id)
+        if (
+            observed is None
+            or not observed.current
+            or not observed.matches(attempt.ref, attempt.native_session_id, row.keeper_pid)
+        ):
             return ()
         return observed.snapshot.events
 
@@ -439,7 +444,9 @@ class ManagedRuntime:
             if attempt.native_session_id is None:
                 self._activity.pop(worker, None)
                 continue
-            if seen is not None and not seen.matches(attempt.ref, attempt.native_session_id):
+            if seen is not None and not seen.matches(
+                attempt.ref, attempt.native_session_id, row.keeper_pid
+            ):
                 self._activity.pop(worker, None)
                 seen = None
             if (
@@ -457,10 +464,14 @@ class ManagedRuntime:
                     self._activity[worker] = replace(seen, current=False)
                 log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
                 continue
-            if observed.matches(attempt.ref, attempt.native_session_id):
+            if observed.matches(attempt.ref, attempt.native_session_id, row.keeper_pid):
                 self._activity[worker] = observed
                 state = observed.snapshot
-                if attempt.process_state is ProcessState.RUNNING and state.capabilities is not None:
+                if (
+                    attempt.process_state is ProcessState.RUNNING
+                    and row.keeper_pid is not None
+                    and state.capabilities is not None
+                ):
                     try:
                         closed = self._reconcile_close(keeper, state)
                     except (KeeperError, OSError, ValueError):
@@ -468,12 +479,7 @@ class ManagedRuntime:
                         log.debug("keeper close unavailable for %s", attempt.ref.attempt_id)
                     else:
                         if closed is not None:
-                            if (
-                                closed.attempt == state.attempt
-                                and closed.native == state.native
-                                and closed.keeper == state.keeper
-                                and closed.native_process == state.native_process
-                            ):
+                            if closed.identity == state.identity:
                                 self._activity[worker] = UsageObservation(closed)
                             else:
                                 self._activity.pop(worker, None)
@@ -492,14 +498,14 @@ class ManagedRuntime:
                     store.reserve_managed_close(ref, now, generation=generation)
                 close = store.managed_close(ref)
             if close is None:
-                keeper.defer_idle()
+                keeper.defer_idle(expected=state.identity)
                 return None
         if close is None:
             return None
         if close.generation is None and state.phase in {KeeperPhase.RUNNING, KeeperPhase.EXITED}:
-            return keeper.stop()
+            return keeper.stop(expected=state.identity)
         if close.generation is not None and state.phase is KeeperPhase.RUNNING:
-            result = keeper.release(close.generation)
+            result = keeper.release(close.generation, expected=state.identity)
             if result.phase is KeeperPhase.RUNNING:
                 store.cancel_idle_close(ref, close.generation)
             return result

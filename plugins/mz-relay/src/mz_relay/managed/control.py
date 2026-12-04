@@ -137,7 +137,7 @@ class ControlDeps:
     store: Store
     clock: Clock
     extensions: Extensions
-    activity: Callable[[AttemptRef], tuple[DriverEvent, ...]]
+    activity: Callable[[AttemptStatus], tuple[DriverEvent, ...]]
     attestation_live: Callable[[AttemptRef], bool]
     archive: ProjectArchive
     usage: Callable[[tuple[str, ...]], dict[str, UsageCard]]
@@ -685,7 +685,7 @@ class ProjectControl:
             "probe": row.probe,
             "ready": row.ready and self.deps.attestation_live(attempt.ref),
             "presence": row.presence,
-            "activity": [asdict(event) for event in self.deps.activity(attempt.ref)],
+            "activity": [asdict(event) for event in self.deps.activity(row)],
         }
 
     def operator(

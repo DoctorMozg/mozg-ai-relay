@@ -114,6 +114,14 @@ class ProcessIdentity:
 
 
 @dataclass(frozen=True)
+class KeeperIdentity:
+    attempt: AttemptRef
+    keeper: ProcessIdentity | None
+    native: NativeSession | None
+    native_process: ProcessIdentity | None
+
+
+@dataclass(frozen=True)
 class KeeperStatus:
     attempt: AttemptRef
     phase: KeeperPhase
@@ -126,6 +134,14 @@ class KeeperStatus:
     usage: UsageSnapshot | None = None
     model: str | None = None
     idle_generation: int | None = None
+
+    @property
+    def identity(self) -> KeeperIdentity:
+        return KeeperIdentity(self.attempt, self.keeper, self.native, self.native_process)
+
+    @property
+    def keeper_pid(self) -> int | None:
+        return self.keeper.pid if self.keeper is not None else None
 
 
 def _construct[T](constructor: Callable[..., T], raw: object) -> T:
@@ -442,17 +458,19 @@ class KeeperClient:
     def inspect_drained(self, drained: bool) -> KeeperStatus:
         return self._status_operation("inspect", drained=drained)
 
-    def stop(self) -> KeeperStatus:
+    def stop(self, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
         status = self.snapshot()
+        if expected is not None and status.identity != expected:
+            raise KeeperError("keeper close identity changed before stop")
         if status.phase is KeeperPhase.STOPPED:
             return status
-        return self._status_operation("stop")
+        return self._status_operation("stop", expected=status.identity)
 
-    def release(self, generation: int) -> KeeperStatus:
-        return self._status_operation("release", generation=generation)
+    def release(self, generation: int, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
+        return self._status_operation("release", expected=expected, generation=generation)
 
-    def defer_idle(self) -> KeeperStatus:
-        return self._status_operation("defer_idle")
+    def defer_idle(self, *, expected: KeeperIdentity | None = None) -> KeeperStatus:
+        return self._status_operation("defer_idle", expected=expected)
 
     def probe(self) -> ProbeState:
         """Request a fresh probe. BUSY means the previous call is still in flight."""
@@ -464,22 +482,33 @@ class KeeperClient:
         reply = self._call("deliver", source=source, message_id=message_id, body=body)
         return DeliveryAcceptance(wire_text(reply["delivery"]))
 
-    def _status_operation(self, operation: str, **args: object) -> KeeperStatus:
-        status = _decode_status(self._call(operation, **args)["status"])
+    def _status_operation(
+        self, operation: str, *, expected: KeeperIdentity | None = None, **args: object
+    ) -> KeeperStatus:
+        status = _decode_status(self._call(operation, expected=expected, **args)["status"])
         if status.attempt != self.attempt:
             raise KeeperError("unexpected keeper attempt in response")
+        if expected is not None and status.identity != expected:
+            raise KeeperError("keeper close identity changed in response")
         return status
 
-    def _call(self, operation: str, **args: object) -> dict[str, object]:
-        expected = self.snapshot().keeper
-        if expected is None or not expected.is_current():
+    def _call(
+        self, operation: str, *, expected: KeeperIdentity | None = None, **args: object
+    ) -> dict[str, object]:
+        identity = self.snapshot().identity
+        if expected is not None and identity != expected:
+            raise KeeperError("keeper control identity changed before request")
+        process = identity.keeper
+        if process is None or not process.is_current():
             raise KeeperError("keeper process identity is missing or no longer current")
+        if expected is not None:
+            args["expected_identity"] = asdict(expected)
         try:
             with self.open_directory() as directory, socket.socket(socket.AF_UNIX) as conn:
                 auth = self.read_auth(directory)
                 conn.settimeout(IO_TIMEOUT_S)
                 conn.connect(socket_address(directory))
-                if peer_identity(conn) != (expected.pid, os.getuid()) or not expected.is_current():
+                if peer_identity(conn) != (process.pid, os.getuid()) or not process.is_current():
                     raise KeeperError("keeper endpoint identity mismatch")
                 conn.sendall(
                     encode(

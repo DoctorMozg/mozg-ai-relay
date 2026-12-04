@@ -19,6 +19,7 @@ from mz_relay.ext.board import Board
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import access, may_claim
 from mz_relay.extensions import HumanCall
+from mz_relay.managed.attempts import AttemptRecords
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import (
@@ -33,13 +34,14 @@ from mz_relay.managed.contracts import (
 )
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import (
+    DriverCapabilities,
     DriverInspection,
     NativeSession,
     UsageSnapshot,
     wire_items,
     wire_object,
 )
-from mz_relay.managed.keeper_client import KeeperError, KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import KeeperError, KeeperPhase, KeeperStatus, ProcessIdentity
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.team_data import current_attempt
 from mz_relay.managed.usage_view import UsageObservation, usage_cards
@@ -109,6 +111,7 @@ def scope(authority: Authority) -> MutationScope:
 
 @pytest.fixture
 def usage_attempts(records: ManagedRecords, scope: MutationScope) -> tuple[AttemptRef, ...]:
+    AttemptRecords(records)
     records.create_project(
         PROJECT,
         workers=(WORKER, replace(WORKER, slot_key="review")),
@@ -330,7 +333,7 @@ def test_keeper_read_failure_preserves_only_a_safely_bound_last_sample(
     monkeypatch.setattr(runtime, "records", records, raising=False)
     runtime._activity = {ref.worker_id: UsageObservation(observed)}
     runtime._after_worker = {}
-    page = Mock(attempt=attempt)
+    page = Mock(attempt=attempt, keeper_pid=None)
     runtime.attempts = Mock(status=Mock(return_value=[page]))
     keeper = Mock(snapshot=Mock(side_effect=KeeperError("fixture read failure")))
     monkeypatch.setattr(runtime, "keeper", Mock(return_value=keeper))
@@ -344,6 +347,27 @@ def test_keeper_read_failure_preserves_only_a_safely_bound_last_sample(
     keeper.snapshot.return_value = observed
     runtime._read_activity(PROJECT.slug)
     assert runtime._usage_cards((ref.worker_id,))[ref.worker_id]["context_current"] is True
+
+    with records.connect() as db:
+        db.execute(
+            "INSERT INTO managed_launch_jobs(attempt_id, job_id, owner, stage, keeper_pid) "
+            "VALUES (?, 'fixture-job', 'fixture', 'handed_off', 123)",
+            (ref.attempt_id,),
+        )
+    assert runtime._usage_cards((ref.worker_id,))[ref.worker_id]["model"] is None
+
+    page.keeper_pid = 123
+    keeper.snapshot.return_value = replace(
+        observed,
+        keeper=ProcessIdentity(124, 1, "00000000-0000-4000-8000-000000000000"),
+        capabilities=DriverCapabilities(turn_activity=True),
+        idle_generation=1,
+    )
+    close = Mock()
+    monkeypatch.setattr(runtime, "_reconcile_close", close)
+    runtime._read_activity(PROJECT.slug)
+    assert ref.worker_id not in runtime._activity
+    close.assert_not_called()
 
     keeper.snapshot.side_effect = KeeperError("fixture read failure")
     page.attempt = replace(attempt, native_session_id="native-2")

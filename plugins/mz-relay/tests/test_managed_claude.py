@@ -773,6 +773,23 @@ def test_indexed_usage_without_result_uuid_does_not_prove_idle(
     assert observed.activity is not None
     assert observed.activity.busy
 
+    with stream.state:
+        foreign_uuid = str(uuid4())
+        stream._observe({**result, "uuid": foreign_uuid, "user_message_uuid": str(uuid4())})
+        stream._observe({**result, "uuid": foreign_uuid})
+        stream._observe({**result, "uuid": "invalid-uuid"})
+        still_busy = driver.inspect(stream.reference)
+        assert still_busy.activity is not None
+        assert still_busy.activity.busy
+        enriched = {**result, "uuid": str(uuid4())}
+        stream._observe(enriched)
+        stream._observe(enriched)
+        completed = driver.inspect(stream.reference)
+
+    assert completed.usage == observed.usage
+    assert completed.activity is not None
+    assert not completed.activity.busy
+
 
 def test_inspect_marks_both_counters_incomplete_after_result_index_gap(
     usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],

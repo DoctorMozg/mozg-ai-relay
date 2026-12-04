@@ -29,10 +29,11 @@ class UsageObservation:
     snapshot: KeeperStatus
     current: bool = True
 
-    def matches(self, attempt: AttemptRef, native_id: str | None) -> bool:
+    def matches(self, attempt: AttemptRef, native_id: str | None, keeper_pid: int | None) -> bool:
         native = self.snapshot.native
         return (
             self.snapshot.attempt == attempt
+            and self.snapshot.keeper_pid == keeper_pid
             and native is not None
             and native.reference == native_id
         )
@@ -71,9 +72,10 @@ def usage_cards(
                 FROM sessions JOIN gaps USING (worker_id) GROUP BY worker_id
             )
             SELECT selected.worker_id, a.attempt_id, a.native_session_id, a.process_state,
-                   totals.input_tokens, totals.output_tokens
+                   j.keeper_pid, totals.input_tokens, totals.output_tokens
             FROM selected LEFT JOIN managed_attempts a
                 ON a.worker_id = selected.worker_id AND a.is_current = 1
+            LEFT JOIN managed_launch_jobs j ON j.attempt_id = a.attempt_id
             LEFT JOIN totals ON totals.worker_id = selected.worker_id""",
             worker_ids,
         ).fetchall()
@@ -84,7 +86,8 @@ def usage_cards(
         native_id: str | None = row["native_session_id"]
         observation = observations.get(worker)
         if observation is not None and (
-            attempt_id is None or not observation.matches(AttemptRef(worker, attempt_id), native_id)
+            attempt_id is None
+            or not observation.matches(AttemptRef(worker, attempt_id), native_id, row["keeper_pid"])
         ):
             observation = None
         seen = None if observation is None else observation.snapshot
