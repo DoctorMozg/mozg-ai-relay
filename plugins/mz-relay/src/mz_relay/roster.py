@@ -62,7 +62,7 @@ POLICY_RANGES: Mapping[str, tuple[int, int]] = {
     "default_ttl_s": (60, 604800),
 }
 POLICY_KEYS = frozenset({"hold_corporate_to_personal", *POLICY_RANGES})
-TOP_LEVEL_KEYS = frozenset({"version", "policy", "extensions", "agents", "inbound"})
+TOP_LEVEL_KEYS = frozenset({"version", "policy", "extensions", "agents", "inbound", "planner"})
 EXTENSION_KEYS = frozenset({"enabled"})
 EXTENSION_NAME_RE = re.compile(r"[a-z][a-z0-9]{0,15}")
 COMMON_AGENT_KEYS = frozenset(
@@ -105,6 +105,12 @@ class AgentSpec:
 
 
 @dataclass(frozen=True)
+class PlannerScope:
+    principal: str
+    project: str
+
+
+@dataclass(frozen=True)
 class Roster:
     agents: Mapping[str, AgentSpec]
     policy: PolicySettings
@@ -113,6 +119,7 @@ class Roster:
     projects: Mapping[str, str] = field(default_factory=dict)
     attempt_scope: Callable[[str], AbstractContextManager[str | None]] | None = None
     inbound: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    planner: PlannerScope | None = None
 
     def allows_inbound(self, recipient: str, caller: str) -> bool:
         allowed = self.inbound.get(recipient)
@@ -163,7 +170,24 @@ class _RosterParser:
             policy=policy,
             extensions=extensions,
             inbound=MappingProxyType(inbound),
+            planner=self.parse_planner(self.table(doc, "planner", required=False), names)
+            if "planner" in doc
+            else None,
         )
+
+    def parse_planner(self, raw: Mapping[str, object], names: frozenset[str]) -> PlannerScope:
+        unknown = sorted(set(raw) - {"principal", "project"})
+        if unknown:
+            raise self.error(f"planner.{unknown[0]}", f"unknown [planner] key {unknown[0]!r}")
+        principal = self.text(raw, "planner", "principal", required=True)
+        if principal not in names:
+            raise self.error(
+                "planner.principal", "planner.principal must name an existing roster agent"
+            )
+        project = self.text(raw, "planner", "project", required=True)
+        if NAME_RE.fullmatch(project) is None:
+            raise self.error("planner.project", "planner.project must be a Board project name")
+        return PlannerScope(principal, project)
 
     def parse_inbound(
         self, raw: Mapping[str, object], names: frozenset[str]

@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
+from mz_relay.ext import board_observation
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import (
@@ -34,7 +35,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 5
+    schema_version = 6
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -48,8 +49,8 @@ class Board:
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
         if from_version < 3:
             db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
-        if from_version < 5:
-            # The reservation and access-audit branches each used version 4.
+        if from_version < 6:
+            # The access-audit, reservation, and observation branches reused v4 and v5.
             db.execute("""CREATE TABLE IF NOT EXISTS board_access_changes(
                 id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
                 agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
@@ -58,6 +59,10 @@ class Board:
             ).fetchone():
                 for statement in data.RESERVATION_SCHEMA:
                     db.execute(statement)
+            if not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_observations'"
+            ).fetchone():
+                board_observation.migrate(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
