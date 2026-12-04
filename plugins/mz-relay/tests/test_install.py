@@ -480,7 +480,8 @@ class TestBuildAdapters:
     ) -> None:
         pw_home, codex_home, log = tmp_path / "pw-home", tmp_path / "codex", tmp_path / "log"
         pw_home.mkdir()
-        write_index(codex_home, index_line("t-new", "reviewer"))
+        thread_id = "019a7c2e-5b1d-7f00-8c3a-2d4e6f8a0b1d"
+        write_index(codex_home, index_line(thread_id, "reviewer"))
         base_env = {"PATH": FAST_PATH, "FAKE_CODEX_LOG": str(log), "FAKE_CODEX_MARKER": "m-ctx"}
         ctx = AdapterContext(
             paths=relay_paths, clock=SystemClock(), pw_home=pw_home, base_env=base_env

@@ -10,7 +10,7 @@ import statistics
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from itertools import accumulate
+from contextlib import closing
 from pathlib import Path
 from typing import Protocol
 
@@ -36,24 +36,32 @@ from codex_rig import (
     write_rollout,
 )
 from mz_relay.adapters.codex import QUEUED_RE, CodexAdapter
+from mz_relay.client import RelayClient
 from mz_relay.delivery import (
-    BACKOFF_S,
-    MAX_ATTEMPTS,
+    CODEX_NATIVE_CLAIM,
     DeliveryJob,
     DeliveryResult,
     HarnessAdapter,
     Outcome,
 )
 from mz_relay.envelope import Status
+from mz_relay.errors import RelayError
+from mz_relay.ids import new_id
 from mz_relay.roster import AgentSpec, Harness
+from mz_relay.store import StatusChange
 from relay_rig import (
     BOB_SOCKET,
     DAVE_PI,
     PROC_WAIT_S,
     EngineRig,
     FakeAdapter,
+    FakeClock,
     InThread,
+    McpProc,
     mid,
+    paths_in,
+    pull_roster,
+    running_daemon,
     wait_until,
 )
 
@@ -66,6 +74,9 @@ CLAUDE_ENV = {
 }
 # A message body that must never show up in a log record or an outcome detail.
 SECRET_BODY = "body-7f3a-never-logged"
+NATIVE_ID = "019a7c2e-5b1d-7f00-8c3a-2d4e6f8a0b1d"
+OTHER_NATIVE_ID = "019a7c2e-5b1d-7f00-8c3a-2d4e6f8a0b1e"
+NO_THREAD = f"thread/queue/add failed: thread not found: {NATIVE_ID} (code -32600)"
 
 
 def completed(code: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -89,15 +100,15 @@ class ScriptedRunner:
 
 
 class CodexRig:
-    """A Codex home with thread "reviewer" = t-new, and CodexAdapters aimed at the fake codex."""
+    """A Codex home with thread "reviewer", and CodexAdapters aimed at the fake codex."""
 
     def __init__(self, home: Path) -> None:
         self.pw_home = home
         self.codex_home = home / "codex"
         self.log = home / "fake-codex.log"
         self.spawn_dir = home / "fake-codex-spawn"
-        self.rollout = rollout_path(self.codex_home, FAKE_ROLLOUT_DAY, "t-new")
-        self.index(index_line("t-other", "other"), index_line("t-new", "reviewer"))
+        self.rollout = rollout_path(self.codex_home, FAKE_ROLLOUT_DAY, NATIVE_ID)
+        self.index(index_line("t-other", "other"), index_line(NATIVE_ID, "reviewer"))
 
     def index(self, *lines: str) -> None:
         write_index(self.codex_home, *lines)
@@ -160,11 +171,11 @@ class TestFakeCodex:
     ) -> None:
         env = {**os.environ, "PATH": FAST_PATH, "CODEX_HOME": str(codex.codex_home)}
         env["FAKE_CODEX_MODE"] = "deliver"
-        argv = [str(FAKE_CODEX), "queue", "--thread", "t-new", "--message", "hello"]
+        argv = [str(FAKE_CODEX), "queue", "--thread", NATIVE_ID, "--message", "hello"]
 
         subprocess.run(argv, env=env, capture_output=True, timeout=PROC_WAIT_S, check=True)
 
-        assert rollout_path(codex.codex_home, FAKE_ROLLOUT_DAY, "t-new").is_file()
+        assert rollout_path(codex.codex_home, FAKE_ROLLOUT_DAY, NATIVE_ID).is_file()
 
 
 class TestIdentity:
@@ -175,12 +186,12 @@ class TestIdentity:
         assert codex.adapter().exhausted_status is Status.UNDELIVERABLE
 
     def test_the_queued_line_is_recognised_on_any_line(self) -> None:
-        output = "warning: update available\nQueued message q-7 for thread t-new\n"
+        output = f"warning: update available\nQueued message q-7 for thread {NATIVE_ID}\n"
 
         match = QUEUED_RE.search(output)
 
         assert match is not None
-        assert match.groups() == ("q-7", "t-new")
+        assert match.groups() == ("q-7", NATIVE_ID)
 
 
 class TestBinding:
@@ -214,7 +225,7 @@ class TestInvocation:
             str(FAKE_CODEX),
             "queue",
             "--thread",
-            "t-new",
+            NATIVE_ID,
             "--message",
             job_text(),
         ]
@@ -247,7 +258,7 @@ class TestInvocation:
         assert [Path(call["argv"][0]).name for call in codex.calls()] == ["codex"]
 
     def test_the_runner_gets_the_configured_timeout(self, codex: CodexRig) -> None:
-        runner = ScriptedRunner(completed(0, queued_line("t-new") + "\n"))
+        runner = ScriptedRunner(completed(0, queued_line(NATIVE_ID) + "\n"))
         adapter = codex.adapter(run=runner, timeout_s=7.5)
 
         adapter.deliver(codex.job(adapter))
@@ -265,7 +276,7 @@ class TestInvocation:
 
     def test_each_agent_gets_its_own_codex_home(self, codex: CodexRig) -> None:
         second_home = codex.pw_home / "codex-2"
-        write_index(second_home, index_line("t-2", "reviewer"))
+        write_index(second_home, index_line(OTHER_NATIVE_ID, "reviewer"))
         adapter = codex.adapter()
 
         adapter.deliver(codex_job(adapter, codex.spec()))
@@ -280,42 +291,57 @@ class TestDeliver:
         assert codex.deliver("queue").outcome is Outcome.HANDED_OFF
 
     def test_the_queued_line_real_codex_prints_is_handed_off(self, codex: CodexRig) -> None:
-        adapter = codex.adapter(run=ScriptedRunner(completed(0, queued_line("t-new") + "\n")))
+        adapter = codex.adapter(run=ScriptedRunner(completed(0, queued_line(NATIVE_ID) + "\n")))
 
         result = adapter.deliver(codex.job(adapter))
 
         assert result.outcome is Outcome.HANDED_OFF
 
     def test_a_queued_line_after_other_output_is_handed_off(self, codex: CodexRig) -> None:
-        output = "warning: update available\nQueued message q-9 for thread t-new\n"
+        output = f"warning: update available\nQueued message q-9 for thread {NATIVE_ID}\n"
         adapter = codex.adapter(run=ScriptedRunner(completed(0, output)))
 
         result = adapter.deliver(codex.job(adapter))
 
         assert result.outcome is Outcome.HANDED_OFF
 
-    def test_a_missing_thread_is_not_confirmed_with_the_rename_hint_and_runs_nothing(
-        self, codex: CodexRig
-    ) -> None:
+    def test_a_missing_thread_parks_for_inbox_with_the_rename_hint(self, codex: CodexRig) -> None:
         codex.index(index_line("t-other", "other"))
 
         result = codex.deliver()
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
+        assert result.outcome is Outcome.PULL_ONLY
         assert RENAME_HINT in result.detail
         assert codex.calls() == []
 
-    def test_a_missing_codex_bin_is_not_confirmed(self, codex: CodexRig) -> None:
+    def test_a_missing_codex_bin_parks_for_inbox(self, codex: CodexRig) -> None:
         result = codex.deliver(codex_bin="/nope")
 
-        assert (result.outcome, result.detail) == (Outcome.NOT_CONFIRMED, "codex not found: /nope")
+        assert (result.outcome, result.detail) == (Outcome.PULL_ONLY, "codex not found: /nope")
+
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            (index_line(NATIVE_ID, "reviewer"), index_line(NATIVE_ID, "renamed")),
+            (index_line(NATIVE_ID, "reviewer"), index_line(OTHER_NATIVE_ID, "reviewer")),
+            (index_line("other-active-session", "reviewer"),),
+        ],
+        ids=["obsolete-name", "ambiguous-name", "invalid-id"],
+    )
+    def test_unverified_index_entries_never_reach_codex(
+        self, codex: CodexRig, entries: tuple[str, ...]
+    ) -> None:
+        codex.index(*entries)
+
+        assert codex.deliver().outcome is Outcome.PULL_ONLY
+        assert codex.calls() == []
 
     def test_a_codex_that_hangs_is_cut_off_at_the_timeout(self, codex: CodexRig) -> None:
         started = time.monotonic()
 
         result = codex.deliver("sleep", timeout_s=0.5)
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
+        assert result.outcome is Outcome.HANDED_OFF
         assert result.detail == "codex queue timed out after 0.5 s"
         assert time.monotonic() - started < 3.0
 
@@ -327,46 +353,43 @@ class TestDeliver:
         assert (codex.spawn_dir / "alive").exists(), "the fake's child never started"
         assert not wait_until((codex.spawn_dir / "marker").exists, 2.0)
 
-    def test_a_text_with_a_nul_byte_is_not_confirmed_and_never_runs_codex(
-        self, codex: CodexRig
-    ) -> None:
+    def test_a_text_with_a_nul_byte_parks_without_running_codex(self, codex: CodexRig) -> None:
         adapter = codex.adapter()
         job = dataclasses.replace(codex.job(adapter), text=job_text() + "\x00")
 
         result = adapter.deliver(job)
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
+        assert result.outcome is Outcome.PULL_ONLY
         assert "NUL" in result.detail
         assert codex.calls() == []
 
-    def test_exit_0_without_the_queued_line_is_not_confirmed(self, codex: CodexRig) -> None:
+    def test_exit_0_without_a_receipt_stays_handed_off(self, codex: CodexRig) -> None:
         result = codex.deliver("garbage")
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
+        assert result.outcome is Outcome.HANDED_OFF
         assert "unexpected codex output" in result.detail
 
-    def test_a_failing_codex_reports_its_stderr(self, codex: CodexRig) -> None:
+    def test_an_unknown_nonzero_exit_stays_handed_off(self, codex: CodexRig) -> None:
         result = codex.deliver("fail")
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
-        assert "thread busy" in result.detail
+        assert result.outcome is Outcome.HANDED_OFF
+        assert result.detail == "codex exited with 1"
 
-    def test_a_long_stderr_is_cut_to_its_last_200_chars(self, codex: CodexRig) -> None:
+    def test_stderr_from_an_unknown_error_is_kept_out_of_the_reason(self, codex: CodexRig) -> None:
         stderr = "x" * 300 + "TAIL-MARK\n"
         adapter = codex.adapter(run=ScriptedRunner(completed(1, "", stderr)))
 
         result = adapter.deliver(codex.job(adapter))
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
-        assert "TAIL-MARK" in result.detail
-        assert len(result.detail) <= 200
+        assert result.outcome is Outcome.HANDED_OFF
+        assert result.detail == "codex exited with 1"
 
     def test_a_failure_with_empty_stderr_still_says_something(self, codex: CodexRig) -> None:
         adapter = codex.adapter(run=ScriptedRunner(completed(3, "", "")))
 
         result = adapter.deliver(codex.job(adapter))
 
-        assert result.outcome is Outcome.NOT_CONFIRMED
+        assert result.outcome is Outcome.HANDED_OFF
         assert result.detail.strip()
 
 
@@ -420,7 +443,7 @@ class TestConfirm:
 
     def test_a_rollout_of_other_messages_stays_handed_off(self, codex: CodexRig) -> None:
         other = json.dumps({"type": "response_item", "payload": {"text": f"id: {mid(9002)}"}})
-        write_rollout(codex.codex_home, FAKE_ROLLOUT_DAY, "t-new", text=other + "\n")
+        write_rollout(codex.codex_home, FAKE_ROLLOUT_DAY, NATIVE_ID, text=other + "\n")
         adapter = codex.adapter()
 
         result = adapter.confirm(codex.job(adapter, Status.HANDED_OFF))
@@ -461,11 +484,11 @@ class TestIncrementalConfirm:
 
     def test_a_new_rollout_of_the_thread_is_read_from_its_start(self, codex: CodexRig) -> None:
         old = write_rollout(
-            codex.codex_home, FAKE_ROLLOUT_DAY, "t-new", text=user_line("x" * 4096), mtime=1.0
+            codex.codex_home, FAKE_ROLLOUT_DAY, NATIVE_ID, text=user_line("x" * 4096), mtime=1.0
         )
         adapter = codex.adapter("queue")
         adapter.deliver(codex.job(adapter))
-        new = write_rollout(codex.codex_home, "2026/11/14", "t-new", text=user_line(job_text()))
+        new = write_rollout(codex.codex_home, "2026/11/14", NATIVE_ID, text=user_line(job_text()))
 
         result = adapter.confirm(codex.job(adapter, Status.HANDED_OFF))
 
@@ -562,8 +585,9 @@ class TestWatchedRows:
 
         assert adapter.watched_rows == 2
 
-    def test_a_delivery_that_fails_leaves_nothing_watched(self, codex: CodexRig) -> None:
-        adapter = codex.adapter("fail")
+    def test_a_definite_failure_leaves_nothing_watched(self, codex: CodexRig) -> None:
+        adapter = codex.adapter()
+        codex.index()
 
         adapter.deliver(codex.job(adapter))
 
@@ -598,13 +622,6 @@ def make_engine(relay_home: Path, codex: CodexRig) -> Iterator[MakeEngine]:
         built.store.close()
 
 
-def run_every_attempt(rig: EngineRig) -> None:
-    # Each attempt is due once the previous one's backoff has passed: +0, +2 and +10 s today.
-    for offset in accumulate(BACKOFF_S[:MAX_ATTEMPTS]):
-        rig.at(offset)
-        rig.engine.run_once(Harness.CODEX)
-
-
 class TestEngine:
     def test_a_message_is_delivered_via_codex_once_the_rollout_shows_it(
         self, make_engine: MakeEngine
@@ -620,30 +637,50 @@ class TestEngine:
         row = rig.row(msg_id)
         assert (row.status, row.via) == (Status.DELIVERED, "codex")
 
-    def test_a_missing_codex_bin_ends_undeliverable_with_the_reason(
-        self, make_engine: MakeEngine
-    ) -> None:
+    def test_a_missing_codex_bin_parks_with_the_reason(self, make_engine: MakeEngine) -> None:
         rig = make_engine(codex_bin="/nope")
         msg_id = rig.queue("reviewer")
 
-        run_every_attempt(rig)
+        rig.engine.run_once(Harness.CODEX)
 
         row = rig.row(msg_id)
-        assert (row.status, row.reason) == (Status.UNDELIVERABLE, "codex not found: /nope")
+        assert (row.status, row.next_attempt_at) == (Status.QUEUED, None)
+        assert row.reason is not None
+        assert "codex not found: /nope" in row.reason
 
-    def test_a_missing_thread_ends_undeliverable_with_the_rename_hint(
+    def test_a_missing_thread_parks_with_the_rename_hint(
         self, make_engine: MakeEngine, codex: CodexRig
     ) -> None:
         codex.index(index_line("t-other", "other"))
         rig = make_engine()
         msg_id = rig.queue("reviewer")
 
-        run_every_attempt(rig)
+        rig.engine.run_once(Harness.CODEX)
 
         row = rig.row(msg_id)
-        assert row.status is Status.UNDELIVERABLE
+        assert (row.status, row.next_attempt_at) == (Status.QUEUED, None)
         assert row.reason is not None
         assert RENAME_HINT in row.reason
+
+    def test_restart_retains_an_interrupted_native_claim(
+        self, make_engine: MakeEngine, codex: CodexRig
+    ) -> None:
+        rig = make_engine()
+        msg_id = rig.queue("reviewer")
+        assert rig.store.update(
+            "alice",
+            msg_id,
+            StatusChange(Status.DELIVERING, reason=CODEX_NATIVE_CLAIM, lease_until=rig.t0 + 120),
+            rig.t0,
+            expected=Status.QUEUED,
+        )
+
+        rig.engine.recover()
+        rig.engine.run_once(Harness.CODEX)
+
+        assert rig.row(msg_id).status is Status.HANDED_OFF
+        assert rig.store.pull_for("reviewer", 1, rig.t0) == []
+        assert codex.calls() == []
 
     def test_a_slow_codex_does_not_hold_up_a_pi_delivery(self, make_engine: MakeEngine) -> None:
         # The fake sleeps 5 s; codex is cut at 3 s, so the pi pass has 2 s of margin.
@@ -659,3 +696,183 @@ class TestEngine:
         assert rig.row(pi_row).status is Status.DELIVERED
         assert not codex_pass.done()
         codex_pass.result(PROC_WAIT_S)
+
+
+class CodexMcpRig:
+    def __init__(self, client: RelayClient, mcp: McpProc, clock: FakeClock) -> None:
+        self.client = client
+        self.mcp = mcp
+        self.clock = clock
+
+    def send(self, body: str) -> str:
+        msg_id = new_id()
+        self.client.call(
+            "send_as_user", {"id": msg_id, "to": "orchestrator", "kind": "request", "body": body}
+        )
+        return msg_id
+
+    def row(self, msg_id: str) -> dict[str, object]:
+        rows = self.client.call("log", {})["messages"]
+        assert isinstance(rows, list)
+        row: dict[str, object] = next(row for row in rows if row["id"] == msg_id)
+        return row
+
+
+@pytest.fixture
+def codex_mcp(
+    codex: CodexRig, relay_env: dict[str, str], request: pytest.FixtureRequest
+) -> Iterator[CodexMcpRig]:
+    route = getattr(request, "param", "missing")
+    paths = paths_in(codex.pw_home)
+    codex.index(index_line(NATIVE_ID, "unrelated"))
+    mode: Mode = "deliver"
+    executable = str(FAKE_CODEX)
+    if route in {"rejected", "uncertain"}:
+        codex.index(index_line(NATIVE_ID, "orchestrator"))
+        if route == "rejected":
+            reject = codex.pw_home / "codex-reject"
+            reject.write_text(
+                f"#!/bin/sh\nprintf 'Error: failed to queue session message: "
+                f"{NO_THREAD}\\n' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            reject.chmod(0o700)
+            executable = str(reject)
+        else:
+            mode = "garbage"
+    roster = pull_roster(codex.pw_home).replace(
+        'may_send_to = ["alice"]', 'may_send_to = ["alice", "orchestrator"]'
+    )
+    roster += codex_agent(codex.codex_home, codex_bin=executable).replace(
+        "reviewer", "orchestrator"
+    )
+    adapters = {Harness.CODEX: codex.adapter(mode)}
+    clock = FakeClock()
+    with (
+        running_daemon(paths, adapters, roster_text=roster, clock=clock),
+        closing(RelayClient(paths.socket)) as client,
+        closing(
+            McpProc(
+                "orchestrator",
+                relay_env,
+                cwd=codex.pw_home,
+                log=codex.pw_home / "orchestrator.log",
+                harness="codex",
+            )
+        ) as mcp,
+    ):
+        client.connect(client="cli")
+        mcp.initialize()
+        yield CodexMcpRig(client, mcp, clock)
+
+
+def assert_mcp_status(rig: CodexMcpRig, msg_id: str, status: Status, reason: str = "") -> None:
+    def found() -> bool:
+        row = rig.row(msg_id)
+        return row["status"] == status and reason in str(row["reason"])
+
+    assert wait_until(found, PROC_WAIT_S), (rig.row(msg_id)["status"], rig.row(msg_id)["reason"])
+
+
+@pytest.mark.parametrize("codex_mcp", ["missing", "rejected"], indirect=True)
+def test_static_codex_inbox_round_trip(codex_mcp: CodexMcpRig) -> None:
+    rig = codex_mcp
+    msg_id = rig.send("Please review the local patch.")
+
+    assert_mcp_status(rig, msg_id, Status.QUEUED, "pull-only:")
+    with pytest.raises(RelayError, match="unknown token"):
+        rig.client.call("inbox", {"token": "invalid"})
+    assert rig.mcp.tool_result("ack", id=msg_id)["isError"]
+    assert "Please review the local patch." in rig.mcp.tool("inbox")
+    assert "Please review the local patch." not in rig.mcp.tool("inbox")
+    assert rig.mcp.tool("ack", id=msg_id) == f"acked {msg_id}"
+    assert_mcp_status(rig, msg_id, Status.ACKED)
+
+    rig.mcp.tool("send", to="user", kind="reply", in_reply_to=msg_id, body="Reviewed.")
+    replies = rig.client.call("user_inbox", {})["messages"]
+    assert isinstance(replies, list)
+    [reply] = replies
+    assert (reply["body"], reply["in_reply_to"], reply["context_id"]) == (
+        "Reviewed.",
+        msg_id,
+        msg_id,
+    )
+    rig.client.call("user_ack", {"id": reply["id"]})
+
+
+@pytest.mark.parametrize("codex_mcp", ["uncertain"], indirect=True)
+def test_uncertain_native_submission_is_never_pulled(codex_mcp: CodexMcpRig) -> None:
+    msg_id = codex_mcp.send("May already be queued in Codex.")
+
+    assert_mcp_status(codex_mcp, msg_id, Status.HANDED_OFF, "unexpected codex output")
+    assert "May already be queued in Codex." not in codex_mcp.mcp.tool("inbox")
+    codex_mcp.clock.advance(3601)
+    assert_mcp_status(codex_mcp, msg_id, Status.EXPIRED)
+
+
+def test_worker_ack_and_reply_reach_the_codex_orchestrator(
+    codex_mcp: CodexMcpRig, codex: CodexRig, relay_env: dict[str, str]
+) -> None:
+    orchestrator = codex_mcp.mcp
+    with closing(
+        McpProc("bob", relay_env, cwd=codex.pw_home, log=codex.pw_home / "worker.log")
+    ) as worker:
+        worker.initialize()
+        _, request_id, *_ = orchestrator.tool("send", to="bob", body="Check the patch.").split()
+        assert "Check the patch." in worker.tool("inbox")
+        assert worker.tool("ack", id=request_id) == f"acked {request_id}"
+        _, reply_id, *_ = worker.tool(
+            "send", to="orchestrator", kind="reply", in_reply_to=request_id, body="Patch checked."
+        ).split()
+        assert_mcp_status(codex_mcp, reply_id, Status.QUEUED, "pull-only:")
+
+    inbox = orchestrator.tool("inbox")
+    assert f"- {request_id} → bob: acked" in inbox
+    assert f"This answers {request_id}." in inbox
+    assert "Patch checked." in inbox
+
+
+def test_registration_rearms_a_parked_request_for_native_delivery(
+    codex_mcp: CodexMcpRig, codex: CodexRig, relay_env: dict[str, str]
+) -> None:
+    msg_id = codex_mcp.send("Send this to the native thread.")
+    assert_mcp_status(codex_mcp, msg_id, Status.QUEUED, "pull-only:")
+    assert codex.calls() == []
+    codex.index(index_line(NATIVE_ID, "orchestrator"))
+
+    with closing(
+        McpProc(
+            "orchestrator",
+            relay_env,
+            cwd=codex.pw_home,
+            log=codex.pw_home / "registered.log",
+            harness="codex",
+        )
+    ) as registered:
+        registered.initialize()
+        assert_mcp_status(codex_mcp, msg_id, Status.HANDED_OFF)
+        codex_mcp.clock.advance(1)
+        assert_mcp_status(codex_mcp, msg_id, Status.DELIVERED)
+        assert "Send this to the native thread." not in registered.tool("inbox")
+        assert registered.tool("ack", id=msg_id) == f"acked {msg_id}"
+    [call] = codex.calls()
+    assert call["argv"][3] == NATIVE_ID
+
+
+def test_static_codex_inbox_honors_hold_and_expiry(
+    codex_mcp: CodexMcpRig, codex: CodexRig, relay_env: dict[str, str]
+) -> None:
+    with closing(
+        McpProc("carol", relay_env, cwd=codex.pw_home, log=codex.pw_home / "carol.log")
+    ) as corporate:
+        corporate.initialize()
+        held = corporate.tool("send", to="orchestrator", body="Corporate details.")
+        _, msg_id, *_ = held.split()
+        assert_mcp_status(codex_mcp, msg_id, Status.HELD)
+        assert "Corporate details." not in codex_mcp.mcp.tool("inbox")
+        codex_mcp.client.call("decide", {"id": msg_id, "source": "carol", "decision": "approve"})
+
+        assert_mcp_status(codex_mcp, msg_id, Status.QUEUED, "pull-only:")
+        codex_mcp.clock.advance(3601)
+        assert "Corporate details." not in codex_mcp.mcp.tool("inbox")
+        assert_mcp_status(codex_mcp, msg_id, Status.EXPIRED)

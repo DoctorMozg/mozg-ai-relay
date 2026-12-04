@@ -8,13 +8,13 @@ import re
 import subprocess
 from collections import OrderedDict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mz_relay.adapters.codex_threads import (
     CodexThreadMissing,
     find_rollout,
-    resolve_thread,
+    lookup_thread,
     scan_rollout,
 )
 from mz_relay.delivery import DeliveryBinding, DeliveryJob, DeliveryResult, Outcome
@@ -29,10 +29,9 @@ from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness
 log = logging.getLogger(__name__)
 
 QUEUED_RE = re.compile(r"^Queued message (\S+) for thread (\S+)", re.MULTILINE)
+_THREAD_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CODEX = "codex"
 _KEEPER = "keeper"
-# Stderr is shown in reasons; a runaway one is cut to its tail.
-_DETAIL_MAX = 200
 # Rows that end by TTL never reach the adapter, so the oldest watches are dropped past this.
 _WATCH_MAX = 1024
 
@@ -41,6 +40,8 @@ _WATCH_MAX = 1024
 class _Watch:
     """Where confirm resumes reading a handed-off row's rollout; None when it had none yet."""
 
+    codex_home: Path
+    thread_id: str
     rollout: Path | None
     offset: int
 
@@ -118,20 +119,25 @@ class CodexAdapter:
         self._watched.pop(key, None)
         if "\0" in job.text:
             # An argv entry cannot hold NUL, and the OS error would say nothing useful.
-            log.info("%s to %s not confirmed: the text holds a NUL byte", env.id, env.to)
-            return DeliveryResult(Outcome.NOT_CONFIRMED, "message text holds a NUL byte")
+            return DeliveryResult(Outcome.PULL_ONLY, "message text holds a NUL byte")
         try:
-            thread = resolve_thread(target.codex_home, target.codex_thread)
+            found = lookup_thread(target.codex_home, target.codex_thread)
         except CodexThreadMissing as exc:
-            log.info("%s to %s not confirmed: %s", env.id, env.to, exc)
-            return DeliveryResult(Outcome.NOT_CONFIRMED, str(exc))
+            return DeliveryResult(Outcome.PULL_ONLY, str(exc))
+        except OSError as exc:
+            return DeliveryResult(Outcome.PULL_ONLY, f"cannot read Codex session index: {exc}")
+        if found.count != 1:
+            return DeliveryResult(
+                Outcome.PULL_ONLY, f"multiple Codex threads named {target.codex_thread}"
+            )
+        thread_id = found.thread.id
+        # Codex interprets a non-UUID argument as an active session name.
+        if _THREAD_ID_RE.fullmatch(thread_id) is None:
+            return DeliveryResult(Outcome.PULL_ONLY, "invalid UUID in Codex session index")
         # Taken before queuing, so confirm never rereads the history before this message.
-        watch = _rollout_end(target.codex_home, thread.id)
-        result = self._queue(target, thread.id, job.text)
-        if result.outcome is Outcome.NOT_CONFIRMED:
-            log.info("%s to %s not confirmed: %s", env.id, env.to, result.detail)
-        else:
-            log.info("%s to %s queued on Codex thread %s", env.id, env.to, thread.id)
+        watch = _rollout_end(target.codex_home, thread_id)
+        result = self._queue(target, thread_id, job.text)
+        if result.outcome is Outcome.HANDED_OFF:
             self._watch(key, watch)
         return result
 
@@ -139,25 +145,26 @@ class CodexAdapter:
         if job.binding.mode == _KEEPER:
             return self._keeper_delivery(job)
         env, target = job.message.envelope, _target(job.binding)
-        try:
-            thread = resolve_thread(target.codex_home, target.codex_thread)
-        except CodexThreadMissing as exc:
-            # The thread may be renamed back; the TTL ends the row otherwise.
-            log.debug("%s to %s still handed off: %s", env.id, env.to, exc)
-            return DeliveryResult(Outcome.HANDED_OFF)
-        rollout = find_rollout(target.codex_home, thread.id)
-        if rollout is None:
-            return DeliveryResult(Outcome.HANDED_OFF)
         key = (env.source, env.id)
         watch = self._watched.get(key)
-        # No watch (a restart) or a new rollout (rotation) is read from its start.
-        offset = watch.offset if watch is not None and watch.rollout == rollout else 0
+        if watch is None:
+            try:
+                found = lookup_thread(target.codex_home, target.codex_thread)
+            except (CodexThreadMissing, OSError):
+                return DeliveryResult(Outcome.HANDED_OFF)
+            if found.count != 1 or _THREAD_ID_RE.fullmatch(found.thread.id) is None:
+                return DeliveryResult(Outcome.HANDED_OFF)
+            watch = _Watch(target.codex_home, found.thread.id, None, 0)
+        rollout = find_rollout(watch.codex_home, watch.thread_id)
+        if rollout is None:
+            return DeliveryResult(Outcome.HANDED_OFF)
+        offset = watch.offset if watch.rollout == rollout else 0
         scan = scan_rollout(rollout, header_nonce(env), offset)
         if scan.found:
             self._watched.pop(key, None)
             log.info("%s to %s seen in Codex rollout %s", env.id, env.to, rollout)
             return DeliveryResult(Outcome.CONFIRMED)
-        self._watch(key, _Watch(rollout, scan.offset))
+        self._watch(key, replace(watch, rollout=rollout, offset=scan.offset))
         return DeliveryResult(Outcome.HANDED_OFF)
 
     def _keeper_delivery(self, job: DeliveryJob) -> DeliveryResult:
@@ -200,30 +207,40 @@ class CodexAdapter:
         try:
             done = self._run(argv, env, self._timeout_s)
         except FileNotFoundError:
-            return DeliveryResult(Outcome.NOT_CONFIRMED, f"codex not found: {target.codex_bin}")
+            return DeliveryResult(Outcome.PULL_ONLY, f"codex not found: {target.codex_bin}")
+        except PermissionError:
+            return DeliveryResult(Outcome.PULL_ONLY, f"cannot execute Codex: {target.codex_bin}")
         except subprocess.TimeoutExpired:
             detail = f"codex queue timed out after {self._timeout_s:g} s"
-            return DeliveryResult(Outcome.NOT_CONFIRMED, detail)
+            return DeliveryResult(Outcome.HANDED_OFF, detail)
         except OSError as exc:
-            detail = f"codex could not run: {target.codex_bin}: {exc.strerror}"
-            return DeliveryResult(Outcome.NOT_CONFIRMED, detail)
-        if done.returncode == 0:
-            if QUEUED_RE.search(done.stdout or "") is None:
-                return DeliveryResult(Outcome.NOT_CONFIRMED, "unexpected codex output")
-            return DeliveryResult(Outcome.HANDED_OFF)
-        prefix = f"codex exited with {done.returncode}"
-        tail = (done.stderr or "").strip()[-(_DETAIL_MAX - len(prefix) - 2) :]
-        return DeliveryResult(Outcome.NOT_CONFIRMED, f"{prefix}: {tail}" if tail else prefix)
+            return DeliveryResult(Outcome.HANDED_OFF, f"Codex queue I/O error: {exc.strerror}")
+        receipt = QUEUED_RE.search(done.stdout or "")
+        if receipt is not None:
+            if receipt.group(2).removesuffix(".") == thread_id:
+                return DeliveryResult(Outcome.HANDED_OFF)
+            return DeliveryResult(Outcome.HANDED_OFF, "unexpected Codex thread in queue receipt")
+        # Codex 0.169 rejects an unknown ID before enqueue. Other failures can occur after enqueue.
+        missing = (
+            "Error: failed to queue session message: "
+            f"thread/queue/add failed: thread not found: {thread_id} (code -32600)"
+        )
+        if done.returncode == 1 and (done.stderr or "").strip() == missing:
+            return DeliveryResult(Outcome.PULL_ONLY, f"Codex rejected unknown thread {thread_id}")
+        detail = (
+            f"codex exited with {done.returncode}" if done.returncode else "unexpected codex output"
+        )
+        return DeliveryResult(Outcome.HANDED_OFF, detail)
 
 
 def _rollout_end(codex_home: Path, thread_id: str) -> _Watch:
     rollout = find_rollout(codex_home, thread_id)
     if rollout is None:
-        return _Watch(None, 0)
+        return _Watch(codex_home, thread_id, None, 0)
     try:
-        return _Watch(rollout, rollout.stat().st_size)
+        return _Watch(codex_home, thread_id, rollout, rollout.stat().st_size)
     except FileNotFoundError:
-        return _Watch(None, 0)
+        return _Watch(codex_home, thread_id, None, 0)
 
 
 def _target(binding: DeliveryBinding) -> _Target:

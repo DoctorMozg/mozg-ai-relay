@@ -35,6 +35,8 @@ NO_BINDING_DETAIL = "no live binding"
 # HELD waits for the user and DELIVERING for an adapter call in flight, so neither expires.
 EXPIRING = frozenset({Status.QUEUED, Status.HANDED_OFF, Status.FALLBACK, Status.LEASED})
 TTL_REASON = "ttl"
+CODEX_NATIVE_CLAIM = "Codex queue attempt in progress"
+CODEX_INTERRUPTED = "Codex queue acceptance unknown after interrupted attempt"
 
 
 class Outcome(StrEnum):
@@ -43,6 +45,7 @@ class Outcome(StrEnum):
     NOT_CONFIRMED = "not_confirmed"
     UNREACHABLE = "unreachable"
     FALLBACK = "fallback"
+    PULL_ONLY = "pull_only"
     DEFERRED = "deferred"
 
 
@@ -124,6 +127,10 @@ class _Attempt:
     binding: DeliveryBinding | None
     attempt_id: str | None
 
+    @property
+    def static_codex(self) -> bool:
+        return self.spec.harness is Harness.CODEX and not self.spec.name.startswith(MANAGED_PREFIX)
+
 
 class DeliveryEngine:
     """Moves QUEUED and HANDED_OFF rows forward; every status write is a compare-and-set."""
@@ -176,13 +183,18 @@ class DeliveryEngine:
                     swept += 1
         for row in store.with_status(frozenset({Status.DELIVERING})):
             if row.lease_until is not None and row.lease_until <= now:
-                change = StatusChange(Status.QUEUED, next_attempt_at=now)
+                change = (
+                    self._interrupted_codex_claim(now)
+                    if row.reason == CODEX_NATIVE_CLAIM
+                    else StatusChange(Status.QUEUED, next_attempt_at=now)
+                )
                 if self._write(row, change, Status.DELIVERING, "claim expiry"):
                     log.warning(
-                        "claim on %s to %s expired after %.0f s; requeued",
+                        "claim on %s to %s expired after %.0f s; now %s",
                         row.envelope.id,
                         row.envelope.to,
                         CLAIM_S,
+                        change.status,
                     )
                     swept += 1
         return swept
@@ -197,8 +209,20 @@ class DeliveryEngine:
         return self._deps.store.earliest_due(WAKEUP_STATUSES, names)
 
     def recover(self) -> int:
-        """Requeues rows a previous daemon left DELIVERING; run once at daemon start."""
-        return self._deps.store.requeue_inflight(self._deps.clock.now())
+        """Recover rows a previous daemon left DELIVERING; run once at daemon start."""
+        store, now = self._deps.store, self._deps.clock.now()
+        for row in store.with_status(frozenset({Status.DELIVERING})):
+            if row.reason == CODEX_NATIVE_CLAIM:
+                self._write(
+                    row, self._interrupted_codex_claim(now), Status.DELIVERING, "Codex recovery"
+                )
+        return store.requeue_inflight(now)
+
+    @staticmethod
+    def _interrupted_codex_claim(now: float) -> StatusChange:
+        return StatusChange(
+            Status.HANDED_OFF, reason=CODEX_INTERRUPTED, next_attempt_at=now, handed_off_at=now
+        )
 
     def _adapter(self, harness: Harness) -> HarnessAdapter:
         if not isinstance(harness, Harness):
@@ -238,8 +262,14 @@ class DeliveryEngine:
                     self._rearm_if_registered(attempt, attempt.registration)
                 return 1
             now = self._deps.clock.now()
+            if attempt.static_codex and row.created_at + env.ttl_s < now:
+                change = StatusChange(Status.EXPIRED, reason=TTL_REASON)
+                return int(self._write(row, change, Status.QUEUED, "ttl before Codex claim"))
             claim = StatusChange(
-                Status.DELIVERING, lease_until=now + CLAIM_S, delivery_attempt_id=current
+                Status.DELIVERING,
+                reason=CODEX_NATIVE_CLAIM if attempt.static_codex else None,
+                lease_until=now + CLAIM_S,
+                delivery_attempt_id=current,
             )
             if not self._write(row, claim, Status.QUEUED, "claim"):
                 return 0
@@ -256,7 +286,8 @@ class DeliveryEngine:
             result = adapter.deliver(job)
         except Exception as exc:
             log.exception("adapter %s raised delivering %s to %s", adapter.via, env.id, env.to)
-            result = DeliveryResult(Outcome.NOT_CONFIRMED, f"internal: {type(exc).__name__}")
+            outcome = Outcome.HANDED_OFF if attempt.static_codex else Outcome.NOT_CONFIRMED
+            result = DeliveryResult(outcome, f"internal: {type(exc).__name__}")
         self._commit_outcome(roster, attempt, result, Status.DELIVERING)
         return 1
 
@@ -284,7 +315,8 @@ class DeliveryEngine:
             result = adapter.confirm(job)
         except Exception as exc:
             log.exception("adapter %s raised confirming %s to %s", adapter.via, env.id, env.to)
-            result = DeliveryResult(Outcome.NOT_CONFIRMED, f"internal: {type(exc).__name__}")
+            outcome = Outcome.HANDED_OFF if attempt.static_codex else Outcome.NOT_CONFIRMED
+            result = DeliveryResult(outcome, f"internal: {type(exc).__name__}")
         self._commit_outcome(roster, attempt, result, Status.HANDED_OFF)
         return 1
 
@@ -352,8 +384,14 @@ class DeliveryEngine:
             case Outcome.HANDED_OFF:
                 # A confirm that is still waiting keeps the original hand-off time.
                 handed_off_at = now if expected is Status.DELIVERING else None
+                reason = None
+                if attempt.static_codex:
+                    reason = result.detail or (
+                        row.reason if expected is Status.HANDED_OFF else None
+                    )
                 change = StatusChange(
                     Status.HANDED_OFF,
+                    reason=reason,
                     next_attempt_at=now + CONFIRM_EVERY_S,
                     handed_off_at=handed_off_at,
                 )
@@ -364,6 +402,9 @@ class DeliveryEngine:
                 return
             case Outcome.FALLBACK:
                 change = StatusChange(Status.FALLBACK)
+            case Outcome.PULL_ONLY:
+                reason = f"pull-only: {result.detail}; waits for {row.envelope.to} to call inbox"
+                change = StatusChange(Status.QUEUED, reason=reason)
             case Outcome.DEFERRED:
                 change = StatusChange(Status.QUEUED, next_attempt_at=now + DEFER_S)
             case _:
@@ -379,6 +420,10 @@ class DeliveryEngine:
                 )
             return
         env = row.envelope
+        if result.outcome is Outcome.PULL_ONLY:
+            self._rearm_if_registered(attempt, attempt.registration)
+            log.info("%s to %s parked for inbox: %s", env.id, env.to, result.detail)
+            return
         if result.outcome is Outcome.DEFERRED and deferred_before:
             log.debug("%s for %s to %s again: now %s", what, env.id, env.to, change.status)
         elif (
