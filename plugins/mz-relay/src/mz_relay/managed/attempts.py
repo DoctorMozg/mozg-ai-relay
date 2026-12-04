@@ -131,9 +131,41 @@ class AttemptRecords:
     def start(
         self, project: str, revision: int, *, operation_id: str, scope: MutationScope, owner: str
     ) -> StartResult:
+        return self._start(
+            project, revision, None, operation_id=operation_id, scope=scope, owner=owner
+        )
+
+    def start_worker(
+        self,
+        project: str,
+        revision: int,
+        *,
+        worker_id: str,
+        operation_id: str,
+        scope: MutationScope,
+        owner: str,
+    ) -> StartResult:
+        """Queue one exact worker under the same revision and operation fence as a team start."""
+        if not isinstance(worker_id, str) or not NAME_RE.fullmatch(worker_id):
+            raise RelayError("invalid_args", "invalid managed worker identity")
+        return self._start(
+            project, revision, worker_id, operation_id=operation_id, scope=scope, owner=owner
+        )
+
+    def _start(
+        self,
+        project: str,
+        revision: int,
+        worker_id: str | None,
+        *,
+        operation_id: str,
+        scope: MutationScope,
+        owner: str,
+    ) -> StartResult:
         _validate(project, revision)
+        payload = (ControlAction.START, project, revision)
         mutation = _Mutation.from_input(
-            scope, operation_id, (ControlAction.START, project, revision)
+            scope, operation_id, payload if worker_id is None else (*payload, worker_id)
         )
         with self.records.connect() as db, transaction(db):
             if mutation.replay(db) is not None:
@@ -143,7 +175,13 @@ class AttemptRecords:
                 ).fetchone()
                 return StartResult(tuple(cast(list[str], json.loads(row["jobs"]))), False)
             current = _project(db, project, revision)
-            team = team_records(db, project)
+            if worker_id is None:
+                team = team_records(db, project)
+            else:
+                exact = worker_record(db, worker_id)
+                if exact is None or exact.project != project or exact.spec is None:
+                    raise RelayError("not_found", "no configured worker in the managed project")
+                team = (exact,)
             selection = ControlSelection(
                 ControlAction.START,
                 project,
@@ -151,18 +189,31 @@ class AttemptRecords:
                 frozenset(worker.spec.profile_id for worker in team if worker.spec is not None),
             )
             scope.require(selection)
+            if (
+                worker_id is not None
+                and db.execute(
+                    "SELECT 1 FROM projects WHERE name=? AND archived=1", (project,)
+                ).fetchone()
+            ):
+                raise RelayError("conflict", "managed project is archived")
             jobs = []
             for worker in team:
                 attempt = current_attempt(db, worker.worker_id)
+                if attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED:
+                    continue
+                if worker_id is not None and not self._exact_start_eligible(db, worker_id, attempt):
+                    continue
                 if attempt is not None:
-                    if self._hydrate(db, attempt).job is not JobState.RELEASED:
-                        continue
                     db.execute(
                         "UPDATE managed_attempts SET is_current=0 WHERE attempt_id=?",
                         (attempt.ref.attempt_id,),
                     )
                 jobs.append(self._queue(db, worker.worker_id, revision, owner))
             if team and not jobs:
+                if worker_id is not None:
+                    raise RelayError(
+                        "conflict", "managed worker is not eligible for an exact start"
+                    )
                 raise RelayError("conflict", "team already has attempts; use operator restart")
             mutation.record(db, selection, revision)
             db.execute(
@@ -171,6 +222,29 @@ class AttemptRecords:
             )
         log.info("queued %d managed starts for %s at revision %d", len(jobs), project, revision)
         return StartResult(tuple(jobs), True)
+
+    @staticmethod
+    def _exact_start_eligible(
+        db: sqlite3.Connection, worker_id: str, attempt: CurrentAttempt | None
+    ) -> bool:
+        if attempt is None:
+            return (
+                db.execute(
+                    "SELECT 1 FROM managed_attempts WHERE worker_id=? LIMIT 1", (worker_id,)
+                ).fetchone()
+                is None
+            )
+        if attempt.process_state is not ProcessState.EXITED:
+            return False
+        # A normal idle release settles these claims in the same transaction as its receipt.
+        return (
+            db.execute(
+                "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
+                "AND state='in_progress' LIMIT 1",
+                (attempt.ref.attempt_id, worker_id),
+            ).fetchone()
+            is None
+        )
 
     def restart(self, approval: RestartApproval, *, owner: str, now: float) -> str:
         with self.records.connect() as db, transaction(db):

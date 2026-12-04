@@ -203,6 +203,40 @@ def test_reconcile_rotates_bounded_batches(
     assert sum(keeper.starts for keeper in keepers.values()) == 2
 
 
+def test_exact_start_reuses_supervisor_queue_after_confirmed_release(runtime: Runtime) -> None:
+    make, _, keepers, _, notified = runtime
+    original = make()
+    (first_job,) = original.start_team("first", 0, operation_id="start-team", scope=SCOPE)
+    original.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    keeper.state = replace(keeper.state, phase=KeeperPhase.RELEASED)
+    original.reconcile("first")
+    (released,) = original.status("first")
+    assert released.job is JobState.RELEASED
+    assert released.attempt.process_state is ProcessState.EXITED
+    notified.clear()
+
+    new_job = original.start_worker(
+        "first", 0, worker_id=ref.worker_id, operation_id="start-released", scope=SCOPE
+    )
+    assert new_job != first_job
+    (successor,) = original.status("first")
+    assert successor.attempt.ref.worker_id == ref.worker_id
+    assert successor.attempt.ref != ref
+    assert successor.job_id == new_job
+    assert successor.job is JobState.PENDING
+    assert notified == [JobState.PENDING]
+    assert keeper.starts == 1
+    reopened = make()
+    assert (
+        reopened.start_worker(
+            "first", 0, worker_id=ref.worker_id, operation_id="start-released", scope=SCOPE
+        )
+        == new_job
+    )
+    assert notified == [JobState.PENDING]
+
+
 def test_reattach_retries_busy_and_requires_current_epoch(runtime: Runtime) -> None:
     make, rig, keepers, epochs, _ = runtime
     first = make()
