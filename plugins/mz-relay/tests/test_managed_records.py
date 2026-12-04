@@ -16,7 +16,7 @@ import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_admin import BoardAdmin
-from mz_relay.ext.board_data import access
+from mz_relay.ext.board_data import access, may_claim
 from mz_relay.extensions import HumanCall
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import (
@@ -29,6 +29,7 @@ from mz_relay.managed.contracts import (
     WorkerAction,
     WorkerSpec,
 )
+from mz_relay.managed.driver import DriverInspection, NativeSession, UsageSnapshot
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.team_data import current_attempt
 from mz_relay.roster import NAME_RE, Harness
@@ -91,6 +92,107 @@ def authority() -> Authority:
 @pytest.fixture
 def scope(authority: Authority) -> MutationScope:
     return MutationScope("planner", authority.permits)
+
+
+@pytest.fixture
+def usage_attempts(records: ManagedRecords, scope: MutationScope) -> tuple[AttemptRef, ...]:
+    records.create_project(
+        PROJECT,
+        workers=(WORKER, replace(WORKER, slot_key="review")),
+        scope=scope,
+        operation_id="create-usage",
+    )
+    first, second = records.team(PROJECT.slug)
+    refs = (
+        AttemptRef(first.worker_id, "attempt-1"),
+        AttemptRef(first.worker_id, "attempt-2"),
+        AttemptRef(first.worker_id, "attempt-3"),
+        AttemptRef(second.worker_id, "attempt-4"),
+    )
+    sessions = ("native-1", "native-1", "native-2", "native-1")
+    with records.connect() as db:
+        db.executemany(
+            "INSERT INTO managed_attempts "
+            "(attempt_id,worker_id,revision,is_current,process_state,"
+            "native_state,native_session_id) "
+            "VALUES (?, ?, 0, 0, 'exited', 'bound', ?)",
+            [
+                (ref.attempt_id, ref.worker_id, session)
+                for ref, session in zip(refs, sessions, strict=True)
+            ],
+        )
+    return refs
+
+
+def test_usage_lifetime_is_nullable_monotonic_and_scoped_to_worker(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, next_session, other = usage_attempts
+    session = NativeSession("native-1")
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot()
+    records.record_usage(first, session, UsageSnapshot(context_tokens=7))
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot()
+    records.record_usage(first, session, UsageSnapshot(input_tokens=0))
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=0)
+    records.record_usage(first, session, UsageSnapshot(input_tokens=12, output_tokens=4))
+
+    reopened = ManagedRecords(records.board_db)
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=12, output_tokens=4))
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=10, output_tokens=6))
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=15))
+    reopened.record_usage(next_session, NativeSession("native-2"), UsageSnapshot(input_tokens=3))
+    reopened.record_usage(other, session, UsageSnapshot(output_tokens=9))
+
+    expected = UsageSnapshot(input_tokens=18, output_tokens=6)
+    assert reopened.lifetime_usage(first.worker_id) == expected
+    assert reopened.lifetime_usage(other.worker_id) == UsageSnapshot(output_tokens=9)
+    for ref, native in (
+        (AttemptRef(other.worker_id, first.attempt_id), session),
+        (first, NativeSession("native-2")),
+    ):
+        with pytest.raises(RelayError, match="bound native session"):
+            reopened.record_usage(ref, native, UsageSnapshot(input_tokens=99))
+    assert reopened.lifetime_usage(first.worker_id) == expected
+
+
+def test_concurrent_usage_writes_keep_the_highest_count_per_field(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, _, _ = usage_attempts
+    session = NativeSession("native-1")
+    barrier = Barrier(2)
+
+    def record(ref: AttemptRef, snapshot: UsageSnapshot) -> None:
+        barrier.wait(timeout=5)
+        ManagedRecords(records.board_db).record_usage(ref, session, snapshot)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        initial = pool.submit(record, first, UsageSnapshot(input_tokens=9, output_tokens=1))
+        replay = pool.submit(record, resumed, UsageSnapshot(input_tokens=3, output_tokens=5))
+        initial.result(timeout=10)
+        replay.result(timeout=10)
+
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=9, output_tokens=5)
+
+
+def test_usage_rejects_aggregate_overflow_without_committing(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, _, next_session, _ = usage_attempts
+    largest = UsageSnapshot(input_tokens=2**63 - 1)
+    records.record_usage(first, NativeSession("native-1"), largest)
+    with pytest.raises(RelayError, match="lifetime usage exceeds"):
+        records.record_usage(
+            next_session, NativeSession("native-2"), UsageSnapshot(input_tokens=1, output_tokens=7)
+        )
+    assert records.lifetime_usage(first.worker_id) == largest
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 0.5, "1", 2**63])
+def test_usage_snapshot_rejects_invalid_counts(invalid: object) -> None:
+    assert DriverInspection(running=True).usage is None
+    with pytest.raises(ValueError, match="usage counts"):
+        UsageSnapshot(context_capacity=cast("int", invalid))
 
 
 def test_migration_preserves_legacy_and_managed_uses_board_identity(
@@ -226,6 +328,96 @@ def test_team_uses_board_grants_and_preserves_revoked_identity(
     assert records.worker(worker.worker_id) == replace(worker, spec=None)
     records.save_team(slug, (WORKER,), expected_revision=1, scope=scope, operation_id="save-002")
     assert records.team(slug) == (worker,)
+
+
+def test_team_patch_preserves_untouched_board_grants(
+    board_db: Path, records: ManagedRecords, scope: MutationScope
+) -> None:
+    slug = PROJECT.slug
+    inherited = replace(WORKER, slot_key="inherited")
+    explicit = replace(WORKER, slot_key="explicit")
+    records.create_project(
+        PROJECT, workers=(WORKER, inherited, explicit), scope=scope, operation_id="create-1"
+    )
+    ids = {worker.slot_key: worker.worker_id for worker in records.team(slug)}
+    admin = BoardAdmin()
+    with connect(board_db) as db:
+        admin.set_access(HumanCall({"project": slug, "access": "write"}, 1.0, db))
+        admin.set_access(
+            HumanCall({"project": slug, "agent": ids["inherited"], "access": "inherit"}, 2.0, db)
+        )
+        assert access(db, slug, ids["inherited"]) == access(db, slug, ids["explicit"]) == "write"
+        db.executemany(
+            "INSERT INTO managed_attempts(attempt_id, worker_id, revision, process_state)"
+            " VALUES (?, ?, 2, 'running')",
+            [("inherited-attempt", ids["inherited"]), ("explicit-attempt", ids["explicit"])],
+        )
+        db.executemany(
+            "INSERT INTO tasks(id, project, n, title, body, acceptance, state, creator, assignee,"
+            " attempt_id, designated_worker, lease_until, created_at, updated_at)"
+            " VALUES (?, ?, ?, 'Fixture', 'Body', 'Acceptance', ?, 'planner', ?, ?, ?, ?, 2, 2)",
+            [
+                (
+                    f"{slug}-{n}",
+                    slug,
+                    n,
+                    "in_progress" if claimed else "open",
+                    ids[slot] if claimed else None,
+                    f"{slot}-attempt" if claimed else None,
+                    ids[slot],
+                    60 if claimed else None,
+                )
+                for n, (slot, claimed) in enumerate(
+                    [
+                        ("inherited", True),
+                        ("inherited", False),
+                        ("explicit", True),
+                        ("explicit", False),
+                    ],
+                    start=1,
+                )
+            ],
+        )
+
+    changed = replace(WORKER, grants=replace(WORKER.grants, board_write=False))
+    assert (
+        records.save_team(
+            slug,
+            (changed,),
+            expected_revision=2,
+            scope=scope,
+            operation_id="patch-001",
+            removed_slots=(),
+        )
+        == 3
+    )
+
+    with connect(board_db) as db:
+        admin.set_access(HumanCall({"project": slug, "access": "none"}, 3.0, db))
+        assert access(db, slug, ids["inherited"]) == "none"
+        assert access(db, slug, ids["explicit"]) == "write"
+        assert access(db, slug, ids[WORKER.slot_key]) == "read"
+        assert not may_claim(db, slug, ids["inherited"])
+        assert may_claim(db, slug, ids["explicit"])
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT state, assignee, attempt_id, designated_worker, lease_until "
+                "FROM tasks WHERE project=? ORDER BY n",
+                (slug,),
+            )
+        ] == [
+            ("open", None, None, None, None),
+            ("open", None, None, None, None),
+            ("in_progress", ids["explicit"], "explicit-attempt", ids["explicit"], 60),
+            ("open", None, None, ids["explicit"], None),
+        ]
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT task, actor, at FROM task_events WHERE kind='claim_revoked'"
+            )
+        ] == [(f"{slug}-1", "user", 3.0)]
 
 
 def test_team_save_rolls_back_grant_spec_and_revision(

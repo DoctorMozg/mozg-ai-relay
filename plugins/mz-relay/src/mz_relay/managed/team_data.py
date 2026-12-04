@@ -207,8 +207,14 @@ def current_attempt(db: sqlite3.Connection, worker_id: str) -> CurrentAttempt | 
     )
 
 
-def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec, ...]) -> None:
-    """Replace desired slots and their board grants in the caller's write transaction."""
+def save_workers(
+    db: sqlite3.Connection,
+    project: str,
+    workers: tuple[WorkerSpec, ...],
+    *,
+    preserve_board_grants_for: frozenset[str] = frozenset(),
+) -> None:
+    """Replace desired slots and update grants in the caller's write transaction."""
     desired = {worker.slot_key: worker for worker in workers}
     identities: dict[str, str] = {}
     rows = db.execute(
@@ -254,4 +260,6 @@ def save_workers(db: sqlite3.Connection, project: str, workers: tuple[WorkerSpec
                 worker_id,
             ),
         )
-        write_grant(db, project, worker_id, _board_access(worker.grants))
+        # An untouched worker's effective access may come from the project default.
+        if worker.slot_key not in preserve_board_grants_for:
+            write_grant(db, project, worker_id, _board_access(worker.grants))

@@ -48,9 +48,17 @@ _ELIGIBLE = f"""created_at + ttl_s >= ?
     AND (status = 'fallback' OR (status = 'queued' AND next_attempt_at IS NULL)
         OR (status = 'handed_off' AND reason = '{CODEX_QUEUE_RECEIPT}'))
 """
-_PENDING = f"""SELECT source, id, rowid AS sequence, created_at FROM messages
+_PENDING = f"""SELECT source, id, rowid AS sequence FROM messages
     WHERE recipient = ? AND {_ELIGIBLE}
 """
+# An attempted message still owns its budget while native delivery is in progress.
+_OUTSTANDING_BATCH = """SELECT 1 FROM message_wake_batch AS batch
+    JOIN messages AS msg ON msg.source = batch.source AND msg.id = batch.id
+    WHERE batch.agent = ? AND msg.recipient = batch.agent
+        AND msg.created_at + msg.ttl_s >= ?
+        AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
+"""
+_BOARD_ONLY_WAKE = "board_operation_id IS NOT NULL AND message_changed_at IS NULL AND tries = 0"
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
 
@@ -71,7 +79,6 @@ class _PendingMessage:
     source: str
     id: str
     sequence: int
-    created_at: float
 
 
 @dataclass(frozen=True)
@@ -226,8 +233,8 @@ class WakeRecords:
     @staticmethod
     def _plan_claim(db: sqlite3.Connection, name: str, now: float) -> _Claim | None:
         record = db.execute(
-            "SELECT state, tries, changed_at, message_changed_at, board_operation_id "
-            "FROM message_wakes WHERE agent = ?",
+            "SELECT state, tries, coalesce(message_changed_at, changed_at) AS retry_time, "
+            f"({_BOARD_ONLY_WAKE}) AS board_only FROM message_wakes WHERE agent = ?",
             (name,),
         ).fetchone()
         if record is not None and record["state"] != "failed":
@@ -235,40 +242,28 @@ class WakeRecords:
         if db.execute(_ONLINE, (name,)).fetchone() is not None:
             return None
         pending = tuple(
-            _PendingMessage(row["source"], row["id"], row["sequence"], row["created_at"])
+            _PendingMessage(row["source"], row["id"], row["sequence"])
             for row in db.execute(_PENDING, (name, now))
         )
         if not pending:
             return None
         if record is None:
             return _Claim(0, pending)
-        message_changed_at = record["message_changed_at"]
-        if message_changed_at is None:
-            if record["board_operation_id"] is not None:
-                return _Claim(0, pending)
-            # Rows from before the clocks split stored message timing in changed_at.
-            message_changed_at = record["changed_at"]
-        batch = db.execute(
-            "SELECT source, id, sequence FROM message_wake_batch WHERE agent = ?", (name,)
-        ).fetchall()
-        legacy_batch: tuple[_PendingMessage, ...] = ()
-        if batch:
-            members = {(row["source"], row["id"]) for row in batch}
-            old_remains = any((msg.source, msg.id) in members for msg in pending)
-            # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
-            cutoff = max(row["sequence"] for row in batch)
-            has_newer = any(msg.sequence > cutoff for msg in pending)
-        else:
-            # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
-            legacy_batch = tuple(msg for msg in pending if msg.created_at <= message_changed_at)
-            old_remains = bool(legacy_batch)
-            has_newer = len(legacy_batch) < len(pending)
+        cutoff = db.execute(
+            "SELECT max(sequence) FROM message_wake_batch WHERE agent = ?", (name,)
+        ).fetchone()[0]
+        if cutoff is None:
+            # A Board-only process has never owned a message budget.
+            return _Claim(0, pending) if record["board_only"] else None
+        # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
+        has_newer = any(msg.sequence > cutoff for msg in pending)
+        old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
         if has_newer and not old_remains:
             return _Claim(0, pending)
         tries = int(record["tries"])
-        if tries >= MAX_ATTEMPTS or (tries and message_changed_at + RETRY_S > now):
+        if tries >= MAX_ATTEMPTS or (tries and record["retry_time"] + RETRY_S > now):
             return None
-        return _Claim(tries, legacy_batch)
+        return _Claim(tries)
 
     def transition(
         self,
@@ -297,9 +292,10 @@ class WakeRecords:
         with self._transaction() as db:
             removed = db.execute(
                 f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
-                f"AND (board_operation_id IS NULL OR tries = 0) "
-                f"AND NOT EXISTS ({_PENDING})",
-                (name, name, now),
+                f"AND (({_BOARD_ONLY_WAKE}) OR EXISTS "
+                "(SELECT 1 FROM message_wake_batch WHERE agent = message_wakes.agent)) "
+                f"AND NOT EXISTS ({_PENDING}) AND NOT EXISTS ({_OUTSTANDING_BATCH})",
+                (name, name, now, name, now),
             ).rowcount
             if removed:
                 db.execute("DELETE FROM message_wake_batch WHERE agent = ?", (name,))

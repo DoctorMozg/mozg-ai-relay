@@ -17,7 +17,8 @@ from mz_relay.ext.board_admin import insert_project
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection
-from mz_relay.managed.contracts import ControlAction, ProjectSpec, WorkerSpec
+from mz_relay.managed.contracts import AttemptRef, ControlAction, ProjectSpec, WorkerSpec
+from mz_relay.managed.driver import NativeSession, UsageSnapshot
 from mz_relay.managed.team_data import (
     TEAM_SCHEMA,
     ManagedWorker,
@@ -27,7 +28,7 @@ from mz_relay.managed.team_data import (
     team_records,
     worker_record,
 )
-from mz_relay.roster import NAME_RE
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +41,19 @@ _SCHEMA = (
         project TEXT NOT NULL REFERENCES managed_projects(project), repo_alias TEXT NOT NULL,
         profile_ids TEXT NOT NULL, input_hash TEXT NOT NULL, revision INTEGER NOT NULL,
         PRIMARY KEY(principal, operation_id))""",
+    """CREATE TABLE IF NOT EXISTS board_grant_mutations(
+        principal TEXT NOT NULL, operation_id TEXT NOT NULL,
+        project TEXT NOT NULL REFERENCES projects(name), input_hash TEXT NOT NULL,
+        PRIMARY KEY(principal, operation_id))""",
 )
+_USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
+    worker_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
+    native_session_id TEXT NOT NULL,
+    input_tokens INTEGER CHECK(typeof(input_tokens) = 'integer' AND input_tokens >= 0
+        OR input_tokens IS NULL),
+    output_tokens INTEGER CHECK(typeof(output_tokens) = 'integer' AND output_tokens >= 0
+        OR output_tokens IS NULL),
+    PRIMARY KEY(worker_id, native_session_id))"""
 
 
 @dataclass(frozen=True)
@@ -88,10 +101,16 @@ class _Mutation:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return cls(scope, operation_id, sha256(encoded).hexdigest())
 
-    def replay(self, db: sqlite3.Connection) -> int | None:
-        row = db.execute(
-            "SELECT * FROM managed_mutations WHERE principal = ? AND operation_id = ?",
-            (self.scope.principal, self.operation_id),
+    def _replay(self, db: sqlite3.Connection) -> sqlite3.Row | None:
+        # A principal's operation IDs are shared across both project kinds.
+        key = (self.scope.principal, self.operation_id)
+        row: sqlite3.Row | None = db.execute(
+            "SELECT action, project, repo_alias, profile_ids, input_hash, revision "
+            "FROM managed_mutations WHERE principal=? AND operation_id=? "
+            "UNION ALL "
+            "SELECT ?, project, NULL, '[]', input_hash, NULL "
+            "FROM board_grant_mutations WHERE principal=? AND operation_id=?",
+            (*key, ControlAction.SET_ACCESS, *key),
         ).fetchone()
         if row is None:
             return None
@@ -104,8 +123,31 @@ class _Mutation:
         self.scope.require(selection)
         if row["input_hash"] != self.input_hash:
             raise RelayError("conflict", "operation ID already used with different input")
-        log.debug("replayed managed %s on %s", selection.action, selection.project)
+        log.debug("replayed %s on %s", selection.action, selection.project)
+        return row
+
+    def replay(self, db: sqlite3.Connection) -> int | None:
+        row = self._replay(db)
+        if row is None:
+            return None
+        if row["revision"] is None:
+            raise RelayError("conflict", "operation ID belongs to a Board-only project")
         return int(row["revision"])
+
+    def replay_board_grant(self, db: sqlite3.Connection) -> bool:
+        row = self._replay(db)
+        if row is None:
+            return False
+        if row["revision"] is not None:
+            raise RelayError("conflict", "operation ID belongs to a managed project")
+        return True
+
+    def record_board_grant(self, db: sqlite3.Connection, project: str) -> None:
+        db.execute(
+            "INSERT INTO board_grant_mutations(principal, operation_id, project, input_hash) "
+            "VALUES (?, ?, ?, ?)",
+            (self.scope.principal, self.operation_id, project, self.input_hash),
+        )
 
     def record(self, db: sqlite3.Connection, selection: ControlSelection, revision: int) -> None:
         db.execute(
@@ -127,7 +169,7 @@ def migrate_managed(db: sqlite3.Connection) -> None:
     """Extend a migrated board without consuming its schema version."""
     with nullcontext() if db.in_transaction else transaction(db):
         db.execute("SELECT name FROM projects LIMIT 0")
-        for statement in (*_SCHEMA, *TEAM_SCHEMA):
+        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA):
             db.execute(statement)
 
 
@@ -170,6 +212,70 @@ class ManagedRecords:
     def worker(self, worker_id: str) -> ManagedWorker | None:
         with self.connect() as db:
             return worker_record(db, worker_id)
+
+    def record_usage(
+        self, attempt: AttemptRef, session: NativeSession, usage: UsageSnapshot
+    ) -> None:
+        """Advance lifetime counters only for an exact persisted attempt/session binding."""
+        if (
+            not isinstance(attempt, AttemptRef)
+            or not attempt.worker_id.startswith(MANAGED_PREFIX)
+            or not isinstance(session, NativeSession)
+            or not isinstance(usage, UsageSnapshot)
+        ):
+            raise ValueError(
+                "usage requires a managed attempt, native session and numeric snapshot"
+            )
+        with self.connect() as db, transaction(db):
+            bound = db.execute(
+                "SELECT 1 FROM managed_attempts WHERE attempt_id = ? AND worker_id = ? "
+                "AND native_state = 'bound' AND native_session_id = ?",
+                (attempt.attempt_id, attempt.worker_id, session.reference),
+            ).fetchone()
+            if bound is None:
+                raise RelayError("conflict", "usage does not match the bound native session")
+            if usage.input_tokens is None and usage.output_tokens is None:
+                return
+            changed = db.execute(
+                """INSERT INTO managed_session_usage VALUES (?, ?, ?, ?)
+                ON CONFLICT(worker_id, native_session_id) DO UPDATE SET
+                    input_tokens = COALESCE(MAX(input_tokens, excluded.input_tokens),
+                        input_tokens, excluded.input_tokens),
+                    output_tokens = COALESCE(MAX(output_tokens, excluded.output_tokens),
+                        output_tokens, excluded.output_tokens)
+                WHERE excluded.input_tokens > COALESCE(input_tokens, -1)
+                   OR excluded.output_tokens > COALESCE(output_tokens, -1)""",
+                (attempt.worker_id, session.reference, usage.input_tokens, usage.output_tokens),
+            ).rowcount
+            if changed:
+                # Check the aggregate before commit so overflow cannot poison subsequent reads.
+                self._lifetime_usage(db, attempt.worker_id)
+                log.debug("updated lifetime usage for managed worker %s", attempt.worker_id)
+
+    def lifetime_usage(self, worker_id: str) -> UsageSnapshot:
+        if not (
+            isinstance(worker_id, str)
+            and worker_id.startswith(MANAGED_PREFIX)
+            and NAME_RE.fullmatch(worker_id)
+        ):
+            raise ValueError("usage requires a managed worker ID")
+        with self.connect() as db:
+            return self._lifetime_usage(db, worker_id)
+
+    @staticmethod
+    def _lifetime_usage(db: sqlite3.Connection, worker_id: str) -> UsageSnapshot:
+        try:
+            row = db.execute(
+                "SELECT SUM(input_tokens), SUM(output_tokens) FROM managed_session_usage "
+                "WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "integer overflow":
+                raise
+            log.warning("lifetime usage overflow for managed worker %s", worker_id)
+            raise RelayError("invalid_args", "lifetime usage exceeds the integer limit") from exc
+        return UsageSnapshot(input_tokens=row[0], output_tokens=row[1])
 
     def worker_specs(self, project: str) -> tuple[WorkerSpec, ...]:
         return tuple(worker.spec for worker in self.team(project) if worker.spec is not None)
@@ -257,6 +363,7 @@ class ManagedRecords:
             scope.require(selection)
             if current.revision != expected_revision:
                 raise RelayError("conflict", f"managed team revision is {current.revision}")
+            preserve_grants: frozenset[str] = frozenset()
             if removed_slots is not None:
                 # Match the patch against the same revision and transaction that commits it.
                 existing = {
@@ -268,7 +375,8 @@ class ManagedRecords:
                     raise RelayError("invalid_args", "cannot remove an unknown worker slot")
                 kept = [spec for slot, spec in existing.items() if slot not in removed | changed]
                 ordered = ordered_workers([*kept, *ordered])
-            save_workers(db, project, ordered)
+                preserve_grants = frozenset(worker.slot_key for worker in kept)
+            save_workers(db, project, ordered, preserve_board_grants_for=preserve_grants)
             revision = expected_revision + 1
             db.execute(
                 "UPDATE managed_projects SET revision=? WHERE project=?", (revision, project)

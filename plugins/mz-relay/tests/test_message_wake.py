@@ -47,14 +47,16 @@ class Daemon(RelayDaemon):
     """Run the real daemon workers and service without binding a socket."""
 
     listening: threading.Event
+    run_delivery: bool
 
     def _serve_listeners(self) -> int:
         harness = next(iter(self._adapters))
-        delivery = InThread(lambda: self._work(harness))
+        delivery = InThread(lambda: self._work(harness)) if self.run_delivery else None
         wake = InThread(self._wake_messages)
         self.listening.set()
         self._stop.wait()
-        delivery.result()
+        if delivery is not None:
+            delivery.result()
         wake.result()
         return 0
 
@@ -100,6 +102,7 @@ class Rig:
         detail: str = "",
         production: bool = False,
         board: bool = False,
+        run_delivery: bool = True,
     ) -> Iterator[Client]:
         if board:
             for name, contents in (
@@ -148,6 +151,7 @@ may_send_to = ["bob"]
             {self.harness: adapter},
         )
         daemon.listening = threading.Event()
+        daemon.run_delivery = run_delivery
         self.running = daemon
         runner = InThread(daemon.serve_forever)
         try:
@@ -698,34 +702,159 @@ def test_only_newer_messages_open_a_new_bounded_budget(rig: Rig) -> None:
             assert sorted(rig.inbox(worker, count=2)) == sorted((old_held, new))
 
 
-def test_preupgrade_exhaustion_keeps_its_cap_until_newer_work(rig: Rig) -> None:
+@pytest.mark.parametrize(
+    "old_status",
+    [Status.QUEUED, Status.DELIVERING, Status.HANDED_OFF, Status.LEASED],
+    ids=["rearmed", "delivering", "handed-off", "leased"],
+)
+def test_outstanding_batch_holds_its_budget_across_daemon_restart(
+    rig: Rig, old_status: Status
+) -> None:
     rig.enroll()
-    now = rig.clock.now()
-    old = new_id()
+    rig.launcher.error = FileNotFoundError()
+    with rig.daemon() as operator:
+        old = rig.send()
+        exhaust_wake(rig, operator)
+    rig.enroll(stopped=True)
+    rig.launcher.error = None
+    rig.clock.advance(RETRY_S)
+    now, newer = rig.clock.now(), new_id()
     with closing(Store(rig.paths.db)) as store:
+        assert store.wake_recipient("bob", now) == 1
         store.insert_message(
-            envelope(old, source="user", at=now),
+            envelope(newer, source="user", at=now),
             Status.QUEUED,
             now,
             next_attempt_at=None,
         )
-    with closing(sqlite3.connect(rig.paths.db, isolation_level=None)) as db:
+        # Keep native delivery paused so the wake sweep sees the exact transient state.
+        with rig.daemon(run_delivery=False) as operator:
+            row = store.get("user", old)
+            assert row is not None
+            assert row.next_attempt_at == now
+            if old_status is not Status.QUEUED:
+                assert store.update(
+                    "user",
+                    old,
+                    StatusChange(old_status),
+                    now,
+                    expected=Status.QUEUED,
+                )
+            rig.enroll()
+            rig.running.reconcile_wake()
+            assert len(rig.launcher.calls) == MAX_ATTEMPTS
+            assert rig.wake_state(operator) == "failed"
+            assert rig.parked(newer)
+            assert store.update(
+                "user",
+                old,
+                StatusChange(Status.DELIVERED),
+                now,
+                expected=old_status,
+            )
+            assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
+            assert len(rig.launcher.calls) == MAX_ATTEMPTS + 1
+            with rig.client("mcp") as worker:
+                assert rig.inbox(worker) == [newer]
+
+
+def test_pre_wake_store_gains_empty_wake_tables_and_preserves_queued_mail(
+    relay_paths: Paths,
+) -> None:
+    now = 1_000_000.0
+    message = envelope(new_id(), source="user", at=now)
+    with closing(Store(relay_paths.db)) as store:
+        store.insert_message(message, Status.QUEUED, now, next_attempt_at=None)
+
+    with closing(sqlite3.connect(relay_paths.db, isolation_level=None)) as db:
+        # The pre-wake v6 schema has neither of the additive wake tables.
         db.execute("DROP TABLE message_wake_batch")
+        db.execute("DROP TABLE message_wakes")
+        with closing(Store(relay_paths.db)) as reopened:
+            assert db.execute("SELECT count(*) FROM message_wakes").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM message_wake_batch").fetchone() == (0,)
+            row = reopened.get(message.source, message.id)
+            assert row is not None
+            assert row.envelope == message
+            assert row.status is Status.QUEUED
+            assert reopened.wakes.claim("bob", now, boot_id=None)
+            assert db.execute("SELECT source,id FROM message_wake_batch").fetchall() == [
+                (message.source, message.id)
+            ]
+
+
+@pytest.mark.parametrize("state", ["failed", "registered"])
+@pytest.mark.parametrize("board_operation", [None, "reservation-1"], ids=["message", "board"])
+def test_wake_record_without_exact_batch_keeps_its_fence(
+    relay_paths: Paths, state: str, board_operation: str | None
+) -> None:
+    now = 1_000_000.0
+    with (
+        closing(Store(relay_paths.db)) as store,
+        closing(sqlite3.connect(relay_paths.db, isolation_level=None)) as db,
+    ):
         db.execute(
-            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob','failed',?,?)",
-            (MAX_ATTEMPTS, now),
+            "INSERT INTO message_wakes(agent,state,tries,changed_at,board_operation_id) "
+            "VALUES('bob',?,1,?,?)",
+            (state, now - RETRY_S, board_operation),
         )
-    with rig.daemon() as operator:
-        rig.running.reconcile_wake()
-        assert rig.wake_state(operator) == "failed"
-        assert not rig.launcher.calls
-    rig.clock.advance(3601)
-    with rig.daemon() as operator, rig.client("mcp") as worker:
-        assert rig.wake_state(operator) is None
-        new = rig.send()
-        assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
-        assert len(rig.launcher.calls) == 1
-        assert rig.inbox(worker) == [new]
+        message = envelope(new_id(), source="user", at=now)
+        store.insert_message(message, Status.QUEUED, now, next_attempt_at=None)
+        assert not store.wakes.claim("bob", now, boot_id=None)
+        assert store.wake_recipient("bob", now) == 1
+        assert not store.wakes.pending("bob", now)
+        assert not store.wakes.clear_drained("bob", now)
+        record = store.wakes.get("bob")
+        assert record is not None
+        assert record.state == state
+        assert db.execute("SELECT count(*) FROM message_wake_batch").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("state", ["failed", "registered"])
+def test_board_only_wake_can_make_way_for_a_first_message_batch(
+    relay_paths: Paths, state: str
+) -> None:
+    now = 1_000_000.0
+    with (
+        closing(Store(relay_paths.db)) as store,
+        closing(sqlite3.connect(relay_paths.db, isolation_level=None)) as db,
+    ):
+        assert store.wakes.claim_board("bob", "reservation-1", now, boot_id=None)
+        store.wakes.transition("bob", "dispatching", state, now)
+        if state == "registered":
+            assert store.wakes.clear_drained("bob", now)
+        message = envelope(new_id(), source="user", at=now)
+        store.insert_message(message, Status.QUEUED, now, next_attempt_at=None)
+        assert store.wakes.claim("bob", now, boot_id=None)
+        assert db.execute("SELECT source,id FROM message_wake_batch").fetchall() == [
+            (message.source, message.id)
+        ]
+
+
+def test_registered_batch_is_not_drained_while_its_message_is_rearmed(
+    relay_paths: Paths,
+) -> None:
+    now, msg_id = 1_000_000.0, new_id()
+    with closing(Store(relay_paths.db)) as store:
+        store.insert_message(
+            envelope(msg_id, source="user", at=now),
+            Status.QUEUED,
+            now,
+            next_attempt_at=None,
+        )
+        assert store.wakes.claim("bob", now, boot_id=None)
+        store.wakes.transition("bob", "dispatching", "registered", now)
+        assert store.wake_recipient("bob", now) == 1
+        assert not store.wakes.pending("bob", now)
+        assert not store.wakes.clear_drained("bob", now)
+        assert store.update(
+            "user",
+            msg_id,
+            StatusChange(Status.DELIVERED),
+            now,
+            expected=Status.QUEUED,
+        )
+        assert store.wakes.clear_drained("bob", now)
 
 
 @pytest.mark.parametrize("uncertain", [False, True])

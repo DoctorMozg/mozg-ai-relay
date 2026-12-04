@@ -347,10 +347,27 @@ def test_stale_outcome_cannot_requeue_a_claim_owned_by_the_replacement(
 
     def replaced(job: DeliveryJob) -> DeliveryResult:
         assert job.attempt_id == first.attempt_id
+        claim = rig.store.get("user", msg_id)
+        assert claim is not None
+        assert claim.delivery_attempt_id == first.attempt_id
         next_attempt = launch(identity, worker, rig.home)
         # Model recovery and a new claimant winning before this old adapter returns.
         now = rig.clock.now()
-        assert rig.store.requeue_inflight(now) == 1
+        # Legacy managed claims recorded the attempt ID without a route marker.
+        assert rig.store.update(
+            "user",
+            msg_id,
+            StatusChange(
+                Status.DELIVERING,
+                reason=None,
+                lease_until=claim.lease_until,
+                delivery_attempt_id=claim.delivery_attempt_id,
+            ),
+            now,
+            expected=Status.DELIVERING,
+            expected_attempt=first.attempt_id,
+        )
+        assert engine.recover() == 1
         assert rig.store.update(
             "user",
             msg_id,

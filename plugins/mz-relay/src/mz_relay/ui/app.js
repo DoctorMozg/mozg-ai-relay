@@ -1,5 +1,6 @@
 // The mz-relay UI: agents, live traffic, the held queue, a composer and the user's inbox.
 import { Board } from "./board.js";
+import { DecisionRequests, useDecisionInbox } from "./decisions.js";
 import { createManagedDashboard, ManagedView } from "./managed.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
@@ -120,12 +121,16 @@ function HeldItem({ m, onDone }) {
     </li>`;
 }
 
-function Held({ held, onChange }) {
+function Held({ held, decisions, onChange, onOpenBoard }) {
+  const count = held.length + decisions.rows.length;
   return html`
     <section class="panel">
-      <h2>Held for you <span class="count" aria-live="polite">${held.length}</span></h2>
-      ${held.length === 0 && html`<p class="muted">Nothing is waiting for approval.</p>`}
-      <ul>${held.map((m) => html`<${HeldItem} key=${`${m.source}/${m.id}`} m=${m} onDone=${onChange} />`)}</ul>
+      <h2>Held for you <span class="count" aria-live="polite">${count}</span></h2>
+      ${!count && !decisions.readState.loading && !decisions.readState.error
+        && html`<p class="muted">Nothing is waiting for an answer.</p>`}
+      <${DecisionRequests} inbox=${decisions} api=${api} onOpenBoard=${onOpenBoard} />
+      ${held.length > 0 && html`
+        <ul>${held.map((m) => html`<${HeldItem} key=${`${m.source}/${m.id}`} m=${m} onDone=${onChange} />`)}</ul>`}
     </section>`;
 }
 
@@ -300,7 +305,10 @@ function App() {
   const [boardTarget, setBoardTarget] = useState(null);
   const [extTick, setExtTick] = useState(0);
   const [boardCommentTick, setBoardCommentTick] = useState(0);
+  const [decisionTick, setDecisionTick] = useState(0);
+  const decisions = useDecisionInbox(api, decisionTick);
   const bumpExt = () => setExtTick((n) => n + 1);
+  const refreshDecisions = () => setDecisionTick((n) => n + 1);
   const timer = useRef(null);
   // The stream handler outlives renders, so it reads the newest model through a ref.
   const latest = useRef(model);
@@ -346,6 +354,10 @@ function App() {
       const result = applyEvent(latest.current, entry);
       latest.current = result.model;
       setModel(result.model);
+      if (result.ext === "decisions") {
+        refreshDecisions();
+        return;
+      }
       // Comment updates need only the drawer. Overview reads can reclaim claims.
       if (result.ext === "board" && entry.action === "comment") {
         setBoardCommentTick((n) => n + 1);
@@ -368,6 +380,7 @@ function App() {
     source.addEventListener("reset", (event) => {
       reload();
       workReports.refresh();
+      refreshDecisions();
       bumpExt();
       dashboard.handleStreamEvent(event);
     });
@@ -377,6 +390,7 @@ function App() {
       setStream("live");
       reload();
       workReports.refresh();
+      refreshDecisions();
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
@@ -409,7 +423,7 @@ function App() {
     if (name === "board" && tab !== "board") setBoardTarget(null);
     setTab(name);
   };
-  const openBoardFromDashboard = extensionTabs.includes("board") ? openBoard : null;
+  const openBoardIfEnabled = extensionTabs.includes("board") ? openBoard : null;
   return html`
     <header class="app-header">
       <h1>mz-relay</h1>
@@ -423,14 +437,14 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardFromDashboard} relayOverview=${relayRead !== "ready" ? html`
+        <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardIfEnabled} relayOverview=${relayRead !== "ready" ? html`
           <p role="status" class="panel muted">${relayRead === "loading" ? "Loading relay activity…" : "Relay activity is unavailable."}</p>
         ` : html`
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
               <${Agents} agents=${model.agents} work=${work} />
-              ${openBoardFromDashboard && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardFromDashboard} />`}
+              ${openBoardIfEnabled && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardIfEnabled} />`}
             </div>
           </div>`} />
       </main>`}
@@ -441,7 +455,8 @@ function App() {
       <${Timeline} log=${model.log} agents=${model.agents} />
       <div class="col relay-roster">
         <${Agents} agents=${model.agents} work=${work} />
-        <${Held} held=${model.held} onChange=${reload} />
+        <${Held} held=${model.held} decisions=${decisions} onChange=${reload}
+          onOpenBoard=${openBoardIfEnabled} />
       </div>
       <div class="col relay-actions">
         <${Composer} agents=${model.agents} replyTo=${replyTo} onClearReply=${() => setReplyTo(null)} />

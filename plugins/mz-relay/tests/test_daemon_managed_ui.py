@@ -17,6 +17,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import Mock
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -33,7 +34,7 @@ from mz_relay.protocol import MAX_LINE_BYTES
 from mz_relay.roster import USER_NAME, Harness, Label
 from mz_relay.store import StatusChange, Store
 from mz_relay.ui_server import MAX_BODY_BYTES
-from relay_rig import BIN, PROC_WAIT_S, envelope, running_daemon, wait_until
+from relay_rig import BIN, PROC_WAIT_S, envelope, reap, running_daemon, wait_until
 from test_managed_archive import destination as destination
 from test_managed_archive import isolated_fixture_git as isolated_fixture_git
 from test_managed_archive import sql_rows
@@ -288,8 +289,16 @@ def operator_tty() -> Iterator[int]:
 
 @contextmanager
 def launch_ui(
-    home: Home, terminal: int, *, port_kind: str = "default", standalone: bool = False
+    home: Home,
+    terminal: int,
+    *,
+    port_kind: str = "default",
+    standalone: bool = False,
+    shared_daemon: bool = False,
 ) -> Iterator[DaemonUi]:
+    """Launch a UI child. Its caller owns teardown of an explicitly shared daemon."""
+    if shared_daemon and not standalone:
+        raise ValueError("a shared daemon requires a standalone UI")
     record = home.path / "browser-handoff.json"
     process: subprocess.Popen[bytes] | None = None
     try:
@@ -340,9 +349,13 @@ def launch_ui(
         try:
             if process is not None and process.poll() is None:
                 process.terminate()
-                process.wait(timeout=PROC_WAIT_S)
+                if shared_daemon:
+                    reap(process)
+                else:
+                    process.wait(timeout=PROC_WAIT_S)
         finally:
-            home.cleanup()
+            if not shared_daemon:
+                home.cleanup()
 
 
 @pytest.fixture
@@ -591,6 +604,35 @@ def test_standalone_ui_uses_the_existing_daemons_operator_route(
         assert daemon.poll() is None
     assert OPERATOR not in ui.stdout.read_text()
     assert OPERATOR not in ui.stderr.read_text()
+
+
+@pytest.mark.parametrize("shared_daemon", [False, True], ids=["owned", "shared"])
+def test_ui_startup_failure_respects_daemon_ownership(
+    managed_files: ManagedFiles,
+    relay_env: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    shared_daemon: bool,
+) -> None:
+    home = home_for(managed_files, relay_env)
+    child = Mock(spec=subprocess.Popen)
+    child.poll.return_value = None
+    child.stdin = None
+    cleanup = Mock()
+    monkeypatch.setattr(home, "cleanup", cleanup)
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    failed = Mock(side_effect=RuntimeError("fixture UI startup failed"))
+    monkeypatch.setattr(sys.modules[__name__], "wait_for_handoff", failed)
+    with (
+        pytest.raises(RuntimeError, match="fixture UI startup failed"),
+        launch_ui(home, -1, standalone=True, shared_daemon=shared_daemon),
+    ):
+        pytest.fail("UI startup unexpectedly succeeded")
+    child.terminate.assert_called_once_with()
+    child.wait.assert_called_once_with(timeout=PROC_WAIT_S)
+    if shared_daemon:
+        cleanup.assert_not_called()
+    else:
+        cleanup.assert_called_once_with()
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])

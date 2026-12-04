@@ -84,7 +84,7 @@ def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
     for action in ControlAction:
         selection = ControlSelection(action, "demo-team", "local", profiles)
         assert config.allows_orchestrator("planner", selection) is (
-            action is not ControlAction.RESTART
+            action not in {ControlAction.RESTART, ControlAction.SET_ACCESS}
         )
     assert not config.allows_orchestrator(
         "planner", ControlSelection(ControlAction.START, "another-team", "local", profiles)

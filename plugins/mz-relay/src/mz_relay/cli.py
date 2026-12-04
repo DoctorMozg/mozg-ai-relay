@@ -38,6 +38,7 @@ from mz_relay.managed.keeper import run_keeper
 from mz_relay.managed.keeper_client import KEEPER_COMMAND, KeeperError
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths, user_home
+from mz_relay.presence import read_codex_reconnect_proof
 from mz_relay.procs import run_in_group
 from mz_relay.relayd import DEFAULT_IDLE_EXIT_S, read_operator_proof, relay_ui_config, run_daemon
 from mz_relay.roster import Harness, load_roster
@@ -215,6 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     daemon.add_argument("--ui", action="store_true", help="serve the local operator UI")
     daemon.add_argument("--ui-port", type=_port, metavar="PORT", help="UI port (default 0)")
     commands.add_parser("stop", help="shut down the running relayd")
+    cutover = commands.add_parser("codex-cutover", help="move a static Codex session's identity")
+    cutover.add_argument("source")
+    cutover.add_argument("destination")
+    cutover.add_argument("native_id")
+    cutover.add_argument("--proof-file", required=True, type=Path)
     mcp = commands.add_parser("mcp", help="serve the relay tools to a harness over stdio")
     mcp.add_argument(
         "--harness", required=True, choices=[harness.value for harness in MCP_HARNESSES]
@@ -373,6 +379,14 @@ def main(
     if args.command == "doctor":
         return _report_findings(Doctor(paths, run=run_in_group).check())
     user = UserCommands(paths)
+    if args.command == "codex-cutover":
+        if _refused(
+            terminal or user_terminal(),
+            "codex-cutover",
+            "codex-cutover must be run from the operator terminal",
+        ):
+            return EXIT_USAGE
+        return user.codex_cutover(args.source, args.destination, args.native_id, args.proof_file)
     if args.command == "roster":
         return user.roster_check(args.path)
     if args.command == "status":
@@ -509,6 +523,29 @@ class UserCommands:
 
     def __init__(self, paths: Paths) -> None:
         self._paths = paths
+
+    def codex_cutover(self, source: str, destination: str, native_id: str, proof_file: Path) -> int:
+        try:
+            operator = read_operator_proof(self._paths)
+            proof = read_codex_reconnect_proof(proof_file)
+            running = _connect_running(self._paths)
+            if isinstance(running, int):
+                return running
+            with closing(running[0]) as client:
+                client.call(
+                    "codex_cutover",
+                    {
+                        "source": source,
+                        "destination": destination,
+                        "native_id": native_id,
+                        "operator_credential": operator,
+                        "reconnect_credential": proof,
+                    },
+                )
+        except RelayError as exc:
+            return _fail(exc, EXIT_ERROR)
+        sys.stdout.write(f"Codex session {native_id} bound to {destination}\n")
+        return EXIT_OK
 
     def roster_check(self, path: str | None) -> int:
         target = self._paths.roster if path is None else self._paths.expand(path)
