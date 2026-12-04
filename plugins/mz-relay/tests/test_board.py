@@ -317,9 +317,9 @@ class TestComments:
             f"{iso_utc(at)} bob comment: The tests pass.",
         ]
         events = b.rig.call(cli, "watch", since=head)["events"]
-        assert [(e["ext"], e["agent"]) for e in events if e["kind"] == "ext"] == [
-            ("board", "alice"),
-            ("board", "bob"),
+        assert [(e["ext"], e["agent"], e["action"]) for e in events if e["kind"] == "ext"] == [
+            ("board", "alice", "comment"),
+            ("board", "bob", "comment"),
         ]
 
     def test_comment_notifications_do_not_reclaim_expired_claims(self, b: BoardRig) -> None:

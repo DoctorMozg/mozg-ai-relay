@@ -247,6 +247,8 @@ def _event_entry(event: Event) -> dict[str, object]:
         entry.update(agent=event.agent, online=event.online)
     elif event.kind == "ext":
         entry.update(ext=event.source, agent=event.agent)
+        if event.status is not None:
+            entry["action"] = event.status
     else:
         entry.update(source=event.source, id=event.id, to=event.recipient, status=event.status)
     return entry
