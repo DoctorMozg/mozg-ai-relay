@@ -35,7 +35,7 @@ jobs:
       - name: Verify host identity
         run: uv run --no-project python tools/assert_runner.py ${{ matrix.target }}
       - name: Run portable repository tests
-        run: uv run --locked pytest -q tests
+        run: uv run --no-project --with pytest==9.2.0 --with pytest-xdist==3.8.0 pytest -q tests
       - name: Build wheel
         run: uv build --python 3.12 --wheel --out-dir wheelhouse plugins/mz-relay
       - name: Probe Darwin peer credentials
