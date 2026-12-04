@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 from mz_relay.ids import valid_id
-from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.config import DEFAULT_KEEP_ALIVE_S, HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import AttemptRef, SkillMode
 from mz_relay.managed.resources import (
     ResolvedGuide,
@@ -42,6 +42,7 @@ class DriverCapabilities:
     delivery: bool = False
     inspection: bool = False
     readiness_probe: bool = False
+    turn_activity: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,9 +102,16 @@ class DriverEvent:
 
 
 @dataclass(frozen=True)
+class TurnActivity:
+    generation: int
+    busy: bool
+
+
+@dataclass(frozen=True)
 class DriverInspection:
     running: bool
     events: tuple[DriverEvent, ...] = ()
+    activity: TurnActivity | None = None
 
 
 class DeliveryAcceptance(StrEnum):
@@ -240,6 +248,9 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
     timeout = req["probe_timeout_s"]
     if not isinstance(timeout, int | float) or isinstance(timeout, bool):
         raise ValueError("invalid keeper probe timeout")
+    keep_alive = profile.get("keep_alive_s", DEFAULT_KEEP_ALIVE_S)
+    if not isinstance(keep_alive, int | float) or isinstance(keep_alive, bool):
+        raise ValueError("invalid keeper keep_alive_s")
     warnings = tuple(
         ResourceWarning(wire_text(item["reference"]), wire_text(item["reason"]))
         for item in map(wire_object, wire_items(resources["warnings"]))
@@ -256,6 +267,7 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
             environment=frozenset(map(wire_text, wire_items(profile["environment"]))),
             tools=ToolMode(wire_text(profile["tools"])),
             scope=ProfileScope(wire_text(profile["scope"])),
+            keep_alive_s=keep_alive,
         ),
         workspace=PreparedWorkspace(
             path=Path(wire_text(ws["path"])),

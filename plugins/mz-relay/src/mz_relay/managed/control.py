@@ -139,6 +139,17 @@ class ProjectControl:
             raise RelayError("not_found", "no managed project")
         return project
 
+    def has_pending_handoff(self, ref: AttemptRef) -> bool:
+        with self.records.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM managed_dispatch_outbox WHERE attempt_id=? AND state='pending' "
+                    "LIMIT 1",
+                    (ref.attempt_id,),
+                ).fetchone()
+                is not None
+            )
+
     def select(self, action: ControlAction, arguments: Mapping[str, object]) -> ControlSelection:
         fields = _FIELDS.get(action)
         if fields is None or arguments.keys() - fields.keys():

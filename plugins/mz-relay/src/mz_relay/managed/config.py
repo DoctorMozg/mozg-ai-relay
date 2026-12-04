@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import tomllib
 from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ log = logging.getLogger(__name__)
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _MAX_CONFIG = 1024 * 1024
 _MAX_PROOF = 4096
+DEFAULT_KEEP_ALIVE_S = 300.0
 
 
 class ManagedConfigError(RelayError):
@@ -51,6 +53,11 @@ class HarnessProfile:
     environment: frozenset[str]
     tools: ToolMode
     scope: ProfileScope
+    keep_alive_s: float = DEFAULT_KEEP_ALIVE_S
+
+    def __post_init__(self) -> None:
+        if isinstance(self.keep_alive_s, bool) or not (0 < self.keep_alive_s <= sys.float_info.max):
+            raise ValueError("keep_alive_s must be positive and finite")
 
 
 @dataclass(frozen=True)
@@ -318,7 +325,9 @@ class _ConfigParser:
 
     def profile(self, id_: str, raw: object) -> HarnessProfile:
         table = self.table(
-            raw, "profiles", "harness executable account model label environment tools scope"
+            raw,
+            "profiles",
+            "harness executable account model label environment tools scope keep_alive_s",
         )
         executable = self.canonical(table.get("executable"), "executable")
         environment = frozenset(self.names(table.get("environment", []), "environment"))
@@ -328,6 +337,13 @@ class _ConfigParser:
             for name in environment
         ):
             raise ManagedConfigError("environment must contain variable names without relay proofs")
+        keep_alive = table.get("keep_alive_s", DEFAULT_KEEP_ALIVE_S)
+        if (
+            not isinstance(keep_alive, int | float)
+            or isinstance(keep_alive, bool)
+            or not (0 < keep_alive <= sys.float_info.max)
+        ):
+            raise ManagedConfigError("keep_alive_s must be positive and finite")
         return HarnessProfile(
             id=id_,
             harness=self.choice(table.get("harness"), "harness", Harness),
@@ -338,6 +354,7 @@ class _ConfigParser:
             environment=environment,
             tools=self.choice(table.get("tools"), "tools", ToolMode),
             scope=self.choice(table.get("scope"), "scope", ProfileScope),
+            keep_alive_s=keep_alive,
         )
 
     def authority(self, raw: object, known_profiles: Set[str], known_repos: Set[str]) -> _Authority:

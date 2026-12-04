@@ -65,6 +65,8 @@ class JobState(StrEnum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    RELEASED = "released"
+    STOPPED = "stopped"
 
 
 class TicketState(StrEnum):

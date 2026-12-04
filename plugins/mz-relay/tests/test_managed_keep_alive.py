@@ -1,0 +1,374 @@
+"""Managed keeper inactivity, admission and stop boundaries."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict, replace
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from mz_relay.envelope import Status
+from mz_relay.errors import AuthError
+from mz_relay.ext.board import Board
+from mz_relay.ext.notes import Notes
+from mz_relay.managed.claude_driver import ClaudeDriver, _Stream
+from mz_relay.managed.codex_driver import Wire, _AppServer
+from mz_relay.managed.compose import ManagedDeps, ManagedRuntime
+from mz_relay.managed.config import HarnessProfile, ProfileScope
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.driver import (
+    DeliveryAcceptance,
+    DeliveryRequest,
+    DriverCapabilities,
+    DriverInspection,
+    LaunchRequest,
+    NativeSession,
+    ProbeRequest,
+    TurnActivity,
+)
+from mz_relay.managed.keeper import _Keeper
+from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus
+from mz_relay.managed.resources import ResolvedResources
+from mz_relay.managed.workspace import PreparedWorkspace
+from mz_relay.presence import AttemptAuth
+from mz_relay.roster import Harness, Label, ToolMode
+from mz_relay.store import Store
+from relay_rig import FakeClock, ServiceRig, envelope, mid
+from test_managed_identity import add_worker, launch
+from test_managed_routing import configure_dispatch
+
+
+class Driver:
+    def __init__(self) -> None:
+        self.activity = TurnActivity(0, False)
+        self.stops = 0
+
+    def inspect(self, reference: NativeSession) -> DriverInspection:
+        return DriverInspection(True, activity=self.activity)
+
+    def attach(self, reference: NativeSession) -> bool:
+        return True
+
+    def stop(self, reference: NativeSession) -> None:
+        self.stops += 1
+
+    def validate(self, profile: HarnessProfile) -> DriverCapabilities:
+        raise AssertionError
+
+    def start(self, request: LaunchRequest) -> NativeSession:
+        raise AssertionError
+
+    def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
+        raise AssertionError
+
+    def probe(self, request: ProbeRequest) -> bool:
+        raise AssertionError
+
+
+def make_keeper(path: Path, clock: FakeClock, seconds: float = 300) -> _Keeper:
+    attempt = AttemptRef.fresh("mzr-timer-test")
+    request = LaunchRequest(
+        attempt=attempt,
+        profile=HarnessProfile(
+            "test",
+            Harness.CODEX,
+            Path(sys.executable),
+            "test",
+            "test",
+            Label.LOCAL,
+            frozenset(),
+            ToolMode.READ_ONLY,
+            ProfileScope.READ_ONLY,
+            keep_alive_s=seconds,
+        ),
+        workspace=PreparedWorkspace(path, path / ".git", "a" * 40, None),
+        resources=ResolvedResources(),
+    )
+    state = KeeperStatus(
+        attempt,
+        KeeperPhase.RUNNING,
+        native=NativeSession("session"),
+        capabilities=DriverCapabilities(inspection=True),
+    )
+    return _Keeper(path, state, request, AttemptAuth(attempt, "test-proof"), now=clock.now)
+
+
+def test_idle_release_rechecks_generation_and_keeps_full_interval(tmp_path: Path) -> None:
+    clock = FakeClock()
+    keeper, driver = make_keeper(tmp_path, clock), Driver()
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(299)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(1)
+    assert keeper.inspect(driver).idle_generation == 0
+    driver.activity = TurnActivity(1, True)
+    keeper.release(driver, 0)
+    assert driver.stops == 0
+    clock.advance(900)
+    assert keeper.inspect(driver).idle_generation is None
+    driver.activity = TurnActivity(2, False)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(300)
+    keeper.release(driver, 2)
+    assert keeper.status.phase is KeeperPhase.RELEASED
+    assert driver.stops == 1
+
+
+def test_operator_stop_skips_expiry_even_during_a_turn(tmp_path: Path) -> None:
+    keeper, driver = make_keeper(tmp_path, FakeClock()), Driver()
+    driver.activity = TurnActivity(1, True)
+    keeper.dispatch(
+        driver,
+        {"operation": "stop", "proof": "test-proof", "attempt": asdict(keeper.auth.attempt)},
+    )
+    assert keeper.status.phase is KeeperPhase.STOPPED
+    assert driver.stops == 1
+
+
+def test_stale_idle_offer_cannot_relabel_an_unexpected_exit(tmp_path: Path) -> None:
+    clock = FakeClock()
+    keeper, driver = make_keeper(tmp_path, clock), Driver()
+    keeper.inspect(driver)
+    clock.advance(300)
+    offer = keeper.inspect(driver)
+    assert offer.idle_generation == 0
+    keeper.update(replace(offer, phase=KeeperPhase.EXITED))
+    keeper.release(driver, 0)
+    assert keeper.status.phase is KeeperPhase.EXITED
+    assert driver.stops == 0
+
+
+def test_committed_work_wins_idle_admission_fence(tmp_path: Path) -> None:
+    now = 1_000_000.0
+    worker = "mzr-timer-test"
+    ref = AttemptRef.fresh(worker)
+    with closing(Store(tmp_path / "relay.db")) as store:
+        env = envelope(mid(1), at=now, to=worker)
+        store.insert_message(env, Status.QUEUED, now, next_attempt_at=now)
+        assert not store.reserve_managed_close(ref, now, generation=7)
+        assert not store.managed_closing(ref)
+        assert store.reserve_managed_close(ref, now, generation=None)
+        assert store.managed_closing(ref)
+        assert store.get(env.source, env.id) is not None
+
+
+def test_override_and_undrained_work_reset_the_idle_interval(tmp_path: Path) -> None:
+    clock = FakeClock()
+    keeper, driver = make_keeper(tmp_path, clock, seconds=20), Driver()
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(19)
+    assert keeper.inspect(driver, drained=False).idle_generation is None
+    clock.advance(20)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(20)
+    assert keeper.inspect(driver).idle_generation == 0
+
+
+def test_concurrent_arrival_and_release_share_one_admission_boundary(tmp_path: Path) -> None:
+    now = 1_000_000.0
+    ref = AttemptRef.fresh("mzr-timer-test")
+    path = tmp_path / "relay.db"
+    gate = Barrier(2, timeout=3)
+    env = envelope(mid(2), at=now, to=ref.worker_id)
+
+    def arrival() -> None:
+        with closing(Store(path)) as store:
+            gate.wait()
+            store.insert_message(env, Status.QUEUED, now, next_attempt_at=now)
+
+    with closing(Store(path)) as store, ThreadPoolExecutor(max_workers=1) as pool:
+        sent = pool.submit(arrival)
+        gate.wait()
+        reserved = store.reserve_managed_close(ref, now, generation=1)
+        sent.result(timeout=3)
+        pulled = store.pull_for(ref.worker_id, 10, now, attempt_id=ref.attempt_id)
+        if reserved:
+            queued = store.get(env.source, env.id)
+            assert queued is not None
+            assert queued.status is Status.QUEUED
+            assert pulled == []
+        else:
+            assert [row.envelope.id for row in pulled] == [env.id]
+
+
+class CloseClient(KeeperClient):
+    releases: list[int]
+    deferred: int
+
+    def __init__(self, root: Path, ref: AttemptRef) -> None:
+        super().__init__(root, ref)
+        self.releases = []
+        self.deferred = 0
+        self.stops = 0
+
+    def defer_idle(self) -> KeeperStatus:
+        self.deferred += 1
+        return KeeperStatus(self.attempt, KeeperPhase.RUNNING)
+
+    def release(self, generation: int) -> KeeperStatus:
+        self.releases.append(generation)
+        return KeeperStatus(self.attempt, KeeperPhase.RELEASED)
+
+    def stop(self) -> KeeperStatus:
+        self.stops += 1
+        return KeeperStatus(self.attempt, KeeperPhase.STOPPED)
+
+
+def test_live_claim_defers_release_and_broker_restart_reads_admission_receipt(
+    relay_home: Path,
+) -> None:
+    with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        deps = ManagedDeps(rig.paths, rig.store, rig.roster, rig.extensions, rig.clock)
+        runtime = ManagedRuntime(deps)
+        identity = runtime.identity
+        ref = launch(identity, add_worker(identity, "first"), rig.home)
+        now = rig.clock.now()
+        with identity.records.connect() as db:
+            db.execute(
+                "INSERT INTO tasks(id, project, n, title, body, acceptance, state, creator, "
+                "created_at, updated_at, assignee, attempt_id, lease_until) "
+                "VALUES ('first-1', 'first', 1, 'title', 'body', 'test', 'in_progress', 'alice', "
+                "?, ?, ?, ?, ?)",
+                (now, now, ref.worker_id, ref.attempt_id, now + 30),
+            )
+        keeper = CloseClient(runtime.keeper_root, ref)
+        due = KeeperStatus(ref, KeeperPhase.RUNNING, idle_generation=8)
+        runtime._reconcile_close(keeper, due)
+        assert keeper.deferred == 1
+        assert keeper.releases == []
+        assert not rig.store.managed_closing(ref)
+
+        rig.clock.advance(300)
+        assert rig.store.reserve_managed_close(ref, rig.clock.now(), generation=8)
+        with closing(Store(rig.paths.db)) as reopened:
+            recovered = ManagedRuntime(
+                ManagedDeps(
+                    rig.paths,
+                    reopened,
+                    rig.roster,
+                    rig.extensions,
+                    rig.clock,
+                )
+            )
+            recovered._reconcile_close(keeper, due)
+            assert keeper.releases == [8]
+
+
+def test_operator_stop_overrides_pending_idle_and_survives_store_restart(relay_home: Path) -> None:
+    with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        configure_dispatch(rig)
+        config = rig.paths.config_dir / "managed.toml"
+        key = rig.paths.config_dir / "operator.key"
+        key.touch(mode=0o600)
+        key.write_text("keeper-stop-test-proof\n")
+        config.write_text('operator_capability = "operator.key"\n' + config.read_text())
+        deps = ManagedDeps(rig.paths, rig.store, rig.roster, rig.extensions, rig.clock)
+        runtime = ManagedRuntime(deps)
+        identity = runtime.identity
+        ref = launch(identity, add_worker(identity, "first"), rig.home)
+        now = rig.clock.now()
+        assert rig.store.reserve_managed_close(ref, now, generation=7)
+        args = {
+            "project": "first",
+            "expected_revision": 0,
+            "worker_id": ref.worker_id,
+            "attempt_id": ref.attempt_id,
+        }
+        with pytest.raises(AuthError, match="operator capability"):
+            runtime.operator("stop", args, "wrong-proof")
+        assert runtime.operator("stop", args, "keeper-stop-test-proof")["status"] == "stopping"
+        rig.store.cancel_idle_close(ref, 7)
+        with closing(Store(rig.paths.db)) as reopened:
+            recovered = ManagedRuntime(
+                ManagedDeps(
+                    rig.paths,
+                    reopened,
+                    rig.roster,
+                    rig.extensions,
+                    rig.clock,
+                )
+            )
+            state = KeeperStatus(ref, KeeperPhase.RUNNING, idle_generation=7)
+            keeper = CloseClient(recovered.keeper_root, ref)
+            recovered._reconcile_close(keeper, state)
+            assert keeper.stops == 1
+            assert keeper.releases == []
+
+
+def test_codex_activity_correlates_early_and_out_of_order_completions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = make_keeper(tmp_path, FakeClock()).request
+    fake = tmp_path / "codex-stdio"
+    fake.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.buffer.read()\n")
+    fake.chmod(0o700)
+    app = _AppServer(replace(request, profile=replace(request.profile, executable=fake)), {})
+    app.thread_id = "same"
+
+    def completed(turn_id: str, thread_id: str = "same") -> None:
+        app._dispatch(
+            {
+                "method": "turn/completed",
+                "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed"}},
+            }
+        )
+
+    def early(_method: str, _params: Wire | None, _deadline: float) -> Wire:
+        completed("early")
+        return {"turn": {"id": "early"}}
+
+    try:
+        monkeypatch.setattr(app, "call", early)
+        app.start_turn({}, time.monotonic() + 2)
+        assert app.inspect().activity == TurnActivity(2, False)
+        monkeypatch.setattr(app, "call", lambda *_: {"turn": {"id": "later"}})
+        app.start_turn({}, time.monotonic() + 2)
+        completed("early")
+        completed("later", "different")
+        assert app.inspect().activity == TurnActivity(4, True)
+        completed("later")
+        assert app.inspect().activity == TurnActivity(5, False)
+    finally:
+        app.close()
+
+
+def test_claude_activity_waits_for_the_current_top_level_result() -> None:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        native = NativeSession("same", process.pid)
+        stream = _Stream(process, native)
+        driver = ClaudeDriver()
+        driver._stream = stream
+        try:
+            stream.submit("fixture work", time.monotonic() + 2)
+            with stream.state:
+                stream._observe({"type": "result", "session_id": "different"})
+                stream._observe(
+                    {
+                        "type": "result",
+                        "session_id": "same",
+                        "parent_tool_use_id": "nested",
+                    }
+                )
+            assert driver.inspect(native).activity == TurnActivity(1, True)
+            with stream.state:
+                stream._observe(
+                    {
+                        "type": "result",
+                        "session_id": "same",
+                        "is_error": False,
+                        "subtype": "success",
+                    }
+                )
+            assert driver.inspect(native).activity == TurnActivity(2, False)
+        finally:
+            process.terminate()

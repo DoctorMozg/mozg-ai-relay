@@ -29,6 +29,7 @@ from mz_relay.managed.driver import (
     LaunchRequest,
     NativeSession,
     ProbeRequest,
+    TurnActivity,
     safe_identifier,
     wire_object,
 )
@@ -82,6 +83,7 @@ class _Stream:
         self.operations = threading.Lock()
         self.events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
         self.turn: _Turn | None = None
+        self.turn_generation = 0
         self.closed = False
         self.control_id: str | None = None
         self.control_reply: dict[str, object] | None = None
@@ -163,6 +165,7 @@ class _Stream:
         turn = _Turn(str(uuid4()), on_accept=on_accept)
         with self.state:
             self.turn = turn
+            self.turn_generation += 1
         try:
             self.send(
                 {
@@ -236,6 +239,7 @@ class _Stream:
             return
         if kind == "result":
             turn.done = True
+            self.turn_generation += 1
             turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
             if not turn.success:
                 self.events.append(DriverEvent("native_turn_failed"))
@@ -381,7 +385,11 @@ class ClaudeDriver:
                 raise ValueError("Claude Code version is unsupported for managed streams")
             self._validated = profile
         return DriverCapabilities(
-            native_preload=True, delivery=True, inspection=True, readiness_probe=True
+            native_preload=True,
+            delivery=True,
+            inspection=True,
+            readiness_probe=True,
+            turn_activity=True,
         )
 
     def start(self, request: LaunchRequest) -> NativeSession:
@@ -433,7 +441,10 @@ class ClaudeDriver:
         if stream is None or stream.reference != reference:
             return DriverInspection(False)
         with stream.state:
-            return DriverInspection(self.attach(reference), tuple(stream.events))
+            activity = TurnActivity(
+                stream.turn_generation, stream.turn is not None and not stream.turn.done
+            )
+            return DriverInspection(self.attach(reference), tuple(stream.events), activity)
 
     def deliver(self, request: DeliveryRequest) -> DeliveryAcceptance:
         stream = self._stream
