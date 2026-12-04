@@ -461,109 +461,52 @@ def test_outstanding_batch_holds_its_budget_across_daemon_restart(
                 assert rig.inbox(worker) == [newer]
 
 
-def test_preupgrade_exhaustion_keeps_its_cap_until_newer_work(rig: Rig) -> None:
-    rig.enroll()
-    now = rig.clock.now()
-    old = new_id()
-    with closing(Store(rig.paths.db)) as store:
-        store.insert_message(
-            envelope(old, source="user", at=now),
-            Status.QUEUED,
-            now,
-            next_attempt_at=None,
-        )
-    with closing(sqlite3.connect(rig.paths.db, isolation_level=None)) as db:
-        db.execute("DROP TABLE message_wake_batch")
-        db.execute(
-            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob','failed',?,?)",
-            (MAX_ATTEMPTS, now),
-        )
-    with rig.daemon() as operator:
-        rig.running.reconcile_wake()
-        assert rig.wake_state(operator) == "failed"
-        assert not rig.launcher.calls
-    rig.clock.advance(3601)
-    with rig.daemon() as operator, rig.client("mcp") as worker:
-        assert rig.wake_state(operator) is None
-        new = rig.send()
-        assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
-        assert len(rig.launcher.calls) == 1
-        assert rig.inbox(worker) == [new]
-
-
-@pytest.mark.parametrize("old_status", [Status.QUEUED, Status.DELIVERING])
-@pytest.mark.parametrize("tries", [MAX_ATTEMPTS, MAX_ATTEMPTS - 1], ids=["exhausted", "last-retry"])
-def test_preupgrade_batch_keeps_outstanding_messages_through_restart(
-    rig: Rig,
-    old_status: Status,
-    tries: int,
+def test_pre_wake_store_gains_empty_wake_tables_and_preserves_queued_mail(
+    relay_paths: Paths,
 ) -> None:
-    rig.enroll(stopped=True)
-    cutoff, old, newer = rig.clock.now(), new_id(), new_id()
-    rig.clock.advance(RETRY_S)
-    now = rig.clock.now()
+    now = 1_000_000.0
+    message = envelope(new_id(), source="user", at=now)
+    with closing(Store(relay_paths.db)) as store:
+        store.insert_message(message, Status.QUEUED, now, next_attempt_at=None)
+
+    with closing(sqlite3.connect(relay_paths.db, isolation_level=None)) as db:
+        # The pre-wake v6 schema has neither of the additive wake tables.
+        db.execute("DROP TABLE message_wake_batch")
+        db.execute("DROP TABLE message_wakes")
+        with closing(Store(relay_paths.db)) as reopened:
+            assert db.execute("SELECT count(*) FROM message_wakes").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM message_wake_batch").fetchone() == (0,)
+            row = reopened.get(message.source, message.id)
+            assert row is not None
+            assert row.envelope == message
+            assert row.status is Status.QUEUED
+            assert reopened.wakes.claim("bob", now, boot_id=None)
+            assert db.execute("SELECT source,id FROM message_wake_batch").fetchall() == [
+                (message.source, message.id)
+            ]
+
+
+@pytest.mark.parametrize("state", ["failed", "registered"])
+def test_wake_record_without_exact_batch_keeps_its_fence(relay_paths: Paths, state: str) -> None:
+    now = 1_000_000.0
     with (
-        closing(Store(rig.paths.db)) as store,
-        closing(sqlite3.connect(rig.paths.db, isolation_level=None)) as db,
+        closing(Store(relay_paths.db)) as store,
+        closing(sqlite3.connect(relay_paths.db, isolation_level=None)) as db,
     ):
-        store.insert_message(
-            envelope(old, source="user", at=cutoff),
-            Status.QUEUED,
-            cutoff,
-            next_attempt_at=None,
-        )
         db.execute(
-            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob','failed',?,?)",
-            (tries, cutoff),
+            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob',?,1,?)",
+            (state, now - RETRY_S),
         )
+        message = envelope(new_id(), source="user", at=now)
+        store.insert_message(message, Status.QUEUED, now, next_attempt_at=None)
+        assert not store.wakes.claim("bob", now, boot_id=None)
         assert store.wake_recipient("bob", now) == 1
-        store.insert_message(
-            envelope(newer, source="user", at=now),
-            Status.QUEUED,
-            now,
-            next_attempt_at=None,
-        )
-        with rig.daemon(run_delivery=False) as operator:
-            if old_status is Status.DELIVERING:
-                assert store.update(
-                    "user",
-                    old,
-                    StatusChange(old_status),
-                    now,
-                    expected=Status.QUEUED,
-                )
-            rig.launcher.error = FileNotFoundError() if tries < MAX_ATTEMPTS else None
-            rig.enroll()
-            rig.running.reconcile_wake()
-            attempts_used = MAX_ATTEMPTS - tries
-            if attempts_used:
-                assert wait_until(
-                    lambda: (
-                        len(rig.launcher.calls) == attempts_used
-                        and rig.wake_state(operator) == "failed"
-                    ),
-                    3,
-                )
-                assert db.execute("SELECT source,id FROM message_wake_batch").fetchall() == [
-                    ("user", old)
-                ]
-                rig.clock.advance(RETRY_S)
-                rig.running.reconcile_wake()
-            assert len(rig.launcher.calls) == attempts_used
-            assert rig.wake_state(operator) == "failed"
-            assert rig.parked(newer)
-            rig.launcher.error = None
-            assert store.update(
-                "user",
-                old,
-                StatusChange(Status.DELIVERED),
-                rig.clock.now(),
-                expected=old_status,
-            )
-            assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
-            assert len(rig.launcher.calls) == attempts_used + 1
-            with rig.client("mcp") as worker:
-                assert rig.inbox(worker) == [newer]
+        assert not store.wakes.pending("bob", now)
+        assert not store.wakes.clear_drained("bob", now)
+        record = store.wakes.get("bob")
+        assert record is not None
+        assert record.state == state
+        assert db.execute("SELECT count(*) FROM message_wake_batch").fetchone() == (0,)
 
 
 def test_registered_batch_is_not_drained_while_its_message_is_rearmed(

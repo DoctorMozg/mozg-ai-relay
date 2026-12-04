@@ -44,19 +44,15 @@ _ELIGIBLE = f"""created_at + ttl_s >= ?
     AND (status = 'fallback' OR (status = 'queued' AND next_attempt_at IS NULL)
         OR (status = 'handed_off' AND reason = '{CODEX_QUEUE_RECEIPT}'))
 """
-_PENDING = f"""SELECT source, id, rowid AS sequence, created_at FROM messages
+_PENDING = f"""SELECT source, id, rowid AS sequence FROM messages
     WHERE recipient = ? AND {_ELIGIBLE}
 """
 # An attempted message still owns its budget while native delivery is in progress.
-_OUTSTANDING = """msg.created_at + msg.ttl_s >= ?
-    AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
-"""
-_OUTSTANDING_BATCH = f"""SELECT 1 FROM message_wake_batch AS batch
+_OUTSTANDING_BATCH = """SELECT 1 FROM message_wake_batch AS batch
     JOIN messages AS msg ON msg.source = batch.source AND msg.id = batch.id
-    WHERE batch.agent = ? AND msg.recipient = batch.agent AND {_OUTSTANDING}
-"""
-_LEGACY_OUTSTANDING = f"""SELECT msg.source, msg.id, msg.rowid AS sequence, msg.created_at
-    FROM messages AS msg WHERE msg.recipient = ? AND {_OUTSTANDING} AND msg.created_at <= ?
+    WHERE batch.agent = ? AND msg.recipient = batch.agent
+        AND msg.created_at + msg.ttl_s >= ?
+        AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
 """
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
@@ -78,7 +74,6 @@ class _PendingMessage:
     source: str
     id: str
     sequence: int
-    created_at: float
 
 
 @dataclass(frozen=True)
@@ -180,7 +175,7 @@ class WakeRecords:
         if db.execute(_ONLINE, (name,)).fetchone() is not None:
             return None
         pending = tuple(
-            _PendingMessage(row["source"], row["id"], row["sequence"], row["created_at"])
+            _PendingMessage(row["source"], row["id"], row["sequence"])
             for row in db.execute(_PENDING, (name, now))
         )
         if not pending:
@@ -190,26 +185,17 @@ class WakeRecords:
         cutoff = db.execute(
             "SELECT max(sequence) FROM message_wake_batch WHERE agent = ?", (name,)
         ).fetchone()[0]
-        legacy_batch: tuple[_PendingMessage, ...] = ()
-        if cutoff is not None:
-            # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
-            has_newer = any(msg.sequence > cutoff for msg in pending)
-            old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
-        else:
-            # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
-            legacy_cutoff = float(record["changed_at"])
-            legacy_batch = tuple(
-                _PendingMessage(row["source"], row["id"], row["sequence"], row["created_at"])
-                for row in db.execute(_LEGACY_OUTSTANDING, (name, now, legacy_cutoff))
-            )
-            old_remains = bool(legacy_batch)
-            has_newer = any(msg.created_at > legacy_cutoff for msg in pending)
+        if cutoff is None:
+            return None
+        # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
+        has_newer = any(msg.sequence > cutoff for msg in pending)
+        old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
         if has_newer and not old_remains:
             return _Claim(0, pending)
         tries = int(record["tries"])
         if tries >= MAX_ATTEMPTS or (tries and record["changed_at"] + RETRY_S > now):
             return None
-        return _Claim(tries, legacy_batch)
+        return _Claim(tries)
 
     def transition(
         self,
@@ -236,6 +222,7 @@ class WakeRecords:
         with self._transaction() as db:
             removed = db.execute(
                 f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
+                "AND EXISTS (SELECT 1 FROM message_wake_batch WHERE agent = message_wakes.agent) "
                 f"AND NOT EXISTS ({_PENDING}) AND NOT EXISTS ({_OUTSTANDING_BATCH})",
                 (name, name, now, name, now),
             ).rowcount
