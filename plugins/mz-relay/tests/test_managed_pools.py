@@ -32,11 +32,24 @@ def pools(records: ManagedRecords, scope: MutationScope, authority: Authority) -
     return PoolRecords(records)
 
 
-@pytest.mark.parametrize(("minimum", "maximum"), [(-1, 2), (1, -1), (3, 2), (True, 2), (0, 2**63)])
+@pytest.mark.parametrize(
+    ("minimum", "maximum"), [(-1, 2), (1, -1), (3, 2), (True, 2), (0, 65), (0, 2**62), (0, 2**63)]
+)
 def test_pool_rejects_invalid_capacity_bounds(minimum: int, maximum: int) -> None:
     with pytest.raises(RelayError) as invalid:
         PoolSpec(WORKER.slot_key, minimum, maximum)
     assert invalid.value.code == "invalid_args"
+
+
+def test_pool_bounds_explicit_allocations(pools: PoolRecords, scope: MutationScope) -> None:
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 0, 64), scope=scope)
+    for count in (65, 2**62):
+        with pytest.raises(RelayError) as invalid:
+            pools.reserve(BUILD, operation_id="reserve-too-many", count=count, scope=scope)
+        assert invalid.value.code == "invalid_args"
+    assert pools.slots(BUILD) == ()
+    reserved = pools.reserve(BUILD, operation_id="reserve-too-many", count=64, scope=scope)
+    assert len(set(reserved)) == 64
 
 
 def test_pool_reservations_use_separate_identities_and_leave_templates_intact(
@@ -252,19 +265,67 @@ def test_restart_replays_original_reservation_after_cancel_and_reuse(
     assert reserved.reserved
 
 
-def test_lost_identity_is_visible_and_floor_does_not_replace_it(
+@pytest.mark.parametrize("state", [ProcessState.LOST, ProcessState.EXITED])
+def test_floor_uses_a_fresh_slot_without_restarting_terminal_workers(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope, state: ProcessState
+) -> None:
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 1, 2), scope=scope)
+    (previous,) = pools.reserve(BUILD, operation_id="reserve-original", scope=scope)
+    attempt = process_attempt(records, previous, state)
+    pools.cancel(BUILD, previous, operation_id="reserve-original", scope=scope)
+    (slot,) = pools.slots(BUILD)
+    assert slot.process_state is state
+    assert not slot.reserved
+    (spare,) = pools.reserve(BUILD, operation_id="floor-after-failure", scope=scope)
+    assert spare != previous
+    original, fresh = pools.slots(BUILD)
+    assert original == slot
+    assert (fresh.worker_id, fresh.ordinal) == (spare, 2)
+    assert pools.reserve(BUILD, operation_id="floor-already-met", scope=scope) == ()
+    with records.connect() as db:
+        assert (
+            db.execute("SELECT attempt_id FROM managed_attempts").fetchone()[0]
+            == attempt.attempt_id
+        )
+
+
+def test_floor_skips_a_retained_claim_and_reuses_the_next_eligible_slot(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 1, 3), scope=scope)
+    holder, spare = pools.reserve(BUILD, operation_id="reserve-pair", count=2, scope=scope)
+    for worker_id in (holder, spare):
+        pools.cancel(BUILD, worker_id, operation_id="reserve-pair", scope=scope)
+    with records.connect() as db:
+        db.execute(
+            "INSERT INTO tasks(id, project, n, title, body, acceptance, state, creator, assignee, "
+            "designated_worker, lease_until, created_at, updated_at) "
+            "VALUES (?, ?, 1, 'Fixture', 'Body', 'Acceptance', 'in_progress', 'planner', "
+            "?, ?, 60, 2, 2)",
+            (f"{PROJECT.slug}-1", PROJECT.slug, holder, holder),
+        )
+
+    assert pools.reserve(BUILD, operation_id="floor-retained-claim", scope=scope) == (spare,)
+    held, next_slot = pools.slots(BUILD)
+    assert held.holding
+    assert not held.reserved
+    assert next_slot.reserved
+    with records.connect() as db:
+        task = db.execute(
+            "SELECT state, assignee, designated_worker, lease_until FROM tasks"
+        ).fetchone()
+        assert tuple(task) == ("in_progress", holder, holder, 60)
+
+
+def test_floor_bounds_capacity_persisted_before_validation(
     pools: PoolRecords, records: ManagedRecords, scope: MutationScope
 ) -> None:
     pools.configure(BUILD, PoolSpec(WORKER.slot_key, 1, 2), scope=scope)
-    (lost,) = pools.reserve(BUILD, operation_id="reserve-lost", scope=scope)
-    process_attempt(records, lost, ProcessState.LOST)
-    pools.cancel(BUILD, lost, operation_id="reserve-lost", scope=scope)
-    (slot,) = pools.slots(BUILD)
-    assert slot.process_state is ProcessState.LOST
-    assert not slot.reserved
-    assert pools.reserve(BUILD, operation_id="floor-after-lost", scope=scope) == ()
-    (spare,) = pools.reserve(BUILD, operation_id="explicit-spare", count=1, scope=scope)
-    assert spare != lost
+    with records.connect() as db:
+        db.execute("UPDATE managed_worker_pools SET minimum=65, maximum=65")
+    reservations = pools.reserve(BUILD, operation_id="floor-legacy-bounds", scope=scope)
+    assert len(reservations) == 64
+    assert pools.reserve(BUILD, operation_id="floor-legacy-met", scope=scope) == ()
 
 
 @pytest.mark.parametrize("enabled", [True, False], ids=["downscale", "disable"])

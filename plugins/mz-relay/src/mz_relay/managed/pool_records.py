@@ -21,6 +21,7 @@ from mz_relay.managed.team_data import worker_record
 from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
+MAX_POOL_SLOTS = 64
 _LIVE = (ProcessState.STARTING, ProcessState.RUNNING)
 
 
@@ -48,7 +49,7 @@ class PoolSpec:
         if (
             type(self.minimum) is not int
             or type(self.maximum) is not int
-            or not 0 <= self.minimum <= self.maximum < 2**63
+            or not 0 <= self.minimum <= self.maximum <= MAX_POOL_SLOTS
             or type(self.enabled) is not bool
             or not isinstance(self.template_slot, str)
             or not NAME_RE.fullmatch(self.template_slot)
@@ -219,8 +220,8 @@ class PoolRecords:
         scope: MutationScope,
         count: int | None = None,
     ) -> tuple[str, ...]:
-        if count is not None and (type(count) is not int or count < 1 or count >= 2**63):
-            raise RelayError("invalid_args", "requested capacity must be a positive integer")
+        if count is not None and (type(count) is not int or not 1 <= count <= MAX_POOL_SLOTS):
+            raise RelayError("invalid_args", f"requested capacity must be 1 to {MAX_POOL_SLOTS}")
         mutation = _Mutation.from_input(
             scope, operation_id, ("pool_reserve", key.project, key.name, count)
         )
@@ -263,17 +264,19 @@ class PoolRecords:
 
     @staticmethod
     def _select(pool: _Pool, slots: tuple[PoolSlot, ...], count: int | None) -> tuple[int, ...]:
-        free = max(0, pool.maximum - sum(slot.occupies_capacity for slot in slots))
-        ceiling = pool.minimum if count is None else pool.maximum
+        # Enforce the allocation limit even for settings stored before validation.
+        ceiling = min(pool.maximum, MAX_POOL_SLOTS)
+        free = max(0, ceiling - sum(slot.occupies_capacity for slot in slots))
+        eligible = slots[:ceiling]
         available = tuple(
             slot.ordinal
-            for slot in slots[:ceiling]
+            for slot in eligible
             if not slot.reserved and not slot.holding and slot.process_state is None
         )
         total = len(available) + max(0, ceiling - len(slots))
         if count is not None and count > min(free, total):
             raise RelayError("conflict", "insufficient managed pool capacity")
-        occupied = sum(slot.occupies_capacity for slot in slots[: pool.maximum])
+        occupied = sum(slot.occupies_capacity for slot in eligible)
         needed = min(free, total, max(0, pool.minimum - occupied)) if count is None else count
         return tuple(islice(chain(available, range(len(slots) + 1, ceiling + 1)), needed))
 
