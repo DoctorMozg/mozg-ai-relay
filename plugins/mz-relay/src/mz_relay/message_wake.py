@@ -47,6 +47,12 @@ _ELIGIBLE = f"""created_at + ttl_s >= ?
 _PENDING = f"""SELECT source, id, rowid AS sequence, created_at FROM messages
     WHERE recipient = ? AND {_ELIGIBLE}
 """
+# An attempted message still owns its budget while native delivery is in progress.
+_OUTSTANDING_BATCH = """SELECT 1 FROM message_wake_batch AS batch
+    JOIN messages AS msg ON msg.source = batch.source AND msg.id = batch.id
+    WHERE batch.agent = ? AND msg.recipient = batch.agent AND msg.created_at + msg.ttl_s >= ?
+    AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
+"""
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
 
@@ -176,16 +182,14 @@ class WakeRecords:
             return None
         if record is None:
             return _Claim(0, pending)
-        batch = db.execute(
-            "SELECT source, id, sequence FROM message_wake_batch WHERE agent = ?", (name,)
-        ).fetchall()
+        cutoff = db.execute(
+            "SELECT max(sequence) FROM message_wake_batch WHERE agent = ?", (name,)
+        ).fetchone()[0]
         legacy_batch: tuple[_PendingMessage, ...] = ()
-        if batch:
-            members = {(row["source"], row["id"]) for row in batch}
-            old_remains = any((msg.source, msg.id) in members for msg in pending)
+        if cutoff is not None:
             # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
-            cutoff = max(row["sequence"] for row in batch)
             has_newer = any(msg.sequence > cutoff for msg in pending)
+            old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
         else:
             # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
             legacy_batch = tuple(msg for msg in pending if msg.created_at <= record["changed_at"])
@@ -223,8 +227,8 @@ class WakeRecords:
         with self._transaction() as db:
             removed = db.execute(
                 f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
-                f"AND NOT EXISTS ({_PENDING})",
-                (name, name, now),
+                f"AND NOT EXISTS ({_PENDING}) AND NOT EXISTS ({_OUTSTANDING_BATCH})",
+                (name, name, now, name, now),
             ).rowcount
             if removed:
                 db.execute("DELETE FROM message_wake_batch WHERE agent = ?", (name,))
