@@ -218,12 +218,18 @@ def save_workers(
     desired = {worker.slot_key: worker for worker in workers}
     identities: dict[str, str] = {}
     rows = db.execute(
-        "SELECT w.*, a.process_state FROM managed_workers w LEFT JOIN managed_attempts a "
-        "ON a.worker_id = w.worker_id AND a.is_current = 1 WHERE w.project = ?",
+        "SELECT w.*, a.process_state, s.worker_id IS NOT NULL AS pooled "
+        "FROM managed_workers w LEFT JOIN managed_attempts a "
+        "ON a.worker_id = w.worker_id AND a.is_current = 1 "
+        "LEFT JOIN managed_pool_slots s ON s.worker_id=w.worker_id WHERE w.project = ?",
         (project,),
     ).fetchall()
     for row in rows:
         slot, worker_id = row["slot_key"], row["worker_id"]
+        if row["pooled"]:
+            if slot in desired:
+                raise RelayError("conflict", f"{slot} is reserved for a managed pool")
+            continue
         identities[slot] = worker_id
         worker = desired.get(slot)
         if row["process_state"] in (ProcessState.STARTING, ProcessState.RUNNING) and (
