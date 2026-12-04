@@ -1468,6 +1468,7 @@ class RelayService:
         online = store.online_names(roster.attempts)
         ready = store.ready_names(roster.attempts)
         stored = store.counts()
+        wakes = store.wakes.states(self._deps.clock.now())
         with self._conn_lock:
             connections = len(self._connections)
         return {
@@ -1483,6 +1484,7 @@ class RelayService:
                     "name": spec.name,
                     "online": spec.name in online,
                     "harness": spec.harness.value,
+                    **({"wake": wakes[spec.name]} if spec.name in wakes else {}),
                     **(
                         {"mcp_ready": spec.name in ready}
                         if spec.name.startswith(MANAGED_PREFIX)
