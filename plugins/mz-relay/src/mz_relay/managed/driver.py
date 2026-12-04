@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -157,6 +158,15 @@ def incomplete_usage(usage: UsageSnapshot | None) -> UsageSnapshot:
         input_incomplete=True,
         output_incomplete=True,
     )
+
+
+@runtime_checkable
+class IdleReleaseGuard(Protocol):
+    def idle_release(
+        self, reference: NativeSession, generation: int
+    ) -> AbstractContextManager[bool]:
+        """Recheck exact idle activity while holding the native input fence through close."""
+        ...
 
 
 @runtime_checkable

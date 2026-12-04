@@ -9,8 +9,10 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
+from threading import Condition
+from unittest.mock import Mock
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -21,14 +23,23 @@ from mz_relay.adapters.socket_adapter import SocketAdapter
 from mz_relay.identity import ManagedIdentity
 from mz_relay.managed.config import HarnessProfile, ProfileScope
 from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillMode, WorkerSpec
-from mz_relay.managed.driver import DeliveryAcceptance, DeliveryRequest, LaunchRequest, ProbeRequest
-from mz_relay.managed.pi_driver import PiDriver
+from mz_relay.managed.driver import (
+    DeliveryAcceptance,
+    DeliveryRequest,
+    LaunchRequest,
+    NativeSession,
+    ProbeRequest,
+    ProbeState,
+)
+from mz_relay.managed.keeper import _Keeper
+from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
+from mz_relay.managed.pi_driver import PiDriver, _PiRpc
 from mz_relay.managed.resources import ResolvedResources, ResolvedSkill
 from mz_relay.managed.workspace import PreparedWorkspace
-from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE
+from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE, AttemptAuth
 from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.service import RelayService, ServiceDeps
-from relay_rig import ServiceRig, wait_until
+from relay_rig import FakeClock, ServiceRig, wait_until
 from test_managed_identity import PROOF, SCOPE, compose_service, launch
 from test_managed_identity import managed_rig as managed_rig
 from test_managed_mcp import auth_file, service_wire
@@ -110,6 +121,7 @@ def fake_pi() -> None:
                     "model": {"provider": "fixture", "id": "model"},
                     "isStreaming": busy > 0,
                     "isCompacting": False,
+                    "pendingMessageCount": 0,
                 }
             elif kind == "prompt":
                 data["disposition"] = "handled" if message.startswith("/mcp ") else "started"
@@ -195,6 +207,200 @@ def launch_request(
     )
 
 
+def pi_state(**changes: object) -> dict[str, object]:
+    return {
+        "success": True,
+        "data": {
+            "sessionId": SESSION,
+            "isStreaming": False,
+            "isCompacting": False,
+            "pendingMessageCount": 0,
+            **changes,
+        },
+    }
+
+
+def test_pi_rpc_reads_queued_running_and_settled_activity() -> None:
+    samples = [
+        pi_state(isStreaming=True, pendingMessageCount=1),
+        pi_state(isStreaming=True),
+        pi_state(),
+        {"success": True, "data": {"sessionId": SESSION}},
+    ]
+    script = """
+import json, sys
+for frame in json.loads(sys.argv[1]):
+    request = json.loads(sys.stdin.readline())
+    assert request['type'] == 'get_state'
+    reply = dict(frame, type='response', id=request['id'], command='get_state')
+    print(json.dumps(reply), flush=True)
+sys.stdin.read()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, json.dumps(samples)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as child:
+        rpc = _PiRpc(child)
+        driver = PiDriver()
+        session = NativeSession(SESSION, child.pid)
+        driver._rpc, driver._session = rpc, session
+        try:
+            for busy in (True, True, False):
+                activity = driver.inspect(session).activity
+                assert activity is not None
+                assert activity.busy is busy
+            assert driver.inspect(session).activity is None
+        finally:
+            driver.stop(session)
+
+
+@pytest.fixture
+def idle_pi(launch_request: LaunchRequest) -> tuple[PiDriver, _Keeper, Mock, FakeClock]:
+    driver = PiDriver()
+    session = NativeSession(SESSION)
+    rpc = Mock(spec=_PiRpc)
+    rpc.closed = False
+    rpc.changed = Condition()
+    rpc.process = Mock(poll=Mock(return_value=None))
+    rpc.events = ()
+    rpc.command.return_value = pi_state()
+    driver._rpc, driver._session = rpc, session
+    clock = FakeClock()
+    keeper = _Keeper(
+        launch_request.workspace.path,
+        KeeperStatus(
+            launch_request.attempt,
+            KeeperPhase.RUNNING,
+            native=session,
+            probe=ProbeState.SUCCEEDED,
+            capabilities=driver.validate(launch_request.profile),
+        ),
+        launch_request,
+        AttemptAuth(launch_request.attempt, PROOF),
+        now=clock.now,
+    )
+    return driver, keeper, rpc, clock
+
+
+def test_pi_queued_and_running_followup_delay_idle_until_settled(
+    idle_pi: tuple[PiDriver, _Keeper, Mock, FakeClock],
+) -> None:
+    driver, keeper, rpc, clock = idle_pi
+    session = keeper.status.native
+    assert session is not None
+    keeper.inspect(driver)
+    clock.advance(299)
+    assert driver.deliver(DeliveryRequest(session, "alice", "message-1", "follow up")) is (
+        DeliveryAcceptance.ACCEPTED
+    )
+    for frame in [
+        pi_state(pendingMessageCount=1),
+        pi_state(isStreaming=True),
+        pi_state(isCompacting=True),
+    ]:
+        rpc.command.return_value = frame
+        clock.advance(300)
+        assert keeper.inspect(driver).idle_generation is None
+    rpc.command.return_value = pi_state()
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(299)
+    assert keeper.inspect(driver).idle_generation is None
+    clock.advance(1)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RELEASED
+    rpc.shutdown.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"sessionId": "other"},
+        {"isStreaming": 0},
+        {"isCompacting": "false"},
+        {"pendingMessageCount": False},
+        {"pendingMessageCount": -1},
+        {"pendingMessageCount": None},
+    ],
+)
+def test_pi_refuses_unverified_activity(
+    idle_pi: tuple[PiDriver, _Keeper, Mock, FakeClock], change: dict[str, object]
+) -> None:
+    driver, keeper, rpc, clock = idle_pi
+    session = keeper.status.native
+    assert session is not None
+    keeper.inspect(driver)
+    clock.advance(300)
+    rpc.command.return_value = pi_state(**change)
+    view = driver.inspect(session)
+    assert view.running
+    assert view.activity is None
+    assert keeper.inspect(driver).idle_generation is None
+
+
+def test_pi_release_rechecks_generation_after_an_accepted_followup(
+    idle_pi: tuple[PiDriver, _Keeper, Mock, FakeClock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, keeper, rpc, clock = idle_pi
+    session = keeper.status.native
+    assert session is not None
+    keeper.inspect(driver)
+    clock.advance(300)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+    inspect = keeper.inspect
+
+    def inspect_with_arrival(driver: PiDriver) -> KeeperStatus:
+        observed = inspect(driver)
+        delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+        assert driver.deliver(delivery) is DeliveryAcceptance.ACCEPTED
+        return observed
+
+    monkeypatch.setattr(keeper, "inspect", inspect_with_arrival)
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RUNNING
+    assert keeper.status.idle_generation is None
+    rpc.shutdown.assert_not_called()
+
+
+def test_pi_release_holds_input_fence_through_native_stop(
+    idle_pi: tuple[PiDriver, _Keeper, Mock, FakeClock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver, keeper, rpc, clock = idle_pi
+    session = keeper.status.native
+    assert session is not None
+    keeper.inspect(driver)
+    clock.advance(300)
+    generation = keeper.inspect(driver).idle_generation
+    assert generation is not None
+    stop = driver.stop
+
+    def stop_with_arrival(reference: NativeSession) -> None:
+        delivery = DeliveryRequest(session, "alice", "message-1", "follow up")
+        assert driver.deliver(delivery) is DeliveryAcceptance.REJECTED
+        stop(reference)
+
+    monkeypatch.setattr(driver, "stop", stop_with_arrival)
+    keeper.release(driver, generation)
+    assert keeper.status.phase is KeeperPhase.RELEASED
+    rpc.shutdown.assert_called_once_with()
+
+
+def test_explicit_stop_can_close_pi_while_the_input_channel_is_busy(
+    idle_pi: tuple[PiDriver, _Keeper, Mock, FakeClock],
+) -> None:
+    driver, keeper, rpc, _ = idle_pi
+    rpc.command.return_value = pi_state(isStreaming=True)
+    with driver._operations:
+        keeper.dispatch(
+            driver, {"operation": "stop", "proof": PROOF, "attempt": asdict(keeper.auth.attempt)}
+        )
+    assert keeper.status.phase is KeeperPhase.STOPPED
+    rpc.shutdown.assert_called_once_with()
+
+
 @pytest.mark.parametrize("initial", ["", "Summarize the workspace."])
 def test_scoped_rpc_probe_and_refresh(
     launch_request: LaunchRequest,
@@ -228,6 +434,10 @@ def test_scoped_rpc_probe_and_refresh(
             assert driver.deliver(DeliveryRequest(session, "alice", "message-1", "/mcp")) is (
                 DeliveryAcceptance.ACCEPTED
             )
+            activity = driver.inspect(session).activity
+            assert activity is not None
+            assert not activity.busy
+            assert activity.generation == (3 if initial else 2)
             prompts = (rig.home / "prompts").read_text().splitlines()
             assert BOOTSTRAP_TOOL in prompts[0]
             assert len(prompts) == (3 if initial else 2)
