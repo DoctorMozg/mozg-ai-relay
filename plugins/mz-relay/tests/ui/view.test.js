@@ -11,6 +11,7 @@ import {
   emptyModel,
   filterMessages,
   invalidateAgentUsage,
+  isStateChurn,
   mergeInbox,
   modelFromState,
   statusTone,
@@ -46,8 +47,8 @@ function stateReadFixture() {
       return result;
     },
     reset: (head) => { current = reader.reset(head); },
-    hello: (head, streamId, cursor = head) => {
-      const result = reader.hello(head, streamId, cursor);
+    hello: (head, streamId, cursor = head, resetPending = false) => {
+      const result = reader.hello(head, streamId, cursor, resetPending);
       current = result?.model ?? current;
       return result;
     },
@@ -148,6 +149,8 @@ test("an older hello from the snapshot's own daemon leaves the newer model intac
   assert.equal(current(), newer);
   assert.equal(hello(2, "replacement", 90).waitForReset, true);
   assert.equal(current(), newer);
+  assert.equal(hello(100, "same", 2, true).waitForReset, true);
+  assert.equal(current(), newer);
 });
 
 test("snapshot churn retries once even without a core stream event", async () => {
@@ -177,7 +180,9 @@ test("authorization and hard state errors are reported without retrying", async 
   const { reader, requests, errors } = stateReadFixture();
   for (const [index, status] of [401, 403, 503].entries()) {
     const pending = reader.reload();
-    const hard = Object.assign(new Error("request failed"), { status, code: "daemon_unavailable" });
+    const code = status === 503 ? "daemon_unavailable" : "state_unstable";
+    const hard = Object.assign(new Error("request failed"), { status, code });
+    assert.equal(isStateChurn(hard), false);
     requests[index].reject(hard);
     await pending;
     assert.equal(errors[index], hard);

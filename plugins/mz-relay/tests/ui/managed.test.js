@@ -966,7 +966,9 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     }
     if (url.pathname === "/api/state") {
       relayStateReads++;
-      if (relayStateError) return json({ error: { message: "Relay state read failed" } }, 503);
+      const failure = typeof relayStateError === "function" ? relayStateError() : relayStateError;
+      if (failure === true) return json({ error: { message: "Relay state read failed" } }, 503);
+      if (failure) return json({ error: failure.error }, failure.status);
       return json({
         status: { agents: [{ name: "roster-agent", online: true }], extensions: ["board", "notes"], pid: 42, version: "fixture" },
         peers: { agents: [{ name: "roster-agent", label: "personal", harness: "codex", role: "builder" }] },
@@ -1653,30 +1655,55 @@ test("failed initial relay read cannot present an empty roster or timeline", bro
   assert.equal(await browser.evaluate(hasText(dashboard, /No messages|0\/0 online/i)), false);
 });
 
-test("hello followed by a known reset refreshes core, Dashboard, work, decisions and Board once", browserOnly, async (t) => {
-  const relayState = { stream_id: "original" };
-  const ui = await serveUi(t, { relayState });
+for (const [gap, cursor, head] of [["above head", 20, 2], ["below retained window", 2, 90]]) {
+  test(`hello with a cursor ${gap} refreshes core, Dashboard, work, decisions and Board once`, browserOnly, async (t) => {
+    const relayState = { stream_id: "original" };
+    const ui = await serveUi(t, { relayState });
+    const browser = await openDashboard(t, ui.url);
+    await browser.evaluate(`${nav("board")}.click()`);
+    await until(() => ui.boardOverviewReads() > 0, "initial Board overview");
+    await browser.until(`document.querySelector('.stream.live') !== null`);
+    await browser.evaluate(`(() => {
+      const fetch = window.fetch.bind(window);
+      window.streamReads = [];
+      window.fetch = (path, init) => {
+        window.streamReads.push(String(path));
+        return fetch(path, init);
+      };
+    })()`);
+
+    if (cursor > head) relayState.stream_id = "replacement";
+    ui.emit("hello", cursor, { last_seq: cursor, head, stream_id: relayState.stream_id, reset_pending: true });
+    ui.emit("reset", head, { last_seq: head, stream_id: relayState.stream_id });
+    const paths = ["/api/state", "/api/managed", "/api/work", "/api/managed/decision_list", "/api/ext/board/overview"];
+    await browser.until(`${JSON.stringify(paths)}.every(path => window.streamReads.includes(path))`);
+    await browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    const reads = await browser.evaluate("window.streamReads");
+    for (const path of paths) assert.equal(reads.filter((read) => read === path).length, 1, path);
+  });
+}
+
+test("Retry after repeated snapshot churn reloads core state without refreshing Board", browserOnly, async (t) => {
+  let failure;
+  const ui = await serveUi(t, { relayStateError: () => failure });
   const browser = await openDashboard(t, ui.url);
   await browser.evaluate(`${nav("board")}.click()`);
   await until(() => ui.boardOverviewReads() > 0, "initial Board overview");
-  await browser.until(`document.querySelector('.stream.live') !== null`);
-  await browser.evaluate(`(() => {
-    const fetch = window.fetch.bind(window);
-    window.streamReads = [];
-    window.fetch = (path, init) => {
-      window.streamReads.push(String(path));
-      return fetch(path, init);
-    };
-  })()`);
+  await browser.until("document.querySelector('.stream.live') !== null");
 
-  relayState.stream_id = "replacement";
-  ui.emit("hello", 20, { last_seq: 20, head: 2, stream_id: "replacement" });
-  ui.emit("reset", 2, { last_seq: 2, stream_id: "replacement" });
-  const paths = ["/api/state", "/api/managed", "/api/work", "/api/managed/decision_list", "/api/ext/board/overview"];
-  await browser.until(`${JSON.stringify(paths)}.every(path => window.streamReads.includes(path))`);
-  await browser.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
-  const reads = await browser.evaluate("window.streamReads");
-  for (const path of paths) assert.equal(reads.filter((read) => read === path).length, 1, path);
+  failure = { status: 503, error: { code: "state_unstable", message: "Relay state changed" } };
+  const initial = ui.relayStateReads();
+  ui.emit("message", 21, { kind: "message", seq: 21, source: "fixture", id: "absent", status: "acked" });
+  const retry = "document.querySelector('.banner[role=alert] button')";
+  await browser.until(`${retry}?.textContent === 'Retry'`);
+  assert.equal(ui.relayStateReads(), initial + 2);
+  const overviewReads = ui.boardOverviewReads();
+
+  failure = undefined;
+  await browser.evaluate(`${retry}.click()`);
+  await until(() => ui.relayStateReads() === initial + 3, "explicit core retry");
+  await browser.until(`!${retry}`);
+  assert.equal(ui.boardOverviewReads(), overviewReads);
 });
 
 test("Board comments preserve the open ticket's priority draft without refreshing overview", browserOnly, async (t) => {

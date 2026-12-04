@@ -436,17 +436,40 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             cursor = relay.call("watch", {})
             head = int(str(cursor["last_seq"]))
             stream_id = cursor.get("stream_id")
+            initial = (
+                relay.call("watch", {"since": since, "timeout_s": 0})
+                if since is not None and since <= head
+                else None
+            )
             if since is None:
                 since = head
+            reset_pending = since > head or (initial is not None and initial.get("gap") is True)
             # Only now is relayd known to answer; the page shows "live" on this event.
-            self._event("hello", {"last_seq": since, "head": head, "stream_id": stream_id}, since)
-            if since > head:
+            self._event(
+                "hello",
+                {
+                    "last_seq": since,
+                    "head": head,
+                    "stream_id": stream_id,
+                    "reset_pending": reset_pending,
+                },
+                since,
+            )
+            if reset_pending:
                 since = head
+                initial = None
                 self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)
             while not self.server.stopping.is_set():
-                page = relay.call(
-                    "watch", {"since": since, "timeout_s": KEEPALIVE_S}, timeout_s=KEEPALIVE_S + 5
+                page = (
+                    initial
+                    if initial is not None
+                    else relay.call(
+                        "watch",
+                        {"since": since, "timeout_s": KEEPALIVE_S},
+                        timeout_s=KEEPALIVE_S + 5,
+                    )
                 )
+                initial = None
                 if page.get("gap"):
                     since = int(str(page["last_seq"]))
                     self._event("reset", {"last_seq": since, "stream_id": stream_id}, since)

@@ -65,6 +65,10 @@ export function invalidateAgentUsage(model, worker) {
   return { ...model, agents, usageEpoch };
 }
 
+export function isStateChurn(error) {
+  return error?.code === "state_unstable" && error.status === 503;
+}
+
 export function createRelayStateReader(read, current, publish, onError) {
   const replayLimit = 256;
   let pending;
@@ -88,7 +92,7 @@ export function createRelayStateReader(read, current, publish, onError) {
     try {
       return await read(signal);
     } catch (error) {
-      if (error.code !== "state_unstable" || error.status !== 503 || signal.aborted) throw error;
+      if (!isStateChurn(error) || signal.aborted) throw error;
       await new Promise((resolve) => {
         const done = () => {
           clearTimeout(timer);
@@ -143,8 +147,8 @@ export function createRelayStateReader(read, current, publish, onError) {
       }
       return result;
     },
-    hello(head, nextStreamId, cursor) {
-      if (cursor > head) return { waitForReset: true };
+    hello(head, nextStreamId, cursor, resetPending = false) {
+      if (resetPending || cursor > head) return { waitForReset: true };
       const model = nextStreamId && streamId && nextStreamId !== streamId
         ? reset(head, nextStreamId) : null;
       streamId = nextStreamId ?? streamId;

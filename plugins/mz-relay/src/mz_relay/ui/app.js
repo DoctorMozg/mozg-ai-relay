@@ -13,6 +13,7 @@ import {
   emptyModel,
   filterMessages,
   invalidateAgentUsage,
+  isStateChurn,
   mergeInbox,
   viewTabs,
 } from "./view.js";
@@ -304,6 +305,7 @@ function App() {
   };
   const [stream, setStream] = useState("connecting");
   const [error, setError] = useState(null);
+  const [stateFailure, setStateFailure] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [tab, setTab] = useState("relay");
   const [dashboard] = useState(() => createManagedDashboard({ api }));
@@ -325,11 +327,14 @@ function App() {
       latest.current = fresh;
       setModel(fresh);
       setRelayRead("ready");
+      setStateFailure(null);
       setError(null);
     },
     (e) => {
       setRelayRead((current) => current === "ready" ? current : "failed");
-      setError(e.message);
+      const transient = isStateChurn(e);
+      setStateFailure(transient ? e.message : null);
+      if (!transient) setError(e.message);
     },
   ));
   const reload = stateReader.reload;
@@ -405,8 +410,8 @@ function App() {
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
     // Hello confirms relayd answered. Board reconciles through replay or a reset.
     source.addEventListener("hello", (event) => {
-      const { head, last_seq: cursor, stream_id: streamId } = JSON.parse(event.data);
-      const { waitForReset, model: recreated } = stateReader.hello(head ?? cursor, streamId, cursor);
+      const { head, last_seq: cursor, stream_id: streamId, reset_pending: resetPending } = JSON.parse(event.data);
+      const { waitForReset, model: recreated } = stateReader.hello(head ?? cursor, streamId, cursor, resetPending);
       if (waitForReset) return;
       if (recreated) {
         latest.current = recreated;
@@ -464,6 +469,9 @@ function App() {
       </nav>
     </header>
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
+    ${stateFailure && html`<p class="banner error" role="alert">${stateFailure}
+      <button type="button" onClick=${() => { setStateFailure(null); reload(); }}>Retry</button>
+    </p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
         <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardIfEnabled} relayOverview=${relayRead !== "ready" ? html`
