@@ -101,7 +101,9 @@ class FakeDriver:
         )
 
     def probe(self, request: ProbeRequest) -> bool:
-        assert request.deadline > time.monotonic()
+        # The deliberate stall must stay in flight even if the worker starts after its deadline.
+        if self.account != "stall":
+            assert request.deadline > time.monotonic()
         self._send("probe", "refresh" if request.refresh else "startup")
         return self._reply() == "ready"
 
@@ -169,6 +171,7 @@ def native(account: str) -> None:
             operation, body = json.loads(raw)
             if operation == "probe":
                 if account == "stall":
+                    Path("stalled-probe-started").write_text(body)
                     time.sleep(60)
                 mcp = native_probe(mcp)
                 print("ready", flush=True)

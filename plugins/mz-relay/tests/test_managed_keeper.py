@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import asdict, replace
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
+from fakes.managed_keeper_harness import FakeDriver
 from mz_relay.envelope import Status
 from mz_relay.identity import ManagedIdentity
 from mz_relay.launcher import relay_command
@@ -29,6 +31,7 @@ from mz_relay.managed.driver import (
     HarnessDriver,
     LaunchRequest,
     NativeSession,
+    ProbeRequest,
     ProbeState,
     UsageSnapshot,
 )
@@ -409,12 +412,36 @@ def test_probe_timeout_is_explicit_and_preserves_session(
     assert wait_until(lambda: keeper.snapshot().phase is KeeperPhase.RUNNING, WAIT)
     session = keeper.attach().native
     assert session is not None
+    witness = relay_home / "stalled-probe-started"
+    assert wait_until(lambda: witness.exists() and witness.read_text() == "startup", WAIT)
     assert wait_until(lambda: keeper.inspect().probe is ProbeState.TIMED_OUT, WAIT)
-    assert keeper.probe().value == "busy"
+    assert keeper.probe() is ProbeState.BUSY
     assert keeper.inspect().probe is ProbeState.TIMED_OUT
     assert keeper.inspect().native == session
     assert not keeper.start()
     assert keeper.stop().phase is KeeperPhase.STOPPED
+
+
+def test_stall_fake_sends_probe_even_if_its_worker_starts_after_deadline(
+    keeper: KeeperClient, relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(MANAGED_AUTH_FILE, raising=False)
+    monkeypatch.delenv(ORCHESTRATOR_AUTH_FILE, raising=False)
+    driver = FakeDriver()
+    request = replace(request_for(keeper, relay_home, account="stall"), auth_file=keeper.auth_file)
+    driver.validate(request.profile)
+    session = driver.start(request)
+    witness = relay_home / "stalled-probe-started"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        probe = pool.submit(driver.probe, ProbeRequest(session, time.monotonic() - 1, False))
+        try:
+            assert wait_until(lambda: probe.done() or witness.exists(), WAIT)
+            assert not probe.done()
+            assert wait_until(lambda: witness.read_text() == "startup", WAIT)
+            assert driver.attach(session)
+        finally:
+            driver.stop(session)
+        assert not probe.result(timeout=WAIT)
 
 
 def test_fences_identity_and_rejects_unknown_owner(keeper: KeeperClient, relay_home: Path) -> None:

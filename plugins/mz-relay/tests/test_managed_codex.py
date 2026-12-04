@@ -31,7 +31,7 @@ from mz_relay.managed.driver import (
     wire_object,
     wire_text,
 )
-from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, ProcessIdentity
+from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStatus, ProcessIdentity
 from mz_relay.managed.resources import ResolvedGuide, ResolvedResources, ResolvedSkill
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.presence import ORCHESTRATOR_AUTH_FILE
@@ -606,9 +606,52 @@ def activated_keeper(
     identity.set_credential(attempt, auth.credential)
     yield client, launch
     if client.status_file.exists():
-        owner = client.snapshot().keeper
-        if owner is not None and owner.is_current():
-            os.killpg(owner.pid, signal.SIGKILL)
+        _kill_activated_keeper_group(client.snapshot())
+
+
+def _kill_activated_keeper_group(state: KeeperStatus) -> None:
+    owner = state.keeper
+    if owner is None or not owner.is_current():
+        return
+    try:
+        os.killpg(owner.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        child = state.native_process
+        if owner.is_current() or (child is not None and child.is_current()):
+            raise
+
+
+@pytest.mark.parametrize("child_alive", [False, True])
+def test_activated_keeper_teardown_checks_that_the_gone_group_left_no_native_process(
+    monkeypatch: pytest.MonkeyPatch, child_alive: bool
+) -> None:
+    boot = "00000000-0000-4000-8000-000000000000"
+    owner = ProcessIdentity(123, 1, boot)
+    child = ProcessIdentity(124, 2, boot)
+    state = KeeperStatus(
+        AttemptRef.fresh("mzr-teardown"), KeeperPhase.EXITED, keeper=owner, native_process=child
+    )
+    owner_alive = True
+
+    def is_current(process: ProcessIdentity) -> bool:
+        return owner_alive if process == owner else child_alive
+
+    def kill_gone_group(group: int, sig: signal.Signals) -> None:
+        nonlocal owner_alive
+        assert group == owner.pid
+        assert sig == signal.SIGKILL
+        owner_alive = False
+        raise ProcessLookupError
+
+    monkeypatch.setattr(ProcessIdentity, "is_current", is_current)
+    monkeypatch.setattr(os, "killpg", kill_gone_group)
+    if child_alive:
+        with pytest.raises(ProcessLookupError):
+            _kill_activated_keeper_group(state)
+    else:
+        _kill_activated_keeper_group(state)
+        assert not owner.is_current()
+        assert not child.is_current()
 
 
 def _start_keeper(client: KeeperClient) -> None:
