@@ -146,6 +146,7 @@ class AttemptRecords:
         scope: MutationScope,
         owner: str,
         connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> StartResult:
         """Queue one exact worker under the same revision and operation fence as a team start."""
         if not isinstance(worker_id, str) or not NAME_RE.fullmatch(worker_id):
@@ -158,6 +159,7 @@ class AttemptRecords:
             scope=scope,
             owner=owner,
             connection=connection,
+            retry_unspawned=retry_unspawned,
         )
 
     def _start(
@@ -170,6 +172,7 @@ class AttemptRecords:
         scope: MutationScope,
         owner: str,
         connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> StartResult:
         _validate(project, revision)
         payload = (ControlAction.START, project, revision)
@@ -214,7 +217,14 @@ class AttemptRecords:
             for worker in team:
                 attempt = current_attempt(db, worker.worker_id)
                 if worker_id is not None:
-                    if not self.can_start_worker(db, worker_id, attempt):
+                    if not (
+                        self.can_start_worker(db, worker_id, attempt)
+                        or (
+                            attempt is not None
+                            and attempt.ref == retry_unspawned
+                            and self.failed_before_spawn(db, attempt)
+                        )
+                    ):
                         continue
                 elif (
                     attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED
@@ -261,6 +271,21 @@ class AttemptRecords:
                 "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
                 "AND state='in_progress' LIMIT 1",
                 (attempt.ref.attempt_id, worker_id),
+            ).fetchone()
+            is None
+        )
+
+    def failed_before_spawn(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> bool:
+        row = self._hydrate(db, attempt)
+        return (
+            attempt.process_state is ProcessState.EXITED
+            and row.job is JobState.FAILED
+            and row.stage is LaunchStage.PREPARING
+            and row.reason == "launch_preparation_failed"
+            and db.execute(
+                "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
+                "AND state='in_progress' LIMIT 1",
+                (attempt.ref.attempt_id, attempt.ref.worker_id),
             ).fetchone()
             is None
         )

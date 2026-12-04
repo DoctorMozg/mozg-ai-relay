@@ -200,8 +200,9 @@ class ManagedIdentity:
                 raise AuthError("managed attempt is no longer active")
             return ManagedAccess(worker.project, ref, worker.spec.grants)
 
-    def roster(self, static: Roster) -> Roster:
-        config = self.config()
+    def roster(self, static: Roster, *, config: ManagedConfig | None = None) -> Roster:
+        if config is None:
+            config = self.config()
         configured_profiles = {} if config is None else config.profiles
         agents = dict(static.agents)
         attempts: dict[str, str] = {}

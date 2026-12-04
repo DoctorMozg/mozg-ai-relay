@@ -24,6 +24,7 @@ from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_mana
 from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
+from mz_relay.managed.inbox_wake import ManagedInboxWake
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.schedule_runtime import ScheduleRuntime
@@ -266,10 +267,15 @@ class ManagedRuntime:
             )
         )
         self.schedules = ScheduleRuntime(self.control.deps)
+        self.inbox_wake = ManagedInboxWake(
+            self.control.deps,
+            lambda config: self.identity.roster(self._deps.roster.current(), config=config),
+        )
 
     def _check_handoff(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
         self.control.board_wakes.check_handoff(db, ref)
         self.schedules.check_handoff(db, ref)
+        self.inbox_wake.check_handoff(db, ref)
 
     def _archive_stage(self, stage: str, boundary: str) -> None:
         """Fault boundary around a durable archive operation."""
@@ -441,6 +447,8 @@ class ManagedRuntime:
                 self._notify("schedule")
             if self.control.drain(service.dispatch_to_worker):
                 self._notify("outbox")
+            if self.inbox_wake.reconcile():
+                self._notify("inbox")
         with self.records.connect() as db:
             projects = db.execute(
                 "SELECT project FROM managed_projects WHERE project>? ORDER BY project LIMIT ?",

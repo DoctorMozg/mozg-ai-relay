@@ -181,6 +181,12 @@ After approval, call `project_dispatch` with the matching project, ticket, worke
 - The assignee uses `board_update` (`mcp__relay__board_update` for the managed Pi worker) with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
 - Use `notes_search` with `project` and an optional `query` to recover prior decisions. Use `notes_add` with `project`, `title` and `body` to leave a durable decision for later attempts.
 
+## Wake managed workers for inbox messages
+
+To enable managed inbox wake, add a top-level `inbox_wake_workers` array to the private `managed.toml`. List the exact managed `worker_id` values from project status. The local operator capability must be configured. Removing a worker from the array prevents a pending wake from launching it.
+
+A deliverable message can start a never-started or cleanly released worker. Warm workers keep their current session. The inbox keeps the message until normal authenticated delivery or pickup. Use `mz-relay status` to see the last wake result. Relay makes at most three launch attempts per pending batch and retries only failures it can prove occurred before spawn. Uncertain, stopped, or lost attempts still need explicit restart approval.
+
 ## Restart or restore
 
 Keeper-owned Codex and Claude sessions stay available for five minutes after verified idle and drained work. To override that interval, set a positive `keep_alive_s` in the worker's managed profile. Queued work and live ticket claims defer release. Once the keeper confirms release, status shows `released` and an authorized `project_start` can start a fresh attempt.

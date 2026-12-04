@@ -143,6 +143,7 @@ class ManagedSupervisor:
         operation_id: str,
         scope: MutationScope,
         connection: sqlite3.Connection | None = None,
+        retry_unspawned: AttemptRef | None = None,
     ) -> str:
         result = self.attempts.start_worker(
             project,
@@ -152,11 +153,22 @@ class ManagedSupervisor:
             scope=scope,
             owner=self._owner,
             connection=connection,
+            retry_unspawned=retry_unspawned,
         )
         if result.created and connection is None:
             self.deps.notify(project)
         (job,) = result.jobs
         return job
+
+    def adopt_inbox_queue(self, db: sqlite3.Connection, ref: AttemptRef) -> None:
+        # QUEUED is before preparation or any Keeper call. Do not adopt later stages.
+        db.execute(
+            """UPDATE managed_launch_jobs SET owner=? WHERE attempt_id=? AND stage='queued'
+               AND job='pending' AND owner!=?
+               AND EXISTS (SELECT 1 FROM managed_attempts a WHERE a.attempt_id=?
+                           AND a.worker_id=? AND a.is_current=1 AND a.process_state='starting')""",
+            (self._owner, ref.attempt_id, self._owner, ref.attempt_id, ref.worker_id),
+        )
 
     def restart_attempt(self, approval: RestartApproval) -> str:
         if not isinstance(approval, RestartApproval) or not self.deps.authorize_restart(approval):
