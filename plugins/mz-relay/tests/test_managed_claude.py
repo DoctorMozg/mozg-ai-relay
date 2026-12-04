@@ -46,6 +46,7 @@ import pathlib
 import subprocess
 import sys
 import time
+from uuid import uuid4
 
 if sys.argv[1:] == ["--version"]:
     print("2.1.332 (Claude Code)")
@@ -179,7 +180,8 @@ try:
                 {"type": "tool_result", "tool_use_id": "toolu_peers",
                  "is_error": mode == "error" or result.get("isError", False)}
             ]})
-        emit(type="result", subtype="success", is_error=False, session_id=session)
+        emit(type="result", subtype="success", is_error=False, session_id=session,
+             uuid=str(uuid4()), user_message_uuid=frame["uuid"])
 finally:
     if mcp.poll() is None:
         disconnect()

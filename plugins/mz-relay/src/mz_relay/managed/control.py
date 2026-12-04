@@ -250,10 +250,8 @@ class ProjectControl:
                 previous = board_data.any_task(db, ticket)
                 if previous["project"] == slug and previous["designated_worker"] is not None:
                     raise RelayError("conflict", "ticket already has a designated worker")
-                designate_worker(db, slug, ticket, worker)
+                attempt = designate_worker(db, slug, ticket, worker, admit=self._admit_dispatch)
                 version = board_data.any_task(db, ticket)["version"]
-                active = current_attempt(db, worker)
-                assert active is not None
                 project = project_record(db, slug)
                 assert project is not None
                 msg_id = new_id()
@@ -270,7 +268,7 @@ class ProjectControl:
                         slug,
                         ticket,
                         worker,
-                        active.ref.attempt_id,
+                        attempt.attempt_id,
                         version,
                         selection.repo_alias,
                         next(iter(selection.profile_ids)),
@@ -279,6 +277,11 @@ class ProjectControl:
                 ).fetchone()
                 log.info("queued managed dispatch %s for %s", msg_id, ticket)
         return self._dispatch_card(row)
+
+    def _admit_dispatch(self, attempt: AttemptRef) -> None:
+        # The service holds the project lock shared by dispatch and close reservation.
+        if self.deps.store.managed_closing(attempt):
+            raise RelayError("conflict", "managed session is closing")
 
     def _committed_dispatch(self, row: sqlite3.Row) -> StoredMessage | None:
         stored = self.deps.store.get(row["principal"], row["message_id"])

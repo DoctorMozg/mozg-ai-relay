@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ProfileScope
@@ -84,6 +84,7 @@ class _Stream:
         self.events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
         self.turn: _Turn | None = None
         self.turn_generation = 0
+        self._result_ids: set[UUID] = set()
         self.closed = False
         self.control_id: str | None = None
         self.control_reply: dict[str, object] | None = None
@@ -228,7 +229,12 @@ class _Stream:
                 self.events.append(DriverEvent("model", self.model))
             return
         turn = self.turn
-        if turn is None or frame.get("parent_tool_use_id") is not None:
+        if frame.get("parent_tool_use_id") is not None:
+            return
+        if kind == "result":
+            self._observe_result(frame, turn)
+            return
+        if turn is None:
             return
         if kind == "user" and frame.get("isReplay") is True and frame.get("uuid") == turn.token:
             if not turn.replayed and turn.on_accept is not None:
@@ -237,14 +243,40 @@ class _Stream:
             return
         if turn.done:
             return
-        if kind == "result":
-            turn.done = True
-            self.turn_generation += 1
-            turn.success = frame.get("is_error") is False and frame.get("subtype") == "success"
-            if not turn.success:
-                self.events.append(DriverEvent("native_turn_failed"))
-        elif kind in ("user", "assistant"):
+        if kind in ("user", "assistant"):
             self._observe_content(wire_object(frame.get("message")), turn)
+
+    def _observe_result(self, frame: dict[str, object], turn: _Turn | None) -> None:
+        raw_id = frame.get("uuid")
+        if not isinstance(raw_id, str) or len(raw_id) != 36:
+            return
+        try:
+            result_id = UUID(raw_id)
+        except ValueError:
+            return
+        if result_id in self._result_ids:
+            return
+        # Remember early results too, so a repeat after input replay cannot finish a turn.
+        self._result_ids.add(result_id)
+        if turn is None or turn.done or not turn.replayed:
+            return
+        input_id = frame.get("user_message_uuid")
+        if "user_message_uuids" in frame:
+            inputs = frame["user_message_uuids"]
+            if not isinstance(inputs, list) or turn.token not in inputs:
+                return
+            if input_id is not None and input_id not in inputs:
+                return
+        elif input_id != turn.token:
+            return
+        is_error, subtype = frame.get("is_error"), frame.get("subtype")
+        if not isinstance(is_error, bool) or not isinstance(subtype, str):
+            return
+        turn.done = True
+        self.turn_generation += 1
+        turn.success = not is_error and subtype == "success"
+        if not turn.success:
+            self.events.append(DriverEvent("native_turn_failed"))
 
     def _observe_content(self, message: dict[str, object], turn: _Turn) -> None:
         for block in _objects(message.get("content")):

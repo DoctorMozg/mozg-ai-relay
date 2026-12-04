@@ -10,17 +10,19 @@ from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Barrier
+from uuid import uuid4
 
 import pytest
 from mz_relay.envelope import Status
-from mz_relay.errors import AuthError
+from mz_relay.errors import AuthError, RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.notes import Notes
+from mz_relay.ids import new_id
 from mz_relay.managed.claude_driver import ClaudeDriver, _Stream
 from mz_relay.managed.codex_driver import Wire, _AppServer
 from mz_relay.managed.compose import ManagedDeps, ManagedRuntime
 from mz_relay.managed.config import HarnessProfile, ProfileScope
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, WorkerAction
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DeliveryRequest,
@@ -37,9 +39,10 @@ from mz_relay.managed.resources import ResolvedResources
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness, Label, ToolMode
-from mz_relay.store import Store
+from mz_relay.service import RelayService
+from mz_relay.store import StatusChange, Store
 from relay_rig import FakeClock, ServiceRig, envelope, mid
-from test_managed_identity import add_worker, launch
+from test_managed_identity import SCOPE, WORKER, add_worker, launch
 from test_managed_routing import configure_dispatch
 
 
@@ -338,7 +341,118 @@ def test_codex_activity_correlates_early_and_out_of_order_completions(
         app.close()
 
 
-def test_claude_activity_waits_for_the_current_top_level_result() -> None:
+@pytest.mark.parametrize("generation", [7, None], ids=["idle-release", "explicit-stop"])
+def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
+    relay_home: Path,
+    generation: int | None,
+) -> None:
+    with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        configure_dispatch(rig)
+        runtime = ManagedRuntime(
+            ManagedDeps(
+                rig.paths,
+                rig.store,
+                rig.roster,
+                rig.extensions,
+                rig.clock,
+            )
+        )
+        rig.service = RelayService(
+            replace(
+                rig.service._deps,
+                managed=runtime.identity,
+                managed_control=runtime.control,
+                runtime=runtime,
+            )
+        )
+        spec = replace(
+            WORKER,
+            grants=GrantSet(
+                board_read=True,
+                board_write=True,
+                actions=frozenset({WorkerAction.CLAIM}),
+            ),
+        )
+        runtime.records.create_project(
+            ProjectSpec("first", "first", "repo"),
+            scope=SCOPE,
+            operation_id=new_id(),
+            workers=(spec,),
+        )
+        worker = runtime.records.team("first")[0].worker_id
+        ref = launch(runtime.identity, worker, rig.home)
+        now = rig.clock.now()
+        with runtime.records.connect() as db:
+            db.executemany(
+                "INSERT INTO tasks(id,project,n,title,body,acceptance,state,creator,created_at,"
+                "updated_at) VALUES "
+                "(?, 'first', ?, 'title', 'body', 'test', 'open', 'alice', ?, ?)",
+                [(f"first-{number}", number, now, now) for number in (1, 2)],
+            )
+        alice, token = rig.connect("alice")
+
+        def dispatch(
+            ticket: str, operation: str, *, proof: str = "alice-fixture-proof"
+        ) -> dict[str, object]:
+            return rig.call(
+                alice,
+                "managed_control",
+                token=token,
+                orchestrator_credential=proof,
+                action="dispatch",
+                args={
+                    "project": "first",
+                    "ticket_id": ticket,
+                    "worker_id": worker,
+                    "operation_id": operation,
+                },
+            )
+
+        original_op, rejected_op = new_id(), new_id()
+        original = dispatch("first-1", original_op)
+        with runtime.project_lock:
+            assert runtime.control.drain(rig.service.dispatch_to_worker)
+            assert rig.store.update(
+                "alice",
+                str(original["message_id"]),
+                StatusChange(Status.ACKED),
+                now,
+                expected=Status.QUEUED,
+            )
+            assert rig.store.reserve_managed_close(ref, now, generation=generation)
+
+        def board_effects() -> list[tuple[object, ...]]:
+            with runtime.records.connect() as db:
+                return [
+                    tuple(row)
+                    for statement in (
+                        "SELECT * FROM tasks ORDER BY id",
+                        "SELECT * FROM task_events ORDER BY id",
+                        "SELECT * FROM managed_mutations ORDER BY operation_id",
+                        "SELECT * FROM managed_dispatch_outbox ORDER BY operation_id",
+                    )
+                    for row in db.execute(statement)
+                ]
+
+        snapshot, counts = board_effects(), rig.store.counts()
+        last_event = rig.store.events_after(None, 1).last_seq
+        with pytest.raises(RelayError, match="session is closing"):
+            dispatch("first-2", rejected_op)
+        assert board_effects() == snapshot
+        assert rig.store.counts() == counts
+        assert rig.store.events_after(None, 1).last_seq == last_event
+        with pytest.raises(RelayError, match="not authorized"):
+            dispatch("first-1", original_op, proof="wrong-proof")
+        replay = dispatch("first-1", original_op)
+        assert replay["message_id"] == original["message_id"]
+        assert replay["delivery_status"] == Status.ACKED
+        assert board_effects() == snapshot
+        replacement = launch(runtime.identity, worker, rig.home)
+        assert dispatch("first-2", rejected_op)["attempt_id"] == replacement.attempt_id
+
+
+@pytest.mark.parametrize("is_error", [False, True])
+def test_claude_activity_requires_replay_and_a_fresh_attributed_result(is_error: bool) -> None:
     with subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
         stdin=subprocess.PIPE,
@@ -348,27 +462,71 @@ def test_claude_activity_waits_for_the_current_top_level_result() -> None:
         stream = _Stream(process, native)
         driver = ClaudeDriver()
         driver._stream = stream
+
+        def result(token: str, **fields: object) -> dict[str, object]:
+            return {
+                "type": "result",
+                "session_id": "same",
+                "uuid": str(uuid4()),
+                "user_message_uuid": token,
+                "is_error": is_error,
+                "subtype": "error_during_execution" if is_error else "success",
+                **fields,
+            }
+
+        def observe(frame: dict[str, object]) -> None:
+            with stream.state:
+                stream._observe(frame)
+
+        def replay(token: str) -> None:
+            observe(
+                {
+                    "type": "user",
+                    "session_id": "same",
+                    "isReplay": True,
+                    "uuid": token,
+                    "message": {"role": "user", "content": "fixture"},
+                }
+            )
+
         try:
-            stream.submit("fixture work", time.monotonic() + 2)
-            with stream.state:
-                stream._observe({"type": "result", "session_id": "different"})
-                stream._observe(
-                    {
-                        "type": "result",
-                        "session_id": "same",
-                        "parent_tool_use_id": "nested",
-                    }
-                )
+            accepted: list[str] = []
+            first = stream.submit(
+                "fixture work", time.monotonic() + 2, on_accept=lambda: accepted.append("first")
+            )
+            early = result(first.token)
+            replay(str(uuid4()))
+            observe(early)
             assert driver.inspect(native).activity == TurnActivity(1, True)
-            with stream.state:
-                stream._observe(
-                    {
-                        "type": "result",
-                        "session_id": "same",
-                        "is_error": False,
-                        "subtype": "success",
-                    }
-                )
+            assert accepted == []
+            replay(first.token)
+            replay(first.token)
+            observe(early)
+            observe(result(first.token, session_id="different"))
+            observe(result(first.token, parent_tool_use_id="nested"))
+            assert driver.inspect(native).activity == TurnActivity(1, True)
+            assert accepted == ["first"]
+            first_result = result(first.token)
+            observe(first_result)
             assert driver.inspect(native).activity == TurnActivity(2, False)
+            assert first.success is not is_error
+
+            second = stream.submit("another turn", time.monotonic() + 2)
+            replay(second.token)
+            observe(first_result)
+            observe({**first_result, "user_message_uuid": second.token})
+            observe(result(first.token))
+            observe(result(second.token, is_error=None))
+            observe(result(second.token, uuid="invalid-uuid"))
+            unattributed = result(second.token)
+            del unattributed["user_message_uuid"]
+            observe(unattributed)
+            assert driver.inspect(native).activity == TurnActivity(3, True)
+            done = result(second.token, user_message_uuids=[second.token])
+            del done["user_message_uuid"]
+            observe(done)
+            observe(done)
+            assert driver.inspect(native).activity == TurnActivity(4, False)
+            assert second.success is not is_error
         finally:
             process.terminate()
