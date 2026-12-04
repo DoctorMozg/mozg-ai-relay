@@ -168,6 +168,17 @@ class ProjectControl:
             raise RelayError("not_found", "no managed project")
         return project
 
+    def has_pending_handoff(self, ref: AttemptRef) -> bool:
+        with self.records.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM managed_dispatch_outbox WHERE attempt_id=? AND state='pending' "
+                    "LIMIT 1",
+                    (ref.attempt_id,),
+                ).fetchone()
+                is not None
+            )
+
     def select(self, action: ControlAction, arguments: Mapping[str, object]) -> ControlSelection:
         fields = _FIELDS.get(action)
         if fields is None or arguments.keys() - fields.keys():
@@ -347,10 +358,10 @@ class ProjectControl:
                 previous = board_data.any_task(db, ticket)
                 if previous["project"] == slug and previous["designated_worker"] is not None:
                     raise RelayError("conflict", "ticket already has a designated worker")
-                designate_worker(db, slug, ticket, worker)
+                admitted_attempt = designate_worker(
+                    db, slug, ticket, worker, admit=self._admit_dispatch
+                )
                 version = board_data.any_task(db, ticket)["version"]
-                active = current_attempt(db, worker)
-                assert active is not None
                 project = project_record(db, slug)
                 assert project is not None
                 msg_id = new_id()
@@ -367,7 +378,7 @@ class ProjectControl:
                         slug,
                         ticket,
                         worker,
-                        active.ref.attempt_id,
+                        admitted_attempt.attempt_id,
                         version,
                         selection.repo_alias,
                         next(iter(selection.profile_ids)),
@@ -378,6 +389,11 @@ class ProjectControl:
             elif row is None:
                 raise RelayError("conflict", "operation ID already used")
         return self._dispatch_card(row)
+
+    def _admit_dispatch(self, attempt: AttemptRef) -> None:
+        # The service holds the project lock shared by dispatch and close reservation.
+        if self.deps.store.managed_closing(attempt):
+            raise RelayError("conflict", "managed session is closing")
 
     def _committed_dispatch(self, row: sqlite3.Row) -> StoredMessage | None:
         stored = self.deps.store.get(row["principal"], row["message_id"])

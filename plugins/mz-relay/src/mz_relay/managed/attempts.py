@@ -151,19 +151,26 @@ class AttemptRecords:
                 frozenset(worker.spec.profile_id for worker in team if worker.spec is not None),
             )
             scope.require(selection)
-            fresh = tuple(
-                worker for worker in team if current_attempt(db, worker.worker_id) is None
-            )
-            if team and not fresh:
+            jobs = []
+            for worker in team:
+                attempt = current_attempt(db, worker.worker_id)
+                if attempt is not None:
+                    if self._hydrate(db, attempt).job is not JobState.RELEASED:
+                        continue
+                    db.execute(
+                        "UPDATE managed_attempts SET is_current=0 WHERE attempt_id=?",
+                        (attempt.ref.attempt_id,),
+                    )
+                jobs.append(self._queue(db, worker.worker_id, revision, owner))
+            if team and not jobs:
                 raise RelayError("conflict", "team already has attempts; use operator restart")
-            jobs = tuple(self._queue(db, worker.worker_id, revision, owner) for worker in fresh)
             mutation.record(db, selection, revision)
             db.execute(
                 "INSERT INTO managed_start_results VALUES (?, ?, ?)",
                 (scope.principal, operation_id, json.dumps(jobs)),
             )
         log.info("queued %d managed starts for %s at revision %d", len(jobs), project, revision)
-        return StartResult(jobs, True)
+        return StartResult(tuple(jobs), True)
 
     def restart(self, approval: RestartApproval, *, owner: str, now: float) -> str:
         with self.records.connect() as db, transaction(db):
@@ -257,6 +264,27 @@ class AttemptRecords:
                 if (attempt := current_attempt(db, row["worker_id"])) is not None
             )
 
+    def exact(self, project: str, revision: int, ref: AttemptRef) -> AttemptStatus:
+        with self.records.connect() as db:
+            db.execute("BEGIN")
+            _project(db, project, revision)
+            worker = worker_record(db, ref.worker_id)
+            current = current_attempt(db, ref.worker_id)
+            if worker is None or worker.project != project or current is None or current.ref != ref:
+                raise RelayError("conflict", "managed attempt is no longer current")
+            return self._hydrate(db, current)
+
+    def has_live_claim(self, ref: AttemptRef, now: float) -> bool:
+        with self.records.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM tasks WHERE attempt_id=? AND assignee=? "
+                    "AND state='in_progress' AND lease_until>? LIMIT 1",
+                    (ref.attempt_id, ref.worker_id, now),
+                ).fetchone()
+                is not None
+            )
+
     def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
         """Share the board's BEGIN IMMEDIATE fence with identity and delivery settlement."""
         ref = previous.attempt.ref
@@ -298,6 +326,6 @@ class AttemptRecords:
                     ),
                 )
             changed = db.total_changes
-            if update.job is JobState.FAILED:
+            if update.job in {JobState.FAILED, JobState.RELEASED, JobState.STOPPED}:
                 release_attempt_claims(db, ref, now)
             return update != previous or db.total_changes != changed

@@ -153,6 +153,33 @@ def test_restart_does_not_replay_queued_launch(runtime: Runtime) -> None:
     assert sum(keeper.starts for keeper in keepers.values()) == 1
 
 
+@pytest.mark.parametrize(
+    "phase", [KeeperPhase.RELEASED, KeeperPhase.STOPPED, KeeperPhase.RELEASING]
+)
+def test_recovery_distinguishes_clean_release_stop_and_unresolved_close(
+    runtime: Runtime,
+    phase: KeeperPhase,
+) -> None:
+    make, _, keepers, _, _ = runtime
+    original = make()
+    (job,) = original.start_team("first", 0, operation_id="idle-first", scope=SCOPE)
+    original.reconcile("first")
+    keeper = next(iter(keepers.values()))
+    keeper.state = replace(keeper.state, phase=phase)
+    recovered = make()
+    recovered.reconcile("first")
+    row = recovered.status("first")[0]
+    assert keeper.starts == 1
+    if phase is KeeperPhase.RELEASED:
+        assert row.job is JobState.RELEASED
+        (next_job,) = recovered.start_team("first", 0, operation_id="idle-next", scope=SCOPE)
+        assert next_job != job
+    else:
+        assert row.job is (JobState.STOPPED if phase is KeeperPhase.STOPPED else JobState.FAILED)
+        with pytest.raises(RelayError, match="operator restart"):
+            recovered.start_team("first", 0, operation_id="idle-next", scope=SCOPE)
+
+
 def test_reconcile_rotates_bounded_batches(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
