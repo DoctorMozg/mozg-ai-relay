@@ -101,9 +101,30 @@ class DriverEvent:
 
 
 @dataclass(frozen=True)
+class UsageSnapshot:
+    """Optional numeric telemetry, with absolute input/output counts for one native session."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    context_tokens: int | None = None
+    context_capacity: int | None = None
+
+    def __post_init__(self) -> None:
+        for count in (
+            self.input_tokens,
+            self.output_tokens,
+            self.context_tokens,
+            self.context_capacity,
+        ):
+            if count is not None and (type(count) is not int or not 0 <= count < 2**63):
+                raise ValueError("usage counts must be nonnegative signed 64-bit integers")
+
+
+@dataclass(frozen=True)
 class DriverInspection:
     running: bool
     events: tuple[DriverEvent, ...] = ()
+    usage: UsageSnapshot | None = None
 
 
 class DeliveryAcceptance(StrEnum):

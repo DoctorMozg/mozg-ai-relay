@@ -29,6 +29,7 @@ from mz_relay.managed.contracts import (
     WorkerAction,
     WorkerSpec,
 )
+from mz_relay.managed.driver import DriverInspection, NativeSession, UsageSnapshot
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.team_data import current_attempt
 from mz_relay.roster import NAME_RE, Harness
@@ -91,6 +92,107 @@ def authority() -> Authority:
 @pytest.fixture
 def scope(authority: Authority) -> MutationScope:
     return MutationScope("planner", authority.permits)
+
+
+@pytest.fixture
+def usage_attempts(records: ManagedRecords, scope: MutationScope) -> tuple[AttemptRef, ...]:
+    records.create_project(
+        PROJECT,
+        workers=(WORKER, replace(WORKER, slot_key="review")),
+        scope=scope,
+        operation_id="create-usage",
+    )
+    first, second = records.team(PROJECT.slug)
+    refs = (
+        AttemptRef(first.worker_id, "attempt-1"),
+        AttemptRef(first.worker_id, "attempt-2"),
+        AttemptRef(first.worker_id, "attempt-3"),
+        AttemptRef(second.worker_id, "attempt-4"),
+    )
+    sessions = ("native-1", "native-1", "native-2", "native-1")
+    with records.connect() as db:
+        db.executemany(
+            "INSERT INTO managed_attempts "
+            "(attempt_id,worker_id,revision,is_current,process_state,"
+            "native_state,native_session_id) "
+            "VALUES (?, ?, 0, 0, 'exited', 'bound', ?)",
+            [
+                (ref.attempt_id, ref.worker_id, session)
+                for ref, session in zip(refs, sessions, strict=True)
+            ],
+        )
+    return refs
+
+
+def test_usage_lifetime_is_nullable_monotonic_and_scoped_to_worker(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, next_session, other = usage_attempts
+    session = NativeSession("native-1")
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot()
+    records.record_usage(first, session, UsageSnapshot(context_tokens=7))
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot()
+    records.record_usage(first, session, UsageSnapshot(input_tokens=0))
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=0)
+    records.record_usage(first, session, UsageSnapshot(input_tokens=12, output_tokens=4))
+
+    reopened = ManagedRecords(records.board_db)
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=12, output_tokens=4))
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=10, output_tokens=6))
+    reopened.record_usage(resumed, session, UsageSnapshot(input_tokens=15))
+    reopened.record_usage(next_session, NativeSession("native-2"), UsageSnapshot(input_tokens=3))
+    reopened.record_usage(other, session, UsageSnapshot(output_tokens=9))
+
+    expected = UsageSnapshot(input_tokens=18, output_tokens=6)
+    assert reopened.lifetime_usage(first.worker_id) == expected
+    assert reopened.lifetime_usage(other.worker_id) == UsageSnapshot(output_tokens=9)
+    for ref, native in (
+        (AttemptRef(other.worker_id, first.attempt_id), session),
+        (first, NativeSession("native-2")),
+    ):
+        with pytest.raises(RelayError, match="bound native session"):
+            reopened.record_usage(ref, native, UsageSnapshot(input_tokens=99))
+    assert reopened.lifetime_usage(first.worker_id) == expected
+
+
+def test_concurrent_usage_writes_keep_the_highest_count_per_field(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, _, _ = usage_attempts
+    session = NativeSession("native-1")
+    barrier = Barrier(2)
+
+    def record(ref: AttemptRef, snapshot: UsageSnapshot) -> None:
+        barrier.wait(timeout=5)
+        ManagedRecords(records.board_db).record_usage(ref, session, snapshot)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        initial = pool.submit(record, first, UsageSnapshot(input_tokens=9, output_tokens=1))
+        replay = pool.submit(record, resumed, UsageSnapshot(input_tokens=3, output_tokens=5))
+        initial.result(timeout=10)
+        replay.result(timeout=10)
+
+    assert records.lifetime_usage(first.worker_id) == UsageSnapshot(input_tokens=9, output_tokens=5)
+
+
+def test_usage_rejects_aggregate_overflow_without_committing(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, _, next_session, _ = usage_attempts
+    largest = UsageSnapshot(input_tokens=2**63 - 1)
+    records.record_usage(first, NativeSession("native-1"), largest)
+    with pytest.raises(RelayError, match="lifetime usage exceeds"):
+        records.record_usage(
+            next_session, NativeSession("native-2"), UsageSnapshot(input_tokens=1, output_tokens=7)
+        )
+    assert records.lifetime_usage(first.worker_id) == largest
+
+
+@pytest.mark.parametrize("invalid", [True, -1, 0.5, "1", 2**63])
+def test_usage_snapshot_rejects_invalid_counts(invalid: object) -> None:
+    assert DriverInspection(running=True).usage is None
+    with pytest.raises(ValueError, match="usage counts"):
+        UsageSnapshot(context_capacity=cast("int", invalid))
 
 
 def test_migration_preserves_legacy_and_managed_uses_board_identity(
