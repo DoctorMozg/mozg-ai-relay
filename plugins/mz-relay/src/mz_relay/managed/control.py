@@ -19,6 +19,7 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
 from mz_relay.managed.archive_data import decode_worker, worker_definition
 from mz_relay.managed.attempts import STATUS_PAGE_LIMIT, AttemptStatus, RestartApproval
+from mz_relay.managed.board_wakes import BoardWakes
 from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
     AttemptRef,
@@ -88,6 +89,7 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
 _REQUIRED = {
     ControlAction.STATUS: ("project",),
     ControlAction.DISPATCH: ("project", "operation_id", "worker_id", "ticket_id"),
+    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -101,10 +103,6 @@ _DESCRIPTIONS = {
         "Set Board access for an agent or, if agent is omitted, the project default. "
         "Use inherit to clear an agent override."
     ),
-}
-_REQUIRED = {
-    ControlAction.STATUS: ("project",),
-    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 
 
@@ -145,6 +143,7 @@ class ProjectControl:
     def __init__(self, deps: ControlDeps) -> None:
         self.deps = deps
         self.records = deps.records
+        self.board_wakes = BoardWakes(deps)
         with self.records.connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS managed_dispatch_outbox(
                 message_id TEXT PRIMARY KEY, principal TEXT NOT NULL, operation_id TEXT NOT NULL,
@@ -171,7 +170,8 @@ class ProjectControl:
     def has_pending_handoff(self, ref: AttemptRef) -> bool:
         with self.records.connect() as db:
             return (
-                db.execute(
+                self.board_wakes.has_pending(db, ref)
+                or db.execute(
                     "SELECT 1 FROM managed_dispatch_outbox WHERE attempt_id=? AND state='pending' "
                     "LIMIT 1",
                     (ref.attempt_id,),
@@ -339,31 +339,45 @@ class ProjectControl:
                 "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
                 (principal, operation),
             ).fetchone()
-            if decision_id is not None or self.deps.config().requires_dispatch_approval(principal):
-                # Replay uses the already committed attempt even after that attempt exits.
-                if row is None:
-                    current = current_attempt(db, worker)
-                    attempt = None if current is None else current.ref.attempt_id
-                else:
-                    attempt = row["attempt_id"]
-                approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
-                if not self.deps.store.decisions.approves_dispatch(
-                    approval, decision_id=decision_id
-                ):
-                    raise RelayError(
-                        "not_allowed", "dispatch requires a matching approved decision"
-                    )
+            wake = db.execute(
+                "SELECT * FROM managed_board_wakes WHERE principal=? AND operation_id=?",
+                (principal, operation),
+            ).fetchone()
+            current = current_attempt(db, worker) if row is None and wake is None else None
+            # An approval tied to an old attempt cannot authorize a new session.
+            if row is not None:
+                attempt = row["attempt_id"]
+            elif current is not None and current.process_state in {
+                ProcessState.STARTING,
+                ProcessState.RUNNING,
+            }:
+                attempt = current.ref.attempt_id
+            else:
+                attempt = None
+            approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
+            if (
+                decision_id is not None or self.deps.config().requires_dispatch_approval(principal)
+            ) and not self.deps.store.decisions.approves_dispatch(
+                approval, decision_id=decision_id
+            ):
+                raise RelayError("not_allowed", "dispatch requires a matching approved decision")
             if mutation.replay(db) is None:
                 call.scope.require(selection)
                 previous = board_data.any_task(db, ticket)
                 if previous["project"] == slug and previous["designated_worker"] is not None:
                     raise RelayError("conflict", "ticket already has a designated worker")
+                project = project_record(db, slug)
+                assert project is not None
+                if attempt is None:
+                    mutation.record(db, selection, project.revision)
+                    wake = self.board_wakes.reserve(
+                        db, approval, selection, project.revision, decision_id
+                    )
+                    return self.board_wakes.card(wake)
                 admitted_attempt = designate_worker(
                     db, slug, ticket, worker, admit=self._admit_dispatch
                 )
                 version = board_data.any_task(db, ticket)["version"]
-                project = project_record(db, slug)
-                assert project is not None
                 msg_id = new_id()
                 mutation.record(db, selection, project.revision)
                 row = db.execute(
@@ -386,6 +400,8 @@ class ProjectControl:
                     ),
                 ).fetchone()
                 log.info("queued managed dispatch %s for %s", msg_id, ticket)
+            elif wake is not None:
+                return self.board_wakes.card(wake)
             elif row is None:
                 raise RelayError("conflict", "operation ID already used")
         return self._dispatch_card(row)

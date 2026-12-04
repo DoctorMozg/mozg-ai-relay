@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import cast
@@ -144,12 +145,19 @@ class AttemptRecords:
         operation_id: str,
         scope: MutationScope,
         owner: str,
+        connection: sqlite3.Connection | None = None,
     ) -> StartResult:
         """Queue one exact worker under the same revision and operation fence as a team start."""
         if not isinstance(worker_id, str) or not NAME_RE.fullmatch(worker_id):
             raise RelayError("invalid_args", "invalid managed worker identity")
         return self._start(
-            project, revision, worker_id, operation_id=operation_id, scope=scope, owner=owner
+            project,
+            revision,
+            worker_id,
+            operation_id=operation_id,
+            scope=scope,
+            owner=owner,
+            connection=connection,
         )
 
     def _start(
@@ -161,13 +169,19 @@ class AttemptRecords:
         operation_id: str,
         scope: MutationScope,
         owner: str,
+        connection: sqlite3.Connection | None = None,
     ) -> StartResult:
         _validate(project, revision)
         payload = (ControlAction.START, project, revision)
         mutation = _Mutation.from_input(
             scope, operation_id, payload if worker_id is None else (*payload, worker_id)
         )
-        with self.records.connect() as db, transaction(db):
+        if connection is not None and not connection.in_transaction:
+            raise ValueError("exact start admission requires a Board write transaction")
+        with (
+            self.records.connect() if connection is None else nullcontext(connection) as db,
+            transaction(db) if connection is None else nullcontext(),
+        ):
             if mutation.replay(db) is not None:
                 row = db.execute(
                     "SELECT jobs FROM managed_start_results WHERE principal=? AND operation_id=?",
@@ -199,9 +213,12 @@ class AttemptRecords:
             jobs = []
             for worker in team:
                 attempt = current_attempt(db, worker.worker_id)
-                if attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED:
-                    continue
-                if worker_id is not None and not self._exact_start_eligible(db, worker_id, attempt):
+                if worker_id is not None:
+                    if not self.can_start_worker(db, worker_id, attempt):
+                        continue
+                elif (
+                    attempt is not None and self._hydrate(db, attempt).job is not JobState.RELEASED
+                ):
                     continue
                 if attempt is not None:
                     db.execute(
@@ -223,9 +240,8 @@ class AttemptRecords:
         log.info("queued %d managed starts for %s at revision %d", len(jobs), project, revision)
         return StartResult(tuple(jobs), True)
 
-    @staticmethod
-    def _exact_start_eligible(
-        db: sqlite3.Connection, worker_id: str, attempt: CurrentAttempt | None
+    def can_start_worker(
+        self, db: sqlite3.Connection, worker_id: str, attempt: CurrentAttempt | None
     ) -> bool:
         if attempt is None:
             return (
@@ -234,7 +250,10 @@ class AttemptRecords:
                 ).fetchone()
                 is None
             )
-        if attempt.process_state is not ProcessState.EXITED:
+        if (
+            attempt.process_state is not ProcessState.EXITED
+            or self._hydrate(db, attempt).job is not JobState.RELEASED
+        ):
             return False
         # A normal idle release settles these claims in the same transaction as its receipt.
         return (
@@ -359,6 +378,9 @@ class AttemptRecords:
                 is not None
             )
 
+    def _check_handoff(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> None:
+        """Runtime hook for checking the durable source of a queued start."""
+
     def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
         """Share the board's BEGIN IMMEDIATE fence with identity and delivery settlement."""
         ref = previous.attempt.ref
@@ -373,6 +395,7 @@ class AttemptRecords:
                 worker = worker_record(db, ref.worker_id)
                 assert worker is not None
                 _project(db, worker.project, attempt.revision)
+                self._check_handoff(db, attempt)
             if update != previous:
                 db.execute(
                     "UPDATE managed_attempts SET process_state=?, native_state=?, "

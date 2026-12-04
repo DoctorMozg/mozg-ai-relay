@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
@@ -72,6 +74,7 @@ class SupervisorDeps:
         keeper.inspect()
     )
     closing: Callable[[AttemptRef], bool] = lambda _: False
+    launch_gate: Callable[[], AbstractContextManager[object]] = nullcontext
 
 
 @dataclass
@@ -139,6 +142,7 @@ class ManagedSupervisor:
         worker_id: str,
         operation_id: str,
         scope: MutationScope,
+        connection: sqlite3.Connection | None = None,
     ) -> str:
         result = self.attempts.start_worker(
             project,
@@ -147,8 +151,9 @@ class ManagedSupervisor:
             operation_id=operation_id,
             scope=scope,
             owner=self._owner,
+            connection=connection,
         )
-        if result.created:
+        if result.created and connection is None:
             self.deps.notify(project)
         (job,) = result.jobs
         return job
@@ -270,10 +275,11 @@ class ManagedSupervisor:
             handed_off = replace(
                 row, stage=LaunchStage.HANDED_OFF, deadline=self.deps.now() + _WAIT_S
             )
-            if not self._save(project, row, handed_off):
-                return
-            row = handed_off
-            keeper.start()
+            with self.deps.launch_gate():
+                if not self._save(project, row, handed_off):
+                    return
+                row = handed_off
+                keeper.start()
         except (RelayError, OSError, ValueError):
             if row.stage is LaunchStage.HANDED_OFF:
                 self._observe(project, row)

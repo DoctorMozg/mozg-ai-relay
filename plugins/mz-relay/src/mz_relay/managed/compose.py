@@ -27,6 +27,7 @@ from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegis
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.managed.team_data import CurrentAttempt
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
 from mz_relay.service import RelayService
@@ -154,10 +155,20 @@ class _CoordinatedRecords(ManagedRecords):
 
 
 class _CoordinatedAttempts(AttemptRecords):
-    def __init__(self, records: ManagedRecords, lock: _ProjectGate, store: Store) -> None:
+    def __init__(
+        self,
+        records: ManagedRecords,
+        lock: _ProjectGate,
+        store: Store,
+        handoff: Callable[[sqlite3.Connection, AttemptRef], None],
+    ) -> None:
         super().__init__(records)
         self._lock = lock
         self._store = store
+        self._handoff = handoff
+
+    def _check_handoff(self, db: sqlite3.Connection, attempt: CurrentAttempt) -> None:
+        self._handoff(db, attempt.ref)
 
     def transition(self, previous: AttemptStatus, update: AttemptStatus, now: float) -> bool:
         with self._lock:
@@ -210,7 +221,12 @@ class ManagedRuntime:
         )
         self.records = _CoordinatedRecords(raw_records.board_db, self.archive)
         self.identity = ManagedIdentity(self.records, self._load)
-        self.attempts = _CoordinatedAttempts(self.records, self.project_lock, deps.store)
+        self.attempts = _CoordinatedAttempts(
+            self.records,
+            self.project_lock,
+            deps.store,
+            lambda db, ref: self.control.board_wakes.check_handoff(db, ref),
+        )
         self._restart: ContextVar[RestartApproval | None] = ContextVar("restart", default=None)
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
@@ -231,6 +247,7 @@ class ManagedRuntime:
                 online=self._online,
                 inspect=self._inspect_keeper,
                 closing=deps.store.managed_closing,
+                launch_gate=lambda: self.project_lock,
             ),
         )
         self.control = ProjectControl(
@@ -406,6 +423,8 @@ class ManagedRuntime:
 
     def reconcile(self, service: RelayService) -> None:
         with self.project_lock:
+            if self.control.board_wakes.drain():
+                self._notify("board")
             if self.control.drain(service.dispatch_to_worker):
                 self._notify("outbox")
         with self.records.connect() as db:
