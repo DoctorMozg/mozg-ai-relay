@@ -181,20 +181,6 @@ class TestPullLease:
             assert (leased, pulled) in ((True, False), (False, True))
             assert row(store, n).status is (Status.LEASED if leased else Status.DELIVERED)
 
-    def test_requeue_inflight_makes_delivering_rows_due_now(self, store: Store) -> None:
-        put(store, 1, Status.DELIVERING)
-        put(store, 2, Status.DELIVERING)
-        put(store, 3, Status.HANDED_OFF)
-
-        requeued = store.requeue_inflight(NOW)
-
-        assert requeued == 2
-        for n in (1, 2):
-            stored = row(store, n)
-            assert (stored.status, stored.next_attempt_at) == (Status.QUEUED, NOW)
-        assert row(store, 3).status is Status.HANDED_OFF
-        assert ids(store.due(NOW, {"bob"})) == [mid(1), mid(2)]
-
     def test_awaiting_ack_lists_delivered_requests_not_yet_acked(self, store: Store) -> None:
         put(store, 1, Status.DELIVERED)
         put(store, 2, Status.HANDED_OFF)

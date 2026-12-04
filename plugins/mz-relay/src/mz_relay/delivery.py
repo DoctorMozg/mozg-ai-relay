@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol, assert_never
@@ -37,6 +38,9 @@ EXPIRING = frozenset({Status.QUEUED, Status.HANDED_OFF, Status.FALLBACK, Status.
 TTL_REASON = "ttl"
 CODEX_NATIVE_CLAIM = "Codex queue attempt in progress"
 CODEX_INTERRUPTED = "Codex queue acceptance unknown after interrupted attempt"
+RETRYABLE_CLAIM = "Retryable delivery attempt in progress"
+UNKNOWN_INTERRUPTED = "Delivery acceptance unknown after interrupted legacy claim"
+INTERRUPTED_CLAIMS = frozenset({CODEX_INTERRUPTED, UNKNOWN_INTERRUPTED})
 
 
 class Outcome(StrEnum):
@@ -70,6 +74,7 @@ class DeliveryJob:
     binding: DeliveryBinding
     now: float
     attempt_id: str | None = None
+    codex_thread_owner: Callable[[str], str | None] | None = None
 
 
 class HarnessAdapter(Protocol):
@@ -183,11 +188,7 @@ class DeliveryEngine:
                     swept += 1
         for row in store.with_status(frozenset({Status.DELIVERING})):
             if row.lease_until is not None and row.lease_until <= now:
-                change = (
-                    self._interrupted_codex_claim(now)
-                    if row.reason == CODEX_NATIVE_CLAIM
-                    else StatusChange(Status.QUEUED, next_attempt_at=now)
-                )
+                change = self._interrupted_claim(row, now)
                 if self._write(row, change, Status.DELIVERING, "claim expiry"):
                     log.warning(
                         "claim on %s to %s expired after %.0f s; now %s",
@@ -209,19 +210,28 @@ class DeliveryEngine:
         return self._deps.store.earliest_due(WAKEUP_STATUSES, names)
 
     def recover(self) -> int:
-        """Recover rows a previous daemon left DELIVERING; run once at daemon start."""
+        """Recover interrupted claims at startup and return the number safe to requeue."""
         store, now = self._deps.store, self._deps.clock.now()
+        requeued = 0
         for row in store.with_status(frozenset({Status.DELIVERING})):
-            if row.reason == CODEX_NATIVE_CLAIM:
-                self._write(
-                    row, self._interrupted_codex_claim(now), Status.DELIVERING, "Codex recovery"
-                )
-        return store.requeue_inflight(now)
+            change = self._interrupted_claim(row, now)
+            if self._write(row, change, Status.DELIVERING, "claim recovery"):
+                requeued += int(change.status is Status.QUEUED)
+                log.info("recovered interrupted claim for %s as %s", row.envelope.id, change.status)
+        return requeued
 
     @staticmethod
-    def _interrupted_codex_claim(now: float) -> StatusChange:
+    def _interrupted_claim(row: StoredMessage, now: float) -> StatusChange:
+        # A managed attempt ID was already persisted before static claims recorded their route.
+        if row.reason == RETRYABLE_CLAIM or (
+            row.reason != CODEX_NATIVE_CLAIM
+            and row.envelope.to.startswith(MANAGED_PREFIX)
+            and row.delivery_attempt_id is not None
+        ):
+            return StatusChange(Status.QUEUED, next_attempt_at=now)
+        reason = CODEX_INTERRUPTED if row.reason == CODEX_NATIVE_CLAIM else UNKNOWN_INTERRUPTED
         return StatusChange(
-            Status.HANDED_OFF, reason=CODEX_INTERRUPTED, next_attempt_at=now, handed_off_at=now
+            Status.HANDED_OFF, reason=reason, next_attempt_at=now, handed_off_at=now
         )
 
     def _adapter(self, harness: Harness) -> HarnessAdapter:
@@ -235,9 +245,25 @@ class DeliveryEngine:
     def _guarded(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
         # Worker boundary: one bad row must not skip the rest of the harness's rows.
         try:
-            if row.status is Status.HANDED_OFF:
-                return self._confirm(roster, adapter, row)
-            return self._deliver(roster, adapter, row)
+            spec = roster.get(row.envelope.to)
+            store = self._deps.store
+            static_codex = spec.harness is Harness.CODEX and not spec.name.startswith(
+                MANAGED_PREFIX
+            )
+            with store.codex_cutover_lock if static_codex else nullcontext():
+                route = store.codex_cutover_for(spec.name) if static_codex else None
+                if row.reason in INTERRUPTED_CLAIMS and (
+                    not static_codex or (route is not None and route.source == spec.name)
+                ):
+                    # A replacement route cannot establish acceptance on the old route.
+                    change = StatusChange(Status.HANDED_OFF, reason=row.reason)
+                    return int(self._write(row, change, Status.HANDED_OFF, "fenced claim"))
+                if route is not None and route.source == spec.name:
+                    change = StatusChange(row.status, reason="Codex identity retired by operator")
+                    return int(self._write(row, change, row.status, "retired Codex route"))
+                if row.status is Status.HANDED_OFF:
+                    return self._confirm(roster, adapter, row)
+                return self._deliver(roster, adapter, row)
         except Exception as exc:
             self._defer_faulty(row, exc)
             return 0
@@ -267,7 +293,7 @@ class DeliveryEngine:
                 return int(self._write(row, change, Status.QUEUED, "ttl before Codex claim"))
             claim = StatusChange(
                 Status.DELIVERING,
-                reason=CODEX_NATIVE_CLAIM if attempt.static_codex else None,
+                reason=CODEX_NATIVE_CLAIM if attempt.static_codex else RETRYABLE_CLAIM,
                 lease_until=now + CLAIM_S,
                 delivery_attempt_id=current,
             )
@@ -281,6 +307,9 @@ class DeliveryEngine:
             binding=binding,
             now=now,
             attempt_id=current,
+            codex_thread_owner=(
+                self._deps.store.codex_thread_owner if attempt.static_codex else None
+            ),
         )
         try:
             result = adapter.deliver(job)
@@ -334,6 +363,14 @@ class DeliveryEngine:
                 return None
             reg = self._deps.store.latest_delivery_registration(spec.name, current)
         attempt = _Attempt(row, spec, adapter, reg, None, current)
+        route = self._deps.store.codex_cutover_for(spec.name) if attempt.static_codex else None
+        if route is not None and route.destination == spec.name:
+            if reg is None and row.status is Status.QUEUED:
+                return attempt
+            binding = adapter.validate_binding(spec, None)
+            if binding is not None:
+                binding = replace(binding, data={**binding.data, "native_id": route.native_id})
+            return replace(attempt, binding=binding)
         if reg is None:
             return (
                 attempt
@@ -371,6 +408,8 @@ class DeliveryEngine:
 
     def _apply(self, attempt: _Attempt, result: DeliveryResult, expected: Status) -> None:
         row, now = attempt.row, self._deps.clock.now()
+        if row.reason in INTERRUPTED_CLAIMS and result.outcome is not Outcome.CONFIRMED:
+            result = DeliveryResult(Outcome.HANDED_OFF, row.reason or "")
         what = f"outcome {result.outcome}"
         key = (row.envelope.source, row.envelope.id)
         deferred_before = key in self._deferred
@@ -450,8 +489,12 @@ class DeliveryEngine:
         )
 
     def _unreachable(self, attempt: _Attempt, detail: str, expected: Status) -> None:
+        row = attempt.row
+        if row.reason in INTERRUPTED_CLAIMS:
+            self._apply(attempt, DeliveryResult(Outcome.HANDED_OFF), expected)
+            return
         store, now = self._deps.store, self._deps.clock.now()
-        env = attempt.row.envelope
+        env = row.envelope
         change = StatusChange(Status.QUEUED, reason=unreachable_reason(env.to, detail))
         if not self._write(attempt.row, change, expected, f"outcome {Outcome.UNREACHABLE}"):
             return
