@@ -791,7 +791,9 @@ def _records(result: Mapping[str, object], key: str) -> list[dict[str, object]]:
 
 
 def _presence(agent: Mapping[str, object]) -> str:
-    return "online" if agent.get("online") else "offline"
+    presence = "online" if agent.get("online") else "offline"
+    wake = agent.get("wake")
+    return presence if wake is None else f"{presence} (wake {wake})"
 
 
 def _route(msg: Mapping[str, object]) -> str:
