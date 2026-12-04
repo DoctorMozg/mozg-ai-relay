@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from os import getpid
 
 import pytest
 from mz_relay import __version__
@@ -18,8 +19,7 @@ from mz_relay.managed.records import ManagedRecords
 from mz_relay.roster import Harness
 from mz_relay.service import ConnState, ProjectDispatch, RelayService, ServiceDeps
 from relay_rig import PROC_WAIT_S, ServiceRig, wait_until
-from test_daemon_managed_ui import launch_ui
-from test_daemon_managed_ui import managed_home as managed_home
+from test_daemon_managed_ui import home_for, launch_ui
 from test_daemon_managed_ui import operator_tty as operator_tty
 from test_managed_control import (
     OPERATOR,
@@ -27,13 +27,13 @@ from test_managed_control import (
     TICKET,
     ManagedFiles,
     call,
+    catalog,
     post,
     worker_specs,
 )
 from test_managed_control import managed_files as managed_files
 from test_managed_daemon import OfflineRuntime, boot_team, logical_dispatches
 from test_managed_daemon import runtime as runtime
-from test_relayd_lifecycle import Home
 
 PROJECT = "team"
 OPERATION = "dispatch-ticket"
@@ -412,9 +412,10 @@ def test_drain_rechecks_gate_before_sending_an_ungated_dispatch(
 
 
 def test_signed_in_browser_approval_allows_exactly_one_dispatch(
-    runtime: OfflineRuntime, managed_home: Home, operator_tty: int, relay_env: dict[str, str]
+    runtime: OfflineRuntime, operator_tty: int, relay_env: dict[str, str]
 ) -> None:
     files = runtime.files
+    home = home_for(files, relay_env)
     files.edit_config(
         "[orchestrators.alice]",
         "[orchestrators.alice]\nhuman_decisions = true\ndispatch_approval = true",
@@ -431,9 +432,10 @@ def test_signed_in_browser_approval_allows_exactly_one_dispatch(
             "operation_id": OPERATION,
         }
         with (
-            launch_ui(managed_home, operator_tty, standalone=True) as ui,
+            launch_ui(home, operator_tty, standalone=True, shared_daemon=True) as ui,
             files.mcp(files.orchestrator(relay_env)) as mcp,
         ):
+            assert {"decision_request", "project_dispatch"} <= catalog(mcp)
             pending = call(
                 mcp,
                 "decision_request",
@@ -463,3 +465,6 @@ def test_signed_in_browser_approval_allows_exactly_one_dispatch(
             snapshot = effects(records)
             assert snapshot.outbox_count == snapshot.mutation_count == 1
             assert logical_dispatches(files) == expected
+        assert ui.process.poll() is not None
+        with files.client() as relay:
+            assert relay.call("status", {})["pid"] == getpid()
