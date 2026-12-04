@@ -255,21 +255,21 @@ test("continues a requested project page from the fresh cursor after reconciliat
   assert.equal(view.getState().loadingProjects, false);
 });
 
-test("discards a selected project response after the catalog becomes unavailable", async () => {
+test("discards a selected project response when managed setup is removed", async () => {
   const { view, request, requests } = await started();
   const refresh = view.refreshProjects();
   const catalog = await request();
   const select = view.selectProject("harbor");
   const project = await request({ project: "harbor" });
 
-  catalog.reject(Object.assign(new Error("managed UI is unavailable"), { status: 404 }));
+  catalog.reject(Object.assign(new Error("missing managed.toml"), { status: 404, code: "managed_setup_required" }));
   await refresh;
-  assert.equal(view.getState().status, "unavailable");
+  assert.equal(view.getState().status, "setup");
   project.resolve(snapshot("harbor", { workers: [worker("mz-worker-harbor")] }));
   await select;
 
   const state = view.getState();
-  assert.equal(state.status, "unavailable");
+  assert.equal(state.status, "setup");
   assert.equal(state.projectId, null);
   assert.equal(state.snapshot, null);
   assert.deepEqual(state.projects, []);
@@ -894,7 +894,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -930,6 +930,7 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
       requests.push(request);
       if (!project && !after) {
         if (catalogError) return json({ error: catalogError.error }, catalogError.status);
+        if (catalogEmpty) return json(projects([], null, head));
         return json(paginated ? projects(["atlas"], "atlas", head) : projects(["atlas", "harbor"], null, head));
       }
       if (!project && after === "atlas" && paginated) return json(projects(["harbor"], null, head));
@@ -955,8 +956,9 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
     }
     if (url.pathname === "/api/state") {
       return json({
-        status: { agents: [], extensions: ["board", "notes"], pid: 42, version: "fixture" },
-        peers: { agents: [] }, log: { messages: [logRow()] }, held: { messages: [held] }, head,
+        status: { agents: [{ name: "roster-agent", online: true }], extensions: ["board", "notes"], pid: 42, version: "fixture" },
+        peers: { agents: [{ name: "roster-agent", label: "personal", harness: "codex", role: "builder" }] },
+        log: { messages: [logRow()] }, held: { messages: [held] }, head,
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
@@ -1386,22 +1388,29 @@ test("renders explicit inbox and other-channel receipts and leaves unknown sende
   }
 });
 
-test("shows absent managed configuration as unavailable and preserves capability errors", browserOnly, async (t) => {
-  for (const [status, code, message] of [
-    [404, "not_found", "managed configuration is unavailable"],
-    [403, "unauthorized", "operator capability required"],
-  ]) {
-    const { url } = await serveUi(t, { catalogError: { status, error: { code, message } } });
+for (const [label, catalogError, notice, controls] of [
+  ["setup", { status: 404, error: { code: "managed_setup_required" } }, /managed\.toml/i, false],
+  ["permission denied", { status: 403, error: { code: "bad_token", message: "operator capability required" } }, /operator capability required/i, false],
+  ["failed request", { status: 503, error: { code: "daemon_unavailable", message: "relay fixture offline" } }, /relay fixture offline.*retry/is, false],
+  ["empty catalog", null, /no managed projects yet/i, true],
+]) {
+  test(`keeps the relay Dashboard usable with ${label}`, browserOnly, async (t) => {
+    const ui = await serveUi(t, { catalogError, catalogEmpty: !catalogError });
     const browser = await openChrome(t, chrome);
-    await browser.navigate(url);
+    await browser.navigate(ui.url);
     await browser.until(`!!${nav("dashboard")}`);
     await browser.evaluate(`${nav("dashboard")}.click()`);
-    if (status === 404) {
-      await browser.until(hasText(dashboard, /managed projects are unavailable/i));
-      assert.equal(await browser.evaluate("!!document.querySelector('.managed [role=alert]')"), false);
-    } else {
-      await browser.until("document.querySelector('.managed [role=alert]')?.innerText.includes('operator capability required')");
-      assert.equal(await browser.evaluate(hasText(dashboard, /managed projects are unavailable/i)), false);
+    await browser.until(hasText(dashboard, notice));
+    await browser.until(hasText(dashboard, /roster-agent/));
+    await browser.until(hasText(dashboard, /Ticket: atlas-3/));
+    await browser.until(hasText(dashboard, /Atlas Search.*Harbor CLI/is));
+    assert.equal(await browser.evaluate(hasText(dashboard, /New project/)), controls);
+    if (label === "setup") {
+      ui.setBoardProjects(["harbor"]);
+      ui.emit("ext", 21, { kind: "ext", ext: "board", seq: 21 });
+      await browser.until(`!${hasText(dashboard, /Atlas Search/)}`);
+      await browser.evaluate(`[...${dashboard}.querySelectorAll('button')].find(button => button.textContent.includes('Harbor CLI')).click()`);
+      await browser.until(`${picker}?.value === 'harbor'`);
     }
-  }
-});
+  });
+}

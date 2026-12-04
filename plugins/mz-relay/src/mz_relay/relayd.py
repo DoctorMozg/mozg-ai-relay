@@ -20,6 +20,7 @@ import tomllib
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import FrameType
 
@@ -273,7 +274,7 @@ class RelayDaemon:
             ui, page = None, None
             port = self._cfg.ui_port
             if port is not None:
-                config = UiConfig(self._connect_ui, new_token(), bundled_static(), self._managed_ui)
+                config = relay_ui_config(self._paths, self._connect_ui)
                 try:
                     ui = cleanup.enter_context(UiServer(config, port))
                 except OSError as exc:
@@ -317,27 +318,6 @@ class RelayDaemon:
         client = RelayClient(self._paths.socket)
         client.connect(client="cli")
         return client
-
-    def _managed_ui(self, action: str, args: Mapping[str, object]) -> dict[str, object]:
-        proof = _operator_proof(self._paths)
-        request = {"action": action, "args": dict(args), "operator_credential": proof}
-        with contextlib.closing(self._connect_ui()) as client:
-            if action not in {"save", "export", "restore"}:
-                return client.call("managed_human", request)
-            try:
-                return client.call("managed_human", request, timeout_s=ARCHIVE_RESPONSE_TIMEOUT_S)
-            except DaemonUnavailable:
-                # The relay may finish a mutation after its caller loses the reply.
-                log.warning("response lost during archive action %s; outcome is unknown", action)
-                if action == "restore":
-                    raise RelayError(
-                        "restore_outcome_unknown",
-                        "Restore may still finish. Retry with the same archive and operation ID.",
-                    ) from None
-                raise RelayError(
-                    "archive_outcome_unknown",
-                    "Archive may still finish. Retry with the same project and operation ID.",
-                ) from None
 
     def _background_threads(self, server: _Server) -> list[threading.Thread]:
         accept = threading.Thread(
@@ -532,10 +512,39 @@ def _peer_uid(sock: socket.socket) -> int:
     return int(uid)
 
 
+def relay_ui_config(paths: Paths, connect: Callable[[], RelayClient]) -> UiConfig:
+    """Use the same server-side operator capability for either UI launcher."""
+    return UiConfig(connect, new_token(), bundled_static(), partial(_managed_ui, paths, connect))
+
+
+def _managed_ui(
+    paths: Paths, connect: Callable[[], RelayClient], action: str, args: Mapping[str, object]
+) -> dict[str, object]:
+    proof = _operator_proof(paths)
+    request = {"action": action, "args": dict(args), "operator_credential": proof}
+    with contextlib.closing(connect()) as client:
+        if action not in {"save", "export", "restore"}:
+            return client.call("managed_human", request)
+        try:
+            return client.call("managed_human", request, timeout_s=ARCHIVE_RESPONSE_TIMEOUT_S)
+        except DaemonUnavailable:
+            # The relay may finish a mutation after its caller loses the reply.
+            log.warning("response lost during archive action %s; outcome is unknown", action)
+            if action == "restore":
+                raise RelayError(
+                    "restore_outcome_unknown",
+                    "Restore may still finish. Retry with the same archive and operation ID.",
+                ) from None
+            raise RelayError(
+                "archive_outcome_unknown",
+                "Archive may still finish. Retry with the same project and operation ID.",
+            ) from None
+
+
 def _operator_proof(paths: Paths) -> str:
     config = _read_private(paths.config_dir / "managed.toml", "managed.toml", _MAX_CONFIG)
     if config is None:
-        raise RelayError("not_found", "managed UI is unavailable")
+        raise RelayError("managed_setup_required", "managed.toml is required for managed mode")
     try:
         name: object = tomllib.loads(config.decode("utf-8")).get("operator_capability")
     except (ValueError, RecursionError):

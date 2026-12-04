@@ -73,6 +73,8 @@ CONTENT_TYPES = {
 ERROR_STATUS = {
     "bad_token": HTTPStatus.FORBIDDEN,
     "conflict": HTTPStatus.CONFLICT,
+    "managed_config_invalid": HTTPStatus.FORBIDDEN,
+    "managed_setup_required": HTTPStatus.NOT_FOUND,
     "not_found": HTTPStatus.NOT_FOUND,
     "not_held": HTTPStatus.CONFLICT,
     "not_allowed": HTTPStatus.FORBIDDEN,
@@ -290,7 +292,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _managed(self, action: str, args: Mapping[str, object]) -> None:
         call = self.server.cfg.managed
         if call is None:
-            raise _Refused(HTTPStatus.NOT_FOUND, "managed UI is unavailable")
+            raise RelayError("managed_setup_required", "managed mode requires local setup")
         if "operator_credential" in args:
             raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed UI arguments")
         self._json(HTTPStatus.OK, call(action, args))

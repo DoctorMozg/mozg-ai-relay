@@ -235,6 +235,40 @@ function Inbox({ inbox, onAck, onReply }) {
     </section>`;
 }
 
+function DashboardBoard({ tick, onOpenBoard }) {
+  const [projects, setProjects] = useState(null);
+  const [error, setError] = useState(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    api("/api/ext/board/overview", {}).then(({ projects }) => {
+      if (!current) return;
+      setProjects(projects);
+      setError(null);
+    }, (error) => {
+      if (!current) return;
+      setProjects(null);
+      setError(error.message);
+    });
+    return () => { current = false; };
+  }, [tick, retry]);
+
+  return html`
+    <section class="panel">
+      <h2>Board projects</h2>
+      ${!projects && !error && html`<p class="muted" role="status">Loading Board projects…</p>`}
+      ${error && html`<p class="error" role="alert">${error} <button onClick=${() => setRetry((n) => n + 1)}>Retry Board</button></p>`}
+      ${projects?.length === 0 && html`<p class="muted">No Board projects yet.</p>`}
+      ${projects?.length > 0 && html`<ul class="dashboard-projects">
+        ${projects.map(({ name, title, archived }) => html`
+          <li key=${name}>
+            <button class="link" onClick=${() => onOpenBoard(name)}>${title} (${name})</button>
+            ${archived && html`<span class="muted"> · archived</span>`}
+          </li>`)}
+      </ul>`}
+    </section>`;
+}
+
 function App() {
   const [model, setModel] = useState(emptyModel);
   const [inbox, setInbox] = useState([]);
@@ -330,6 +364,7 @@ function App() {
     if (name === "board" && tab !== "board") setBoardTarget(null);
     setTab(name);
   };
+  const openBoardFromDashboard = extensionTabs.includes("board") ? openBoard : null;
   return html`
     <header class="app-header">
       <h1>mz-relay</h1>
@@ -343,7 +378,14 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
+        <${ManagedView} controller=${dashboard} onOpenBoard=${openBoardFromDashboard} relayOverview=${html`
+          <div class="managed-grid">
+            <${Timeline} log=${model.log} agents=${model.agents} />
+            <div class="managed-context">
+              <${Agents} agents=${model.agents} />
+              ${openBoardFromDashboard && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardFromDashboard} />`}
+            </div>
+          </div>`} />
       </main>`}
     ${tab === "board" && html`
       <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}

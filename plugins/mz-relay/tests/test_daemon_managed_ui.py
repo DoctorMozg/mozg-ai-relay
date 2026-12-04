@@ -22,7 +22,6 @@ from urllib.parse import unquote, urlsplit
 import pytest
 from mz_relay import relayd
 from mz_relay.client import RelayClient
-from mz_relay.clock import SystemClock
 from mz_relay.envelope import Envelope, Kind, Status
 from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
@@ -278,7 +277,9 @@ def operator_tty() -> Iterator[int]:
 
 
 @contextmanager
-def launch_ui(home: Home, terminal: int, *, port_kind: str = "default") -> Iterator[DaemonUi]:
+def launch_ui(
+    home: Home, terminal: int, *, port_kind: str = "default", standalone: bool = False
+) -> Iterator[DaemonUi]:
     record = home.path / "browser-handoff.json"
     process: subprocess.Popen[bytes] | None = None
     try:
@@ -292,9 +293,10 @@ def launch_ui(home: Home, terminal: int, *, port_kind: str = "default") -> Itera
                     candidate.bind(("127.0.0.1", 0))
                     port = int(candidate.getsockname()[1])
             args = () if port_kind == "default" else ("--ui-port", str(port))
+            command = ("ui",) if standalone else ("daemon", "--ui", *args)
             with stdout.open("wb") as out, stderr.open("wb") as err:
                 child = subprocess.Popen(
-                    [str(BIN), "daemon", "--ui", *args],
+                    [str(BIN), *command],
                     env=home.env,
                     stdin=terminal,
                     stdout=out,
@@ -318,8 +320,9 @@ def launch_ui(home: Home, terminal: int, *, port_kind: str = "default") -> Itera
             assert url.port == port if port else url.port > 0
             token = url.query.removeprefix("token=")
             assert token not in str(page)
-            with closing(home.connect(process)) as relay:
-                assert relay.call("status", {})["pid"] == process.pid
+            if not standalone:
+                with closing(home.connect(process)) as relay:
+                    assert relay.call("status", {})["pid"] == process.pid
             yield DaemonUi(Browser(url.port), process, stdout, stderr, token, page)
             return
         pytest.fail("fixed UI port was claimed during startup in all three attempts")
@@ -529,11 +532,55 @@ def test_missing_managed_configuration_is_distinct_from_invalid_credentials(
     browser = signed_in_ui.browser
     config_dir = managed_files.paths.config_dir
     (config_dir / "operator.key").write_text("invalid proof\n")
-    browser.expect(403, MANAGED)
+    denied = browser.expect(403, MANAGED)
+    assert wire_object(denied["error"])["code"] == "bad_token"
     (config_dir / "managed.toml").unlink()
     browser.expect(401, MANAGED, headers={"Cookie": ""})
     response = browser.expect(404, MANAGED)
-    assert wire_object(response["error"])["code"] == "not_found"
+    assert wire_object(response["error"])["code"] == "managed_setup_required"
+
+
+def test_standalone_ui_uses_the_existing_daemons_operator_route(
+    managed_home: Home, operator_tty: int
+) -> None:
+    daemon = managed_home.start()
+    managed_home.connect(daemon).close()
+    with launch_ui(managed_home, operator_tty, standalone=True) as ui:
+        ui.browser.expect(401, MANAGED)
+        ui.sign_in()
+        browser = ui.browser
+        assert browser.ok(MANAGED)["projects"] == []
+        browser.expect(403, f"{MANAGED}/create", CREATE, headers={"Origin": "http://other.example"})
+        browser.expect(400, f"{MANAGED}/create", {**CREATE, "operator_credential": "browser-proof"})
+        assert browser.ok(f"{MANAGED}/create", CREATE)["project_id"] == "team"
+        assert rows(browser.ok(MANAGED), "projects")[0]["project_id"] == "team"
+        (managed_home.path / "operator.key").unlink()
+        browser.expect(403, MANAGED)
+        browser.expect(403, f"{MANAGED}/create", CREATE)
+        assert daemon.poll() is None
+    assert OPERATOR not in ui.stdout.read_text()
+    assert OPERATOR not in ui.stderr.read_text()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])
+def test_static_ui_keeps_relay_and_board_available(
+    managed_home: Home, managed_files: ManagedFiles, operator_tty: int, standalone: bool
+) -> None:
+    managed_files.config.unlink()
+    if standalone:
+        managed_home.connect(managed_home.start()).close()
+    with launch_ui(managed_home, operator_tty, standalone=standalone) as ui:
+        ui.sign_in()
+        browser = ui.browser
+        response = browser.expect(404, MANAGED)
+        assert wire_object(response["error"])["code"] == "managed_setup_required"
+        browser.expect(404, f"{MANAGED}/create", CREATE)
+        state = browser.ok("/api/state")
+        assert "alice" in {agent["name"] for agent in rows(wire_object(state["peers"]), "agents")}
+        assert rows(wire_object(state["log"]), "messages") == []
+        browser.ok("/api/ext/board/create_project", {"name": "static-board"})
+        projects = rows(browser.ok("/api/ext/board/overview", {}), "projects")
+        assert [project["name"] for project in projects] == ["static-board"]
 
 
 def test_dashboard_keeps_dispatch_sender_and_inbox_receipt_after_ack(
@@ -1017,7 +1064,6 @@ def test_operator_can_resave_a_large_team_from_multiple_definition_pages(
 def test_archive_bridge_uses_a_separate_response_budget_and_keeps_retry_identity(
     action: str, managed_files: ManagedFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    daemon = relayd.RelayDaemon(relayd.DaemonConfig(managed_files.paths, SystemClock()), {})
     client = RelayClient(managed_files.paths.socket)
     calls: list[tuple[str, Mapping[str, object], float | None]] = []
 
@@ -1030,8 +1076,9 @@ def test_archive_bridge_uses_a_separate_response_budget_and_keeps_retry_identity
         return {"project_id": "team"}
 
     monkeypatch.setattr(client, "call", call)
-    monkeypatch.setattr(daemon, "_connect_ui", lambda: client)
-    assert daemon._managed_ui("list", {}) == {"project_id": "team"}
+    managed = relayd.relay_ui_config(managed_files.paths, lambda: client).managed
+    assert managed is not None
+    assert managed("list", {}) == {"project_id": "team"}
     payload = {"operation_id": f"test-{action}"}
     if action == "restore":
         payload["archive"] = "e30="
@@ -1040,9 +1087,9 @@ def test_archive_bridge_uses_a_separate_response_budget_and_keeps_retry_identity
         payload["project"] = "team"
         code, match = "archive_outcome_unknown", "same project and operation ID"
     with pytest.raises(RelayError, match=match) as lost:
-        daemon._managed_ui(action, payload)
+        managed(action, payload)
     assert lost.value.code == code
-    assert daemon._managed_ui(action, payload) == {"project_id": "team"}
+    assert managed(action, payload) == {"project_id": "team"}
     assert calls[0][2] is None
     _, _, timeout = calls[1]
     assert timeout is not None

@@ -34,7 +34,7 @@ export function createManagedDashboard({ api }) {
     projects: [], projectCursor: null, projectId: null, snapshot: null,
     status: "idle", stream: "connecting",
     catalogRebuildError: null, catalogPageError: null, projectError: null,
-    loadingProjects: false, loadingWorkers: false,
+    catalogLoaded: false, loadingProjects: false, loadingWorkers: false,
     missingProjectId: null,
   };
   const listeners = new Set();
@@ -55,7 +55,7 @@ export function createManagedDashboard({ api }) {
     const { catalogRebuildError, catalogPageError, projectError, ...view } = state;
     const error = activeReadError();
     return {
-      ...view, error, status: error ? "error" : view.status,
+      ...view, error, status: error?.status ?? (error ? "error" : view.status),
       retrying: pendingRetries.has(error), canLoadMoreWorkers: canLoadMoreWorkers(),
     };
   }
@@ -65,6 +65,24 @@ export function createManagedDashboard({ api }) {
     if (!listeners.size) return;
     const view = getState();
     for (const listener of listeners) listener(view);
+  }
+
+  function resetForAccessError(error) {
+    const needsSetup = error.code === "managed_setup_required";
+    const denied = error.status === 401 || error.code === "bad_token" || error.code === "managed_config_invalid";
+    if (!needsSetup && !denied) return false;
+    ++catalogRequest;
+    ++snapshotGeneration;
+    pendingCatalogPage = false;
+    pendingActionProject = null;
+    update({
+      status: needsSetup ? "setup" : "denied",
+      catalogRebuildError: denied ? { ...readError(error, reconcile), status: "denied" } : null,
+      catalogPageError: null, projectError: null,
+      projects: [], projectId: null, projectCursor: null, snapshot: null,
+      catalogLoaded: false, loadingProjects: false, loadingWorkers: false, missingProjectId: null,
+    });
+    return true;
   }
 
   async function readSnapshot(projectId, after) {
@@ -106,6 +124,7 @@ export function createManagedDashboard({ api }) {
       if (current()) update({ snapshot, status: "ready" });
     } catch (error) {
       if (!current()) return;
+      if (resetForAccessError(error)) return;
       if (background && isTransientRead(error)) update({ status: "ready" });
       else {
         const retry = error.status === 404 || error.code === "not_found" ? reconcile : refresh;
@@ -160,7 +179,7 @@ export function createManagedDashboard({ api }) {
       const pendingSnapshot = pendingSnapshotGeneration === snapshotGeneration;
       const reloadProject = !after || (recovered && !state.snapshot && !pendingSnapshot);
       update({
-        projects, projectCursor: cursor, missingProjectId,
+        projects, projectCursor: cursor, missingProjectId, catalogLoaded: true,
         ...(!after ? { catalogRebuildError: null } : {}),
         ...(!after || recovered ? { catalogPageError: null } : {}),
       });
@@ -177,16 +196,8 @@ export function createManagedDashboard({ api }) {
       }
     } catch (error) {
       if (request === catalogRequest) {
-        if (!after && error.status === 404) {
-          pendingCatalogPage = false;
-          ++snapshotGeneration;
-          update({
-            status: "unavailable", catalogRebuildError: null, catalogPageError: null, projectError: null,
-            projects: [], projectId: null, projectCursor: null,
-            snapshot: null, loadingWorkers: false, missingProjectId: null,
-          });
-        }
-        else if (after) {
+        if (resetForAccessError(error)) return;
+        if (after) {
           update({ catalogPageError: { ...readError(error, () => loadCatalog(after)), after } });
         } else {
           update({ catalogRebuildError: readError(error, () => loadCatalog()) });
@@ -241,6 +252,7 @@ export function createManagedDashboard({ api }) {
       });
     } catch (error) {
       if (generation !== snapshotGeneration) return;
+      if (resetForAccessError(error)) return;
       if (isConflict(error)) return fetchSnapshot(projectId, { firstPageOnly: true });
       update({ projectError: { ...readError(error, loadMoreWorkers), after: snapshot.next_cursor } });
     } finally {
@@ -569,7 +581,7 @@ function watchActivity(dashboard) {
 }
 
 // App shares its controller. Standalone consumers can provide the same API and action slot.
-export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions }) {
+export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions, relayOverview }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
   const controls = renderActions ? null : dashboard.actionControls;
   const [actionState, setActionState] = useState(() => controls?.getState());
@@ -609,10 +621,11 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
   }, [state.projectId, onProjectChange]);
   const { projectId, snapshot, status } = state;
   const data = snapshot && projectActivity(snapshot);
+  const canManage = state.catalogLoaded;
   const openTicket = onOpenBoard && ((ticketId) => onOpenBoard(projectId, ticketId));
   return html`
     <div class="managed">
-      ${(state.projects.length > 0 || state.projectCursor || renderActions || data) && html`
+      ${(state.projects.length > 0 || state.projectCursor || (canManage && renderActions) || data) && html`
         <section class="managed-project" aria-label="Project overview">
           <div class="managed-toolbar">
             ${data && html`<h2>${snapshot.title ?? projectId}</h2>`}
@@ -629,14 +642,20 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
           </div>
           ${data && html`<${ProjectOverview} data=${data} partialTeam=${Boolean(snapshot.next_cursor)} />`}
         </section>`}
-      ${controls && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
+      ${controls && canManage && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
         state=${actionState} projectId=${projectId} snapshot=${snapshot}
         loading=${!snapshot && (status === "idle" || status === "loading")} />`}
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
       ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
-      ${state.error && html`<p role="alert" class="error">${state.error.message}
+      ${state.error && html`<p role="alert" class="error">
+        ${status === "denied" ? "Managed access denied. Check the local operator capability. " : ""}${state.error.message}
         <button disabled=${state.retrying} onClick=${dashboard.retry}>Retry</button></p>`}
-      ${status === "unavailable" && html`<p class="panel">Managed projects are unavailable in this relay session.</p>`}
+      ${status === "setup" && html`
+        <section class="panel dashboard-setup">
+          <h2>Set up Managed Relay</h2>
+          <p>To launch managed workers, enable Board and Notes in <code>roster.toml</code> and put an owner-only <code>managed.toml</code> beside it. Configure a local repository, harness profile and operator capability, then restart relayd.</p>
+          <button onClick=${dashboard.refreshProjects}>Check setup</button>
+        </section>`}
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
       ${(status === "idle" || status === "loading") && html`<p class="panel muted" role="status">Loading ${projectId ? "project" : "projects"}…</p>`}
       ${data && html`
@@ -649,5 +668,6 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
               onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
           </div>
         </div>`}
+      ${!data && relayOverview}
     </div>`;
 }
