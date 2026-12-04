@@ -109,6 +109,7 @@ class UiConfig:
     token: str
     static: Traversable
     managed: Callable[[str, Mapping[str, object]], dict[str, object]] | None = None
+    operator_proof: Callable[[], str] | None = None
 
     def __post_init__(self) -> None:
         if len(self.token) < 32:
@@ -269,10 +270,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             }
             if body.get("in_reply_to"):
                 args["in_reply_to"] = body["in_reply_to"]
-            self._json(HTTPStatus.OK, self._relay("send_as_user", args))
+            self._json(HTTPStatus.OK, self._operator_relay("send_as_user", args))
         elif path == "/api/decide":
             args = {k: body[k] for k in ("source", "id", "decision", "reason") if k in body}
-            result = self._relay("decide", args)
+            if args.get("decision") == "approve":
+                result = self._operator_relay("decide", args)
+            else:
+                result = self._relay("decide", args)
             log.info("user decided %s on %s from the UI", args.get("decision"), args.get("id"))
             self._json(HTTPStatus.OK, result)
         elif path == "/api/inbox":
@@ -349,6 +353,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _relay(self, op: str, args: Mapping[str, object]) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
             return relay.call(op, args)
+
+    def _operator_relay(self, op: str, args: Mapping[str, object]) -> dict[str, object]:
+        """Offer local proof when available so relayd can authorize restricted routes."""
+        read_proof = self.server.cfg.operator_proof
+        if read_proof is not None:
+            try:
+                proof = read_proof()
+            except RelayError as exc:
+                # Ordinary routes need no proof. The daemon rejects restricted routes itself.
+                log.debug("UI operator capability unavailable: %s", exc.code)
+            else:
+                args = {**args, "operator_credential": proof}
+        return self._relay(op, args)
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:

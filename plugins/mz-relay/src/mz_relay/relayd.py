@@ -514,13 +514,19 @@ def _peer_uid(sock: socket.socket) -> int:
 
 def relay_ui_config(paths: Paths, connect: Callable[[], RelayClient]) -> UiConfig:
     """Use the same server-side operator capability for either UI launcher."""
-    return UiConfig(connect, new_token(), bundled_static(), partial(_managed_ui, paths, connect))
+    return UiConfig(
+        connect,
+        new_token(),
+        bundled_static(),
+        managed=partial(_managed_ui, paths, connect),
+        operator_proof=partial(read_operator_proof, paths),
+    )
 
 
 def _managed_ui(
     paths: Paths, connect: Callable[[], RelayClient], action: str, args: Mapping[str, object]
 ) -> dict[str, object]:
-    proof = _operator_proof(paths)
+    proof = read_operator_proof(paths)
     request = {"action": action, "args": dict(args), "operator_credential": proof}
     with contextlib.closing(connect()) as client:
         if action not in {"save", "export", "restore"}:
@@ -541,7 +547,8 @@ def _managed_ui(
             ) from None
 
 
-def _operator_proof(paths: Paths) -> str:
+def read_operator_proof(paths: Paths) -> str:
+    """Read the configured operator capability from its private local file."""
     config = _read_private(paths.config_dir / "managed.toml", "managed.toml", _MAX_CONFIG)
     if config is None:
         raise RelayError("managed_setup_required", "managed.toml is required for managed mode")
