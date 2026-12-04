@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from mz_relay.cli import Terminal, main
 from mz_relay.client import RelayClient
-from mz_relay.clock import Clock, SystemClock
+from mz_relay.clock import Clock, SystemClock, iso_utc
 from mz_relay.errors import RelayError
 from mz_relay.ext import board, board_data
 from mz_relay.ext.board import Board
@@ -24,6 +24,7 @@ from relay_rig import (
     WAIT_S,
     FakeClock,
     InThread,
+    McpProc,
     ServiceRig,
     pull_roster,
     running_daemon,
@@ -286,6 +287,69 @@ class TestReview:
         assert b.refused("alice", "update", id=task, state="review").code == "conflict"
 
 
+class TestComments:
+    def test_comments_append_ordered_history_without_changing_claims(self, b: BoardRig) -> None:
+        ticket = b.post()
+        b.tool("bob", "claim", id=ticket)
+        other = b.post()
+        b.tool("alice", "claim", id=other)
+        cli = b.rig.hello(client="cli")
+        head = b.rig.call(cli, "watch")["last_seq"]
+
+        with closing(sqlite3.connect(b.rig.paths.state_dir / "ext" / "board.db")) as db:
+            query = "SELECT * FROM tasks ORDER BY id"
+            before = db.execute(query).fetchall()
+            b.rig.clock.advance(2)
+            at = b.rig.clock.now()
+            b.tool("alice", "comment", id=ticket, comment="  How is the fix going?  ")
+            b.tool("bob", "comment", id=ticket, comment="The tests pass.")
+            assert db.execute(query).fetchall() == before
+
+        view = b.rig.call(cli, "ext_human", ext="board", action="task", args={"id": ticket})
+        assert [e["kind"] for e in view["events"]] == ["posted", "claimed", "comment", "comment"]
+        assert view["events"][-2:] == [
+            {"at": at, "actor": "alice", "kind": "comment", "note": "How is the fix going?"},
+            {"at": at, "actor": "bob", "kind": "comment", "note": "The tests pass."},
+        ]
+        detail = b.text("frank", "get", id=ticket)
+        assert detail.splitlines()[-2:] == [
+            f"{iso_utc(at)} alice comment: How is the fix going?",
+            f"{iso_utc(at)} bob comment: The tests pass.",
+        ]
+        events = b.rig.call(cli, "watch", since=head)["events"]
+        assert [(e["ext"], e["agent"]) for e in events if e["kind"] == "ext"] == [
+            ("board", "alice"),
+            ("board", "bob"),
+        ]
+
+    def test_comments_require_project_write_and_writable_tool_mode(self, b: BoardRig) -> None:
+        ticket = b.post()
+        assert b.refused("alice", "comment", id="web-2", comment="x").code == "not_found"
+        assert b.refused("frank", "comment", id=ticket, comment="x").code == "not_allowed"
+        for access, error in [("read", "not_allowed"), ("none", "not_found")]:
+            b.human("set_access", project="web", agent="carol", access=access)
+            assert b.refused("carol", "comment", id=ticket, comment="x").code == error
+        b.human("archive_project", name="web")
+        assert b.refused("alice", "comment", id=ticket, comment="x").code == "not_allowed"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {},
+            {"comment": "   "},
+            {"comment": 42},
+            {"comment": "x" * 2001},
+            {"comment": "x", "actor": "bob"},
+            {"comment": "x", "at": 123},
+            {"comment": "x", "state": "done"},
+        ],
+    )
+    def test_comments_reject_invalid_arguments(self, b: BoardRig, args: dict[str, object]) -> None:
+        ticket = b.post()
+        assert b.refused("alice", "comment", id=ticket, **args).code == "invalid_args"
+        assert " comment:" not in b.text("alice", "get", id=ticket)
+
+
 class TestHumanActions:
     def test_the_user_approves_a_task_in_review(self, b: BoardRig) -> None:
         task = b.post()
@@ -316,7 +380,7 @@ class TestHumanActions:
 
 class TestInRelayd:
     def test_a_roster_that_enables_the_board_serves_its_tools_over_the_socket(
-        self, relay_paths: Paths
+        self, relay_paths: Paths, relay_env: dict[str, str]
     ) -> None:
         roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
         with running_daemon(relay_paths, roster_text=roster):
@@ -341,10 +405,25 @@ class TestInRelayd:
                     "args": {"project": "web", **TASK},
                 }
                 posted = agent.call("ext_call", call)
+            with closing(
+                McpProc(
+                    "alice",
+                    relay_env,
+                    cwd=relay_paths.config_dir,
+                    log=relay_paths.state_dir / "comment-mcp.log",
+                )
+            ) as mcp:
+                mcp.initialize()
+                assert mcp.tool("board_comment", id="web-1", comment="Checking in") == (
+                    "commented on web-1"
+                )
+                assert "alice comment: Checking in" in mcp.tool("board_get", id="web-1")
+                assert mcp.finish() == 0
 
         tools = reg["ext_tools"]
         assert isinstance(tools, list)
         assert [t["name"] for t in tools][:2] == ["board_list", "board_get"]
+        assert "board_comment" in {t["name"] for t in tools}
         assert posted["id"] == "web-1"
         assert (relay_paths.state_dir / "ext" / "board.db").exists()
 

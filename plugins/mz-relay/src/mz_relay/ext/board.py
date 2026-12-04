@@ -95,7 +95,7 @@ class Board:
             ExtTool(
                 "claim",
                 "Take a ready task: by id, or the top ready task of a project. Your claim holds "
-                f"{data.LEASE_S // 60} minutes and renews on each board call you make.",
+                f"{data.LEASE_S // 60} minutes. Board calls other than comments renew it.",
                 object_schema({"id": _TASK_ID, "project": _PROJECT}),
                 mutates=True,
                 handler=self.claim,
@@ -108,6 +108,19 @@ class Board:
                 ),
                 mutates=True,
                 handler=self.update,
+            ),
+            ExtTool(
+                "comment",
+                "Add a comment to a ticket in a project you can write to, regardless of holder.",
+                object_schema(
+                    {
+                        "id": _TASK_ID,
+                        "comment": {"type": "string", "maxLength": data.LIMITS["comment"]},
+                    },
+                    ["id", "comment"],
+                ),
+                mutates=True,
+                handler=self.comment,
             ),
             ExtTool(
                 "review",
@@ -130,8 +143,9 @@ class Board:
         line = (
             "board: tasks per project. Check board_list before starting work and board_claim "
             f"a task before working on it; a claim lapses after {data.LEASE_S // 60} minutes "
-            "without a board call. Report with board_update and hand it to review once its "
-            "acceptance criteria hold."
+            "without a renewing board call. Use board_comment to discuss any ticket you can "
+            "write to. Report with board_update and hand it to review once its acceptance "
+            "criteria hold."
         )
         if caller.role == REVIEWER_ROLE:
             line += " As reviewer, approve or reject tasks in review with board_review."
@@ -291,6 +305,17 @@ class Board:
             elif state == "open":
                 data.add_event(db, task["id"], call.now, me.name, "released")
             return self._answer(call, f"updated {task['id']}" + (f": now {state}" if state else ""))
+
+    def comment(self, call: ToolCall) -> dict[str, object]:
+        args = board_args(call.args, {"id", "comment"})
+        task_id, comment = args.text("id"), args.text("comment")
+        with data.transaction(call.db):
+            task = data.task_for(call, task_id, "write")
+            # The usual Board tick renews claims. Comments only append to history.
+            data.require_managed(call, task["project"], None, write=True)
+            data.add_event(call.db, task_id, call.now, call.caller.name, "comment", comment)
+            log.info("%s commented on %s", call.caller.name, task_id)
+            return self._answer(call, f"commented on {task_id}", id=task_id)
 
     def review(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "decision", "note"})
