@@ -421,8 +421,14 @@ class BoardAdmin:
                     db, ticket, call.now, USER_NAME, "managed_start_repaired", reservation
                 )
                 task = data.any_task(db, ticket)
+            archived = bool(
+                db.execute(
+                    "SELECT archived FROM projects WHERE name=?", (task["project"],)
+                ).fetchone()[0]
+            )
             retryable = (
-                task["state"] == "open"
+                not archived
+                and task["state"] == "open"
                 and all(
                     task[field] is None
                     for field in (
@@ -434,7 +440,9 @@ class BoardAdmin:
                 )
                 and data.ready(db, ticket)
             )
-        if retryable:
+        if archived:
+            text = f"{ticket} belongs to an archived project and cannot be dispatched."
+        elif retryable:
             text = f"{ticket} is ready for a fresh dispatch operation."
         else:
             worker = task["designated_worker"] or "none"

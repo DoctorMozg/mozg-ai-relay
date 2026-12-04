@@ -412,7 +412,14 @@ def test_offline_assignment_reserves_exact_ticket_then_admits_once(
 
 @pytest.mark.parametrize(
     "mode",
-    ["pending", "admitted", "legacy-pending", "legacy-failed", "legacy-operator"],
+    [
+        "pending",
+        "admitted",
+        "legacy-pending",
+        "legacy-failed",
+        "legacy-operator",
+        "legacy-archived",
+    ],
 )
 def test_reprioritized_reservation_releases_its_own_designation(
     scenario: DispatchScenario,
@@ -435,7 +442,7 @@ def test_reprioritized_reservation_releases_its_own_designation(
         args={"id": scenario.ticket, "priority": 50},
         operator_credential=OPERATOR,
     )
-    failed = mode in {"legacy-failed", "legacy-operator"}
+    failed = mode in {"legacy-failed", "legacy-operator", "legacy-archived"}
     if mode.startswith("legacy-"):
         with service.records.connect() as db, transaction(db):
             if failed:
@@ -447,7 +454,16 @@ def test_reprioritized_reservation_releases_its_own_designation(
             else:
                 db.execute("DROP TRIGGER managed_board_wake_replaced")
                 db.execute("DROP TABLE managed_board_wake_owners")
-        if mode == "legacy-operator":
+        if mode in {"legacy-operator", "legacy-archived"}:
+            if mode == "legacy-archived":
+                service.rig.call(
+                    service.rig.hello(client="cli"),
+                    "ext_human",
+                    ext="board",
+                    action="archive_project",
+                    args={"name": PROJECT},
+                    operator_credential=OPERATOR,
+                )
             result = service.rig.call(
                 service.rig.hello(client="cli"),
                 "ext_human",
@@ -456,12 +472,15 @@ def test_reprioritized_reservation_releases_its_own_designation(
                 operator_credential=OPERATOR,
                 args={"id": scenario.ticket, "reservation_id": reservation["reservation_id"]},
             )
-            assert result["cleared"] is True
-            assert result["retryable"] is True
+            assert result["cleared"] is (mode != "legacy-archived")
+            assert result["retryable"] is (mode != "legacy-archived")
+            if mode == "legacy-archived":
+                assert "archived" in str(result["text"])
         else:
             runtime = ManagedRuntime(service.runtime._deps)
     assert runtime.control.board_wakes.drain() is not failed
-    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    if mode != "legacy-archived":
+        assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
     with service.records.connect() as db:
         row = db.execute(
             "SELECT state, designated_worker, priority FROM tasks WHERE id=?", (scenario.ticket,)

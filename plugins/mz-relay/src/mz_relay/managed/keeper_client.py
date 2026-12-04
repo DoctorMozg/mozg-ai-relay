@@ -64,6 +64,10 @@ class KeeperError(RelayError):
         super().__init__("managed_keeper", message)
 
 
+class KeeperUnavailable(KeeperError):
+    """The Keeper request could not have been sent."""
+
+
 class KeeperPhase(StrEnum):
     INTENT = "intent"
     STARTING = "starting"
@@ -497,34 +501,41 @@ class KeeperClient:
     def _call(
         self, operation: str, *, expected: KeeperIdentity | None = None, **args: object
     ) -> dict[str, object]:
-        identity = self.snapshot().identity
-        if expected is not None and identity != expected:
-            raise KeeperError("keeper control identity changed before request")
-        process = identity.keeper
-        if process is None or not process.is_current():
-            raise KeeperError("keeper process identity is missing or no longer current")
-        if expected is not None:
-            args["expected_identity"] = asdict(expected)
+        sending = False
         try:
+            identity = self.snapshot().identity
+            if expected is not None and identity != expected:
+                raise KeeperError("keeper control identity changed before request")
+            process = identity.keeper
+            if process is None or not process.is_current():
+                raise KeeperError("keeper process identity is missing or no longer current")
+            if expected is not None:
+                args["expected_identity"] = asdict(expected)
             with self.open_directory() as directory, socket.socket(socket.AF_UNIX) as conn:
                 auth = self.read_auth(directory)
                 conn.settimeout(IO_TIMEOUT_S)
                 conn.connect(socket_address(directory))
                 if peer_identity(conn) != (process.pid, os.getuid()) or not process.is_current():
                     raise KeeperError("keeper endpoint identity mismatch")
-                conn.sendall(
-                    encode(
-                        {
-                            "attempt": asdict(self.attempt),
-                            "proof": auth.credential,
-                            "operation": operation,
-                            **args,
-                        }
-                    )
+                request = encode(
+                    {
+                        "attempt": asdict(self.attempt),
+                        "proof": auth.credential,
+                        "operation": operation,
+                        **args,
+                    }
                 )
+                # A failed sendall can have written some or all of the request.
+                sending = True
+                conn.sendall(request)
                 result = read_frame(conn)
         except OSError:
-            raise KeeperError("keeper control channel unavailable") from None
+            error = KeeperError if sending else KeeperUnavailable
+            raise error("keeper control channel unavailable") from None
+        except KeeperError as error:
+            if sending:
+                raise
+            raise KeeperUnavailable(error.message) from error
         if result.get("ok") is not True:
             raise KeeperError("keeper rejected the control request")
         return result

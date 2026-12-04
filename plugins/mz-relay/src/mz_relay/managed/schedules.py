@@ -77,6 +77,7 @@ SCHEDULE_SCHEMA = (
         ON managed_schedule_tickets(attempt_id)""",
     """CREATE TABLE IF NOT EXISTS managed_schedule_deliveries(
         run_id TEXT NOT NULL, generation INTEGER NOT NULL, acceptance TEXT, retry_at REAL,
+        tries INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(run_id, generation),
         FOREIGN KEY(run_id, generation) REFERENCES managed_schedule_tickets(run_id, generation)
     )""",
