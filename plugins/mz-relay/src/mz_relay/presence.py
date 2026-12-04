@@ -27,6 +27,7 @@ SLEEP_SLICE_S = 0.05
 NAME_VARIABLES = ("CLAUDE_PLUGIN_OPTION_RELAY_NAME", "MZ_RELAY_NAME")
 MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE"
 ORCHESTRATOR_AUTH_FILE = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
+PLANNER_NOTICE_TOOLS = frozenset({"board_planner_notices", "board_planner_ack"})
 CODEX_RECONNECT_FILE = "MZ_RELAY_CODEX_RECONNECT_FILE"
 MAX_PROOF = 4096
 
@@ -119,6 +120,7 @@ class RegisterArgs:
     managed_credential: str | None = field(default=None, repr=False)
     native_id: str | None = None
     reconnect_credential: str | None = field(default=None, repr=False)
+    orchestrator_auth: Path | None = None
 
     def __post_init__(self) -> None:
         if self.name is not None and not self.name:
@@ -182,6 +184,16 @@ class RegisterArgs:
             wire["native_id"] = self.native_id
         if self.reconnect_credential is not None:
             wire["reconnect_credential"] = self.reconnect_credential
+        if (
+            self.orchestrator_auth is not None
+            and self.client == "mcp"
+            and self.managed_attempt is None
+        ):
+            try:
+                wire["orchestrator_credential"] = read_orchestrator_proof(self.orchestrator_auth)
+            except AuthError:
+                # An unavailable optional proof must not prevent ordinary registration.
+                log.debug("named capability unavailable for registration")
         return wire
 
 

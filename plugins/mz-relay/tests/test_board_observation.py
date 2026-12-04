@@ -4,27 +4,46 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import cast
 
 import pytest
+from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError, RosterError
 from mz_relay.ext import board_observation
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import transaction
 from mz_relay.ext.board_observation import Observation, PlannerNotice, pending
+from mz_relay.launcher import DaemonLauncher
+from mz_relay.managed.config import load_managed_config
+from mz_relay.presence import ORCHESTRATOR_AUTH_FILE, PresenceSession
+from mz_relay.roster import Harness
+from mz_relay.tool_backend import RelayToolBackend, _register_args
 from relay_rig import ServiceRig
 from test_board import BoardRig
 
 PLANNER = '\n[planner]\nprincipal = "bob"\nproject = "web"\n'
+PLANNER_PROOF = "bob-test-planner-proof"
+PLANNER_TOOLS = {"board_planner_notices", "board_planner_ack"}
 
 
 @contextmanager
 def board(home: Path, planner: str = PLANNER) -> Iterator[BoardRig]:
     rig = ServiceRig(home, extra_agents=planner, extensions=[Board()])
     try:
+        for file, content in (
+            (
+                "managed.toml",
+                '[orchestrators.bob]\ncapability="bob.key"\n'
+                "projects=[]\nprofiles=[]\nrepositories=[]\nactions=[]\n",
+            ),
+            ("bob.key", PLANNER_PROOF + "\n"),
+        ):
+            path = rig.paths.config_dir / file
+            path.touch(mode=0o600)
+            path.write_text(content)
         yield BoardRig(rig)
     finally:
         rig.close()
@@ -163,6 +182,127 @@ def notice_page(reply: dict[str, object]) -> list[PlannerNotice]:
     return cast(list[PlannerNotice], json.loads(str(reply["text"]))["notices"])
 
 
+def planner_tool(active: BoardRig, tool: str, **args: object) -> dict[str, object]:
+    if "bob" not in active.tokens:
+        active.tokens["bob"] = active.rig.connect("bob")
+    conn, token = active.tokens["bob"]
+    return active.rig.call(
+        conn,
+        "ext_call",
+        token=token,
+        tool=f"board_planner_{tool}",
+        args=args,
+        orchestrator_credential=PLANNER_PROOF,
+    )
+
+
+def test_planner_discovery_and_calls_require_named_proof_and_own_connection(
+    relay_home: Path,
+) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        active.post()
+        workdir = relay_home / "bob"
+        workdir.mkdir()
+        path = active.rig.roster_path
+        path.write_text(path.read_text().replace("[agents.bob]", f'[agents.bob]\ncwd="{workdir}"'))
+        for claimed_name in ("bob", None):
+            untrusted = active.rig.hello()
+            reg = active.rig.register(untrusted, claimed_name, cwd=str(workdir))
+            assert reg["agent"]["name"] == "bob"
+            assert PLANNER_TOOLS.isdisjoint(tool["name"] for tool in reg["ext_tools"])
+            with pytest.raises(RelayError, match="planner notice"):
+                active.rig.call(
+                    untrusted, "ext_call", token=reg["token"], tool="board_planner_notices"
+                )
+
+        trusted = active.rig.hello()
+        reg = active.rig.register(trusted, "bob", orchestrator_credential=PLANNER_PROOF)
+        tools = {tool["name"] for tool in reg["ext_tools"]}
+        assert tools >= PLANNER_TOOLS
+        assert PLANNER_PROOF not in json.dumps(reg)
+        current = active.rig.store.registration(reg["token"])
+        config = load_managed_config(active.rig.paths)
+        roster = active.rig.roster.current()
+        assert current is not None
+        assert config is not None
+        assert config.discover_actions(current, roster, PLANNER_PROOF) == set()
+        assert not config.allows_human_decisions(current, roster, PLANNER_PROOF)
+        assert config.authorize_operator(PLANNER_PROOF) is None
+        payload = {"token": reg["token"], "tool": "board_planner_notices"}
+        for proof in (None, "incorrect-proof"):
+            with pytest.raises(RelayError, match="planner notice"):
+                active.rig.call(trusted, "ext_call", **payload, orchestrator_credential=proof)
+        with pytest.raises(RelayError, match="planner notice"):
+            active.rig.call(
+                active.rig.hello(), "ext_call", **payload, orchestrator_credential=PLANNER_PROOF
+            )
+        reply = active.rig.call(
+            trusted, "ext_call", **payload, orchestrator_credential=PLANNER_PROOF
+        )
+        [notice] = notice_page(reply)
+        assert PLANNER_PROOF not in json.dumps(reply)
+        receipt = {"id": notice["id"], "ticket_id": notice["ticket_id"]}
+        with pytest.raises(RelayError, match="planner notice"):
+            active.rig.call(
+                active.rig.hello(),
+                "ext_call",
+                token=reg["token"],
+                tool="board_planner_ack",
+                args=receipt,
+                orchestrator_credential=PLANNER_PROOF,
+            )
+        assert (
+            active.rig.call(trusted, "ext_call", **payload, orchestrator_credential=PLANNER_PROOF)
+            == reply
+        )
+        (active.rig.paths.config_dir / "bob.key").unlink()
+        with pytest.raises(RelayError, match="planner notice"):
+            active.rig.call(trusted, "ext_call", **payload, orchestrator_credential=PLANNER_PROOF)
+
+
+def test_mcp_uses_private_planner_proof_on_the_registered_socket(
+    relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with board(relay_home) as active:
+        active.human("create_project", name="web", default_access="write")
+        ticket = active.post()
+        rig = active.rig
+
+        class LocalClient(RelayClient):
+            def __init__(self, client: str) -> None:
+                super().__init__(rig.paths.socket)
+                self.conn = rig.hello(client=client)
+
+            def call(
+                self, op: str, args: Mapping[str, object], *, timeout_s: float | None = None
+            ) -> dict[str, object]:
+                return rig.call(self.conn, op, **args)
+
+            def close(self) -> None:
+                rig.service.connection_closed(self.conn)
+
+        launcher = DaemonLauncher(rig.paths, clock=rig.clock, command=["/bin/true"], env={})
+        monkeypatch.setattr(launcher, "connect", lambda *, client, wait_s=3.0: LocalClient(client))
+        proof = rig.paths.config_dir / "bob.key"
+        args = _register_args(
+            Harness.OPENCODE, {"MZ_RELAY_NAME": "bob", ORCHESTRATOR_AUTH_FILE: str(proof)}
+        )
+        presence = PresenceSession(launcher, args, clock=rig.clock, owned_calls=True)
+        presence.start()
+        backend = RelayToolBackend(presence, launcher, orchestrator_auth=proof)
+        try:
+            assert {tool["name"] for tool in backend.extension_tools()} >= PLANNER_TOOLS
+            [notice] = notice_page({"text": backend.ext_call("board_planner_notices", {})})
+            assert notice["ticket_id"] == ticket
+            receipt = {"id": notice["id"], "ticket_id": ticket}
+            assert json.loads(backend.ext_call("board_planner_ack", receipt))["acknowledged"]
+            proof.write_text("rotated-test-proof\n")
+            assert json.loads(backend.ext_call("board_planner_ack", receipt))["acknowledged"]
+        finally:
+            backend.close()
+
+
 def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: Path) -> None:
     with board(relay_home) as active:
         active.human("create_project", name="web", default_access="write")
@@ -173,7 +313,7 @@ def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: P
         assert "bob" not in active.rig.store.online_names()
 
     with board(relay_home) as active:
-        page = active.tool("bob", "planner_notices")
+        page = planner_tool(active, "notices")
         [notice] = notice_page(page)
         original = notice["id"]
         assert notice == {
@@ -184,23 +324,23 @@ def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: P
             "ready": True,
             "ready_generation": 1,
         }
-        assert page == active.tool("bob", "planner_notices")
+        assert page == planner_tool(active, "notices")
 
     with board(relay_home) as active:
-        assert active.tool("bob", "planner_notices") == page
+        assert planner_tool(active, "notices") == page
         active.human("reprioritize", id=ticket, priority=3)
-        assert not active.tool("bob", "planner_ack", ticket_id=ticket, id=original)["acknowledged"]
-        [current] = notice_page(active.tool("bob", "planner_notices"))
+        assert not planner_tool(active, "ack", ticket_id=ticket, id=original)["acknowledged"]
+        [current] = notice_page(planner_tool(active, "notices"))
         latest = current["id"]
         assert latest != original
         assert current["version"] == 3
-        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=latest)["acknowledged"]
-        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=latest)["acknowledged"]
+        assert planner_tool(active, "ack", ticket_id=ticket, id=latest)["acknowledged"]
+        assert planner_tool(active, "ack", ticket_id=ticket, id=latest)["acknowledged"]
 
     with board(relay_home) as active:
-        assert active.tool("bob", "planner_notices")["notices"] == []
+        assert planner_tool(active, "notices")["notices"] == []
         active.human("reprioritize", id=ticket, priority=4)
-        assert active.tool("bob", "planner_notices")["notices"]
+        assert planner_tool(active, "notices")["notices"]
 
 
 def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_home: Path) -> None:
@@ -211,36 +351,41 @@ def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_ho
         active.tool("alice", "claim", id=ticket)
         with closing(sqlite3.connect(db_path(active))) as db:
             before = db.execute("SELECT * FROM tasks WHERE id=?", (ticket,)).fetchone()
-            planner_tools = {"board_planner_notices", "board_planner_ack"}
             conn = active.rig.hello()
-            reg = active.rig.register(conn, "bob")
-            assert planner_tools <= {tool["name"] for tool in reg["ext_tools"]}
+            reg = active.rig.register(conn, "bob", orchestrator_credential=PLANNER_PROOF)
+            assert {tool["name"] for tool in reg["ext_tools"]} >= PLANNER_TOOLS
             active.rig.service.connection_closed(conn)
             with pytest.raises(RelayError, match="planner notice"):
                 active.rig.call(
-                    active.rig.hello(), "ext_call", token=reg["token"], tool="board_planner_notices"
+                    active.rig.hello(),
+                    "ext_call",
+                    token=reg["token"],
+                    tool="board_planner_notices",
+                    orchestrator_credential=PLANNER_PROOF,
                 )
             with pytest.raises(RelayError, match="planner notice"):
                 active.tool("alice", "planner_notices")
-            reply = active.tool("bob", "planner_notices")
+            reply = planner_tool(active, "notices")
             [notice] = notice_page(reply)
             receipt = {"ticket_id": ticket, "id": notice["id"]}
             assert notice["ready"] is False
             active.human("set_access", project="web", agent="bob", access="none")
-            denied = active.rig.register(active.rig.hello(), "bob")
-            assert planner_tools.isdisjoint(tool["name"] for tool in denied["ext_tools"])
-            for tool, args in (("planner_notices", {}), ("planner_ack", receipt)):
+            denied = active.rig.register(
+                active.rig.hello(), "bob", orchestrator_credential=PLANNER_PROOF
+            )
+            assert PLANNER_TOOLS.isdisjoint(tool["name"] for tool in denied["ext_tools"])
+            for tool, args in (("notices", {}), ("ack", receipt)):
                 with pytest.raises(RelayError, match="planner notice"):
-                    active.tool("bob", tool, **args)
+                    planner_tool(active, tool, **args)
             active.human("set_access", project="web", agent="bob", access="read")
-            assert active.tool("bob", "planner_notices") == reply
-            assert active.tool("bob", "planner_ack", **receipt)["acknowledged"]
+            assert planner_tool(active, "notices") == reply
+            assert planner_tool(active, "ack", **receipt)["acknowledged"]
             assert db.execute("SELECT * FROM tasks WHERE id=?", (ticket,)).fetchone() == before
 
             path = active.rig.roster_path
             path.write_text(path.read_text().replace('principal = "bob"', 'principal = "alice"'))
             with pytest.raises(RelayError, match="planner notice"):
-                active.tool("bob", "planner_ack", **receipt)
+                planner_tool(active, "ack", **receipt)
 
 
 def test_bounded_feed_requeues_readiness_edges_at_same_revision(
@@ -253,24 +398,20 @@ def test_bounded_feed_requeues_readiness_edges_at_same_revision(
         dependency = active.post(project="deps")
         ticket = active.post(depends_on=[dependency])
         next_ticket = active.post()
-        [blocked] = notice_page(active.tool("bob", "planner_notices"))
+        [blocked] = notice_page(planner_tool(active, "notices"))
         assert blocked["ticket_id"] == ticket
         assert not blocked["ready"]
-        assert active.tool("bob", "planner_ack", ticket_id=ticket, id=blocked["id"])["acknowledged"]
-        [next_notice] = notice_page(active.tool("bob", "planner_notices"))
+        assert planner_tool(active, "ack", ticket_id=ticket, id=blocked["id"])["acknowledged"]
+        [next_notice] = notice_page(planner_tool(active, "notices"))
         assert next_notice["ticket_id"] == next_ticket
 
         active.human("move", id=dependency, state="done")
-        [ready] = notice_page(active.tool("bob", "planner_notices"))
+        [ready] = notice_page(planner_tool(active, "notices"))
         assert ready["ticket_id"] == ticket
         assert ready["version"] == blocked["version"]
         assert ready["ready_generation"] == blocked["ready_generation"] + 1
         assert ready["ready"]
         assert ready["id"] != blocked["id"]
-        assert not active.tool("bob", "planner_ack", ticket_id=ticket, id=blocked["id"])[
-            "acknowledged"
-        ]
-        assert not active.tool("bob", "planner_ack", ticket_id=dependency, id=ready["id"])[
-            "acknowledged"
-        ]
-        assert notice_page(active.tool("bob", "planner_notices")) == [ready]
+        assert not planner_tool(active, "ack", ticket_id=ticket, id=blocked["id"])["acknowledged"]
+        assert not planner_tool(active, "ack", ticket_id=dependency, id=ready["id"])["acknowledged"]
+        assert notice_page(planner_tool(active, "notices")) == [ready]

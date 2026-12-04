@@ -37,6 +37,7 @@ from mz_relay.presence import (
     CODEX_RECONNECT_FILE,
     MANAGED_AUTH_FILE,
     ORCHESTRATOR_AUTH_FILE,
+    PLANNER_NOTICE_TOOLS,
     PresenceSession,
     RegisterArgs,
     configured_name,
@@ -193,7 +194,14 @@ class RelayToolBackend:
             return self.managed_control(action, arguments)
         if name in WORKFLOW_OPS:
             return self._workflow_call(name, arguments)
-        return self._call("ext_call", {"tool": name, "args": dict(arguments)})
+        wire: dict[str, object] = {"tool": name, "args": dict(arguments)}
+        if (
+            name in PLANNER_NOTICE_TOOLS
+            and self._orchestrator_auth is not None
+            and self._discovery is None
+        ):
+            wire["orchestrator_credential"] = read_orchestrator_proof(self._orchestrator_auth)
+        return self._call("ext_call", wire)
 
     def managed_control(self, action: ControlAction, arguments: Mapping[str, object]) -> str:
         return self._workflow_call(
@@ -434,6 +442,9 @@ def _register_args(harness: Harness, env: Mapping[str, str]) -> RegisterArgs:
         delivery=delivery,
         native_id=native_id,
         reconnect_credential=reconnect_credential,
+        orchestrator_auth=Path(env[ORCHESTRATOR_AUTH_FILE])
+        if ORCHESTRATOR_AUTH_FILE in env
+        else None,
     ).with_managed_auth(env)
 
 

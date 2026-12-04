@@ -49,7 +49,7 @@ from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
-from mz_relay.presence import _credential
+from mz_relay.presence import PLANNER_NOTICE_TOOLS, _credential
 from mz_relay.protocol import (
     PROTOCOL_VERSION,
     WORK_REFERENCE_MAX_CHARS,
@@ -63,6 +63,7 @@ from mz_relay.roster import (
     USER_NAME,
     AgentSpec,
     Harness,
+    PlannerScope,
     Roster,
     RosterCache,
     ToolMode,
@@ -545,21 +546,20 @@ class RelayService:
         with fence as current:
             if access is not None and current != access.attempt.attempt_id:
                 raise AuthError("managed attempt is no longer active")
-            store.upsert_registration(
-                Registration(
-                    token=token,
-                    name=spec.name,
-                    harness=spec.harness,
-                    client=conn.client,
-                    delivery_mode=None if binding is None else binding.mode,
-                    binding=None if binding is None else dict(binding.data),
-                    pid=pid,
-                    created_at=now,
-                    last_seen=now,
-                    online=True,
-                    attempt_id=current,
-                )
+            reg = Registration(
+                token=token,
+                name=spec.name,
+                harness=spec.harness,
+                client=conn.client,
+                delivery_mode=None if binding is None else binding.mode,
+                binding=None if binding is None else dict(binding.data),
+                pid=pid,
+                created_at=now,
+                last_seen=now,
+                online=True,
+                attempt_id=current,
             )
+            store.upsert_registration(reg)
         conn.tokens.add(token)
         store.wake_recipient(spec.name, now)
         self._notify()
@@ -574,7 +574,7 @@ class RelayService:
         # Harnesses fix their tool list at connect, so the extension tools come with register.
         if self._deps.extensions.names():
             result["ext_tools"] = self._deps.extensions.tools_for(
-                spec, access, planner=roster.planner
+                spec, access, planner=self._planner_scope(conn, args, reg, roster)
             )
         return result
 
@@ -682,15 +682,41 @@ class RelayService:
         self, conn: ConnState, args: _Args, *, action: str = "managed control"
     ) -> Registration:
         reg = self._registration(args)
-        if (
-            conn.client != "mcp"
-            or reg.client != "mcp"
-            or reg.token not in conn.tokens
-            or reg.name.startswith(MANAGED_PREFIX)
-            or not reg.online
-        ):
+        if not self._owns_static_mcp(conn, reg):
             raise AuthError(f"{action} requires the registered static MCP connection")
         return reg
+
+    @staticmethod
+    def _owns_static_mcp(conn: ConnState, reg: Registration) -> bool:
+        return (
+            conn.client == reg.client == "mcp"
+            and reg.token in conn.tokens
+            and not reg.name.startswith(MANAGED_PREFIX)
+            and reg.online
+        )
+
+    def _planner_scope(
+        self, conn: ConnState, args: _Args, reg: Registration, roster: Roster
+    ) -> PlannerScope | None:
+        scope = roster.planner
+        if (
+            scope is None
+            or scope.principal != reg.name
+            or reg.attempt_id is not None
+            or not self._owns_static_mcp(conn, reg)
+        ):
+            return None
+        agent = roster.agents.get(reg.name)
+        if agent is None or agent.harness is not reg.harness:
+            return None
+        try:
+            proof = _credential(args.raw("orchestrator_credential"))
+            config = load_managed_config(self._deps.paths)
+        except (AuthError, ManagedConfigError):
+            return None
+        if config is None or not config.authenticates_orchestrator(reg.name, proof):
+            return None
+        return scope
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.control import tool_catalog
@@ -1367,6 +1393,9 @@ class RelayService:
         ):
             raise AuthError("managed session is closing")
         static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
+        planner = (
+            self._planner_scope(conn, args, reg, roster) if tool in PLANNER_NOTICE_TOOLS else None
+        )
         result = extensions.call(
             me,
             tool,
@@ -1374,7 +1403,7 @@ class RelayService:
             now,
             access,
             static_agents=static_agents,
-            planner=roster.planner if reg.online else None,
+            planner=planner,
         )
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
