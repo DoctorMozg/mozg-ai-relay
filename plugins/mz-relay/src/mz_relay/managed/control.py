@@ -509,11 +509,6 @@ class ProjectControl:
         }
         count = min(limit, len(workers))
         worker_cards = [dict(row) for row in workers[:count]]
-        if operator:
-            usage = self.deps.usage(tuple(card["worker_id"] for card in worker_cards))
-            for card in worker_cards:
-                if card["worker_id"] in usage:
-                    card["usage"] = usage[card["worker_id"]]
         while True:
             page = workers[:count]
             result["workers"] = worker_cards[:count]

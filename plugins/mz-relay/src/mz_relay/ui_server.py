@@ -27,7 +27,7 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT
 from mz_relay.protocol import MAX_LINE_BYTES
-from mz_relay.roster import MANAGED_PREFIX
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +37,7 @@ RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
 # Allow expanded team definitions and leave room for the relay envelope and encoded credential.
 _MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": MAX_LINE_BYTES - 32 * 1024}
 MANAGED_PATH = "/api/managed"
+USAGE_PATH = "/api/usage"
 WORK_PATH = "/api/work"
 MANAGED_ACTIONS = frozenset(
     {
@@ -179,10 +180,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         try:
             self._check_host()
-            route(
-                target.path,
-                parse_qs(target.query, keep_blank_values=target.path in {MANAGED_PATH, WORK_PATH}),
-            )
+            keep_blank = target.path in {MANAGED_PATH, WORK_PATH, USAGE_PATH}
+            route(target.path, parse_qs(target.query, keep_blank_values=keep_blank))
         except _Refused as exc:
             log.info("refused %s %s: %s", self.command, target.path, exc.message)
             self._json(exc.status, {"error": {"code": "refused", "message": exc.message}})
@@ -225,6 +224,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._static(path.removeprefix("/static/"))
         elif path == "/api/state":
             self._json(HTTPStatus.OK, self._state())
+        elif path == USAGE_PATH:
+            names = query.get("worker_id", [])
+            invalid = any(
+                not name.startswith(MANAGED_PREFIX) or not NAME_RE.fullmatch(name) for name in names
+            )
+            if query.keys() - {"worker_id"} or len(names) > 4 * USAGE_PAGE_LIMIT or invalid:
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid telemetry worker IDs")
+            self._json(HTTPStatus.OK, {"usage": self._agent_usage(list(dict.fromkeys(names)))})
         elif path == "/api/log":
             args: dict[str, object] = {"limit": _limit(_one(query, "limit"))}
             context = _one(query, "context")
@@ -371,26 +378,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
-            agents = peer_cards(relay.call)
-            state: dict[str, object] = {
+            return {
                 "status": relay.call("status", {}),
-                "peers": {"agents": agents},
+                "peers": {"agents": peer_cards(relay.call)},
                 "held": relay.call("held", {}),
                 "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
                 "head": relay.call("watch", {})["last_seq"],
             }
-        state["usage"] = self._agent_usage(agents)
-        return state
 
-    def _agent_usage(self, agents: list[dict[str, object]]) -> dict[str, object]:
+    def _agent_usage(self, names: list[str]) -> dict[str, object]:
         call = self.server.cfg.managed
         if call is None:
             return {}
-        names = [
-            name
-            for agent in agents
-            if isinstance(name := agent.get("name"), str) and name.startswith(MANAGED_PREFIX)
-        ]
         usage: dict[str, object] = {}
         for offset in range(0, len(names), USAGE_PAGE_LIMIT):
             batch = names[offset : offset + USAGE_PAGE_LIMIT]
@@ -398,7 +397,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 page = call("usage", {"worker_ids": batch}).get("usage")
             except RelayError as exc:
                 log.debug("signed-in agent telemetry unavailable: %s", exc.code)
-                return {}
+                continue
             if isinstance(page, dict):
                 usage.update({worker: page[worker] for worker in batch if worker in page})
         return usage

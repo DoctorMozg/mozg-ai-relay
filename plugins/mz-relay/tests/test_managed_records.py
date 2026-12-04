@@ -19,6 +19,7 @@ from mz_relay.ext.board import Board
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import access
 from mz_relay.extensions import HumanCall
+from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import (
     AttemptRef,
@@ -38,10 +39,10 @@ from mz_relay.managed.driver import (
     wire_items,
     wire_object,
 )
-from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.team_data import current_attempt
-from mz_relay.managed.usage_view import usage_cards
+from mz_relay.managed.usage_view import UsageObservation, usage_cards
 from mz_relay.roster import NAME_RE, Harness
 from mz_relay.service import _Args
 from mz_relay.store import Store
@@ -153,6 +154,7 @@ def usage_card_attempt(
     ("observation", "process", "has_context", "is_current"),
     [
         ("matching", ProcessState.RUNNING, True, True),
+        ("stale", ProcessState.RUNNING, True, False),
         ("exited", ProcessState.EXITED, True, False),
         ("stopped", ProcessState.RUNNING, True, False),
         ("matching", ProcessState.EXITED, True, False),
@@ -203,12 +205,16 @@ def test_usage_card_context_requires_exact_current_attempt_and_native(
         "foreign-native": replace(status, native=NativeSession("native-2")),
         "unbound": replace(status, native=None),
     }
-    observations = {other.worker_id: replace(status, attempt=other)}
+    observations = {other.worker_id: UsageObservation(replace(status, attempt=other))}
     if observation != "missing":
-        observations[worker] = observation_changes.get(observation, status)
+        observations[worker] = UsageObservation(
+            observation_changes.get(observation, status), current=observation != "stale"
+        )
 
     assert usage_cards(records, (worker,), observations) == {
         worker: {
+            "attempt_id": active.attempt_id,
+            "native_session_id": session.reference,
             "model": "observed-model" if has_context else None,
             "context_tokens": "0" if has_context else None,
             "context_capacity": str(large_count) if has_context else None,
@@ -238,6 +244,8 @@ def test_usage_cards_batch_nullable_independent_lifetime_totals(
         ),
     )
     empty = {
+        "attempt_id": None,
+        "native_session_id": None,
         "model": None,
         "context_tokens": None,
         "context_capacity": None,
@@ -256,7 +264,7 @@ def test_usage_cards_batch_nullable_independent_lifetime_totals(
     }
 
 
-def test_project_status_exposes_usage_only_to_operator(
+def test_project_status_is_independent_of_optional_usage(
     records: ManagedRecords, usage_card_attempt: AttemptRef, tmp_path: Path
 ) -> None:
     ref = usage_card_attempt
@@ -270,7 +278,9 @@ def test_project_status_exposes_usage_only_to_operator(
         model="observed-model",
     )
     usage = Mock(
-        side_effect=partial(usage_cards, records, observations={ref.worker_id: observation})
+        side_effect=partial(
+            usage_cards, records, observations={ref.worker_id: UsageObservation(observation)}
+        )
     )
     with closing(Store(tmp_path / "status.db")) as store:
         deps = Mock(
@@ -283,26 +293,62 @@ def test_project_status_exposes_usage_only_to_operator(
         control = ProjectControl(deps)
         args = _Args("project_status", {})
         peer = control.status(PROJECT.slug, args, operator=False)
-        usage.assert_not_called()
         operator = control.status(PROJECT.slug, args, operator=True)
+        usage.assert_not_called()
+        optional = control.operator("usage", {"worker_ids": [ref.worker_id]}, Mock(), Mock())
 
     peer_workers = tuple(map(wire_object, wire_items(peer["workers"])))
     operator_workers = tuple(map(wire_object, wire_items(operator["workers"])))
-    usage.assert_called_once_with(tuple(row["worker_id"] for row in peer_workers))
+    usage.assert_called_once_with((ref.worker_id,))
     assert all("usage" not in row for row in peer_workers)
-    operator_workers_without_usage = tuple(
-        {key: value for key, value in row.items() if key != "usage"} for row in operator_workers
-    )
-    assert operator_workers_without_usage == peer_workers
-    (worker,) = (row for row in operator_workers if row["worker_id"] == ref.worker_id)
-    assert worker["usage"] == {
-        "model": "observed-model",
-        "context_tokens": "12",
-        "context_capacity": "100",
-        "context_current": True,
-        "input_tokens": "42",
-        "output_tokens": "0",
+    assert operator_workers == peer_workers
+    assert optional["usage"] == {
+        ref.worker_id: {
+            "attempt_id": ref.attempt_id,
+            "native_session_id": session.reference,
+            "model": "observed-model",
+            "context_tokens": "12",
+            "context_capacity": "100",
+            "context_current": True,
+            "input_tokens": "42",
+            "output_tokens": "0",
+        }
     }
+
+
+def test_keeper_read_failure_preserves_only_a_safely_bound_last_sample(
+    records: ManagedRecords, usage_card_attempt: AttemptRef, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = usage_card_attempt
+    with records.connect() as db:
+        attempt = current_attempt(db, ref.worker_id)
+    assert attempt is not None
+    observed = KeeperStatus(
+        ref, KeeperPhase.RUNNING, native=NativeSession("native-1"), model="observed-model"
+    )
+    runtime = object.__new__(ManagedRuntime)
+    monkeypatch.setattr(runtime, "records", records, raising=False)
+    runtime._activity = {ref.worker_id: UsageObservation(observed)}
+    runtime._after_worker = {}
+    page = Mock(attempt=attempt)
+    runtime.attempts = Mock(status=Mock(return_value=[page]))
+    keeper = Mock(snapshot=Mock(side_effect=KeeperError("fixture read failure")))
+    monkeypatch.setattr(runtime, "keeper", Mock(return_value=keeper))
+
+    runtime._read_activity(PROJECT.slug)
+    card = runtime._usage_cards((ref.worker_id,))[ref.worker_id]
+    assert card["model"] == "observed-model"
+    assert card["context_current"] is False
+
+    keeper.snapshot.side_effect = None
+    keeper.snapshot.return_value = observed
+    runtime._read_activity(PROJECT.slug)
+    assert runtime._usage_cards((ref.worker_id,))[ref.worker_id]["context_current"] is True
+
+    keeper.snapshot.side_effect = KeeperError("fixture read failure")
+    page.attempt = replace(attempt, native_session_id="native-2")
+    runtime._read_activity(PROJECT.slug)
+    assert ref.worker_id not in runtime._activity
 
 
 def test_usage_lifetime_is_nullable_monotonic_and_scoped_to_worker(

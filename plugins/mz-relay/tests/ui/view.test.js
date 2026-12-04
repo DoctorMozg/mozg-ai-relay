@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { formatTokenCount, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
+import { createUsageReader, formatTokenCount, usageForAttempt, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
 import {
   accessOf,
   applyEvent,
@@ -45,22 +45,60 @@ describe("modelFromState", () => {
   });
 });
 
-test("reads usage from the signed-in snapshot by exact worker name", () => {
-  const usage = { input_tokens: "0", output_tokens: "9223372036854775807" };
+test("core relay snapshots never install telemetry", () => {
   const state = {
     status: { agents: [] },
-    peers: { agents: [{ name: "worker" }, { name: "Worker" }, { name: "static", usage }] },
-    usage: { worker: usage },
+    peers: { agents: [{ name: "mzr-worker" }] },
+    usage: { "mzr-worker": { input_tokens: "0" } },
     log: { messages: [] },
     held: { messages: [] },
   };
-  const model = modelFromState(state);
-  const offline = applyEvent(model, { kind: "presence", agent: "worker", online: false }).model;
-  assert.equal(offline.usage, model.usage);
-  assert.equal(offline.usage.get("worker"), usage);
-  assert.equal(offline.usage.has("Worker"), false);
-  assert.equal(offline.usage.has("static"), false);
-  assert.equal(modelFromState({ ...state, usage: undefined }).usage.size, 0);
+  assert.equal(modelFromState(state).usage, undefined);
+});
+
+test("optional usage retains successful exact worker batches when a later batch fails", async () => {
+  const names = Array.from({ length: 65 }, (_, index) => `mzr-worker-${index}`);
+  const updates = [];
+  const reader = createUsageReader(async (path) => {
+    const batch = new URL(path, "http://fixture").searchParams.getAll("worker_id");
+    if (batch.includes(names.at(-1))) throw new Error("fixture timeout");
+    return { usage: { [batch[0]]: { input_tokens: "0" }, "mzr-foreign": {} } };
+  }, (usage) => updates.push(usage));
+  await reader.refresh(names);
+  assert.deepEqual(updates, [new Map([[names[0], { input_tokens: "0" }]])]);
+});
+
+test("late or invalidated optional responses cannot overwrite newer telemetry", async () => {
+  const pending = [];
+  const updates = [];
+  const reader = createUsageReader(
+    () => new Promise((resolve) => pending.push(resolve)),
+    (usage) => updates.push(usage),
+  );
+  const old = reader.refresh(["mzr-worker"]);
+  const fresh = reader.refresh(["mzr-worker"]);
+  pending[1]({ usage: { "mzr-worker": { input_tokens: "9" } } });
+  await fresh;
+  pending[0]({ usage: { "mzr-worker": { input_tokens: "1" } } });
+  await old;
+  const abandoned = reader.refresh(["mzr-worker"]);
+  reader.invalidate();
+  pending[2]({ usage: { "mzr-worker": { input_tokens: "10" } } });
+  await abandoned;
+  assert.deepEqual(updates, [new Map([["mzr-worker", { input_tokens: "9" }]])]);
+});
+
+test("changed attempts and native sessions suppress last-seen context but retain lifetime totals", () => {
+  const usage = { attempt_id: "first", native_session_id: "native", model: "old",
+    context_tokens: "1", context_capacity: "2", context_current: true, input_tokens: "3" };
+  assert.equal(usageForAttempt(usage, usage), usage);
+  for (const change of [{ attempt_id: "second" }, { native_session_id: "other" }]) {
+    const visible = usageForAttempt(usage, { ...usage, ...change });
+    assert.equal(visible.model, null);
+    assert.equal(visible.context_tokens, null);
+    assert.equal(visible.context_current, false);
+    assert.equal(visible.input_tokens, "3");
+  }
 });
 
 test("formats exact decimal token counts and keeps zero distinct from unavailable", () => {

@@ -304,8 +304,9 @@ class TestRequestGuards:
 
 
 class TestActions:
+    @pytest.mark.parametrize("later_batch_fails", [False, True])
     def test_agent_usage_is_batched_only_after_browser_sign_in(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, later_batch_fails: bool
     ) -> None:
         names = [f"mzr-worker-{number}" for number in range(65)]
         agent_cards = [{"name": name} for name in [*names, "legacy"]]
@@ -315,11 +316,13 @@ class TestActions:
             "peers": {"agents": agent_cards},
             "watch": {"last_seq": 0},
         }.get(op, {})
-        managed = Mock(
-            side_effect=lambda _, args: {
-                "usage": {**dict.fromkeys(args["worker_ids"], telemetry), "foreign": telemetry}
-            }
-        )
+
+        def observe(_action: str, args: dict[str, list[str]]) -> dict[str, object]:
+            if later_batch_fails and args["worker_ids"] == names[64:]:
+                raise RelayError("daemon_unavailable", "fixture telemetry timeout")
+            return {"usage": {**dict.fromkeys(args["worker_ids"], telemetry), "foreign": telemetry}}
+
+        managed = Mock(side_effect=observe)
         handler = object.__new__(_Handler)
         handler.server = Mock(spec=UiServer)
         handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static(), managed)
@@ -327,7 +330,7 @@ class TestActions:
         handler.server.allowed_hosts = {"127.0.0.1"}
         handler.headers = http.client.HTTPMessage()
         handler.headers["Host"] = "127.0.0.1"
-        handler.path = "/api/state"
+        handler.path = "/api/usage?" + "&".join(f"worker_id={name}" for name in names)
         handler.command = "GET"
         send = Mock()
         monkeypatch.setattr(handler, "_json", send)
@@ -338,15 +341,25 @@ class TestActions:
         relay.call.assert_not_called()
 
         handler.headers["Cookie"] = f"relay-test={handler.server.cfg.token}"
+        usage_path = handler.path
+        handler.path = "/api/state"
+        handler.do_GET()
+        status, core = send.call_args.args
+        assert status == HTTPStatus.OK
+        assert "usage" not in core
+        managed.assert_not_called()
+
+        handler.path = usage_path
         handler.do_GET()
         status, response = send.call_args.args
         assert status == HTTPStatus.OK
-        assert response["usage"] == dict.fromkeys(names, telemetry)
+        assert response["usage"] == dict.fromkeys(
+            names[:64] if later_batch_fails else names, telemetry
+        )
         assert [call.args for call in managed.call_args_list] == [
             ("usage", {"worker_ids": names[:64]}),
             ("usage", {"worker_ids": names[64:]}),
         ]
-        assert "usage" not in response["peers"]
 
     def test_state_lists_agents_held_messages_the_log_and_the_event_head(self, ui: Ui) -> None:
         held_id = ui.agent_send("carol", "alice")

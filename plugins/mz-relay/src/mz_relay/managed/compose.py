@@ -24,10 +24,10 @@ from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_mana
 from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
-from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
-from mz_relay.managed.usage_view import UsageCard, usage_cards
+from mz_relay.managed.usage_view import UsageCard, UsageObservation, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
 from mz_relay.service import RelayService
@@ -202,7 +202,7 @@ class ManagedRuntime:
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
         self._after_worker: dict[str, str] = {}
-        self._activity: dict[str, KeeperStatus] = {}
+        self._activity: dict[str, UsageObservation] = {}
         self.supervisor = ManagedSupervisor(
             self.records,
             self.attempts,
@@ -299,7 +299,9 @@ class ManagedRuntime:
 
     def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
         observed = self._activity.get(ref.worker_id)
-        return () if observed is None or observed.attempt != ref else observed.events
+        if observed is None or not observed.current or observed.snapshot.attempt != ref:
+            return ()
+        return observed.snapshot.events
 
     def _usage_cards(self, worker_ids: tuple[str, ...]) -> dict[str, UsageCard]:
         return usage_cards(self.records, worker_ids, self._activity)
@@ -362,23 +364,23 @@ class ManagedRuntime:
             if attempt.native_session_id is None:
                 self._activity.pop(worker, None)
                 continue
-            if (
-                seen is not None
-                and seen.attempt == attempt.ref
-                and seen.native is not None
-                and seen.native.reference == attempt.native_session_id
-                and seen.phase in {KeeperPhase.EXITED, KeeperPhase.STOPPED}
-            ):
+            if seen is not None and not seen.matches(attempt.ref, attempt.native_session_id):
+                self._activity.pop(worker, None)
+                seen = None
+            if seen is not None and seen.snapshot.phase in {
+                KeeperPhase.EXITED,
+                KeeperPhase.STOPPED,
+            }:
                 continue
             try:
-                snapshot = self.keeper(attempt.ref).snapshot()
-                if (
-                    snapshot.attempt != attempt.ref
-                    or snapshot.native is None
-                    or snapshot.native.reference != attempt.native_session_id
-                ):
-                    raise KeeperError("keeper activity does not match the bound native session")
-                self._activity[worker] = snapshot
+                observed = UsageObservation(self.keeper(attempt.ref).snapshot())
             except (KeeperError, OSError, ValueError):
-                self._activity.pop(worker, None)
+                if seen is not None:
+                    self._activity[worker] = replace(seen, current=False)
                 log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
+                continue
+            if observed.matches(attempt.ref, attempt.native_session_id):
+                self._activity[worker] = observed
+            else:
+                self._activity.pop(worker, None)
+                log.debug("keeper activity identity changed for %s", attempt.ref.attempt_id)

@@ -30,7 +30,7 @@ export function viewTabs(extensions) {
 }
 
 export function emptyModel() {
-  return { agents: [], usage: new Map(), log: [], held: [], head: 0, relay: null, extensions: [] };
+  return { agents: [], log: [], held: [], head: 0, relay: null, extensions: [] };
 }
 
 // The /api/state answer as the model: roster cards from peers, online flags from status.
@@ -38,7 +38,6 @@ export function modelFromState(state) {
   const online = new Map(state.status.agents.map((a) => [a.name, a.online]));
   return {
     agents: state.peers.agents.map((card) => ({ ...card, online: online.get(card.name) ?? card.online })),
-    usage: new Map(Object.entries(state.usage ?? {})),
     log: state.log.messages,
     held: state.held.messages,
     head: state.head,

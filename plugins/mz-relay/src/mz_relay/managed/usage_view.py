@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TypedDict
 
-from mz_relay.managed.contracts import ProcessState
+from mz_relay.managed.contracts import AttemptRef, ProcessState
 from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords
 
@@ -13,12 +14,28 @@ USAGE_PAGE_LIMIT = 64
 
 
 class UsageCard(TypedDict):
+    attempt_id: str | None
+    native_session_id: str | None
     model: str | None
     context_tokens: str | None
     context_capacity: str | None
     input_tokens: str | None
     output_tokens: str | None
     context_current: bool
+
+
+@dataclass(frozen=True)
+class UsageObservation:
+    snapshot: KeeperStatus
+    current: bool = True
+
+    def matches(self, attempt: AttemptRef, native_id: str | None) -> bool:
+        native = self.snapshot.native
+        return (
+            self.snapshot.attempt == attempt
+            and native is not None
+            and native.reference == native_id
+        )
 
 
 def _decimal(value: int | None) -> str | None:
@@ -29,7 +46,7 @@ def _decimal(value: int | None) -> str | None:
 def usage_cards(
     records: ManagedRecords,
     worker_ids: tuple[str, ...],
-    observations: Mapping[str, KeeperStatus],
+    observations: Mapping[str, UsageObservation],
 ) -> dict[str, UsageCard]:
     if not worker_ids:
         return {}
@@ -63,16 +80,18 @@ def usage_cards(
     cards: dict[str, UsageCard] = {}
     for row in rows:
         worker: str = row["worker_id"]
-        seen = observations.get(worker)
-        if seen is not None and (
-            seen.attempt.worker_id != worker
-            or seen.attempt.attempt_id != row["attempt_id"]
-            or seen.native is None
-            or seen.native.reference != row["native_session_id"]
+        attempt_id: str | None = row["attempt_id"]
+        native_id: str | None = row["native_session_id"]
+        observation = observations.get(worker)
+        if observation is not None and (
+            attempt_id is None or not observation.matches(AttemptRef(worker, attempt_id), native_id)
         ):
-            seen = None
+            observation = None
+        seen = None if observation is None else observation.snapshot
         sample = None if seen is None else seen.usage
         cards[worker] = UsageCard(
+            attempt_id=attempt_id,
+            native_session_id=native_id,
             model=None if seen is None else seen.model,
             context_tokens=None if sample is None else _decimal(sample.context_tokens),
             context_capacity=None if sample is None else _decimal(sample.context_capacity),
@@ -80,6 +99,8 @@ def usage_cards(
             output_tokens=_decimal(row["output_tokens"]),
             context_current=bool(
                 seen is not None
+                and observation is not None
+                and observation.current
                 and seen.phase is KeeperPhase.RUNNING
                 and row["process_state"] == ProcessState.RUNNING
             ),

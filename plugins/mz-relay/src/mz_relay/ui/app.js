@@ -5,7 +5,7 @@ import { createManagedDashboard, ManagedView } from "./managed.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
 import { StatusValue } from "./status.js";
-import { WorkerUsage } from "./usage.js";
+import { useWorkerUsage, WorkerUsage } from "./usage.js";
 import {
   USER,
   applyEvent,
@@ -22,13 +22,12 @@ const STATUSES = ["queued", "held", "delivering", "handed_off", "delivered", "fa
 const KINDS = ["request", "inform", "reply", "done"];
 const STREAM_EVENTS = ["message", "presence", "ext"];
 const REFRESH_MS = 250;
-const USAGE_REFRESH_MS = 5000;
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const init = body === undefined
     ? {}
     : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-  const resp = await fetch(path, { ...init, credentials: "same-origin" });
+  const resp = await fetch(path, { ...init, credentials: "same-origin", signal });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw Object.assign(new Error(data.error?.message ?? `${resp.status} ${resp.statusText}`), {
@@ -66,22 +65,8 @@ function Body({ m }) {
     </div>`;
 }
 
-function Agents({ agents, usage, work, refresh }) {
-  const hasManagedAgents = agents.some(({ name }) => name.startsWith("mzr-"));
-  useEffect(() => {
-    if (!refresh || !hasManagedAgents) return;
-    let pending = false;
-    const timer = setInterval(async () => {
-      if (pending || document.visibilityState !== "visible") return;
-      pending = true;
-      try {
-        await refresh();
-      } finally {
-        pending = false;
-      }
-    }, USAGE_REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [refresh, hasManagedAgents]);
+function Agents({ agents, work, active = true }) {
+  const usage = useWorkerUsage(api, agents.map(({ name }) => ({ worker_id: name })), active);
   return html`
     <section class="panel">
       <h2>Agents <span class="count">${agents.filter((a) => a.online).length}/${agents.length} online</span></h2>
@@ -461,7 +446,7 @@ function App() {
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
-              <${Agents} agents=${model.agents} usage=${model.usage} work=${work} refresh=${reload} />
+              <${Agents} agents=${model.agents} work=${work} />
               ${openBoardIfEnabled && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardIfEnabled} />`}
             </div>
           </div>`} />
@@ -472,8 +457,7 @@ function App() {
     <main class="relay-view" hidden=${tab !== "relay"}>
       <${Timeline} log=${model.log} agents=${model.agents} />
       <div class="col relay-roster">
-        <${Agents} agents=${model.agents} usage=${model.usage} work=${work}
-          refresh=${tab === "relay" ? reload : null} />
+        <${Agents} agents=${model.agents} work=${work} active=${tab === "relay"} />
         <${Held} held=${model.held} decisions=${decisions} onChange=${reload}
           onOpenBoard=${openBoardIfEnabled} />
       </div>
