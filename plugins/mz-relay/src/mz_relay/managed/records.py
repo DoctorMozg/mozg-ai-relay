@@ -18,6 +18,7 @@ from mz_relay.ext.board_data import transaction
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import ControlAction, ProjectSpec, WorkerSpec
+from mz_relay.managed.schedules import SCHEDULE_SCHEMA
 from mz_relay.managed.team_data import (
     TEAM_SCHEMA,
     ManagedWorker,
@@ -127,7 +128,7 @@ def migrate_managed(db: sqlite3.Connection) -> None:
     """Extend a migrated board without consuming its schema version."""
     with nullcontext() if db.in_transaction else transaction(db):
         db.execute("SELECT name FROM projects LIMIT 0")
-        for statement in (*_SCHEMA, *TEAM_SCHEMA):
+        for statement in (*_SCHEMA, *TEAM_SCHEMA, *SCHEDULE_SCHEMA):
             db.execute(statement)
 
 
