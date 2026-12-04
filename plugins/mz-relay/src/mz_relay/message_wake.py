@@ -33,12 +33,19 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS message_wakes (
     tries INTEGER NOT NULL, changed_at REAL NOT NULL,
     pid INTEGER, birth_ticks INTEGER, boot_id TEXT
 )"""
+BATCH_SCHEMA = """CREATE TABLE IF NOT EXISTS message_wake_batch (
+    agent TEXT NOT NULL, source TEXT NOT NULL, id TEXT NOT NULL, sequence INTEGER NOT NULL,
+    PRIMARY KEY (agent, source, id)
+)"""
 
 # Native workers get the first chance to deliver. An accepted Codex enqueue needs a
 # running thread, but its row must stay under native confirmation even if wake fails.
-_PENDING = f"""SELECT 1 FROM messages WHERE recipient = ? AND created_at + ttl_s >= ?
+_ELIGIBLE = f"""created_at + ttl_s >= ?
     AND (status = 'fallback' OR (status = 'queued' AND next_attempt_at IS NULL)
         OR (status = 'handed_off' AND reason = '{CODEX_QUEUE_RECEIPT}'))
+"""
+_PENDING = f"""SELECT source, id, rowid AS sequence, created_at FROM messages
+    WHERE recipient = ? AND {_ELIGIBLE}
 """
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
@@ -51,9 +58,22 @@ class WakeLauncher(Protocol):
 @dataclass(frozen=True)
 class Wake:
     state: str
-    tries: int
     changed_at: float
     process: ProcessIdentity | None
+
+
+@dataclass(frozen=True)
+class _PendingMessage:
+    source: str
+    id: str
+    sequence: int
+    created_at: float
+
+
+@dataclass(frozen=True)
+class _Claim:
+    tries: int
+    batch: tuple[_PendingMessage, ...] = ()
 
 
 class WakeRecords:
@@ -67,9 +87,16 @@ class WakeRecords:
         self._lock = lock
         self._transaction = transaction
 
-    def states(self) -> dict[str, str]:
+    def states(self, now: float) -> dict[str, str]:
         with self._lock:
-            return dict(self._db.execute("SELECT agent, state FROM message_wakes"))
+            return dict(
+                self._db.execute(
+                    "SELECT agent, state FROM message_wakes WHERE state <> 'failed' "
+                    "OR (tries > 0 AND EXISTS (SELECT 1 FROM messages "
+                    f"WHERE recipient = message_wakes.agent AND {_ELIGIBLE}))",
+                    (now,),
+                )
+            )
 
     def get(self, name: str) -> Wake | None:
         with self._lock:
@@ -83,7 +110,7 @@ class WakeRecords:
             if row["pid"] is None
             else ProcessIdentity(row["pid"], row["birth_ticks"], row["boot_id"])
         )
-        return Wake(row["state"], row["tries"], row["changed_at"], process)
+        return Wake(row["state"], row["changed_at"], process)
 
     def pending(self, name: str, now: float) -> bool:
         with self._lock:
@@ -108,19 +135,68 @@ class WakeRecords:
             log.warning("%d message wakes interrupted before recording a launch receipt", changed)
 
     def claim(self, name: str, now: float, boot_id: str | None) -> bool:
+        # A skipped reconciliation must not generate its own commit notification.
+        with self._lock:
+            if self._plan_claim(self._db, name, now) is None:
+                return False
         with self._transaction() as db:
-            return bool(
-                db.execute(
-                    f"""INSERT INTO message_wakes(agent, state, tries, changed_at, boot_id)
-                        SELECT ?, 'dispatching', 1, ?, ? WHERE EXISTS ({_PENDING})
-                            AND NOT EXISTS ({_ONLINE})
-                        ON CONFLICT(agent) DO UPDATE SET state = 'dispatching',
-                            tries = tries + 1, changed_at = excluded.changed_at,
-                            boot_id = excluded.boot_id
-                        WHERE state = 'failed' AND tries < ? AND changed_at + ? <= ?""",
-                    (name, now, boot_id, name, now, name, MAX_ATTEMPTS, RETRY_S, now),
-                ).rowcount
+            claim = self._plan_claim(db, name, now)
+            if claim is None:
+                return False
+            if claim.batch:
+                db.execute("DELETE FROM message_wake_batch WHERE agent = ?", (name,))
+                db.executemany(
+                    "INSERT INTO message_wake_batch(agent,source,id,sequence) VALUES(?,?,?,?)",
+                    ((name, msg.source, msg.id, msg.sequence) for msg in claim.batch),
+                )
+            db.execute(
+                """INSERT INTO message_wakes(agent, state, tries, changed_at, boot_id)
+                    VALUES (?, 'dispatching', ?, ?, ?)
+                    ON CONFLICT(agent) DO UPDATE SET state = 'dispatching',
+                        tries = excluded.tries, changed_at = excluded.changed_at,
+                        boot_id = excluded.boot_id""",
+                (name, claim.tries + 1, now, boot_id),
             )
+            return True
+
+    @staticmethod
+    def _plan_claim(db: sqlite3.Connection, name: str, now: float) -> _Claim | None:
+        record = db.execute(
+            "SELECT state, tries, changed_at FROM message_wakes WHERE agent = ?", (name,)
+        ).fetchone()
+        if record is not None and record["state"] != "failed":
+            return None
+        if db.execute(_ONLINE, (name,)).fetchone() is not None:
+            return None
+        pending = tuple(
+            _PendingMessage(row["source"], row["id"], row["sequence"], row["created_at"])
+            for row in db.execute(_PENDING, (name, now))
+        )
+        if not pending:
+            return None
+        if record is None:
+            return _Claim(0, pending)
+        batch = db.execute(
+            "SELECT source, id, sequence FROM message_wake_batch WHERE agent = ?", (name,)
+        ).fetchall()
+        legacy_batch: tuple[_PendingMessage, ...] = ()
+        if batch:
+            members = {(row["source"], row["id"]) for row in batch}
+            old_remains = any((msg.source, msg.id) in members for msg in pending)
+            # Use insertion order so equal wall-clock timestamps cannot inherit an old budget.
+            cutoff = max(row["sequence"] for row in batch)
+            has_newer = any(msg.sequence > cutoff for msg in pending)
+        else:
+            # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
+            legacy_batch = tuple(msg for msg in pending if msg.created_at <= record["changed_at"])
+            old_remains = bool(legacy_batch)
+            has_newer = len(legacy_batch) < len(pending)
+        if has_newer and not old_remains:
+            return _Claim(0, pending)
+        tries = int(record["tries"])
+        if tries >= MAX_ATTEMPTS or (tries and record["changed_at"] + RETRY_S > now):
+            return None
+        return _Claim(tries, legacy_batch)
 
     def transition(
         self,
@@ -143,20 +219,23 @@ class WakeRecords:
                 (state, now, *receipt, name, previous),
             )
 
-    def clear_drained(self, name: str, state: str, now: float) -> bool:
+    def clear_drained(self, name: str, now: float) -> bool:
         with self._transaction() as db:
-            return bool(
-                db.execute(
-                    f"DELETE FROM message_wakes WHERE agent = ? AND state = ? "
-                    f"AND NOT EXISTS ({_PENDING})",
-                    (name, state, name, now),
-                ).rowcount
-            )
+            removed = db.execute(
+                f"DELETE FROM message_wakes WHERE agent = ? AND state = 'registered' "
+                f"AND NOT EXISTS ({_PENDING})",
+                (name, name, now),
+            ).rowcount
+            if removed:
+                db.execute("DELETE FROM message_wake_batch WHERE agent = ?", (name,))
+            return bool(removed)
 
     def cancel_before_spawn(self, name: str) -> None:
         with self._transaction() as db:
             db.execute(
-                "DELETE FROM message_wakes WHERE agent = ? AND state = 'dispatching'", (name,)
+                "UPDATE message_wakes SET state = 'failed', tries = tries - 1, "
+                "changed_at = changed_at - ? WHERE agent = ? AND state = 'dispatching'",
+                (RETRY_S, name),
             )
 
 
@@ -285,17 +364,7 @@ class MessageWake:
                 continue
             if record is not None and record.state != "failed":
                 continue
-            if not self._records.pending(name, now):
-                if record is not None:
-                    self._records.clear_drained(name, "failed", now)
-                continue
-            if enrollment.stopped or self._records.online(name):
-                continue
-            if record is not None and (
-                record.tries >= MAX_ATTEMPTS or record.changed_at + RETRY_S > now
-            ):
-                continue
-            if not self._records.claim(name, now, self._boot_id):
+            if enrollment.stopped or not self._records.claim(name, now, self._boot_id):
                 continue
             if (
                 stopping()
@@ -312,7 +381,7 @@ class MessageWake:
         assert process is not None
         state = record.state
         if (self._boot_id is not None and process.boot_id != self._boot_id) or _gone(process):
-            if state == "registered" and self._records.clear_drained(name, state, now):
+            if state == "registered" and self._records.clear_drained(name, now):
                 log.info("message wake session for %s released after processing its queue", name)
                 return
             self._records.transition(name, state, "failed", now)

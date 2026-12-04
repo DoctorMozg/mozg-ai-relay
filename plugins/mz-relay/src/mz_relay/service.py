@@ -1342,7 +1342,7 @@ class RelayService:
         online = store.online_names(roster.attempts)
         ready = store.ready_names(roster.attempts)
         stored = store.counts()
-        wakes = store.wakes.states()
+        wakes = store.wakes.states(self._deps.clock.now())
         with self._conn_lock:
             connections = len(self._connections)
         return {

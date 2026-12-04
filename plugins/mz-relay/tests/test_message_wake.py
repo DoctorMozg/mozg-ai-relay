@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import threading
 from collections.abc import Iterator
@@ -15,14 +16,14 @@ from mz_relay.delivery import Outcome
 from mz_relay.envelope import Status
 from mz_relay.ids import new_id
 from mz_relay.managed.keeper_client import ProcessIdentity
-from mz_relay.message_wake import CODEX_QUEUE_RECEIPT, RETRY_S
+from mz_relay.message_wake import CODEX_QUEUE_RECEIPT, MAX_ATTEMPTS, RETRY_S
 from mz_relay.paths import Paths
 from mz_relay.protocol import PROTOCOL_VERSION, Request
 from mz_relay.relayd import DaemonConfig, RelayDaemon
 from mz_relay.roster import AgentSpec, Harness
 from mz_relay.service import ConnState
-from mz_relay.store import Store
-from relay_rig import FakeAdapter, FakeClock, InThread, result, wait_until
+from mz_relay.store import StatusChange, Store
+from relay_rig import FakeAdapter, FakeClock, InThread, envelope, result, wait_until
 
 
 @dataclass
@@ -281,6 +282,173 @@ def test_known_launch_failure_retries_after_backoff(rig: Rig) -> None:
         assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
         assert len(rig.launcher.calls) == 2
         assert rig.message_status(mid) is Status.QUEUED
+
+
+def exhaust_wake(rig: Rig, operator: Client, *, offset: int = 0) -> None:
+    for tries in range(1, MAX_ATTEMPTS + 1):
+
+        def failed(expected: int = offset + tries) -> bool:
+            return len(rig.launcher.calls) == expected and rig.wake_state(operator) == "failed"
+
+        assert wait_until(failed, 3)
+        if tries < MAX_ATTEMPTS:
+            rig.clock.advance(RETRY_S)
+
+
+@pytest.mark.parametrize("retirement", [Status.EXPIRED, Status.ACKED, Status.DELIVERED])
+def test_new_work_gets_budget_after_the_attempted_batch_retires(
+    rig: Rig, retirement: Status
+) -> None:
+    rig.enroll(stopped=True)
+    rig.launcher.error = FileNotFoundError()
+    orig = rig.clock.now()
+    with rig.daemon() as operator:
+        first, second = rig.send(), rig.send()
+        assert wait_until(lambda: rig.parked(first) and rig.parked(second), 3)
+        rig.enroll()
+        assert wait_until(lambda: rig.wake_state(operator) == "failed", 3)
+        if retirement is Status.EXPIRED:
+            rig.clock.advance(1)
+        # For the ACK and delivery paths the new message has the same timestamp as the
+        # old batch. It was committed after the first attempt.
+        newer = rig.send()
+        assert wait_until(lambda: rig.parked(newer), 3)
+        exhaust_wake(rig, operator)
+
+    with closing(Store(rig.paths.db)) as store:
+        assert store.update(
+            "user",
+            first,
+            StatusChange(Status.ACKED),
+            rig.clock.now(),
+            expected=Status.QUEUED,
+        )
+    with rig.daemon():
+        rig.running.reconcile_wake()
+        assert rig.parked(second)
+        assert rig.parked(newer)
+        assert len(rig.launcher.calls) == MAX_ATTEMPTS
+
+    if retirement is Status.EXPIRED:
+        # Keep the clock at the exact last valid instant for the newer message.
+        rig.clock.advance(orig + 3601 - rig.clock.now())
+    else:
+        with closing(Store(rig.paths.db)) as store:
+            assert store.update(
+                "user",
+                second,
+                StatusChange(retirement),
+                rig.clock.now(),
+                expected=Status.QUEUED,
+            )
+    rig.enroll(stopped=True)
+    rig.launcher.error = None
+    with rig.daemon() as operator:
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == MAX_ATTEMPTS
+        rig.enroll()
+        assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
+        assert len(rig.launcher.calls) == MAX_ATTEMPTS + 1
+        with rig.client("mcp") as worker:
+            assert rig.inbox(worker) == [newer]
+
+
+def test_only_newer_messages_open_a_new_bounded_budget(rig: Rig) -> None:
+    rig.enroll()
+    rig.launcher.error = FileNotFoundError()
+    old_held = new_id()
+    now = rig.clock.now()
+    with closing(Store(rig.paths.db)) as store:
+        store.insert_message(
+            envelope(old_held, source="user", at=now),
+            Status.HELD,
+            now,
+            next_attempt_at=None,
+        )
+    with rig.daemon() as operator:
+        attempted = rig.send()
+        exhaust_wake(rig, operator)
+
+    with closing(Store(rig.paths.db)) as store:
+        now = rig.clock.now()
+        assert store.update(
+            "user",
+            attempted,
+            StatusChange(Status.ACKED),
+            now,
+            expected=Status.QUEUED,
+        )
+        assert store.update(
+            "user",
+            old_held,
+            StatusChange(Status.QUEUED),
+            now,
+            expected=Status.HELD,
+        )
+    with rig.daemon() as operator:
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == MAX_ATTEMPTS
+        new = rig.send()
+        exhaust_wake(rig, operator, offset=MAX_ATTEMPTS)
+        rig.clock.advance(RETRY_S)
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == MAX_ATTEMPTS * 2
+        with rig.client("mcp") as worker:
+            assert rig.inbox(worker, count=2) == [old_held, new]
+
+
+def test_preupgrade_exhaustion_keeps_its_cap_until_newer_work(rig: Rig) -> None:
+    rig.enroll()
+    now = rig.clock.now()
+    old = new_id()
+    with closing(Store(rig.paths.db)) as store:
+        store.insert_message(
+            envelope(old, source="user", at=now),
+            Status.QUEUED,
+            now,
+            next_attempt_at=None,
+        )
+    with closing(sqlite3.connect(rig.paths.db, isolation_level=None)) as db:
+        db.execute("DROP TABLE message_wake_batch")
+        db.execute(
+            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob','failed',?,?)",
+            (MAX_ATTEMPTS, now),
+        )
+    with rig.daemon() as operator:
+        rig.running.reconcile_wake()
+        assert rig.wake_state(operator) == "failed"
+        assert not rig.launcher.calls
+    rig.clock.advance(3601)
+    with rig.daemon() as operator, rig.client("mcp") as worker:
+        assert rig.wake_state(operator) is None
+        new = rig.send()
+        assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
+        assert len(rig.launcher.calls) == 1
+        assert rig.inbox(worker) == [new]
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_batch_churn_cannot_drop_a_live_or_uncertain_launch_fence(
+    rig: Rig, uncertain: bool
+) -> None:
+    rig.enroll()
+    if uncertain:
+        rig.launcher.error = RuntimeError("ambiguous")
+    state = "uncertain" if uncertain else "started"
+    with rig.daemon() as operator:
+        original = rig.send()
+        assert wait_until(lambda: rig.wake_state(operator) == state, 3)
+    rig.clock.advance(3601)
+    new = new_id()
+    with closing(Store(rig.paths.db)) as store:
+        msg = envelope(new, source="user", at=rig.clock.now())
+        store.insert_message(msg, Status.QUEUED, rig.clock.now(), next_attempt_at=None)
+    rig.launcher.error = None
+    with rig.daemon(), rig.client("mcp") as worker:
+        rig.running.reconcile_wake()
+        assert len(rig.launcher.calls) == 1
+        assert rig.inbox(worker) == [new]
+        assert rig.message_status(original) is not Status.DELIVERED
 
 
 def test_unconfigured_agent_keeps_original_message_pullable(rig: Rig) -> None:
