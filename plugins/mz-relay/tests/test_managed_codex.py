@@ -611,19 +611,21 @@ def activated_keeper(
 
 def _kill_activated_keeper_group(state: KeeperStatus) -> None:
     owner = state.keeper
+    child = state.native_process
     if owner is None or not owner.is_current():
+        assert child is None or not child.is_current(), "recorded native process is still running"
         return
     try:
         os.killpg(owner.pid, signal.SIGKILL)
     except ProcessLookupError:
-        child = state.native_process
         if owner.is_current() or (child is not None and child.is_current()):
             raise
 
 
 @pytest.mark.parametrize("child_alive", [False, True])
+@pytest.mark.parametrize("keeper_alive", [False, True])
 def test_activated_keeper_teardown_checks_that_the_gone_group_left_no_native_process(
-    monkeypatch: pytest.MonkeyPatch, child_alive: bool
+    monkeypatch: pytest.MonkeyPatch, child_alive: bool, keeper_alive: bool
 ) -> None:
     boot = "00000000-0000-4000-8000-000000000000"
     owner = ProcessIdentity(123, 1, boot)
@@ -631,27 +633,33 @@ def test_activated_keeper_teardown_checks_that_the_gone_group_left_no_native_pro
     state = KeeperStatus(
         AttemptRef.fresh("mzr-teardown"), KeeperPhase.EXITED, keeper=owner, native_process=child
     )
-    owner_alive = True
+    owner_alive = keeper_alive
+    signal_attempted = False
 
     def is_current(process: ProcessIdentity) -> bool:
         return owner_alive if process == owner else child_alive
 
     def kill_gone_group(group: int, sig: signal.Signals) -> None:
-        nonlocal owner_alive
+        nonlocal owner_alive, signal_attempted
         assert group == owner.pid
         assert sig == signal.SIGKILL
+        signal_attempted = True
         owner_alive = False
         raise ProcessLookupError
 
     monkeypatch.setattr(ProcessIdentity, "is_current", is_current)
     monkeypatch.setattr(os, "killpg", kill_gone_group)
-    if child_alive:
+    if child_alive and not keeper_alive:
+        with pytest.raises(AssertionError, match="recorded native process is still running"):
+            _kill_activated_keeper_group(state)
+    elif child_alive:
         with pytest.raises(ProcessLookupError):
             _kill_activated_keeper_group(state)
     else:
         _kill_activated_keeper_group(state)
         assert not owner.is_current()
         assert not child.is_current()
+    assert signal_attempted is keeper_alive
 
 
 def _start_keeper(client: KeeperClient) -> None:
