@@ -358,6 +358,50 @@ def test_manual_binding_under_another_name_blocks_enrollment(local: Local, onlin
     assert not local.wake.exists()
 
 
+@pytest.mark.parametrize("local", [Harness.CODEX], indirect=True)
+@pytest.mark.parametrize(
+    "source", ["own roster", "foreign roster", "own saved", "foreign saved", "own saved explicit"]
+)
+def test_uuid_shaped_codex_name_uses_indexed_owner(local: Local, source: str) -> None:
+    own = source.startswith("own")
+    thread, indexed_id = (SESSION, OTHER_SESSION) if own else (OTHER_SESSION, SESSION)
+    (local.account / "session_index.jsonl").write_text(
+        json.dumps({"thread_name": thread, "id": indexed_id, "updated_at": "2026-12-04T00:00:00Z"})
+        + "\n"
+    )
+    if source == "own roster":
+        roster = local.paths.roster.read_text()
+        local.paths.roster.write_text(roster.replace("unused-rename", thread))
+    elif source == "foreign roster":
+        roster = local.paths.roster.read_text()
+        other = roster[roster.index("[agents.") :].replace(f"[agents.{NAME}]", "[agents.other]")
+        other = other.replace(f'cwd = "{local.workspace}"', f'cwd = "{local.account}"')
+        with local.paths.roster.open("a") as out:
+            out.write("\n" + other.replace("unused-rename", thread))
+    else:
+        binding: dict[str, object] = {"codex_home": str(local.account), "codex_thread": thread}
+        if source == "own saved explicit":
+            binding["native_id"] = SESSION
+        with closing(Store(local.paths.db)) as store:
+            store.upsert_registration(
+                Registration(
+                    "indexed-token",
+                    NAME if own else "other",
+                    Harness.CODEX,
+                    "mcp",
+                    "fixture",
+                    binding,
+                    os.getpid(),
+                    1.0,
+                    1.0,
+                    own,
+                )
+            )
+    allowed = source == "own saved explicit"
+    assert local.enroll() == (0 if allowed else 1)
+    assert local.wake.exists() == allowed
+
+
 @pytest.mark.parametrize("route", ["source", "destination", "uuid"])
 def test_persisted_codex_cutover_blocks_enrollment(local: Local, route: str) -> None:
     if local.harness is not Harness.CODEX:

@@ -228,8 +228,6 @@ def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Run
 def _codex_route(account: Path, thread: str) -> str | None:
     from mz_relay.adapters.codex_threads import CodexThreadMissing, lookup_thread
 
-    if _canonical_session(thread):
-        return thread
     try:
         found = lookup_thread(account, thread)
     except CodexThreadMissing:
@@ -311,13 +309,10 @@ def _require_uncontested_session(
         target = binding.get("native_id" if codex else "session_id")
         if not isinstance(target, str) or not _canonical_session(target):
             target = None
-        if target is None and codex:
+        if target is None and codex and registered_account == account:
             thread = binding.get("codex_thread")
             if isinstance(thread, str):
-                if _canonical_session(thread):
-                    target = thread
-                elif registered_account == account:
-                    target = _codex_route(account, thread)
+                target = _codex_route(account, thread)
         if target is None and not codex and registered_account == account:
             pid = binding.get("pid")
             if isinstance(pid, int) and pid > 0:
