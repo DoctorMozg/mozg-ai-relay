@@ -14,6 +14,7 @@ import {
   modelFromState,
   viewTabs,
 } from "./view.js";
+import { WorkReport, watchWorkReports } from "./work.js";
 
 const STATUSES = ["queued", "held", "delivering", "handed_off", "delivered", "fallback", "leased", "acked", "denied", "undeliverable", "expired"];
 const KINDS = ["request", "inform", "reply", "done"];
@@ -62,7 +63,7 @@ function Body({ m }) {
     </div>`;
 }
 
-function Agents({ agents }) {
+function Agents({ agents, work }) {
   return html`
     <section class="panel">
       <h2>Agents <span class="count">${agents.filter((a) => a.online).length}/${agents.length} online</span></h2>
@@ -73,6 +74,7 @@ function Agents({ agents }) {
             <span class="name">${a.name}</span>
             <span class="tag label-${a.label}">${a.label}</span>
             <span class="muted">${a.harness} · ${a.role}</span>
+            <${WorkReport} report=${work.reports.get(a.name)} online=${a.online} now=${work.now} />
           </li>`)}
       </ul>
     </section>`;
@@ -284,6 +286,12 @@ function App() {
   const [model, setModel] = useState(emptyModel);
   const [relayRead, setRelayRead] = useState("loading");
   const [inbox, setInbox] = useState([]);
+  const [reports, setReports] = useState(() => new Map());
+  const [reportClock, setReportClock] = useState(Date.now);
+  const work = {
+    reports, now: reportClock,
+    presence: new Map(model.agents.map(({ name, online }) => [name, online])),
+  };
   const [stream, setStream] = useState("connecting");
   const [error, setError] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
@@ -322,8 +330,16 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!reports.size) return;
+    setReportClock(Date.now());
+    const clock = setInterval(() => setReportClock(Date.now()), 60_000);
+    return () => clearInterval(clock);
+  }, [reports]);
+
+  useEffect(() => {
     reload();
     pullInbox();
+    const workReports = watchWorkReports(api, setReports);
     const source = new EventSource("/api/events");
     const onEvent = (e) => {
       const entry = JSON.parse(e.data);
@@ -335,7 +351,15 @@ function App() {
         setBoardCommentTick((n) => n + 1);
         return;
       }
-      if (result.refresh) reloadSoon();
+      // Work reports are independent of Board's lease-maintaining overview.
+      if (result.ext === "work") {
+        workReports.refresh();
+        return;
+      }
+      if (result.ext === "managed") workReports.refresh();
+      const unknownAgent = entry.kind === "presence"
+        && !result.model.agents.some((agent) => agent.name === entry.agent);
+      if (result.refresh || unknownAgent) reloadSoon();
       if (result.ext) bumpExt();
       if (result.inbox) pullInbox();
       dashboard.handleStreamEvent(e, entry);
@@ -343,15 +367,16 @@ function App() {
     STREAM_EVENTS.forEach((name) => source.addEventListener(name, onEvent));
     source.addEventListener("reset", (event) => {
       reload();
+      workReports.refresh();
       bumpExt();
       dashboard.handleStreamEvent(event);
     });
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
-    // Not onopen: the server sends hello only once relayd has answered.
+    // Hello confirms relayd answered. Board reconciles through replay or a reset.
     source.addEventListener("hello", (event) => {
       setStream("live");
       reload();
-      bumpExt();
+      workReports.refresh();
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
@@ -361,6 +386,7 @@ function App() {
     return () => {
       clearTimeout(timer.current);
       source.close();
+      workReports.stop();
     };
   }, []);
 
@@ -397,13 +423,13 @@ function App() {
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${tab === "dashboard" && html`
       <main class="wide">
-        <${ManagedView} controller=${dashboard} onOpenBoard=${openBoardFromDashboard} relayOverview=${relayRead !== "ready" ? html`
+        <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardFromDashboard} relayOverview=${relayRead !== "ready" ? html`
           <p role="status" class="panel muted">${relayRead === "loading" ? "Loading relay activity…" : "Relay activity is unavailable."}</p>
         ` : html`
           <div class="managed-grid">
             <${Timeline} log=${model.log} agents=${model.agents} />
             <div class="managed-context">
-              <${Agents} agents=${model.agents} />
+              <${Agents} agents=${model.agents} work=${work} />
               ${openBoardFromDashboard && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardFromDashboard} />`}
             </div>
           </div>`} />
@@ -414,7 +440,7 @@ function App() {
     <main class="relay-view" hidden=${tab !== "relay"}>
       <${Timeline} log=${model.log} agents=${model.agents} />
       <div class="col relay-roster">
-        <${Agents} agents=${model.agents} />
+        <${Agents} agents=${model.agents} work=${work} />
         <${Held} held=${model.held} onChange=${reload} />
       </div>
       <div class="col relay-actions">

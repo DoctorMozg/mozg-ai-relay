@@ -34,6 +34,7 @@ RESTORE_BODY_BYTES = 4 * ((ARCHIVE_LIMIT + 2) // 3) + 1024
 # Allow expanded team definitions and leave room for the relay envelope and encoded credential.
 _MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": MAX_LINE_BYTES - 32 * 1024}
 MANAGED_PATH = "/api/managed"
+WORK_PATH = "/api/work"
 MANAGED_ACTIONS = frozenset(
     {
         "create",
@@ -174,7 +175,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             self._check_host()
             route(
-                target.path, parse_qs(target.query, keep_blank_values=target.path == MANAGED_PATH)
+                target.path,
+                parse_qs(target.query, keep_blank_values=target.path in {MANAGED_PATH, WORK_PATH}),
             )
         except _Refused as exc:
             log.info("refused %s %s: %s", self.command, target.path, exc.message)
@@ -229,6 +231,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self._relay("message", {"source": source, "id": msg_id}))
         elif path == "/api/events":
             self._events()
+        elif path == WORK_PATH:
+            if query.keys() - {"after"} or ("after" in query and len(query["after"]) != 1):
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid work report query")
+            after = _one(query, "after")
+            if after == "":
+                raise _Refused(HTTPStatus.BAD_REQUEST, "empty work report cursor")
+            self._json(HTTPStatus.OK, self._relay("work_list", {"after": after} if after else {}))
         elif path == MANAGED_PATH:
             self._managed_get(query)
         else:

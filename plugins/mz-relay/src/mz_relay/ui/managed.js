@@ -2,6 +2,7 @@ import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm
 import { createManagedControls, ManagedActions } from "./managed_controls.js";
 import { StatusValue } from "./status.js";
 import { BOARD_COLUMNS } from "./view.js";
+import { WorkReport } from "./work.js";
 
 const ACTIVITY_REFRESH_MS = 5000;
 
@@ -484,7 +485,7 @@ function Activity({ data, openTicket }) {
     </section>`;
 }
 
-function Team({ data, state, loadMore, openTicket, onRestart, actionsPending }) {
+function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, work }) {
   const activeTickets = new Map();
   for (const ticket of data.tickets) {
     if (ticket.state === "done" || ticket.state === "cancelled") continue;
@@ -500,6 +501,9 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending }) 
         ${data.workers.map((worker) => {
           const ticket = activeTickets.get(worker.worker_id);
           const latest = worker.activity.at(-1);
+          const report = work?.reports.get(worker.worker_id);
+          const online = work?.presence.get(worker.worker_id) ?? report?.online;
+          const presence = online == null ? worker.presence : online ? "online" : "offline";
           return html`
           <li key=${worker.worker_id}>
             <div class="managed-activity-row">
@@ -513,9 +517,10 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending }) 
             ${latest && html`<p class="managed-job-preview"><span class="muted">${latest.tool ? "Last tool" : "Last event"}</span> <code>${latest.tool ?? latest.kind}</code></p>`}
             <dl class="managed-facts">
               <div><dt>Process</dt><dd><${StatusValue} status=${worker.process} kind="worker" /></dd></div>
-              <div><dt>Presence</dt><dd><${StatusValue} status=${worker.presence} kind="worker" /></dd></div>
+              <div><dt>Presence</dt><dd><${StatusValue} status=${presence} kind="worker" /></dd></div>
               <div><dt>Job</dt><dd><${StatusValue} status=${worker.job} kind="worker" /></dd></div>
             </dl>
+            <${WorkReport} report=${report} online=${online} now=${work?.now} />
             <details class="managed-agent-details">
               <summary>Worker details</summary>
               <p>${worker.role}</p>
@@ -583,7 +588,7 @@ function watchActivity(dashboard) {
 }
 
 // App shares its controller. Standalone consumers can provide the same API and action slot.
-export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions, relayOverview }) {
+export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions, relayOverview, work }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
   const controls = renderActions ? null : dashboard.actionControls;
   const [actionState, setActionState] = useState(() => controls?.getState());
@@ -667,7 +672,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
           <div class="managed-context">
             <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
               openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
-            <${Team} data=${data} state=${state} loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
+            <${Team} data=${data} state=${state} work=${work} loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
               onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
           </div>
         </div>`}

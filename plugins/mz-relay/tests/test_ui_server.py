@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
+from mz_relay import service
 from mz_relay.cli import Terminal, main
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
@@ -151,6 +152,47 @@ def board_ui(relay_paths: Paths) -> Iterator[Ui]:
     roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
     with running_daemon(relay_paths, roster_text=roster), serving_ui(relay_paths) as live:
         yield live
+
+
+@pytest.fixture
+def work_ui(relay_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ui]:
+    monkeypatch.setattr(service, "PEER_PAGE_SIZE", 2)
+    roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+    with running_daemon(relay_paths, roster_text=roster), serving_ui(relay_paths) as live:
+        yield live
+
+
+def test_work_pages_require_sign_in_and_read_the_latest_report(work_ui: Ui) -> None:
+    ui = work_ui
+    agent, token = ui.agent("carol")
+    assert ui.request("GET", "/api/work").status == 401
+    assert ui.request("GET", "/api/work?after=bob").status == 401
+    signed_in = ui.request("GET", f"/?token={ui.server.cfg.token}")
+    assert signed_in.status == 200
+    cookie = (signed_in.getheader("Set-Cookie") or "").split(";")[0]
+    signed_in.read()
+
+    with closing(ui.request("GET", "/api/events", headers={"Cookie": cookie})) as stream:
+        assert read_event(stream)["event"] == "hello"
+        report = agent.call(
+            "work_report", {"token": token, "summary": "Checking the build", "reference": "job-1"}
+        )["report"]
+        event = read_event(stream)
+        assert event["event"] == "ext"
+        assert json.loads(event["data"])["ext"] == "work"
+        assert "Checking the build" not in event["data"]
+
+    first = ui.request("GET", "/api/work", headers={"Cookie": cookie})
+    assert first.status == 200
+    assert read_json(first) == {"reports": [], "next_cursor": "bob"}
+    second = ui.request("GET", "/api/work?after=bob", headers={"Cookie": cookie})
+    assert second.status == 200
+    assert read_json(second) == {"reports": [report]}
+
+
+@pytest.mark.parametrize("query", ["after=", "after=bob&after=alice", "agent=carol", "after=%20"])
+def test_work_pages_reject_bad_queries(work_ui: Ui, query: str) -> None:
+    assert work_ui.get(f"/api/work?{query}").status == 400
 
 
 REFRESH_TO_ROOT = b'<meta http-equiv="refresh" content="0;url=/">'

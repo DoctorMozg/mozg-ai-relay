@@ -196,6 +196,21 @@ li {
   gap: 8px;
 }
 
+.work-report {
+  flex-basis: 100%;
+  min-width: 0;
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.work-report p {
+  margin: 0;
+}
+
+.work-report .muted {
+  font-size: 0.85em;
+}
+
 .dot {
   width: 8px;
   height: 8px;
