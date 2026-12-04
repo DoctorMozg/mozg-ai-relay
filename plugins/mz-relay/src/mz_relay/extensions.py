@@ -83,6 +83,7 @@ class HumanCall:
     args: Mapping[str, object]
     now: float
     db: sqlite3.Connection
+    static_worker: AgentSpec | None = None
 
 
 def object_schema(properties: dict[str, object], required: Sequence[str] = ()) -> dict[str, object]:
@@ -335,7 +336,13 @@ class Extensions:
             )
 
     def human(
-        self, ext_name: str, action_name: str, args: Mapping[str, object], now: float
+        self,
+        ext_name: str,
+        action_name: str,
+        args: Mapping[str, object],
+        now: float,
+        *,
+        static_worker: AgentSpec | None = None,
     ) -> dict[str, object]:
         loaded = self._loaded.get(ext_name)
         action = None if loaded is None else loaded.actions.get(action_name)
@@ -345,7 +352,9 @@ class Extensions:
             )
         with loaded.lock:
             label = f"{ext_name}.{action_name}"
-            return self._run(label, lambda: action.handler(HumanCall(args, now, loaded.db)))
+            return self._run(
+                label, lambda: action.handler(HumanCall(args, now, loaded.db, static_worker))
+            )
 
     def pump(self, store: Store, now: float) -> int:
         """Hands every extension the events after its cursor; returns how many it handed over."""

@@ -33,7 +33,7 @@ _PROJECT = {"type": "string", "description": "Project name such as web."}
 
 class Board:
     name = "board"
-    schema_version = 3
+    schema_version = 4
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -47,6 +47,9 @@ class Board:
             db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
         if from_version < 3:
             db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
+        if from_version < 4:
+            for statement in data.RESERVATION_SCHEMA:
+                db.execute(statement)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -94,6 +97,13 @@ class Board:
                 ),
                 mutates=True,
                 handler=self.post,
+            ),
+            ExtTool(
+                "reservation",
+                "Read your next reserved ticket ID without claiming it.",
+                object_schema({}),
+                mutates=False,
+                handler=self.reservation,
             ),
             ExtTool(
                 "claim",
@@ -242,6 +252,12 @@ class Board:
             waits = f", waiting on {', '.join(deps)}" if deps else ""
             return self._answer(call, f"posted {task_id}{waits}", id=task_id)
 
+    def reservation(self, call: ToolCall) -> dict[str, object]:
+        board_args(call.args, set())
+        reserved = data.next_static_reservation(call.db, call.caller)
+        text = "no ready reservation" if reserved is None else f"reserved {reserved['ticket_id']}"
+        return {"text": text, "reservation": reserved}
+
     def claim(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "project"})
         task_id, project = args.optional_text("id"), args.optional_text("project")
@@ -284,6 +300,7 @@ class Board:
             ).rowcount
             if not claimed:
                 raise ExtensionError("conflict", f"{task['id']} changed while claiming; try again")
+            data.retire_static_reservation(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, "claimed")
             log.info("%s claimed %s", me.name, task["id"])
             text = f"claimed {task['id']}: {task['title']}\nacceptance: {task['acceptance']}"

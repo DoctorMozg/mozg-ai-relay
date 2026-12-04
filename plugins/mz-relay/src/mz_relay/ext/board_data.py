@@ -6,11 +6,12 @@ import logging
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import TypedDict
 
 from mz_relay.clock import iso_utc
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
-from mz_relay.roster import AgentSpec
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ LIMITS = {
     "note": 2000,
     "reason": 2000,
     "comment": 2000,
+    "operation_id": 128,
 }
 EVENTS_SHOWN = 10
 TASK_FIELDS = (
@@ -63,6 +65,23 @@ SCHEMA = (
     "CREATE TABLE notices(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL)",
     "CREATE INDEX tasks_ready ON tasks(project, state, priority DESC, n)",
 )
+
+RESERVATION_SCHEMA = (
+    """CREATE TABLE static_reservations(
+        operation_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tasks(id),
+        worker TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)""",
+    "CREATE UNIQUE INDEX static_reservation_ticket "
+    "ON static_reservations(ticket_id) WHERE active=1",
+    "CREATE INDEX static_reservation_worker ON static_reservations(worker) WHERE active=1",
+)
+
+
+class StaticReservation(TypedDict):
+    operation_id: str
+    project: str
+    ticket_id: str
+    worker: str
+
 
 LIVE_CLAIM = """
     EXISTS (SELECT 1 FROM managed_attempts a WHERE a.worker_id = tasks.assignee
@@ -194,6 +213,56 @@ def ready(db: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()
 
 
+def can_reserve_for(db: sqlite3.Connection, project: str, worker: AgentSpec) -> bool:
+    return (
+        not worker.name.startswith(MANAGED_PREFIX)
+        and worker.tools is not ToolMode.READ_ONLY
+        and not managed_project(db, project)
+        and access(db, project, worker.name) == "write"
+    )
+
+
+def next_static_reservation(
+    db: sqlite3.Connection, worker: AgentSpec, *, operation_id: str | None = None
+) -> StaticReservation | None:
+    """Read durable Board work for a current static roster entry, without touching leases."""
+    sql = (
+        "SELECT r.operation_id, r.ticket_id, t.project FROM static_reservations r "
+        "JOIN tasks t ON t.id=r.ticket_id WHERE r.active=1 AND r.worker=? "
+        "AND t.designated_worker=r.worker AND t.state='open' "
+        "AND t.assignee IS NULL AND t.attempt_id IS NULL AND t.lease_until IS NULL"
+    )
+    params: tuple[str, ...] = (worker.name,)
+    if operation_id is not None:
+        sql += " AND r.operation_id=?"
+        params += (operation_id,)
+    for row in db.execute(sql + " ORDER BY t.priority DESC, t.project, t.n", params):
+        project, ticket = row["project"], row["ticket_id"]
+        if can_reserve_for(db, project, worker) and ready(db, ticket):
+            return StaticReservation(
+                operation_id=row["operation_id"],
+                project=project,
+                ticket_id=ticket,
+                worker=worker.name,
+            )
+    return None
+
+
+def retire_static_reservation(db: sqlite3.Connection, ticket_id: str) -> None:
+    """Retire the active operation and release its designation in the Board transaction."""
+    row = db.execute(
+        "UPDATE static_reservations SET active=0 WHERE ticket_id=? AND active=1 RETURNING worker",
+        (ticket_id,),
+    ).fetchone()
+    if row is None:
+        return
+    db.execute(
+        "UPDATE tasks SET designated_worker=NULL, version=version+1 "
+        "WHERE id=? AND designated_worker=?",
+        (ticket_id, row["worker"]),
+    )
+
+
 def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:
     rows = db.execute(
         "SELECT * FROM tasks WHERE project = ? AND state = 'open' "
@@ -233,6 +302,7 @@ def set_state(
         params += [expected["version"], expected["attempt_id"]]
     if not db.execute(sql, params).rowcount:
         raise ExtensionError("conflict", f"{task_id} claim changed")
+    retire_static_reservation(db, task_id)
 
 
 def add_event(

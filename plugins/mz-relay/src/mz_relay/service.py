@@ -1290,7 +1290,12 @@ class RelayService:
                 if runtime is None:
                     raise AuthError("managed operator controls are unavailable")
                 runtime.authorize_operator(args.optional_text("operator_credential"))
-        result = extensions.human(ext, action, arguments, now)
+        static_worker = None
+        if (ext, action) == ("board", "reserve"):
+            worker = arguments.get("agent")
+            if isinstance(worker, str):
+                static_worker = self._deps.roster.current().agents.get(worker.strip())
+        result = extensions.human(ext, action, arguments, now, static_worker=static_worker)
         log.info("user ran %s.%s", ext, action)
         if mutates:
             self._deps.store.record_ext_change(ext, USER_NAME, now)
