@@ -178,7 +178,7 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
     </aside>`;
 }
 
-export function Board({ api, agents, tick, target }) {
+export function Board({ api, agents, tick, commentTick = 0, target }) {
   const { act, error } = useBoard(api);
   const [view, setView] = useState(null);
   const [selection, setSelection] = useState({ id: target?.projectId ?? "", scoped: Boolean(target?.projectId) });
@@ -239,7 +239,7 @@ export function Board({ api, agents, tick, target }) {
             </section>`)}
         </div>
         ${openId && html`<${Drawer} key=${openId} id=${openId} projectId=${current.name} available=${ticketAvailable}
-          api=${api} agents=${agents} act=${act} tick=${tick} onClose=${closeDrawer}
+          api=${api} agents=${agents} act=${act} tick=${tick + commentTick} onClose=${closeDrawer}
           entryFocus=${openTicket.entryFocus ?? toolbar.current} />`}
       </div>
     </div>`;

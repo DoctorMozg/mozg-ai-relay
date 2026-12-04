@@ -247,6 +247,8 @@ def _event_entry(event: Event) -> dict[str, object]:
         entry.update(agent=event.agent, online=event.online)
     elif event.kind == "ext":
         entry.update(ext=event.source, agent=event.agent)
+        if event.status is not None:
+            entry["action"] = event.status
     else:
         entry.update(source=event.source, id=event.id, to=event.recipient, status=event.status)
     return entry
@@ -1022,7 +1024,8 @@ class RelayService:
         result = extensions.call(me, tool, _object(args, "args"), now, access)
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
-            self._deps.store.record_ext_change(tool.partition("_")[0], me.name, now)
+            ext, _, action = tool.partition("_")
+            self._deps.store.record_ext_change(ext, me.name, now, action=action)
         return result
 
     def _ext_human(self, conn: ConnState, args: _Args) -> dict[str, object]:

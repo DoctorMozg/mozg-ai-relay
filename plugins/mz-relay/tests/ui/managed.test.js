@@ -904,6 +904,8 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
   ];
   let boardProjects = ["atlas", "harbor"];
   const hiddenDetails = new Set();
+  const boardEvents = [];
+  let boardOverviewReads = 0;
   const atlas = {
     workers: [worker(attempt.worker_id)], attempts: [attempt], tickets: [ticket],
     reports: [report], dispatches: [dispatch("delivered", true)],
@@ -960,13 +962,16 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
-    if (url.pathname === "/api/ext/board/overview") return json({ projects: boardProjects.map(boardProject), tasks: boards });
+    if (url.pathname === "/api/ext/board/overview") {
+      boardOverviewReads++;
+      return json({ projects: boardProjects.map(boardProject), tasks: boards });
+    }
     if (url.pathname === "/api/ext/board/task") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { id } = JSON.parse(Buffer.concat(chunks));
       if (hiddenDetails.has(id)) return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
-      return json({ task: boards.find((item) => item.id === id), deps: [], events: [] });
+      return json({ task: boards.find((item) => item.id === id), deps: [], events: boardEvents });
     }
     if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
     const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
@@ -991,6 +996,8 @@ async function serveUi(t, { paginated = false, catalogError = null } = {}) {
     requests,
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
+    boardOverviewReads: () => boardOverviewReads,
+    boardEvents,
     setSnapshot: (value) => snapshots.set(value.project_id, value),
     setWorkerPage: (cursor, page) => workerPages.set(cursor, page),
     holdSnapshot() {
@@ -1404,4 +1411,18 @@ test("shows absent managed configuration as unavailable and preserves capability
       assert.equal(await browser.evaluate(hasText(dashboard, /managed projects are unavailable/i)), false);
     }
   }
+});
+
+test("a Board comment refreshes the open ticket without refreshing overview", browserOnly, async (t) => {
+  const ui = await serveUi(t);
+  const browser = await openDashboard(t, ui.url);
+  await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /Review index migration/.test(document.activeElement.textContent)");
+  await browser.enter();
+  const drawer = "document.querySelector('aside[aria-label=\"Task atlas-3\"]')";
+  await browser.until(hasText(drawer, /Events/));
+  const priorReads = ui.boardOverviewReads();
+  ui.boardEvents.push({ at: 30, actor: "reviewer", kind: "comment", note: "Reviewed the schema." });
+  ui.emit("ext", 21, { kind: "ext", ext: "board", action: "comment", seq: 21 });
+  await browser.until(hasText(drawer, /Reviewed the schema/));
+  assert.equal(ui.boardOverviewReads(), priorReads);
 });

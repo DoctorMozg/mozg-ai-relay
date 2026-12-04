@@ -72,10 +72,17 @@ class ManagedTools:
             self.contexts[worker.slot_key] = ManagedAccess("team", ref, GRANTS)
 
     def call(
-        self, tool: str, args: Mapping[str, object], *, slot: str = "build", now: float = 10
+        self,
+        tool: str,
+        args: Mapping[str, object],
+        *,
+        slot: str = "build",
+        now: float = 10,
+        tools: ToolMode = ToolMode.READ_ONLY,
     ) -> dict[str, object]:
         managed = self.contexts[slot]
-        return self.ext.call(agent(managed.attempt.worker_id), tool, args, now, managed=managed)
+        caller = agent(managed.attempt.worker_id, tools)
+        return self.ext.call(caller, tool, args, now, managed=managed)
 
     def post(self, project: str = "team") -> str:
         return str(
@@ -116,6 +123,53 @@ def test_managed_visibility_and_unlisted_calls(managed_tools: ManagedTools) -> N
         with pytest.raises(RelayError) as caught:
             rig.call(tool, args)
         assert caught.value.code in {"not_found", "not_allowed"}
+
+
+def test_managed_comments_require_active_project_write(managed_tools: ManagedTools) -> None:
+    rig = managed_tools
+    ticket, other = rig.post(), rig.post("other")
+    rig.call("board_claim", {"id": ticket})
+    scope = rig.contexts["judge"]
+    name = scope.attempt.worker_id
+    caller = agent(name, ToolMode.FULL)
+    rig.contexts["judge"] = replace(scope, grants=GrantSet(True, True, frozenset()))
+    tool = "board_comment"
+    args = {"id": ticket, "comment": "Looks good so far."}
+
+    read_only = agent(name)
+    read_tools = rig.ext.tools_for(read_only, rig.contexts["judge"])
+    assert tool not in {entry["name"] for entry in read_tools}
+    with pytest.raises(RelayError, match="is not allowed for this worker"):
+        rig.call(tool, args, slot="judge")
+
+    listed = {entry["name"] for entry in rig.ext.tools_for(caller, rig.contexts["judge"])}
+    assert tool in listed
+    assert "board_update" not in listed
+    rig.call(tool, args, slot="judge", tools=ToolMode.FULL)
+    detail = str(rig.call("board_get", {"id": ticket})["text"])
+    assert f"{name} comment: Looks good so far." in detail
+
+    with pytest.raises(RelayError, match=f"no task {other}"):
+        rig.call(tool, {**args, "id": other}, slot="judge", tools=ToolMode.FULL)
+
+    rig.contexts["judge"] = replace(scope, grants=GrantSet(True, False, frozenset()))
+    assert tool not in {entry["name"] for entry in rig.ext.tools_for(caller, rig.contexts["judge"])}
+    with pytest.raises(RelayError, match="is not allowed for this worker"):
+        rig.call(tool, args, slot="judge", tools=ToolMode.FULL)
+
+    rig.contexts["judge"] = scope
+    rig.ext.human("board", "set_access", {"project": "team", "agent": name, "access": "read"}, 11)
+    with pytest.raises(RelayError, match="may read team"):
+        rig.call(tool, args, slot="judge", tools=ToolMode.FULL, now=11)
+    rig.ext.human("board", "set_access", {"project": "team", "agent": name, "access": "write"}, 12)
+    rig.contexts["judge"] = replace(scope, attempt=AttemptRef.fresh(name))
+    with pytest.raises(RelayError, match="attempt is no longer active"):
+        rig.call(tool, args, slot="judge", tools=ToolMode.FULL, now=12)
+
+    rig.contexts["judge"] = scope
+    rig.call("board_update", {"id": ticket, "state": "review"}, now=13)
+    reviewed = rig.call("board_review", {"id": ticket, "decision": "approve"}, slot="judge", now=14)
+    assert reviewed["text"] == f"approved {ticket}"
 
 
 def test_loss_releases_in_progress_and_preserves_independent_review(

@@ -66,8 +66,11 @@ class Board:
             ),
             ExtTool(
                 "get",
-                "One task whole: body, acceptance criteria, dependencies and recent events.",
-                object_schema({"id": _TASK_ID}, ["id"]),
+                "Read a ticket, recent workflow events and a page of comments. "
+                "Pass comments_before from the response to read older comments.",
+                object_schema(
+                    {"id": _TASK_ID, "comments_before": {"type": "integer", "minimum": 1}}, ["id"]
+                ),
                 mutates=False,
                 handler=self.get,
             ),
@@ -95,7 +98,7 @@ class Board:
             ExtTool(
                 "claim",
                 "Take a ready task: by id, or the top ready task of a project. Your claim holds "
-                f"{data.LEASE_S // 60} minutes and renews on each board call you make.",
+                f"{data.LEASE_S // 60} minutes. Board calls other than comments renew it.",
                 object_schema({"id": _TASK_ID, "project": _PROJECT}),
                 mutates=True,
                 handler=self.claim,
@@ -108,6 +111,19 @@ class Board:
                 ),
                 mutates=True,
                 handler=self.update,
+            ),
+            ExtTool(
+                "comment",
+                "Add a comment to a ticket in a project you can write to, regardless of holder.",
+                object_schema(
+                    {
+                        "id": _TASK_ID,
+                        "comment": {"type": "string", "maxLength": data.LIMITS["comment"]},
+                    },
+                    ["id", "comment"],
+                ),
+                mutates=True,
+                handler=self.comment,
             ),
             ExtTool(
                 "review",
@@ -130,15 +146,19 @@ class Board:
         line = (
             "board: tasks per project. Check board_list before starting work and board_claim "
             f"a task before working on it; a claim lapses after {data.LEASE_S // 60} minutes "
-            "without a board call. Report with board_update and hand it to review once its "
-            "acceptance criteria hold."
+            "without a renewing board call. Use board_comment to discuss any ticket you can "
+            "write to. Report with board_update and hand it to review once its acceptance "
+            "criteria hold."
         )
         if caller.role == REVIEWER_ROLE:
             line += " As reviewer, approve or reject tasks in review with board_review."
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
-        # Any relay activity is a tick; leases need no thread of their own.
+        # A comment refreshes the UI without sweeping expired claims.
+        if event.kind == "ext" and event.source == self.name and event.status == "comment":
+            return
+        # Other relay activity is a tick; leases need no thread of their own.
         with data.transaction(db):
             data.reclaim(db, now)
 
@@ -156,11 +176,19 @@ class Board:
             return self._answer(call, text)
 
     def get(self, call: ToolCall) -> dict[str, object]:
-        task_id = board_args(call.args, {"id"}).text("id")
+        args = board_args(call.args, {"id", "comments_before"})
+        task_id = args.text("id")
+        before = (
+            args.integer("comments_before", 1, 1, 2**63 - 1)
+            if "comments_before" in call.args
+            else None
+        )
         with data.transaction(call.db):
             self._tick(call)
             task = data.task_for(call, task_id, "read")
-            text = data.task_text(call.db, task, call.now, scoped=call.managed is not None)
+            text = data.task_text(
+                call.db, task, call.now, scoped=call.managed is not None, comments_before=before
+            )
             return self._answer(call, text)
 
     def post(self, call: ToolCall) -> dict[str, object]:
@@ -291,6 +319,17 @@ class Board:
             elif state == "open":
                 data.add_event(db, task["id"], call.now, me.name, "released")
             return self._answer(call, f"updated {task['id']}" + (f": now {state}" if state else ""))
+
+    def comment(self, call: ToolCall) -> dict[str, object]:
+        args = board_args(call.args, {"id", "comment"})
+        task_id, comment = args.text("id"), args.text("comment")
+        with data.transaction(call.db):
+            task = data.task_for(call, task_id, "write")
+            # The usual Board tick renews claims. Comments only append to history.
+            data.require_managed(call, task["project"], None, write=True)
+            data.add_event(call.db, task_id, call.now, call.caller.name, "comment", comment)
+            log.info("%s commented on %s", call.caller.name, task_id)
+            return self._answer(call, f"commented on {task_id}", id=task_id)
 
     def review(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "decision", "note"})

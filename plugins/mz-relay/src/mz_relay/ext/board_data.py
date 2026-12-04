@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
+from mz_relay.clock import iso_utc
 from mz_relay.extensions import ExtArgs, ExtensionError, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.roster import AgentSpec
@@ -18,7 +19,14 @@ ACCESS = ("none", "read", "write")
 STATES = ("open", "in_progress", "review", "done", "cancelled")
 ACTIVE = ("open", "in_progress", "review")
 PRIORITY_MIN, PRIORITY_MAX = -100, 100
-LIMITS = {"title": 200, "body": 8000, "acceptance": 4000, "note": 2000, "reason": 2000}
+LIMITS = {
+    "title": 200,
+    "body": 8000,
+    "acceptance": 4000,
+    "note": 2000,
+    "reason": 2000,
+    "comment": 2000,
+}
 EVENTS_SHOWN = 10
 TASK_FIELDS = (
     "id",
@@ -122,7 +130,9 @@ def managed_project(db: sqlite3.Connection, project: str) -> bool:
     )
 
 
-def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -> GrantSet | None:
+def require_managed(
+    call: ToolCall, project: str, action: WorkerAction | None, *, write: bool = False
+) -> GrantSet | None:
     # Team records already depend on board storage and its admin helpers.
     from mz_relay.managed.team_data import current_attempt, worker_record
 
@@ -134,12 +144,14 @@ def require_managed(call: ToolCall, project: str, action: WorkerAction | None) -
         return None
     if project != scope.project:
         raise not_found(f"project {project}")
-    if name != scope.attempt.worker_id or not scope.permits(action):
+    if name != scope.attempt.worker_id or not scope.permits(action, write=write):
         raise ExtensionError("not_allowed", "managed action is not allowed")
     worker = worker_record(db, name) if managed_schema(db) else None
     if worker is None or worker.spec is None or worker.project != project:
         raise not_found(f"project {project}")
-    require(db, call.caller, project, "read" if action is None else "write")
+    require(db, call.caller, project, "write" if write or action is not None else "read")
+    if write and not worker.spec.grants.board_write:
+        raise ExtensionError("not_allowed", "managed Board write grant was revoked")
     if action is not None and action not in worker.spec.grants.actions:
         raise ExtensionError("not_allowed", "managed action grant was revoked")
     current = current_attempt(db, name)
@@ -305,7 +317,12 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
 
 
 def task_text(
-    db: sqlite3.Connection, task: sqlite3.Row, now: float, *, scoped: bool = False
+    db: sqlite3.Connection,
+    task: sqlite3.Row,
+    now: float,
+    *,
+    scoped: bool = False,
+    comments_before: int | None = None,
 ) -> str:
     """One task whole as text: state, holder, claim, dependencies, body and recent events."""
     deps = db.execute(
@@ -314,8 +331,14 @@ def task_text(
         (task["id"], scoped, task["project"]),
     ).fetchall()
     events = db.execute(
-        "SELECT actor, kind, note FROM task_events WHERE task = ? ORDER BY id DESC LIMIT ?",
+        "SELECT actor, kind, note FROM task_events WHERE task = ? AND kind != 'comment' "
+        "ORDER BY id DESC LIMIT ?",
         (task["id"], EVENTS_SHOWN),
+    ).fetchall()
+    comments = db.execute(
+        "SELECT id, at, actor, note FROM task_events WHERE task = ? AND kind = 'comment' "
+        "AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?",
+        (task["id"], comments_before, comments_before, EVENTS_SHOWN + 1),
     ).fetchall()
     lines = [
         f"{task['id']} [{task['state']}] p{task['priority']} {task['title']}",
@@ -334,8 +357,15 @@ def task_text(
         task["body"],
         "--- events ---",
     ]
-    lines += [
-        f"{e['actor']} {e['kind']}" + (f": {e['note']}" if e["note"] else "")
-        for e in reversed(events)
-    ]
+    for event in reversed(events):
+        note = f": {event['note']}" if event["note"] else ""
+        lines.append(f"{event['actor']} {event['kind']}{note}")
+    if comments:
+        lines.append("--- comments ---")
+        lines.extend(
+            f"{iso_utc(comment['at'])} {comment['actor']} comment: {comment['note']}"
+            for comment in reversed(comments[:EVENTS_SHOWN])
+        )
+        if len(comments) > EVENTS_SHOWN:
+            lines.append(f"Older comments: comments_before={comments[EVENTS_SHOWN - 1]['id']}")
     return "\n".join(lines)

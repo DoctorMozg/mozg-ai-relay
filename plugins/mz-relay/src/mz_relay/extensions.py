@@ -52,17 +52,17 @@ class ManagedAccess:
     attempt: AttemptRef
     grants: GrantSet
 
-    def permits(self, action: WorkerAction | None) -> bool:
+    def permits(self, action: WorkerAction | None, *, write: bool = False) -> bool:
         if action is None:
-            return self.grants.board_read or self.grants.board_write
+            return self.grants.board_write or (self.grants.board_read and not write)
         return self.grants.board_write and action in self.grants.actions
 
     def permits_tool(self, caller: AgentSpec, name: str) -> bool:
-        return (
-            caller.name == self.attempt.worker_id
-            and name in _MANAGED_TOOLS
-            and self.permits(_MANAGED_TOOLS[name])
-        )
+        if caller.name != self.attempt.worker_id:
+            return False
+        if name == "board_comment":
+            return caller.tools is not ToolMode.READ_ONLY and self.permits(None, write=True)
+        return name in _MANAGED_TOOLS and self.permits(_MANAGED_TOOLS[name])
 
 
 @dataclass(frozen=True)

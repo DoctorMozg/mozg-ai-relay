@@ -244,8 +244,8 @@ function App() {
   const [tab, setTab] = useState("relay");
   const [dashboard] = useState(() => createManagedDashboard({ api }));
   const [boardTarget, setBoardTarget] = useState(null);
-  // Bumped on every extension change, reset and reconnect; extension panels reload on it.
   const [extTick, setExtTick] = useState(0);
+  const [boardCommentTick, setBoardCommentTick] = useState(0);
   const bumpExt = () => setExtTick((n) => n + 1);
   const timer = useRef(null);
   // The stream handler outlives renders, so it reads the newest model through a ref.
@@ -282,6 +282,11 @@ function App() {
       const result = applyEvent(latest.current, entry);
       latest.current = result.model;
       setModel(result.model);
+      // Comment updates need only the drawer. Overview reads can reclaim claims.
+      if (result.ext === "board" && entry.action === "comment") {
+        setBoardCommentTick((n) => n + 1);
+        return;
+      }
       if (result.refresh) reloadSoon();
       if (result.ext) bumpExt();
       if (result.inbox) pullInbox();
@@ -346,7 +351,7 @@ function App() {
         <${ManagedView} controller=${dashboard} onOpenBoard=${extensionTabs.includes("board") ? openBoard : null} />
       </main>`}
     ${tab === "board" && html`
-      <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} target=${boardTarget} /></main>`}
+      <main class="wide"><${Board} api=${api} agents=${model.agents} tick=${extTick} commentTick=${boardCommentTick} target=${boardTarget} /></main>`}
     ${tab === "notes" && html`<main class="wide"><${Notes} api=${api} tick=${extTick} /></main>`}
     <main class="relay-view" hidden=${tab !== "relay"}>
       <${Timeline} log=${model.log} agents=${model.agents} />
