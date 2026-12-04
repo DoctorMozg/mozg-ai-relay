@@ -688,8 +688,9 @@ class Store:
             keys = conn.execute(
                 "SELECT source, id FROM messages "
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
+                "AND created_at + ttl_s >= ? "
                 "ORDER BY created_at, rowid LIMIT ?",
-                (recipient, *pullable, limit),
+                (recipient, *pullable, now, limit),
             ).fetchall()
             pulled = []
             for source, msg_id in keys:

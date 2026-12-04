@@ -69,15 +69,22 @@ def _instant(updated_at: str) -> tuple[datetime, int] | None:
     return whole, int((fraction or "").ljust(9, "0"))
 
 
-def _candidate(line: str, name: str) -> _Candidate | None:
+def _candidate(line: str) -> _Candidate | None:
     try:
         raw = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(raw, dict) or raw.get("thread_name") != name:
+    if not isinstance(raw, dict):
         return None
+    name = raw.get("thread_name")
     thread_id, updated_at = raw.get("id"), raw.get("updated_at")
-    if not isinstance(thread_id, str) or not thread_id or not isinstance(updated_at, str):
+    if not (
+        isinstance(name, str)
+        and name
+        and isinstance(thread_id, str)
+        and thread_id
+        and isinstance(updated_at, str)
+    ):
         return None
     instant = _instant(updated_at)
     if instant is None:
@@ -103,11 +110,20 @@ def lookup_thread(codex_home: Path, name: str) -> ThreadLookup:
     except FileNotFoundError:
         log.info("no Codex session index at %s", index)
         raise CodexThreadMissing(codex_home, name) from None
-    matches = [found for line in text.splitlines() if (found := _candidate(line, name))]
+    latest: dict[str, tuple[int, _Candidate]] = {}
+    for position, line in enumerate(text.splitlines()):
+        candidate = _candidate(line)
+        if candidate is None:
+            continue
+        previous = latest.get(candidate.thread.id)
+        if previous is None or candidate.instant >= previous[1].instant:
+            latest[candidate.thread.id] = (position, candidate)
+    # Codex appends renames. An obsolete name must not resolve to a different session.
+    matches = [entry for entry in latest.values() if entry[1].thread.name == name]
     if not matches:
         raise CodexThreadMissing(codex_home, name)
     # Codex appends to the index, so of equal instants the later line is the later write.
-    _, newest = max(enumerate(matches), key=lambda pair: (pair[1].instant, pair[0]))
+    _, newest = max(matches, key=lambda pair: (pair[1].instant, pair[0]))
     return ThreadLookup(newest.thread, len(matches))
 
 
