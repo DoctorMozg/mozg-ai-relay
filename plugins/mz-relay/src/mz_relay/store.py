@@ -338,7 +338,9 @@ class Store:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._migrate()
             self.decisions = DecisionQueue(self._conn, self._lock, self._transaction)
-            self.wakes = WakeRecords(self._conn, self._lock, self._transaction)
+            self.wakes = WakeRecords(
+                self._conn, self._lock, self._transaction, self.registration_lock
+            )
         except StoreError:
             self._conn.close()
             raise

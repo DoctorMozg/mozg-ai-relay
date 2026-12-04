@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import stat
-from contextlib import closing, nullcontext
+import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,13 +20,14 @@ from mz_relay.managed.keeper_client import ProcessIdentity
 from mz_relay.message_wake import BoardWakePage, MessageWake
 from mz_relay.paths import Paths
 from mz_relay.roster import AgentSpec, Harness, load_roster
-from mz_relay.store import Store
-from relay_rig import FakeClock, envelope
+from mz_relay.store import CodexCutover, Registration, Store
+from relay_rig import FakeClock, InThread, envelope
 
 SESSION = "1673b245-d783-4c21-8f52-ab192a80f514"
 NAME = "build-agent"
 TERMINAL = Terminal(lambda: True, lambda _: "yes", {})
 FIXTURE_PROOF = "operator-fixture-key"
+OTHER_SESSION = "9cc9ff38-de96-4ed6-b6b3-4ea935c71f42"
 
 
 @dataclass(frozen=True)
@@ -221,9 +225,7 @@ def test_another_identity_cannot_enroll_the_same_native_session(
 ) -> None:
     assert local.enroll() == 0
     roster = local.paths.roster.read_text()
-    agent = roster[roster.index("[agents.") :]
-    with local.paths.roster.open("a") as out:
-        out.write("\n" + agent.replace(f"[agents.{NAME}]", "[agents.other]"))
+    local.paths.roster.write_text(roster.replace(f"[agents.{NAME}]", "[agents.other]"))
     before = local.wake.read_bytes()
     assert (
         main(
@@ -280,3 +282,196 @@ actions = ["dispatch"]
     assert local.enroll() == 1
     assert diagnostic in capsys.readouterr().err
     assert not local.wake.exists()
+
+
+def test_unindexed_session_requires_an_unambiguous_roster_identity(local: Local) -> None:
+    roster = local.paths.roster.read_text()
+    with local.paths.roster.open("a") as out:
+        out.write(
+            "\n" + roster[roster.index("[agents.") :].replace(f"[agents.{NAME}]", "[agents.other]")
+        )
+    assert local.enroll() == 1
+    assert not local.wake.exists()
+
+
+def test_codex_roster_binding_cannot_be_replaced_by_enrollment(local: Local) -> None:
+    if local.harness is not Harness.CODEX:
+        pytest.skip("Codex thread names are roster-bound")
+    (local.account / "session_index.jsonl").write_text(
+        json.dumps(
+            {
+                "id": OTHER_SESSION,
+                "thread_name": "unused-rename",
+                "updated_at": "2026-12-04T00:00:00Z",
+            }
+        )
+        + "\n"
+    )
+    assert local.enroll() == 1
+    assert not local.wake.exists()
+
+
+def test_online_manual_binding_under_another_name_blocks_enrollment(local: Local) -> None:
+    binding: dict[str, object]
+    if local.harness is Harness.CODEX:
+        (local.account / "session_index.jsonl").write_text(
+            json.dumps(
+                {
+                    "id": SESSION,
+                    "thread_name": "manual-thread",
+                    "updated_at": "2026-12-04T00:00:00Z",
+                }
+            )
+            + "\n"
+        )
+        binding = {"codex_home": str(local.account), "codex_thread": "manual-thread"}
+    else:
+        binding = {"config_dir": str(local.account), "session_id": SESSION}
+    with closing(Store(local.paths.db)) as store:
+        store.upsert_registration(
+            Registration(
+                "existing-token",
+                "other",
+                local.harness,
+                "mcp",
+                "fixture",
+                binding,
+                os.getpid(),
+                1.0,
+                1.0,
+                True,
+            )
+        )
+    assert local.enroll() == 1
+    assert not local.wake.exists()
+
+
+@pytest.mark.parametrize("route", ["source", "destination", "uuid"])
+def test_persisted_codex_cutover_blocks_enrollment(local: Local, route: str) -> None:
+    if local.harness is not Harness.CODEX:
+        pytest.skip("Cutover applies to Codex")
+    with closing(Store(local.paths.db)) as store:
+        assert store.cutover_codex(
+            CodexCutover(
+                NAME if route == "source" else "old",
+                NAME if route == "destination" else "new",
+                SESSION if route == "uuid" else OTHER_SESSION,
+                b"fixture-cutover-digest",
+            ),
+            1.0,
+        )
+    assert local.enroll() == 1
+    assert not local.wake.exists()
+
+
+@pytest.mark.parametrize("mutation", ["profile", "binary", "protected", "roster", "manual"])
+def test_native_authority_is_rechecked_inside_board_admission(local: Local, mutation: str) -> None:
+    assert local.enroll() == 0
+    paths = local.paths
+    clock = FakeClock()
+    launches: list[str] = []
+    record = ProcessIdentity.capture(os.getpid())
+    assert record is not None
+    waiting = threading.Event()
+    entered = threading.Event()
+
+    def launch(spec: AgentSpec, argv: tuple[str, ...]) -> ProcessIdentity:
+        launches.append(spec.name)
+        return record
+
+    with closing(Store(paths.db)) as store:
+
+        @contextmanager
+        def admit(_spec: AgentSpec, _operation: str) -> Iterator[bool]:
+            waiting.set()
+            assert entered.wait(3)
+            yield True
+
+        def mutate_authority() -> None:
+            if mutation == "profile":
+                config = local.config.read_text()
+                local.config.write_text(config.replace("fixture-model", "changed-model"))
+            elif mutation == "binary":
+                local.fixture_cli(version="0.0.1")
+            elif mutation == "protected":
+                with local.config.open("a") as out:
+                    out.write(f"""
+[orchestrators.{NAME}]
+capability = "orc.key"
+projects = []
+profiles = []
+repositories = []
+actions = []
+""")
+            elif mutation == "manual":
+                store.upsert_registration(
+                    Registration(
+                        "existing-token",
+                        "other",
+                        local.harness,
+                        "mcp",
+                        "fixture",
+                        {"native_id": SESSION, "session_id": SESSION},
+                        os.getpid(),
+                        1.0,
+                        1.0,
+                        True,
+                    )
+                )
+            else:
+                original = paths.roster.read_text()
+                paths.roster.write_text(original.replace('role = "builder"', 'role = "other"'))
+
+        roster = load_roster(paths.roster, pw_home=paths.pw_home)
+        wake = MessageWake(
+            paths,
+            store.wakes,
+            clock,
+            launch,
+            board_work=lambda _spec, _after: BoardWakePage(("operation",)),
+            board_admission=admit,
+        )
+        runner = InThread(lambda: wake.run_once(roster, lambda: False))
+        try:
+            assert waiting.wait(3)
+            mutate_authority()
+        finally:
+            entered.set()
+            runner.result()
+        assert not launches
+        failed = store.wakes.get(NAME)
+        assert failed is not None
+        assert failed.state == "failed"
+
+
+def test_legacy_launch_holds_operator_stop_fence(local: Local) -> None:
+    local.wake.write_text(f'[agents.{NAME}]\ncommand = ["/fixture/resume"]\n')
+    local.wake.chmod(0o600)
+    observed: list[bool] = []
+    process = ProcessIdentity.capture(os.getpid())
+    assert process is not None
+
+    def launch(_spec: AgentSpec, _argv: tuple[str, ...]) -> ProcessIdentity:
+        fd = os.open(local.paths.config_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                observed.append(True)
+            else:
+                observed.append(False)
+        finally:
+            os.close(fd)
+        return process
+
+    with closing(Store(local.paths.db)) as store:
+        wake = MessageWake(
+            local.paths,
+            store.wakes,
+            FakeClock(),
+            launch,
+            board_work=lambda _spec, _after: BoardWakePage(("operation",)),
+            board_admission=lambda _spec, _operation: nullcontext(True),
+        )
+        wake.run_once(load_roster(local.paths.roster, pw_home=local.paths.pw_home), lambda: False)
+    assert observed == [True]

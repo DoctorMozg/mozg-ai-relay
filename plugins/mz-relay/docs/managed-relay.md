@@ -110,7 +110,9 @@ using the local operator capability. The repository alias in `managed.toml`
 must point to the worker's roster workspace. The profile must match the
 worker's harness and account label, and its `account` must be the absolute
 path to the roster's Codex home or Claude config directory. Use an existing
-session UUID from that account and workspace.
+session UUID from that account and workspace. Relay verifies the roster
+owner and rejects ambiguous routes, conflicting online bindings, and
+persisted Codex cutover routes that require separate handling.
 
 ```sh
 mz-relay wake enroll build-agent --repository main --profile local-codex --session "$session_id"
@@ -121,8 +123,10 @@ mz-relay wake enable build-agent
 Static wake currently supports Codex 0.173.0 and Claude Code 2.1.332. The
 enrollment command checks the executable version and local sign-in status
 separately. On wake, Relay resumes the exact session and supplies its MCP
-configuration with the enrolled roster name. Enrollment leaves protected
-orchestrator identities to their own setup. Stopping pauses future launches
+configuration with the enrolled roster name. Named orchestrator
+capabilities remain protected even with an empty managed scope. Automatic
+wake for a proof-scoped planner needs separate enrollment support.
+Stopping pauses future launches
 while leaving the current process alone. Re-enrolling a stopped identity
 keeps it stopped until the operator enables it.
 

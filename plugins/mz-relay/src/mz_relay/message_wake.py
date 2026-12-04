@@ -107,10 +107,12 @@ class WakeRecords:
         db: sqlite3.Connection,
         lock: AbstractContextManager[object],
         transaction: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        registration_lock: AbstractContextManager[object],
     ) -> None:
         self._db = db
         self._lock = lock
         self._transaction = transaction
+        self.registration_lock = registration_lock
 
     def states(self, now: float) -> dict[str, str]:
         with self._lock:
@@ -534,17 +536,7 @@ class MessageWake:
                 if self._board_work is not None and not self._records.online(name):
                     board_workers[name] = (spec, enrollment)
                 continue
-            argv = self._command(spec, enrollment)
-            if (
-                argv is None
-                or stopping()
-                or self._config().get(name) != enrollment
-                or self._records.online(name)
-                or not self._records.pending(name, self._clock.now())
-            ):
-                self._records.cancel_before_spawn(name)
-                continue
-            if not self._start(spec, argv, enrollment):
+            if not self._start(spec, enrollment, stopping):
                 self._records.cancel_before_spawn(name)
         if board_workers and not stopping():
             # One raw page per pass, rotating over enrolled workers with no message launch.
@@ -571,18 +563,7 @@ class MessageWake:
                 self._board_after[spec.name] = page.after
             return
 
-        @contextmanager
-        def admission() -> Iterator[bool]:
-            with admit(spec, operation) as eligible:
-                yield (
-                    eligible
-                    and self._config().get(spec.name) == enrollment
-                    and not stopping()
-                    and not self._records.online(spec.name)
-                )
-
-        argv = self._command(spec, enrollment)
-        if argv is None or not self._start(spec, argv, enrollment, admission=admission()):
+        if not self._start(spec, enrollment, stopping, admission=admit(spec, operation)):
             self._records.cancel_board_before_spawn(spec.name, operation)
 
     def _command(self, spec: AgentSpec, enrollment: Enrollment) -> tuple[str, ...] | None:
@@ -613,26 +594,36 @@ class MessageWake:
     def _start(
         self,
         spec: AgentSpec,
-        argv: tuple[str, ...],
         enrollment: Enrollment,
+        stopping: Callable[[], bool],
         *,
         admission: AbstractContextManager[bool] | None = None,
     ) -> bool:
         attempted = False
         process: ProcessIdentity | None = None
-        operator_stop = (
-            _enrollment_lock(self._path.parent, shared=True)
-            if enrollment.native is not None
-            else nullcontext()
+        # Static tool handlers take the registration fence before entering Board.
+        registration = (
+            self._records.registration_lock if enrollment.native is not None else nullcontext()
         )
         try:
             with (
-                operator_stop,
+                _enrollment_lock(self._path.parent, shared=True),
+                registration,
                 admission if admission is not None else nullcontext(True) as eligible,
             ):
-                if not eligible or (
-                    enrollment.native is not None and self._config().get(spec.name) != enrollment
+                if (
+                    not eligible
+                    or stopping()
+                    or self._config().get(spec.name) != enrollment
+                    or self._records.online(spec.name)
+                    or (
+                        admission is None
+                        and not self._records.pending(spec.name, self._clock.now())
+                    )
                 ):
+                    return False
+                argv = self._command(spec, enrollment)
+                if argv is None or stopping():
                     return False
                 attempted = True
                 process = self._launch(spec, argv)

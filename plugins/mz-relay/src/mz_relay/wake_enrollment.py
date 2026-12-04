@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -17,7 +19,7 @@ from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ManagedConfig, ProfileScope, load_managed_config
 from mz_relay.paths import Paths
 from mz_relay.procs import Runner, run_in_group
-from mz_relay.roster import MANAGED_PREFIX, NAME_RE, AgentSpec, Harness, ToolMode
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, AgentSpec, Harness, ToolMode, load_roster
 
 CLAUDE_WAKE_VERSION = "2.1.332"
 CODEX_WAKE_VERSION = "0.173.0"
@@ -218,6 +220,108 @@ def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Run
     )
 
 
+def _codex_route(account: Path, thread: str) -> str | None:
+    from mz_relay.adapters.codex_threads import CodexThreadMissing, lookup_thread
+
+    if _canonical_session(thread):
+        return thread
+    try:
+        found = lookup_thread(account, thread)
+    except CodexThreadMissing:
+        return None
+    if found.count != 1:
+        raise _refuse("Codex thread name is ambiguous")
+    return found.thread.id
+
+
+def _require_session_owner(paths: Paths, spec: AgentSpec, account: Path, session: str) -> None:
+    from mz_relay.identity import IdentityQuery, resolve_identity
+
+    roster = load_roster(paths.roster, pw_home=paths.pw_home)
+    if roster.get(spec.name) != spec:
+        raise _refuse("roster identity changed; review the enrollment and retry")
+    explicit = False
+    if spec.harness is Harness.CODEX:
+        for other in roster.agents.values():
+            if (
+                other.harness is not Harness.CODEX
+                or other.codex_home is None
+                or other.codex_home.resolve() != account
+                or other.codex_thread is None
+            ):
+                continue
+            target = _codex_route(account, other.codex_thread)
+            if other.name == spec.name:
+                if target is not None and target != session:
+                    raise _refuse("Codex roster binding points to another session")
+                explicit = target == session
+            elif target == session:
+                raise _refuse("native session is bound to another roster identity")
+    if not explicit:
+        assert spec.cwd is not None
+        query = IdentityQuery(spec.harness, spec.cwd, config_dir=spec.claude_config_dir)
+        if resolve_identity(roster, query).name != spec.name:
+            raise _refuse("native session belongs to another roster identity")
+    _require_uncontested_session(paths, spec, account, session)
+
+
+def _require_uncontested_session(
+    paths: Paths, spec: AgentSpec, account: Path, session: str
+) -> None:
+    from mz_relay.adapters.claude_registry import ClaudeRegistry
+
+    # Enrollment can run before relayd starts. Inspect saved evidence without migrating the Store.
+    try:
+        paths.db.stat()
+    except FileNotFoundError:
+        return
+    try:
+        with closing(sqlite3.connect(paths.db.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            db.execute("BEGIN")
+            if db.execute(
+                "SELECT 1 FROM codex_cutovers WHERE source=? OR destination=? OR native_id=?",
+                (spec.name, spec.name, session),
+            ).fetchone():
+                raise _refuse("native session or identity has a persisted Codex cutover")
+            rows = db.execute(
+                "SELECT name,binding FROM registrations WHERE online=1 AND harness=? "
+                "AND attempt_id IS NULL AND binding IS NOT NULL",
+                (spec.harness.value,),
+            ).fetchall()
+    except sqlite3.Error:
+        raise _refuse("cannot verify saved Relay session ownership") from None
+    for name, raw in rows:
+        try:
+            binding = json.loads(raw)
+        except ValueError:
+            raise _refuse("cannot verify a manual Relay binding") from None
+        if not isinstance(binding, dict):
+            raise _refuse("cannot verify a manual Relay binding")
+        target = binding.get("native_id" if spec.harness is Harness.CODEX else "session_id")
+        if target is None and spec.harness is Harness.CODEX:
+            home, thread = binding.get("codex_home"), binding.get("codex_thread")
+            if (
+                isinstance(home, str)
+                and Path(home).resolve() == account
+                and isinstance(thread, str)
+            ):
+                target = _codex_route(account, thread)
+        if target is None and spec.harness is Harness.CLAUDE:
+            home, pid = binding.get("config_dir"), binding.get("pid")
+            if (
+                isinstance(home, str)
+                and Path(home).resolve() == account
+                and isinstance(pid, int)
+                and pid > 0
+            ):
+                entry = ClaudeRegistry(account).read(pid)
+                target = None if entry is None else entry.session_id
+        if (target == session and name != spec.name) or (
+            name == spec.name and target is not None and target != session
+        ):
+            raise _refuse("native session conflicts with an online manual Relay binding")
+
+
 def validate_binding(
     paths: Paths,
     config: ManagedConfig,
@@ -231,9 +335,16 @@ def validate_binding(
     profile, account = _target(config, spec, repository, profile_id)
     authorization = _authorization(spec, profile)
     _check_session(spec, account, session)
+    _require_session_owner(paths, spec, account, session)
     _check_native(paths, profile, account, run)
-    if _authorization(spec, profile) != authorization:
-        raise _refuse("native executable changed during validation; enroll again")
+    current = load_managed_config(paths)
+    if current is None:
+        raise _refuse("authorized native wake configuration is no longer available")
+    current_profile, current_account = _target(current, spec, repository, profile_id)
+    if _authorization(spec, current_profile) != authorization:
+        raise _refuse("native wake authorization changed during validation; enroll again")
+    _check_session(spec, current_account, session)
+    _require_session_owner(paths, spec, current_account, session)
     return NativeBinding(repository, profile_id, session, authorization)
 
 
@@ -245,6 +356,7 @@ def native_command(paths: Paths, spec: AgentSpec, binding: NativeBinding) -> tup
     if _authorization(spec, profile) != binding.authorization:
         raise _refuse("native wake authorization changed; enroll the identity again")
     _check_session(spec, account, binding.session)
+    _require_session_owner(paths, spec, account, binding.session)
     launcher, *args = relay_command("mcp", "--harness", spec.harness.value)
     mcp_env = {"MZ_RELAY_NAME": spec.name}
     for key in (
