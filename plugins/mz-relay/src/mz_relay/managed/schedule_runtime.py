@@ -16,12 +16,13 @@ from mz_relay.managed.attempts import DEAD
 from mz_relay.managed.contracts import (
     AttemptRef,
     ControlAction,
+    JobState,
     ProcessState,
     WorkerAction,
     WorkerSpec,
 )
 from mz_relay.managed.driver import DeliveryAcceptance
-from mz_relay.managed.keeper_client import KeeperError
+from mz_relay.managed.keeper_client import KeeperError, KeeperUnavailable
 from mz_relay.managed.records import ManagedProject, MutationScope, project_record
 from mz_relay.managed.schedules import (
     RunRef,
@@ -44,6 +45,13 @@ log = logging.getLogger(__name__)
 _BATCH = 8
 _RUN_PAGE = 16
 _DELIVERY_RETRY_S = 5
+_MAX_DELIVERY_TRIES = 3
+_UNREACHABLE = "unreachable"
+_DELIVERY_FAILURES = {
+    DeliveryAcceptance.UNSUPPORTED: "The assigned Keeper does not support scheduled delivery.",
+    DeliveryAcceptance.REJECTED: "The assigned Keeper repeatedly rejected scheduled delivery.",
+    _UNREACHABLE: "The assigned Keeper could not be reached for scheduled delivery.",
+}
 _ACTIONS = {
     "schedule_create": {"schedule_id", "project", "worker_id", "interval_s", "intent"},
     "schedule_pause": {"schedule_id"},
@@ -161,15 +169,18 @@ class ScheduleRuntime:
         return changed
 
     def _deliver(self, run: RunRef) -> bool:
-        with self.deps.records.connect() as db:
+        now = self.deps.clock.now()
+        with self.deps.records.connect() as db, board_data.transaction(db):
             row = db.execute(
-                """SELECT l.attempt_id, s.worker_id, s.project
+                """SELECT l.attempt_id, s.worker_id, s.project, d.run_id AS receipt,
+                          d.acceptance, coalesce(d.tries, 0) AS tries, j.job
                    FROM managed_schedule_tickets l JOIN managed_schedule_runs r USING(run_id)
                    JOIN managed_schedules s USING(schedule_id)
                    LEFT JOIN managed_schedule_deliveries d USING(run_id, generation)
+                   LEFT JOIN managed_launch_jobs j ON j.attempt_id=l.attempt_id
                    WHERE l.run_id=? AND l.generation=? AND r.generation=l.generation
                    AND r.state='starting' AND (d.run_id IS NULL OR d.retry_at<=?)""",
-                (run.run_id, run.generation, self.deps.clock.now()),
+                (run.run_id, run.generation, now),
             ).fetchone()
             if row is None:
                 return False
@@ -180,42 +191,82 @@ class ScheduleRuntime:
                 run.generation,
             ):
                 return False
+            tries = row["tries"]
+            if tries >= _MAX_DELIVERY_TRIES:
+                # The last reserved call lost its result. A new delivery ID is unsafe.
+                db.execute(
+                    """UPDATE managed_schedule_deliveries SET acceptance=?, retry_at=NULL
+                       WHERE run_id=? AND generation=?""",
+                    (DeliveryAcceptance.UNKNOWN, run.run_id, run.generation),
+                )
+                return True
             try:
                 desired, _ = self._target(db, row["project"], ref.worker_id)
-                if not self.deps.supervisor.ready_for_handoff(
+                ready = self.deps.supervisor.ready_for_handoff(
                     row["project"], desired.revision, ref
-                ):
+                )
+                if not ready and (not tries or row["job"] != JobState.FAILED):
                     return False
             except RelayError as error:
                 log.debug("scheduled handoff %s unavailable: %s", run.run_id, error.code)
                 return False
 
-        # A daemon restart can replay the Keeper request before this receipt is written.
-        # The Keeper uses this exact ID and body to deduplicate native delivery.
+            uncertain = row["receipt"] is not None and row["acceptance"] in {
+                None,
+                DeliveryAcceptance.UNKNOWN,
+            }
+            tries += 1
+            # Reserve before the call so even a crash after sending consumes this try.
+            db.execute(
+                """INSERT INTO managed_schedule_deliveries
+                   (run_id, generation, acceptance, retry_at, tries) VALUES (?, ?, NULL, ?, ?)
+                   ON CONFLICT(run_id, generation) DO UPDATE SET
+                   acceptance=NULL, retry_at=excluded.retry_at, tries=excluded.tries""",
+                (run.run_id, run.generation, now + _DELIVERY_RETRY_S, tries),
+            )
+
+        # The stable key lets the same exact Keeper return evidence after a lost reply.
         body = (
             f"Scheduled run {run.run_id}, generation {run.generation}. "
             f"Claim Board ticket {task['id']} and submit the result through Board review."
         )
-        try:
-            keeper = self.deps.supervisor.deps.keeper(ref)
-            acceptance = keeper.deliver(f"{run.run_id}-{run.generation}", body, source="user")
-        except (KeeperError, OSError, ValueError):
-            log.debug("keeper receipt unavailable for scheduled run %s", run.run_id)
-            acceptance = None
+        # A previously verified route can disappear during its retry window.
+        # Count definitive failures without sending to a Keeper that lost readiness.
+        retry = True
+        acceptance: str = DeliveryAcceptance.UNKNOWN if uncertain else _UNREACHABLE
+        if ready:
+            try:
+                keeper = self.deps.supervisor.deps.keeper(ref)
+                acceptance = keeper.deliver(f"{run.run_id}-{run.generation}", body, source="user")
+                retry = False
+            except KeeperUnavailable:
+                log.debug("Keeper unreachable before schedule request %s", run.run_id)
+            except (KeeperError, OSError, ValueError):
+                acceptance = DeliveryAcceptance.UNKNOWN
+        if acceptance == DeliveryAcceptance.UNSUPPORTED and uncertain:
+            # Unsupported does not consult the Keeper's prior delivery receipt.
+            acceptance = DeliveryAcceptance.UNKNOWN
+        now = self.deps.clock.now()
         retry_at = (
-            self.deps.clock.now() + _DELIVERY_RETRY_S
-            if acceptance in {None, DeliveryAcceptance.REJECTED}
+            now + _DELIVERY_RETRY_S
+            if tries < _MAX_DELIVERY_TRIES and (retry or acceptance == DeliveryAcceptance.REJECTED)
             else None
         )
-        with self.deps.records.connect() as db:
-            db.execute(
-                """INSERT INTO managed_schedule_deliveries(run_id, generation, acceptance, retry_at)
-                   VALUES (?, ?, ?, ?) ON CONFLICT(run_id, generation) DO UPDATE SET
-                   acceptance=excluded.acceptance, retry_at=excluded.retry_at""",
-                (run.run_id, run.generation, acceptance, retry_at),
-            )
-        if retry_at is not None:
-            return False
+        with self.deps.records.connect() as db, board_data.transaction(db):
+            if not db.execute(
+                """UPDATE managed_schedule_deliveries SET acceptance=?, retry_at=?
+                   WHERE run_id=? AND generation=? AND tries=? AND acceptance IS NULL""",
+                (acceptance, retry_at, run.run_id, run.generation, tries),
+            ).rowcount:
+                return False
+            if retry_at is None and acceptance in _DELIVERY_FAILURES:
+                current = _read_run(db, run.run_id)
+                if (
+                    current is not None
+                    and current.ref == run
+                    and current.state is RunState.STARTING
+                ):
+                    self._settle(db, current)
         log.info("scheduled handoff %s generation %d: %s", run.run_id, run.generation, acceptance)
         return True
 
@@ -333,8 +384,10 @@ class ScheduleRuntime:
         link = db.execute(
             """SELECT l.*, t.state AS ticket_state, t.designated_worker, t.assignee,
                       t.attempt_id AS claim_attempt,
-                      a.is_current, a.process_state, j.reason
+                      a.is_current, a.process_state, j.reason,
+                      d.run_id AS delivery_receipt, d.acceptance, d.retry_at
                FROM managed_schedule_tickets l JOIN tasks t ON t.id=l.ticket_id
+               LEFT JOIN managed_schedule_deliveries d USING(run_id, generation)
                LEFT JOIN managed_attempts a ON a.attempt_id=l.attempt_id
                LEFT JOIN managed_launch_jobs j ON j.attempt_id=a.attempt_id
                WHERE l.run_id=? AND l.generation=?""",
@@ -358,6 +411,16 @@ class ScheduleRuntime:
             and link["outcome"] == "submitted"
         ):
             return False
+        if (
+            run.state is RunState.STARTING
+            and link["delivery_receipt"] is not None
+            and link["acceptance"] in {None, DeliveryAcceptance.UNKNOWN}
+            and state not in {"done", "cancelled"}
+            and link["is_current"]
+        ):
+            # Keep the slot until exact pickup, an operator closes its ticket, or the
+            # current attempt changes. A grant or designation edit proves no outcome.
+            return False
         if link["outcome"] == "released":
             reason = link["report"] or "The assigned worker released the scheduled ticket."
         elif (
@@ -373,6 +436,15 @@ class ScheduleRuntime:
                 if link["launch_blocked"]
                 else link["reason"] or "The assigned managed attempt is no longer active."
             )
+        elif (
+            run.state is RunState.STARTING
+            and state == "open"
+            and link["assignee"] is None
+            and link["claim_attempt"] is None
+            and link["retry_at"] is None
+            and link["acceptance"] in _DELIVERY_FAILURES
+        ):
+            reason = _DELIVERY_FAILURES[link["acceptance"]]
         else:
             return False
         advance_run(db, run.ref, failure, now, detail=reason)

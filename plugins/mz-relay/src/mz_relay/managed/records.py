@@ -197,6 +197,12 @@ def migrate_managed(db: sqlite3.Connection) -> None:
         db.execute("SELECT name FROM projects LIMIT 0")
         for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA, *SCHEDULE_SCHEMA, *_POOL_SCHEMA):
             db.execute(statement)
+        if not db.execute(
+            "SELECT 1 FROM pragma_table_info('managed_schedule_deliveries') WHERE name='tries'"
+        ).fetchone():
+            db.execute(
+                "ALTER TABLE managed_schedule_deliveries ADD tries INTEGER NOT NULL DEFAULT 0"
+            )
 
 
 def project_record(db: sqlite3.Connection, slug: str) -> ManagedProject | None:
