@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
+from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.protocol import MAX_LINE_BYTES
@@ -50,6 +51,7 @@ MANAGED_ACTIONS = frozenset(
         "notes_delete",
         "profiles",
         "repositories",
+        *OPERATOR_ACTIONS,
     }
 )
 # A comment line this often keeps proxies and the browser from dropping an idle stream.

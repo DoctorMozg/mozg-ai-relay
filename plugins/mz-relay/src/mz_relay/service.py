@@ -29,9 +29,18 @@ from mz_relay.errors import (
 )
 from mz_relay.ext.board_admin import PROJECT_RE
 from mz_relay.extensions import Extensions, ManagedAccess
+from mz_relay.human_decisions import (
+    FINAL_STATUSES,
+    OPERATOR_ACTIONS,
+    PAGE_LIMIT,
+    DecisionAnswer,
+    DecisionRequest,
+    operation_id,
+)
+from mz_relay.human_decisions import tool_catalog as decision_tools
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
-from mz_relay.managed.config import ControlSelection, ManagedConfigError
+from mz_relay.managed.config import ControlSelection, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, ControlAction
 from mz_relay.managed.records import MutationScope
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
@@ -248,6 +257,10 @@ class _Args:
             raise self._fail(name, f"must be an object, got {_kind(value)}")
         return value
 
+    @property
+    def fields(self) -> Mapping[str, object]:
+        return self._args
+
 
 def _kind(value: object) -> str:
     # Names the type, not the value, so a message body never lands in an error text.
@@ -307,6 +320,8 @@ class RelayService:
             "managed_control": self._managed_control,
             "managed_discover": self._managed_discover,
             "managed_human": self._managed_human,
+            "decision_request": self._decision_request,
+            "decision_result": self._decision_result,
             "send": self._send,
             "send_as_user": self._send_as_user,
             "user_inbox": self._user_inbox,
@@ -609,17 +624,71 @@ class RelayService:
             if config is None
             else config.discover_actions(reg, self._deps.roster.current(), proof)
         )
-        return {"tools": tool_catalog(actions)}
+        tools = tool_catalog(actions)
+        if config is not None and config.allows_human_decisions(
+            reg, self._deps.roster.current(), proof
+        ):
+            tools.extend(decision_tools())
+        return {"tools": tools}
+
+    def _decision_request(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        reg = self._static_mcp(conn, args)
+        request = DecisionRequest.parse(args.fields)
+        self._authorize_decision_workflow(reg, args, request.project)
+        return self._deps.store.decisions.submit(reg.name, request, self._deps.clock.now())
+
+    def _decision_result(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        reg = self._static_mcp(conn, args)
+        project = args.text("project")
+        if not NAME_RE.fullmatch(project):
+            raise EnvelopeError("project must be a Board project name", {"field": "project"})
+        self._authorize_decision_workflow(reg, args, project)
+        return self._deps.store.decisions.result(
+            reg.name, project, operation_id(args.raw("operation_id"))
+        )
+
+    def _authorize_decision_workflow(self, reg: Registration, args: _Args, project: str) -> None:
+        proof = args.optional_text("orchestrator_credential")
+        config = load_managed_config(self._deps.paths)
+        if (
+            proof is None
+            or config is None
+            or not config.allows_human_decisions(reg, self._deps.roster.current(), proof, project)
+        ):
+            raise AuthError("human decisions require a workflow capability for this Board project")
+
+    def _operator_decisions(
+        self, action: str, args: Mapping[str, object], proof: str
+    ) -> dict[str, object]:
+        config = load_managed_config(self._deps.paths)
+        if config is None or config.authorize_operator(proof) is None:
+            raise AuthError("managed operator capability required")
+        fields = _Args(action, args)
+        queue = self._deps.store.decisions
+        if action == "decision_list":
+            return queue.pending(
+                fields.integer("after", 0, SEQ_MAX, 0),
+                fields.integer("limit", 1, PAGE_LIMIT, PAGE_LIMIT),
+            )
+        id_ = fields.integer("id", 1, SEQ_MAX)
+        if action == "decision_result":
+            return queue.result_by_id(id_)
+        answer = DecisionAnswer.parse(
+            fields.choice("status", FINAL_STATUSES), fields.raw("answer"), fields.raw("reason")
+        )
+        return queue.answer(id_, answer, self._deps.clock.now(), operator=USER_NAME)
 
     def _managed_human(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "managed_human")
-        runtime = self._deps.runtime
-        if runtime is None:
-            raise AuthError("managed operator controls are unavailable")
         proof = args.optional_text("operator_credential")
         if proof is None:
             raise AuthError("managed operator capability required")
         action = args.text("action")
+        if action in OPERATOR_ACTIONS:
+            return self._operator_decisions(action, _object(args, "args"), proof)
+        runtime = self._deps.runtime
+        if runtime is None:
+            raise AuthError("managed operator controls are unavailable")
         epoch = runtime.archive.read_epoch() if action == "restore" else None
         result = runtime.operator(action, _object(args, "args"), proof)
         if (epoch is not None and runtime.archive.read_epoch() != epoch) or action in {

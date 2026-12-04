@@ -28,6 +28,7 @@ from mz_relay.errors import (
     RelayError,
     RelayUnavailable,
 )
+from mz_relay.human_decisions import WORKFLOW_OPS
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.managed.contracts import ControlAction
 from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs, WorkOp
@@ -175,21 +176,27 @@ class RelayToolBackend:
             for entry in tools
             if isinstance(entry, dict)
             and isinstance(entry.get("name"), str)
-            and entry["name"] in CONTROL_TOOLS
+            and (entry["name"] in CONTROL_TOOLS or entry["name"] in WORKFLOW_OPS)
         ]
 
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
         if (action := CONTROL_TOOLS.get(name)) is not None:
             return self.managed_control(action, arguments)
+        if name in WORKFLOW_OPS:
+            return self._workflow_call(name, arguments)
         return self._call("ext_call", {"tool": name, "args": dict(arguments)})
 
     def managed_control(self, action: ControlAction, arguments: Mapping[str, object]) -> str:
+        return self._workflow_call(
+            "managed_control", {"action": action.value, "args": dict(arguments)}
+        )
+
+    def _workflow_call(self, op: str, arguments: Mapping[str, object]) -> str:
         if self._orchestrator_auth is None or self._discovery is not None:
             raise AuthError("managed control requires a static orchestrator capability")
         proof = read_orchestrator_proof(self._orchestrator_auth)
-        wire = {"action": action.value, "args": dict(arguments), "orchestrator_credential": proof}
         try:
-            result = self._result("managed_control", wire)
+            result = self._result(op, {**arguments, "orchestrator_credential": proof})
         except RelayError as exc:
             code = exc.code if exc.code in CONTROL_ERROR_CODES else "internal_error"
             raise RelayError(code, "managed control request failed") from None

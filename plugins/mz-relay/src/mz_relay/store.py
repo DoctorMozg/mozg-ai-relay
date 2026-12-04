@@ -14,11 +14,13 @@ from pathlib import Path
 from mz_relay.clock import iso_utc
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, StoreError
+from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
+from mz_relay.human_decisions import DecisionQueue
 from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 5000
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
@@ -316,6 +318,7 @@ class Store:
             self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._migrate()
+            self.decisions = DecisionQueue(self._conn, self._lock, self._transaction)
         except StoreError:
             self._conn.close()
             raise
@@ -336,6 +339,8 @@ class Store:
                 self._migrate_managed_columns(conn)
                 conn.execute(WORK_SCHEMA)
                 for statement in EVENT_STATEMENTS:
+                    conn.execute(statement)
+                for statement in DECISION_SCHEMA:
                     conn.execute(statement)
                 conn.execute(
                     "INSERT INTO meta(key, value) VALUES('schema_version', ?)",
@@ -359,6 +364,12 @@ class Store:
             conn.execute(WORK_SCHEMA)
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
+            if version < 4:
+                for statement in DECISION_SCHEMA:
+                    conn.execute(statement)
+            elif version == 4:
+                conn.execute("ALTER TABLE human_decisions ADD COLUMN operator TEXT")
+                conn.execute("ALTER TABLE human_decisions ADD COLUMN reason TEXT")
             if version < SCHEMA_VERSION:
                 conn.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",
