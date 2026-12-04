@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from mz_relay import wake_enrollment
 from mz_relay.cli import Terminal, main
 from mz_relay.envelope import Status
 from mz_relay.ids import new_id
@@ -311,7 +312,8 @@ def test_codex_roster_binding_cannot_be_replaced_by_enrollment(local: Local) -> 
     assert not local.wake.exists()
 
 
-def test_online_manual_binding_under_another_name_blocks_enrollment(local: Local) -> None:
+@pytest.mark.parametrize("online", [False, True])
+def test_manual_binding_under_another_name_blocks_enrollment(local: Local, online: bool) -> None:
     binding: dict[str, object]
     if local.harness is Harness.CODEX:
         (local.account / "session_index.jsonl").write_text(
@@ -339,7 +341,7 @@ def test_online_manual_binding_under_another_name_blocks_enrollment(local: Local
                 os.getpid(),
                 1.0,
                 1.0,
-                True,
+                online,
             )
         )
     assert local.enroll() == 1
@@ -364,7 +366,9 @@ def test_persisted_codex_cutover_blocks_enrollment(local: Local, route: str) -> 
     assert not local.wake.exists()
 
 
-@pytest.mark.parametrize("mutation", ["profile", "binary", "protected", "roster", "manual"])
+@pytest.mark.parametrize(
+    "mutation", ["profile", "binary", "protected", "roster", "manual", "offline", "unresolved"]
+)
 def test_native_authority_is_rechecked_inside_board_admission(local: Local, mutation: str) -> None:
     assert local.enroll() == 0
     paths = local.paths
@@ -403,7 +407,8 @@ profiles = []
 repositories = []
 actions = []
 """)
-            elif mutation == "manual":
+            elif mutation in {"manual", "offline", "unresolved"}:
+                native: dict[str, object] = {"native_id": SESSION, "session_id": SESSION}
                 store.upsert_registration(
                     Registration(
                         "existing-token",
@@ -411,11 +416,11 @@ actions = []
                         local.harness,
                         "mcp",
                         "fixture",
-                        {"native_id": SESSION, "session_id": SESSION},
+                        None if mutation == "unresolved" else native,
                         os.getpid(),
                         1.0,
                         1.0,
-                        True,
+                        mutation != "offline",
                     )
                 )
             else:
@@ -475,3 +480,147 @@ def test_legacy_launch_holds_operator_stop_fence(local: Local) -> None:
         )
         wake.run_once(load_roster(local.paths.roster, pw_home=local.paths.pw_home), lambda: False)
     assert observed == [True]
+
+
+@pytest.mark.parametrize("explicit_account", [False, True])
+def test_unresolved_online_same_account_registration_blocks_enrollment(
+    local: Local, explicit_account: bool
+) -> None:
+    roster = local.paths.roster.read_text()
+    other = roster[roster.index("[agents.") :].replace(f"[agents.{NAME}]", "[agents.other]")
+    other = other.replace(f'cwd = "{local.workspace}"', f'cwd = "{local.account}"')
+    other = other.replace("unused-rename", "other-unindexed-name")
+    with local.paths.roster.open("a") as out:
+        out.write("\n" + other)
+    binding: dict[str, object] | None = None
+    if explicit_account:
+        if local.harness is Harness.CODEX:
+            binding = {"codex_home": str(local.account), "codex_thread": "other-unindexed-name"}
+        else:
+            binding = {"config_dir": str(local.account)}
+    with closing(Store(local.paths.db)) as store:
+        store.upsert_registration(
+            Registration(
+                "existing-token",
+                "other",
+                local.harness,
+                "mcp",
+                "fixture",
+                binding,
+                os.getpid(),
+                1.0,
+                1.0,
+                True,
+            )
+        )
+    assert local.enroll() == 1
+    assert not local.wake.exists()
+
+
+def test_distinct_verified_online_session_does_not_block_enrollment(local: Local) -> None:
+    binding: dict[str, object] = (
+        {"codex_home": str(local.account), "native_id": OTHER_SESSION}
+        if local.harness is Harness.CODEX
+        else {"config_dir": str(local.account), "session_id": OTHER_SESSION}
+    )
+    with closing(Store(local.paths.db)) as store:
+        store.upsert_registration(
+            Registration(
+                "existing-token",
+                "other",
+                local.harness,
+                "mcp",
+                "fixture",
+                binding,
+                os.getpid(),
+                1.0,
+                1.0,
+                True,
+            )
+        )
+    assert local.enroll() == 0
+
+
+def test_binary_replaced_after_final_owner_lookup_never_launches(
+    local: Local, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert local.enroll() == 0
+    check = wake_enrollment._require_session_owner
+    checked: list[str] = []
+    launches: list[str] = []
+
+    def replace_after_lookup(paths: Paths, spec: AgentSpec, account: Path, session: str) -> None:
+        check(paths, spec, account, session)
+        checked.append(session)
+        original = local.executable
+        moved = original.with_name("original-fixture-bin")
+        original.rename(moved)
+        local.fixture_cli(version="0.0.1")
+
+    def launch(spec: AgentSpec, _argv: tuple[str, ...]) -> ProcessIdentity:
+        launches.append(spec.name)
+        process = ProcessIdentity.capture(os.getpid())
+        assert process is not None
+        return process
+
+    monkeypatch.setattr(wake_enrollment, "_require_session_owner", replace_after_lookup)
+    with closing(Store(local.paths.db)) as store:
+        wake = MessageWake(
+            local.paths,
+            store.wakes,
+            FakeClock(),
+            launch,
+            board_work=lambda _spec, _after: BoardWakePage(("operation",)),
+            board_admission=lambda _spec, _operation: nullcontext(True),
+        )
+        wake.run_once(load_roster(local.paths.roster, pw_home=local.paths.pw_home), lambda: False)
+        assert checked == [SESSION]
+        assert not launches
+        state = store.wakes.get(NAME)
+        assert state is not None
+        assert state.state == "failed"
+
+
+def test_native_wake_uses_project_registration_board_order(local: Local) -> None:
+    assert local.enroll() == 0
+    order: list[str] = []
+
+    def launch(_spec: AgentSpec, _argv: tuple[str, ...]) -> ProcessIdentity:
+        order.append("spawn")
+        process = ProcessIdentity.capture(os.getpid())
+        assert process is not None
+        return process
+
+    with closing(Store(local.paths.db)) as store:
+
+        def registration_is_held() -> bool:
+            if not store.registration_lock.acquire(blocking=False):
+                return True
+            store.registration_lock.release()
+            return False
+
+        @contextmanager
+        def project() -> Iterator[None]:
+            assert not InThread(registration_is_held).result()
+            order.append("project")
+            yield
+            order.append("project release")
+
+        @contextmanager
+        def admit(_spec: AgentSpec, _operation: str) -> Iterator[bool]:
+            assert InThread(registration_is_held).result()
+            order.append("board")
+            yield True
+            order.append("board release")
+
+        wake = MessageWake(
+            local.paths,
+            store.wakes,
+            FakeClock(),
+            launch,
+            board_work=lambda _spec, _after: BoardWakePage(("operation",)),
+            board_admission=admit,
+            project_lock=project,
+        )
+        wake.run_once(load_roster(local.paths.roster, pw_home=local.paths.pw_home), lambda: False)
+    assert order == ["project", "board", "spawn", "board release", "project release"]

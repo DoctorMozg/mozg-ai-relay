@@ -483,6 +483,7 @@ class MessageWake:
         *,
         board_work: Callable[[AgentSpec, BoardWakeCursor | None], BoardWakePage] | None = None,
         board_admission: Callable[[AgentSpec, str], AbstractContextManager[bool]] | None = None,
+        project_lock: Callable[[], AbstractContextManager[object]] = nullcontext,
     ) -> None:
         self._paths = paths
         self._path = paths.config_dir / "wake.toml"
@@ -491,6 +492,7 @@ class MessageWake:
         self._launch = launch
         self._board_work = board_work
         self._board_admission = board_admission
+        self._project_lock = project_lock
         self._board_after: dict[str, BoardWakeCursor] = {}
         self._board_worker = ""
         self._config_error = False
@@ -566,15 +568,6 @@ class MessageWake:
         if not self._start(spec, enrollment, stopping, admission=admit(spec, operation)):
             self._records.cancel_board_before_spawn(spec.name, operation)
 
-    def _command(self, spec: AgentSpec, enrollment: Enrollment) -> tuple[str, ...] | None:
-        if enrollment.native is None:
-            return enrollment.command
-        try:
-            return native_command(self._paths, spec, enrollment.native)
-        except (RelayError, OSError) as exc:
-            log.warning("native wake enrollment unavailable for %s (%s)", spec.name, exc)
-            return None
-
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
         process = record.process
         assert process is not None
@@ -601,12 +594,14 @@ class MessageWake:
     ) -> bool:
         attempted = False
         process: ProcessIdentity | None = None
-        # Static tool handlers take the registration fence before entering Board.
+        # Match Board tool handlers, including proof-scoped feeds: project, registration, Board.
+        project = self._project_lock() if enrollment.native is not None else nullcontext()
         registration = (
             self._records.registration_lock if enrollment.native is not None else nullcontext()
         )
         try:
             with (
+                project,
                 _enrollment_lock(self._path.parent, shared=True),
                 registration,
                 admission if admission is not None else nullcontext(True) as eligible,
@@ -622,9 +617,19 @@ class MessageWake:
                     )
                 ):
                     return False
-                argv = self._command(spec, enrollment)
-                if argv is None or stopping():
-                    return False
+                argv = enrollment.command
+                if enrollment.native is not None:
+                    try:
+                        native = native_command(self._paths, spec, enrollment.native)
+                        if stopping():
+                            return False
+                        argv = native.argv
+                        native.check_executable()
+                    except (RelayError, OSError) as exc:
+                        log.warning(
+                            "native wake enrollment unavailable for %s (%s)", spec.name, exc
+                        )
+                        return False
                 attempted = True
                 process = self._launch(spec, argv)
         except Exception as exc:

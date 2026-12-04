@@ -111,8 +111,12 @@ must point to the worker's roster workspace. The profile must match the
 worker's harness and account label, and its `account` must be the absolute
 path to the roster's Codex home or Claude config directory. Use an existing
 session UUID from that account and workspace. Relay verifies the roster
-owner and rejects ambiguous routes, conflicting online bindings, and
-persisted Codex cutover routes that require separate handling.
+owner and rejects ambiguous routes, UUIDs saved under another identity even
+when offline, and persisted Codex cutover routes. If another online
+registration could be using that account and Relay cannot verify its
+session, disconnect it or establish its native binding before enrolling.
+Reconcile a retained foreign UUID through its owning identity before
+attempting an automatic wake.
 
 ```sh
 mz-relay wake enroll build-agent --repository main --profile local-codex --session "$session_id"
