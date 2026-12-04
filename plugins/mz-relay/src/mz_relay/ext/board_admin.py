@@ -73,15 +73,25 @@ def _retire_revoked_claims(
 ) -> None:
     if not data.managed_project(db, project):
         rows = db.execute(
-            "SELECT r.ticket_id, r.worker FROM static_reservations r "
-            "JOIN tasks t ON t.id=r.ticket_id WHERE t.project=? AND r.active=1 "
+            "SELECT r.operation_id, r.ticket_id, r.worker FROM static_reservations r "
+            "JOIN tasks t ON t.id=r.ticket_id AND t.designated_worker=r.worker "
+            "WHERE t.project=? AND r.active=1 "
             "AND (? IS NULL OR r.worker=?)",
             (project, agent, agent),
         ).fetchall()
         for row in rows:
             if data.access(db, project, row["worker"]) != "write":
-                data.retire_static_reservation(db, row["ticket_id"])
-                data.add_event(db, row["ticket_id"], now, "user", "reservation_revoked")
+                data.retire_static_reservation(
+                    db, row["ticket_id"], operation_id=row["operation_id"]
+                )
+                data.add_event(
+                    db,
+                    row["ticket_id"],
+                    now,
+                    "user",
+                    "reservation_revoked",
+                    f"{row['worker']} no longer has Board write access",
+                )
         return
     query = (
         "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
@@ -224,7 +234,8 @@ class BoardAdmin:
         args = board_args(call.args, {"project", "id", "agent", "operation_id"})
         project, ticket = args.text("project"), args.text("id")
         agent, operation = args.text("agent"), args.text("operation_id")
-        db, worker = call.db, call.static_worker
+        db = call.db
+        worker = None if call.static_agents is None else call.static_agents.get(agent)
         with data.transaction(db):
             task = data.any_task(db, ticket)
             if task["project"] != project:
@@ -248,6 +259,10 @@ class BoardAdmin:
                 if reserved is None:
                     raise ExtensionError("conflict", "reservation is no longer eligible")
                 return {"text": f"reserved {ticket} for {agent}", "reservation": reserved}
+            if data.retire_ineligible_reservations(
+                db, call.static_agents, call.now, ticket_id=ticket
+            ):
+                task = data.any_task(db, ticket)
             if task["state"] != "open" or any(
                 task[field] is not None for field in ("assignee", "attempt_id", "lease_until")
             ):
@@ -285,7 +300,7 @@ class BoardAdmin:
                 raise data.not_found("reservation")
             ticket = row["ticket_id"]
             if row["active"]:
-                data.retire_static_reservation(db, ticket)
+                data.retire_static_reservation(db, ticket, operation_id=operation)
                 data.add_event(db, ticket, call.now, "user", "reservation_revoked")
                 log.info("operator revoked Board reservation for %s", ticket)
         return {"text": f"reservation for {ticket} is inactive"}
@@ -370,6 +385,7 @@ class BoardAdmin:
         db = call.db
         with data.transaction(db):
             data.reclaim(db, call.now)
+            data.retire_ineligible_reservations(db, call.static_agents, call.now)
             grants: dict[str, dict[str, str]] = {}
             for row in db.execute("SELECT project, agent, access FROM grants ORDER BY agent"):
                 grants.setdefault(row["project"], {})[row["agent"]] = row["access"]
@@ -396,6 +412,11 @@ class BoardAdmin:
     def task_detail(self, call: HumanCall) -> dict[str, object]:
         task_id = board_args(call.args, {"id"}).text("id")
         db = call.db
+        if call.static_agents is not None:
+            with data.transaction(db):
+                data.retire_ineligible_reservations(
+                    db, call.static_agents, call.now, ticket_id=task_id
+                )
         task = data.any_task(db, task_id)
         deps = db.execute(
             "SELECT t.id, t.state FROM task_deps d JOIN tasks t ON t.id = d.depends_on "

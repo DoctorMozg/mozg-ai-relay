@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 EVENT_BATCH = 200
 EVENT_WAIT_S = 1.0
+BOARD_RESERVATION_ACTIONS = frozenset({"reserve", "revoke_reservation"})
 CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS mz_ext_cursor("
     "id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
@@ -74,6 +75,7 @@ class ToolCall:
     now: float
     db: sqlite3.Connection
     managed: ManagedAccess | None = None
+    static_agents: Mapping[str, AgentSpec] | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,7 @@ class HumanCall:
     args: Mapping[str, object]
     now: float
     db: sqlite3.Connection
-    static_worker: AgentSpec | None = None
+    static_agents: Mapping[str, AgentSpec] | None = None
 
 
 def object_schema(properties: dict[str, object], required: Sequence[str] = ()) -> dict[str, object]:
@@ -321,6 +323,8 @@ class Extensions:
         args: Mapping[str, object],
         now: float,
         managed: ManagedAccess | None = None,
+        *,
+        static_agents: Mapping[str, AgentSpec] | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
         if managed is not None:
@@ -331,8 +335,10 @@ class Extensions:
                 "not_allowed", f"{full_name} changes state; {caller.name} has read_only tools"
             )
         with loaded.lock:
+            call = ToolCall(caller, args, now, loaded.db, managed, static_agents)
             return self._run(
-                full_name, lambda: tool.handler(ToolCall(caller, args, now, loaded.db, managed))
+                full_name,
+                lambda: tool.handler(call),
             )
 
     def human(
@@ -342,7 +348,7 @@ class Extensions:
         args: Mapping[str, object],
         now: float,
         *,
-        static_worker: AgentSpec | None = None,
+        static_agents: Mapping[str, AgentSpec] | None = None,
     ) -> dict[str, object]:
         loaded = self._loaded.get(ext_name)
         action = None if loaded is None else loaded.actions.get(action_name)
@@ -353,7 +359,7 @@ class Extensions:
         with loaded.lock:
             label = f"{ext_name}.{action_name}"
             return self._run(
-                label, lambda: action.handler(HumanCall(args, now, loaded.db, static_worker))
+                label, lambda: action.handler(HumanCall(args, now, loaded.db, static_agents))
             )
 
     def pump(self, store: Store, now: float) -> int:

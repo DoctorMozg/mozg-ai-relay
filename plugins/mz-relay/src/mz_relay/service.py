@@ -28,7 +28,7 @@ from mz_relay.errors import (
     RelayError,
 )
 from mz_relay.ext.board_admin import PROJECT_RE
-from mz_relay.extensions import Extensions, ManagedAccess
+from mz_relay.extensions import BOARD_RESERVATION_ACTIONS, Extensions, ManagedAccess
 from mz_relay.human_decisions import (
     FINAL_STATUSES,
     OPERATOR_ACTIONS,
@@ -1268,7 +1268,10 @@ class RelayService:
         tool = args.text("tool")
         extensions, now = self._deps.extensions, self._deps.clock.now()
         access = self._managed_access(self._registration(args))
-        result = extensions.call(me, tool, _object(args, "args"), now, access)
+        static_agents = self._deps.roster.current().agents if tool == "board_claim" else None
+        result = extensions.call(
+            me, tool, _object(args, "args"), now, access, static_agents=static_agents
+        )
         log.info("%s called %s", me.name, tool)
         if extensions.mutates(tool):
             ext, _, action = tool.partition("_")
@@ -1282,7 +1285,9 @@ class RelayService:
         extensions, now = self._deps.extensions, self._deps.clock.now()
         arguments = _object(args, "args")
         mutates = extensions.human_mutates(ext, action)
-        if mutates:
+        if ext == "board" and action in BOARD_RESERVATION_ACTIONS:
+            self._require_operator_proof(args)
+        elif mutates:
             from mz_relay.managed.control import legacy_managed_target
 
             if legacy_managed_target(ext, action, arguments, self._deps.paths.state_dir):
@@ -1290,12 +1295,12 @@ class RelayService:
                 if runtime is None:
                     raise AuthError("managed operator controls are unavailable")
                 runtime.authorize_operator(args.optional_text("operator_credential"))
-        static_worker = None
-        if (ext, action) == ("board", "reserve"):
-            worker = arguments.get("agent")
-            if isinstance(worker, str):
-                static_worker = self._deps.roster.current().agents.get(worker.strip())
-        result = extensions.human(ext, action, arguments, now, static_worker=static_worker)
+        static_agents = (
+            self._deps.roster.current().agents
+            if ext == "board" and action in {"reserve", "overview", "task"}
+            else None
+        )
+        result = extensions.human(ext, action, arguments, now, static_agents=static_agents)
         log.info("user ran %s.%s", ext, action)
         if mutates:
             self._deps.store.record_ext_change(ext, USER_NAME, now)

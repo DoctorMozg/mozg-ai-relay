@@ -268,6 +268,10 @@ class Board:
             self._tick(call, WorkerAction.CLAIM)
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
+                if data.retire_ineligible_reservations(
+                    db, call.static_agents, call.now, ticket_id=task_id
+                ):
+                    task = data.any_task(db, task_id)
                 if task["designated_worker"] not in (None, me.name):
                     raise ExtensionError("conflict", f"{task_id} is designated for another worker")
                 if task["state"] != "open":
@@ -279,6 +283,9 @@ class Board:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")
                 data.require(db, me, str(project), "write")
+                data.retire_ineligible_reservations(
+                    db, call.static_agents, call.now, project=project
+                )
                 top = data.top_ready(db, str(project), me.name)
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")

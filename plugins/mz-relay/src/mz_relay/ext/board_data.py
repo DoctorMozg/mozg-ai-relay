@@ -248,19 +248,59 @@ def next_static_reservation(
     return None
 
 
-def retire_static_reservation(db: sqlite3.Connection, ticket_id: str) -> None:
+def retire_static_reservation(
+    db: sqlite3.Connection, ticket_id: str, *, operation_id: str | None = None
+) -> bool:
     """Retire the active operation and release its designation in the Board transaction."""
     row = db.execute(
-        "UPDATE static_reservations SET active=0 WHERE ticket_id=? AND active=1 RETURNING worker",
-        (ticket_id,),
+        "UPDATE static_reservations SET active=0 WHERE ticket_id=? AND active=1 "
+        "AND (? IS NULL OR operation_id=?) RETURNING worker",
+        (ticket_id, operation_id, operation_id),
     ).fetchone()
     if row is None:
-        return
+        return False
     db.execute(
         "UPDATE tasks SET designated_worker=NULL, version=version+1 "
         "WHERE id=? AND designated_worker=?",
         (ticket_id, row["worker"]),
     )
+    return True
+
+
+def retire_ineligible_reservations(
+    db: sqlite3.Connection,
+    static_agents: Mapping[str, AgentSpec] | None,
+    now: float,
+    *,
+    ticket_id: str | None = None,
+    project: str | None = None,
+) -> bool:
+    """Recheck current static roster and access before a Board read or claim."""
+    if static_agents is None:
+        return False
+    reservations = db.execute(
+        "SELECT r.operation_id, r.ticket_id, r.worker, t.project FROM static_reservations r "
+        "JOIN tasks t ON t.id=r.ticket_id AND t.designated_worker=r.worker "
+        "WHERE r.active=1 AND (? IS NULL OR r.ticket_id=?) AND (? IS NULL OR t.project=?)",
+        (ticket_id, ticket_id, project, project),
+    ).fetchall()
+    retired = False
+    for row in reservations:
+        name = row["worker"]
+        worker = static_agents.get(name)
+        if worker is None:
+            reason = f"{name} no longer in the static roster"
+        elif worker.tools is ToolMode.READ_ONLY:
+            reason = f"{name} has read-only tools"
+        elif not can_reserve_for(db, row["project"], worker):
+            reason = f"{name} is no longer eligible to claim in {row['project']}"
+        else:
+            continue
+        if retire_static_reservation(db, row["ticket_id"], operation_id=row["operation_id"]):
+            add_event(db, row["ticket_id"], now, "user", "reservation_revoked", reason)
+            log.info("retired Board reservation for %s: %s", row["ticket_id"], reason)
+            retired = True
+    return retired
 
 
 def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:

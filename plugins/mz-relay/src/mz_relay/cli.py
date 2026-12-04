@@ -27,6 +27,7 @@ from mz_relay.errors import (
     ProtocolMismatch,
     RelayError,
 )
+from mz_relay.extensions import BOARD_RESERVATION_ACTIONS
 from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
 from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
@@ -298,6 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
         ext_parser.add_argument(
             "pairs", nargs="*", type=_pair, metavar="KEY=VALUE", help="a JSON value, or plain text"
         )
+        if ext == "board":
+            ext_parser.add_argument(
+                "--operator", action="store_true", help="use local operator proof for reservations"
+            )
     ui = commands.add_parser("ui", help="serve the web UI on 127.0.0.1 until Ctrl-C")
     ui.add_argument("--port", type=_port, default=0, metavar="N", help="default: a free port")
     ui.add_argument("--no-open", action="store_true", help="print the address, open no browser")
@@ -399,7 +404,11 @@ def main(
         return user.ack(args.id, terminal or user_terminal())
     if args.command in ("board", "notes"):
         return user.ext_action(
-            args.command, args.action, dict(args.pairs), terminal or user_terminal()
+            args.command,
+            args.action,
+            dict(args.pairs),
+            terminal or user_terminal(),
+            operator=getattr(args, "operator", False),
         )
     if args.command == "ui":
         return user.ui(args.port, terminal or user_terminal(), open_browser=not args.no_open)
@@ -669,14 +678,25 @@ class UserCommands:
         sys.stdout.write(f"acked {msg_id}\n")
         return EXIT_OK
 
-    def ext_action(self, ext: str, action: str, args: dict[str, object], terminal: Terminal) -> int:
+    def ext_action(
+        self,
+        ext: str,
+        action: str,
+        args: dict[str, object],
+        terminal: Terminal,
+        *,
+        operator: bool = False,
+    ) -> int:
         if _refused(terminal, f"{ext} {action}", EXT_REFUSAL):
             return EXIT_USAGE
+        request: dict[str, object] = {"ext": ext, "action": action, "args": args}
         try:
+            if operator and ext == "board" and action in BOARD_RESERVATION_ACTIONS:
+                request["operator_credential"] = read_operator_proof(self._paths)
             with closing(
                 DaemonLauncher(self._paths, clock=SystemClock()).connect(client="cli")
             ) as client:
-                result = client.call("ext_human", {"ext": ext, "action": action, "args": args})
+                result = client.call("ext_human", request)
         except RelayError as exc:
             return _fail(exc, EXIT_ERROR)
         lines = [str(result.get("text"))]
