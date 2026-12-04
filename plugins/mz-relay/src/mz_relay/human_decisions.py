@@ -14,7 +14,7 @@ from typing import cast
 
 from mz_relay.clock import iso_utc
 from mz_relay.errors import EnvelopeError, NotFound, RelayError
-from mz_relay.roster import NAME_RE, USER_NAME
+from mz_relay.roster import NAME_RE
 
 log = logging.getLogger(__name__)
 
@@ -24,7 +24,8 @@ KINDS = ("approval", "choice", "clarification")
 FINAL_STATUSES = frozenset({"approved", "denied", "answered"})
 REQUEST_FIELDS = {"ticket": 96, "operation_id": 128, "question": 1024, "context": 4096}
 WORKFLOW_OPS = frozenset({"decision_request", "decision_result"})
-OPERATOR_ACTIONS = frozenset({"decision_list", "decision_answer"})
+OPERATOR_ACTIONS = frozenset({"decision_list", "decision_answer", "decision_result"})
+ANSWER_TEXT_LIMIT = 4096
 _OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
 
@@ -34,7 +35,8 @@ SCHEMA = (
        project TEXT NOT NULL, request TEXT NOT NULL, created_at REAL NOT NULL,
        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN
            ('pending', 'approved', 'denied', 'answered')),
-       answer TEXT, answered_at REAL, UNIQUE (requester, operation_id))""",
+       answer TEXT, answered_at REAL, operator TEXT, reason TEXT,
+       UNIQUE (requester, operation_id))""",
     "CREATE INDEX IF NOT EXISTS human_decisions_pending ON human_decisions(id) "
     "WHERE status = 'pending'",
 )
@@ -137,14 +139,18 @@ class DecisionRequest:
 class DecisionAnswer:
     status: str
     text: str | None
+    reason: str | None
 
     @classmethod
-    def parse(cls, status: str, answer: object) -> DecisionAnswer:
+    def parse(cls, status: str, answer: object, reason: object) -> DecisionAnswer:
+        if reason is not None and status != "denied":
+            raise _invalid("reason", "is accepted only for status denied")
         if status == "answered":
-            return cls(status, _text("answer", answer, 4096))
+            return cls(status, _text("answer", answer, ANSWER_TEXT_LIMIT), None)
         if status not in FINAL_STATUSES or answer is not None:
             raise _invalid("answer", "is accepted only for status answered")
-        return cls(status, None)
+        denial_reason = None if reason is None else _text("reason", reason, ANSWER_TEXT_LIMIT)
+        return cls(status, None, denial_reason)
 
     def validate(self, request: Mapping[str, object]) -> None:
         kind = request["kind"]
@@ -169,6 +175,8 @@ def _entry(row: sqlite3.Row) -> dict[str, object]:
         "created_at": iso_utc(row["created_at"]),
         "status": row["status"],
         "answer": row["answer"],
+        "operator": row["operator"],
+        "reason": row["reason"],
         "answered_at": None if row["answered_at"] is None else iso_utc(row["answered_at"]),
     }
 
@@ -223,6 +231,19 @@ class DecisionQueue:
             raise NotFound("not_found", "decision request not found")
         return _entry(row)
 
+    @staticmethod
+    def _by_id(db: sqlite3.Connection, id_: int) -> sqlite3.Row:
+        row: sqlite3.Row | None = db.execute(
+            "SELECT * FROM human_decisions WHERE id = ?", (id_,)
+        ).fetchone()
+        if row is None:
+            raise NotFound("not_found", "decision request not found")
+        return row
+
+    def result_by_id(self, id_: int) -> dict[str, object]:
+        with self._lock:
+            return _entry(self._by_id(self._db, id_))
+
     def pending(self, after: int, limit: int) -> dict[str, object]:
         with self._lock:
             rows = self._db.execute(
@@ -235,23 +256,24 @@ class DecisionQueue:
             "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
         }
 
-    def answer(self, id_: int, answer: DecisionAnswer, now: float) -> dict[str, object]:
+    def answer(
+        self, id_: int, answer: DecisionAnswer, now: float, *, operator: str
+    ) -> dict[str, object]:
         with self._transaction() as db:
-            lookup = "SELECT * FROM human_decisions WHERE id = ?"
-            row = db.execute(lookup, (id_,)).fetchone()
-            if row is None:
-                raise NotFound("not_found", "decision request not found")
+            row = self._by_id(db, id_)
             if row["status"] != "pending":
-                if (row["status"], row["answer"]) != (answer.status, answer.text):
+                saved = DecisionAnswer(row["status"], row["answer"], row["reason"])
+                if saved != answer:
                     raise RelayError("conflict", "decision request already answered")
                 return _entry(row)
             answer.validate(_entry(row))
             db.execute(
-                "UPDATE human_decisions SET status = ?, answer = ?, answered_at = ? "
+                "UPDATE human_decisions SET status = ?, answer = ?, answered_at = ?, "
+                "operator = ?, reason = ? "
                 "WHERE id = ? AND status = 'pending'",
-                (answer.status, answer.text, now, id_),
+                (answer.status, answer.text, now, operator, answer.reason, id_),
             )
-            _event(db, USER_NAME, now)
-            result = _entry(db.execute(lookup, (id_,)).fetchone())
-        log.info("operator set decision %d to %s", id_, answer.status)
+            _event(db, operator, now)
+            result = _entry(self._by_id(db, id_))
+        log.info("operator %s set decision %d to %s", operator, id_, answer.status)
         return result

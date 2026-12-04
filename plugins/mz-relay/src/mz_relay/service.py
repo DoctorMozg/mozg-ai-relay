@@ -624,8 +624,13 @@ class RelayService:
                 fields.integer("after", 0, SEQ_MAX, 0),
                 fields.integer("limit", 1, PAGE_LIMIT, PAGE_LIMIT),
             )
-        answer = DecisionAnswer.parse(fields.choice("status", FINAL_STATUSES), fields.raw("answer"))
-        return queue.answer(fields.integer("id", 1, SEQ_MAX), answer, self._deps.clock.now())
+        id_ = fields.integer("id", 1, SEQ_MAX)
+        if action == "decision_result":
+            return queue.result_by_id(id_)
+        answer = DecisionAnswer.parse(
+            fields.choice("status", FINAL_STATUSES), fields.raw("answer"), fields.raw("reason")
+        )
+        return queue.answer(id_, answer, self._deps.clock.now(), operator=USER_NAME)
 
     def _managed_human(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "managed_human")

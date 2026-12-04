@@ -20,7 +20,7 @@ from mz_relay.roster import MANAGED_PREFIX, Harness, Label
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BUSY_TIMEOUT_MS = 5000
 
 CONTEXT_INDEX = "CREATE INDEX IF NOT EXISTS messages_context ON messages(context_id, created_at)"
@@ -349,6 +349,9 @@ class Store:
             if version < 4:
                 for statement in DECISION_SCHEMA:
                     conn.execute(statement)
+            elif version == 4:
+                conn.execute("ALTER TABLE human_decisions ADD COLUMN operator TEXT")
+                conn.execute("ALTER TABLE human_decisions ADD COLUMN reason TEXT")
             if version < SCHEMA_VERSION:
                 conn.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",

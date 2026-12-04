@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from mz_relay.errors import RelayError
 from relay_rig import ServiceRig, running_daemon
-from test_daemon_managed_ui import DaemonUi
+from test_daemon_managed_ui import Browser, DaemonUi
 from test_daemon_managed_ui import managed_home as managed_home
 from test_daemon_managed_ui import operator_tty as operator_tty
 from test_daemon_managed_ui import signed_in_ui as signed_in_ui
@@ -48,6 +48,8 @@ def test_authorized_workflow_can_request_and_poll_over_mcp(
                 mcp, "decision_result", project="team", operation_id=REQUEST["operation_id"]
             )
             assert result == answered
+            assert result["operator"] == "user"
+            assert result["reason"] is None
 
 
 def test_browser_decision_actions_require_sign_in_and_same_origin(
@@ -60,14 +62,27 @@ def test_browser_decision_actions_require_sign_in_and_same_origin(
         pending = call(mcp, "decision_request", **REQUEST)
     browser = signed_in_ui.browser
     listed, answer = "/api/managed/decision_list", "/api/managed/decision_answer"
-    args = {"id": pending["id"], "status": "denied"}
+    lookup = "/api/managed/decision_result"
+    target = {"id": pending["id"]}
+    args = {**target, "status": "denied", "reason": "Wait for sign-off."}
     browser.expect(401, listed, {}, headers={"Cookie": ""})
+    browser.expect(401, answer, args, headers={"Cookie": ""})
+    browser.expect(401, lookup, target, headers={"Cookie": ""})
     browser.expect(403, answer, args, headers={"Origin": "http://other.example"})
+    browser.expect(403, lookup, target, headers={"Origin": "http://other.example"})
     assert browser.ok(listed, {}) == {"decisions": [pending], "next_after": None}
+    assert browser.ok(lookup, target) == pending
     browser.expect(400, answer, {**args, "operator_credential": OPERATOR})
-    denied = browser.ok(answer, args)
+    denied = browser.ok(answer, {**args, "operator": "alice"})
     assert denied["status"] == "denied"
+    assert denied["operator"] == "user"
+    assert denied["reason"] == args["reason"]
+    recovery = Browser(browser.port, browser.cookie)
+    assert recovery.ok(lookup, target) == denied
+    recovery.expect(404, lookup, {"id": 999})
+    recovery.expect(400, lookup, {"id": True})
     assert browser.ok(answer, args) == denied
+    browser.expect(409, answer, {**args, "reason": "Changed."})
     assert browser.ok(listed, {})["decisions"] == []
 
 
@@ -126,6 +141,8 @@ def test_pending_and_denied_survive_restart_without_workers(relay_home: Path) ->
         pending = request(rig)
         assert pending["status"] == "pending"
         assert pending["answer"] is None
+        assert pending["operator"] is None
+        assert pending["reason"] is None
         assert pending["ticket"] == "team-7"
         assert rig.store.counts().get("queued", 0) == 0
         assert request(rig) == pending
@@ -135,17 +152,23 @@ def test_pending_and_denied_survive_restart_without_workers(relay_home: Path) ->
 
     with ServiceRig(relay_home) as rig:
         assert operator(rig, "decision_list", {}) == {"decisions": [pending], "next_after": None}
-        args = {"id": pending["id"], "status": "denied"}
+        args = {"id": pending["id"], "status": "denied", "reason": "Checks are stale."}
         denied = operator(rig, "decision_answer", args)
         assert denied["status"] == "denied"
         assert denied["answer"] is None
+        assert denied["operator"] == "user"
+        assert denied["reason"] == args["reason"]
         assert operator(rig, "decision_answer", args) == denied
         with pytest.raises(RelayError) as caught:
-            operator(rig, "decision_answer", {**args, "status": "approved"})
+            operator(rig, "decision_answer", {**args, "reason": "Different reason."})
+        assert caught.value.code == "conflict"
+        with pytest.raises(RelayError) as caught:
+            operator(rig, "decision_answer", {"id": pending["id"], "status": "approved"})
         assert caught.value.code == "conflict"
         assert operator(rig, "decision_list", {})["decisions"] == []
 
     with ServiceRig(relay_home) as rig:
+        assert operator(rig, "decision_result", {"id": pending["id"]}) == denied
         conn, token = rig.connect("alice")
         assert (
             rig.call(
@@ -188,7 +211,11 @@ def test_operator_proof_and_requester_identity_are_independent(rig: ServiceRig) 
     config(rig)
     pending = request(rig)
     answer = {"id": pending["id"], "status": "approved"}
-    for action, args in (("decision_list", {}), ("decision_answer", answer)):
+    for action, args in (
+        ("decision_list", {}),
+        ("decision_answer", answer),
+        ("decision_result", {"id": pending["id"]}),
+    ):
         with pytest.raises(RelayError) as caught:
             operator(rig, action, args, proof=PROOF)
         assert caught.value.code == "bad_token"
@@ -282,6 +309,44 @@ def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:
         released = rig.call(cli, "decide", id=held["id"], source="carol", decision="approve")
         assert released["status"] == "queued"
         assert operator(rig, "decision_list", {})["decisions"] == [pending]
+
+
+def test_version_four_migration_preserves_decision_without_inventing_attribution(
+    relay_home: Path,
+) -> None:
+    with ServiceRig(relay_home) as rig:
+        config(rig)
+        path = rig.paths.db
+        pending = request(rig)
+        args = {"id": pending["id"], "status": "denied"}
+        previous = operator(rig, "decision_answer", args)
+
+    with closing(sqlite3.connect(path)) as db, db:
+        columns = {column[1] for column in db.execute("PRAGMA table_info(human_decisions)")}
+        for name in ("operator", "reason"):
+            if name in columns:
+                db.execute(f"ALTER TABLE human_decisions DROP COLUMN {name}")
+        db.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+
+    with ServiceRig(relay_home) as rig:
+        result = operator(rig, "decision_result", {"id": pending["id"]})
+        assert result == {**previous, "operator": None, "reason": None}
+        assert operator(rig, "decision_answer", args) == result
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [("denied", " "), ("denied", 1), ("denied", "x" * 4097), ("approved", "No")],
+)
+def test_invalid_denial_reason_does_not_answer(
+    rig: ServiceRig, status: str, reason: object
+) -> None:
+    config(rig)
+    pending = request(rig)
+    with pytest.raises(RelayError) as caught:
+        operator(rig, "decision_answer", {"id": pending["id"], "status": status, "reason": reason})
+    assert caught.value.code == "invalid_args"
+    assert operator(rig, "decision_list", {})["decisions"] == [pending]
 
 
 def test_concurrent_mutations_emit_only_committed_decision_events(rig: ServiceRig) -> None:
