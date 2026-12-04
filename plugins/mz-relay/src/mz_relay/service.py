@@ -938,8 +938,7 @@ class RelayService:
         access = self._managed_access(actor)
         if access is not None and (access.project != project or not access.permits(None)):
             return False
-        readers = (actor.name,) if owner_project is not None else (actor.name, report.agent)
-        return self._deps.extensions.can_read_board_project(project, *readers)
+        return self._deps.extensions.can_read_board_project(project, actor.name, report.agent)
 
     def _work_list(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "work_list")

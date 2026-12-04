@@ -169,3 +169,27 @@ def test_managed_scope_and_attempt_fence(managed_rig: tuple[ServiceRig, ManagedI
         **report,
         "previous_attempt": True,
     }
+
+
+def test_managed_report_sharing_ends_on_board_revocation(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    worker = add_worker(identity, "first")
+    conn = rig.hello()
+    token = register(rig, conn, launch(identity, worker, rig.home))
+    reader, reader_token = rig.connect("alice")
+    with identity.records.connect() as db, transaction(db):
+        write_grant(db, "first", "alice", "read", now=rig.clock.now())
+
+    report = rig.call(conn, "work_report", token=token, summary="Checking the build")
+    assert rig.call(reader, "work_get", token=reader_token, agent=worker) == report
+
+    with identity.records.connect() as db, transaction(db):
+        write_grant(db, "first", worker, "none", now=rig.clock.now())
+
+    assert rig.call(reader, "work_get", token=reader_token, agent=worker) == {"report": None}
+    replacement = rig.call(conn, "work_report", token=token, summary="Waiting on review")
+    assert rig.call(reader, "work_get", token=reader_token, agent=worker) == {"report": None}
+    assert rig.call(conn, "work_get", token=token) == replacement
+    assert rig.call(rig.hello(client="cli"), "work_list") == {"reports": [replacement["report"]]}
