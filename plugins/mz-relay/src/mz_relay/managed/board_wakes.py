@@ -47,6 +47,26 @@ class BoardWakes:
                 "CREATE INDEX IF NOT EXISTS managed_board_wake_queue "
                 "ON managed_board_wakes(state, reservation_id)"
             )
+            migrate_owners = not board_data.wake_owners_available(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS managed_board_wake_owners(
+                ticket_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                reservation_id TEXT NOT NULL UNIQUE REFERENCES managed_board_wakes(reservation_id))
+            """)
+            # An assignment or workflow state write retires the previous owner, even when
+            # the operator selects the same worker. Ordinary priority edits leave it intact.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS managed_board_wake_replaced
+                AFTER UPDATE OF designated_worker, state ON tasks
+                BEGIN
+                    DELETE FROM managed_board_wake_owners WHERE ticket_id=NEW.id;
+                END""")
+            if migrate_owners:
+                # Earlier receipts can only prove ownership at their exact original version.
+                db.execute("""INSERT INTO managed_board_wake_owners(ticket_id, reservation_id)
+                    SELECT w.ticket_id, w.reservation_id FROM managed_board_wakes w
+                    JOIN tasks t ON t.id=w.ticket_id AND t.project=w.project
+                    WHERE w.state IN ('pending','admitted')
+                    AND t.state='open' AND t.assignee IS NULL
+                    AND t.designated_worker=w.worker_id AND t.version=w.designation_version""")
 
     @staticmethod
     def card(row: sqlite3.Row) -> dict[str, object]:
@@ -113,6 +133,10 @@ class BoardWakes:
             ),
         ).fetchone()
         assert row is not None
+        db.execute(
+            "INSERT INTO managed_board_wake_owners(ticket_id, reservation_id) VALUES (?,?)",
+            (request.ticket, row["reservation_id"]),
+        )
         if (reason := self._refusal(db, row)) is not None:
             raise RelayError("not_allowed", reason)
         board_data.add_event(
@@ -170,9 +194,10 @@ class BoardWakes:
             ):
                 return "board_start_approval_required"
         task = db.execute(
-            "SELECT 1 FROM tasks WHERE project=? AND id=? AND state='open' "
-            "AND assignee IS NULL AND designated_worker=? AND version=?",
-            (project, row["ticket_id"], worker, row["designation_version"]),
+            "SELECT 1 FROM tasks t JOIN managed_board_wake_owners o ON o.ticket_id=t.id "
+            "WHERE t.project=? AND t.id=? AND t.state='open' AND t.assignee IS NULL "
+            "AND t.designated_worker=? AND t.version=? AND o.reservation_id=?",
+            (project, row["ticket_id"], worker, row["designation_version"], row["reservation_id"]),
         ).fetchone()
         if task is None or not board_data.ready(db, row["ticket_id"]):
             return "board_start_ticket_changed"
@@ -200,9 +225,12 @@ class BoardWakes:
                    JOIN managed_attempts a ON a.attempt_id=w.attempt_id
                    JOIN managed_launch_jobs j ON j.attempt_id=a.attempt_id
                    LEFT JOIN tasks t ON t.id=w.ticket_id
+                   LEFT JOIN managed_board_wake_owners o
+                        ON o.ticket_id=w.ticket_id AND o.reservation_id=w.reservation_id
                    WHERE w.state='admitted' AND
                        (a.is_current=0 OR a.process_state IN ('exited','lost')
-                        OR t.id IS NULL OR t.state!='open' OR t.version!=w.designation_version)
+                        OR o.reservation_id IS NULL OR t.id IS NULL
+                        OR t.state!='open' OR t.version!=w.designation_version)
                    ORDER BY w.reservation_id LIMIT ?""",
                 (_PAGE,),
             ).fetchall()
@@ -253,8 +281,10 @@ class BoardWakes:
     def _fail(self, db: sqlite3.Connection, row: sqlite3.Row, reason: str) -> None:
         if db.execute(
             "UPDATE tasks SET designated_worker=NULL, version=version+1 "
-            "WHERE id=? AND project=? AND state='open' AND designated_worker=? AND version=?",
-            (row["ticket_id"], row["project"], row["worker_id"], row["designation_version"]),
+            "WHERE id=? AND project=? AND state='open' AND assignee IS NULL "
+            "AND designated_worker=? AND EXISTS (SELECT 1 FROM managed_board_wake_owners o "
+            "WHERE o.ticket_id=tasks.id AND o.reservation_id=?)",
+            (row["ticket_id"], row["project"], row["worker_id"], row["reservation_id"]),
         ).rowcount:
             board_data.add_event(
                 db,
@@ -272,11 +302,4 @@ class BoardWakes:
 
     @staticmethod
     def has_pending(db: sqlite3.Connection, ref: AttemptRef) -> bool:
-        row = db.execute(
-            "SELECT w.ticket_id FROM managed_board_wakes w JOIN tasks t ON t.id=w.ticket_id "
-            "WHERE w.attempt_id=? AND w.worker_id=? AND w.state='admitted' "
-            "AND t.state='open' AND t.designated_worker=w.worker_id "
-            "AND t.version=w.designation_version",
-            (ref.attempt_id, ref.worker_id),
-        ).fetchone()
-        return row is not None and board_data.ready(db, row["ticket_id"])
+        return board_data.live_wake_ticket(db, ref) is not None

@@ -19,7 +19,7 @@ from mz_relay.extensions import (
 )
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
 from mz_relay.managed.contracts import WorkerAction
-from mz_relay.roster import AgentSpec, ToolMode
+from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
 
 log = logging.getLogger(__name__)
@@ -58,12 +58,14 @@ class Board:
             ExtTool(
                 "list",
                 "Without project: the board projects you can see. With project: its tasks, "
-                "ready ones marked; filter by state or your own.",
+                "ready ones marked; filter by state or your own. A managed worker can pass "
+                "assignment=true to read its exact startup ticket.",
                 object_schema(
                     {
                         "project": _PROJECT,
                         "state": {"enum": list(data.STATES)},
                         "mine": {"type": "boolean"},
+                        "assignment": {"type": "boolean"},
                     }
                 ),
                 mutates=False,
@@ -157,6 +159,8 @@ class Board:
         )
         if caller.role == REVIEWER_ROLE:
             line += " As reviewer, approve or reject tasks in review with board_review."
+        if caller.name.startswith(MANAGED_PREFIX):
+            line += " First check board_list with assignment=true for your exact startup ticket."
         return line
 
     def on_event(self, db: sqlite3.Connection, event: Event, now: float) -> None:
@@ -171,7 +175,18 @@ class Board:
             data.reclaim(db, now)
 
     def list_tasks(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"project", "state", "mine"})
+        args = board_args(call.args, {"project", "state", "mine", "assignment"})
+        if args.flag("assignment"):
+            if set(call.args) != {"assignment"}:
+                raise ExtensionError("invalid_args", "assignment takes no other Board filters")
+            scope = call.managed
+            if scope is None:
+                raise ExtensionError("not_allowed", "assignment requires a managed attempt")
+            data.require_managed(call, scope.project, WorkerAction.CLAIM)
+            task = data.live_wake_ticket(call.db, scope.attempt)
+            if task is None:
+                return {"text": "No pending Board assignment.", "id": None}
+            return {"text": f"Assigned ticket: {task['id']}", "id": task["id"]}
         project = args.optional_text("project")
         with data.transaction(call.db):
             self._tick(call)
@@ -268,10 +283,19 @@ class Board:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")
                 data.require(db, me, str(project), "write")
-                top = data.top_ready(db, str(project), me.name)
+                top = (
+                    data.live_wake_ticket(db, call.managed.attempt)
+                    if call.managed is not None
+                    else None
+                )
+                if top is None:
+                    top = data.top_ready(db, str(project), me.name)
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
+            data.require_wake_claim(
+                db, task["id"], call.managed.attempt if call.managed is not None else None
+            )
             claimed = db.execute(
                 "UPDATE tasks SET state = 'in_progress', assignee = ?, attempt_id = ?, "
                 "lease_until = ?, version = version + 1, updated_at = ? "

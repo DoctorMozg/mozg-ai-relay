@@ -200,6 +200,48 @@ def ready(db: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()
 
 
+def wake_owners_available(db: sqlite3.Connection) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM pragma_table_list WHERE name='managed_board_wake_owners' "
+            "AND schema IN ('main','board')"
+        ).fetchone()
+        is not None
+    )
+
+
+def live_wake_ticket(db: sqlite3.Connection, attempt: AttemptRef) -> sqlite3.Row | None:
+    if not wake_owners_available(db):
+        return None
+    task: sqlite3.Row | None = db.execute(
+        """SELECT t.* FROM managed_board_wake_owners o
+           JOIN managed_board_wakes w ON w.reservation_id=o.reservation_id
+           JOIN tasks t ON t.id=o.ticket_id AND t.id=w.ticket_id AND t.project=w.project
+           JOIN managed_attempts a ON a.attempt_id=w.attempt_id AND a.worker_id=w.worker_id
+           WHERE w.attempt_id=? AND w.worker_id=? AND w.state='admitted'
+           AND a.is_current=1 AND a.process_state IN ('starting','running')
+           AND t.state='open' AND t.assignee IS NULL AND t.designated_worker=w.worker_id
+           AND t.version=w.designation_version""",
+        (attempt.attempt_id, attempt.worker_id),
+    ).fetchone()
+    if task is None or not may_claim(db, task["project"], attempt.worker_id):
+        return None
+    return task if ready(db, task["id"]) else None
+
+
+def require_wake_claim(db: sqlite3.Connection, ticket: str, attempt: AttemptRef | None) -> None:
+    if (
+        not wake_owners_available(db)
+        or not db.execute(
+            "SELECT 1 FROM managed_board_wake_owners WHERE ticket_id=?", (ticket,)
+        ).fetchone()
+    ):
+        return
+    live = None if attempt is None else live_wake_ticket(db, attempt)
+    if live is None or live["id"] != ticket:
+        raise ExtensionError("conflict", "ticket requires its exact admitted managed attempt")
+
+
 def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:
     rows = db.execute(
         "SELECT * FROM tasks WHERE project = ? AND state = 'open' "

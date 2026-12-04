@@ -285,6 +285,14 @@ def test_offline_assignment_reserves_exact_ticket_then_admits_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service = scenario.service
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reprioritize",
+        args={"id": scenario.alternate_ticket, "priority": 50},
+        operator_credential=OPERATOR,
+    )
     fake = OfflineRuntime(managed_files)
     monkeypatch.setattr(
         service.runtime, "_deps", replace(service.runtime._deps, keeper_factory=fake.keeper)
@@ -329,15 +337,138 @@ def test_offline_assignment_reserves_exact_ticket_then_admits_once(
         cwd=str(launch.workspace.path),
     )["token"]
     listing = service.rig.call(
-        conn, "ext_call", token=token, tool="board_list", args={"project": PROJECT}
+        conn, "ext_call", token=token, tool="board_list", args={"assignment": True}
     )
-    assert scenario.ticket in str(listing["text"])
-    service.rig.call(
-        conn, "ext_call", token=token, tool="board_claim", args={"id": scenario.ticket}
+    assigned = listing["id"]
+    assert assigned == scenario.ticket
+    assert scenario.alternate_ticket not in str(listing["text"])
+    with pytest.raises(RelayError, match="requires a managed attempt"):
+        service.rig.call(
+            service.alice,
+            "ext_call",
+            token=service.token,
+            tool="board_list",
+            args={"assignment": True},
+        )
+    alternate = scenario.alternate
+    with service.records.connect() as db:
+        db.execute(
+            "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
+            (str(service.rig.home), alternate.attempt_id),
+        )
+    service.runtime.identity.set_credential(alternate, "fixture-alternate-assignment")
+    other_conn = service.rig.hello()
+    other_token = service.rig.register(
+        other_conn,
+        alternate.worker_id,
+        harness="pi",
+        managed_attempt=alternate.attempt_id,
+        managed_credential="fixture-alternate-assignment",
+    )["token"]
+    assert (
+        service.rig.call(
+            other_conn, "ext_call", token=other_token, tool="board_list", args={"assignment": True}
+        )["id"]
+        is None
+    )
+    claimed = service.rig.call(
+        conn, "ext_call", token=token, tool="board_claim", args={"project": PROJECT}
+    )
+    assert claimed["id"] == assigned
+    with service.records.connect() as db:
+        decoy = db.execute(
+            "SELECT state, assignee FROM tasks WHERE id=?", (scenario.alternate_ticket,)
+        ).fetchone()
+        assert tuple(decoy) == ("open", None)
+    assert (
+        service.rig.call(
+            conn, "ext_call", token=token, tool="board_list", args={"assignment": True}
+        )["id"]
+        is None
     )
     service.runtime.reconcile(service.rig.service)
     assert service.control("dispatch", **scenario.arguments())["state"] == "claimed"
     assert keeper.starts == 1
+
+
+@pytest.mark.parametrize(
+    ("admitted", "legacy"),
+    [(False, False), (True, False), (False, True)],
+    ids=["pending", "admitted", "legacy-receipt"],
+)
+def test_reprioritized_reservation_releases_its_own_designation(
+    scenario: DispatchScenario,
+    admitted: bool,
+    legacy: bool,
+) -> None:
+    service = scenario.service
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (scenario.target.worker_id,))
+    decision = service.request(scenario.ticket, dispatch={"worker_id": scenario.target.worker_id})
+    service.answer(decision["id"], "approved")
+    service.control("dispatch", **scenario.arguments())
+    runtime = service.runtime
+    if legacy:
+        with service.records.connect() as db, transaction(db):
+            db.execute("DROP TRIGGER managed_board_wake_replaced")
+            db.execute("DROP TABLE managed_board_wake_owners")
+        runtime = ManagedRuntime(service.runtime._deps)
+    if admitted:
+        assert runtime.control.board_wakes.drain()
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reprioritize",
+        args={"id": scenario.ticket, "priority": 50},
+        operator_credential=OPERATOR,
+    )
+    assert runtime.control.board_wakes.drain()
+    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker, priority FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(row) == ("open", None, 50)
+
+
+@pytest.mark.parametrize("same_worker", [False, True])
+def test_old_reservation_never_clears_replacement_designation(
+    scenario: DispatchScenario,
+    same_worker: bool,
+) -> None:
+    service = scenario.service
+    target = scenario.target.worker_id
+    with service.records.connect() as db:
+        db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (target,))
+    decision = service.request(scenario.ticket, dispatch={"worker_id": target})
+    service.answer(decision["id"], "approved")
+    service.control("dispatch", **scenario.arguments())
+    assert service.runtime.control.board_wakes.drain()
+    replacement = target if same_worker else scenario.alternate.worker_id
+    service.rig.call(
+        service.rig.hello(client="cli"),
+        "ext_human",
+        ext="board",
+        action="reassign",
+        args={"id": scenario.ticket, "agent": replacement},
+        operator_credential=OPERATOR,
+    )
+    with service.records.connect() as db:
+        assert (
+            db.execute(
+                "SELECT 1 FROM managed_board_wake_owners WHERE ticket_id=?", (scenario.ticket,)
+            ).fetchone()
+            is None
+        )
+    reopened = ManagedRuntime(service.runtime._deps)
+    assert reopened.control.board_wakes.drain()
+    assert service.control("dispatch", **scenario.arguments())["state"] == "failed"
+    with service.records.connect() as db:
+        row = db.execute(
+            "SELECT state, designated_worker FROM tasks WHERE id=?", (scenario.ticket,)
+        ).fetchone()
+        assert tuple(row) == ("open", replacement)
 
 
 @pytest.mark.parametrize("change", ["blocked", "revision", "grant", "approval", "authority"])
@@ -483,6 +614,17 @@ def test_board_assignment_starts_and_claims_over_the_daemon_socket(
             team(planner)
         (worker,) = records.team(PROJECT)
         ticket = post(files)
+        decoy = post(files, grant=False)
+        with files.client() as operator:
+            operator.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "reprioritize",
+                    "operator_credential": OPERATOR,
+                    "args": {"id": decoy, "priority": 50},
+                },
+            )
         with files.mcp(files.orchestrator(relay_env)) as planner:
             assert "project_dispatch" in catalog(planner)
             args = dict(
@@ -523,18 +665,22 @@ def test_board_assignment_starts_and_claims_over_the_daemon_socket(
                 {
                     "token": register["token"],
                     "tool": "board_list",
-                    "args": {"project": PROJECT},
+                    "args": {"assignment": True},
                 },
             )
-            assert ticket in str(listing["text"])
+            assert listing["id"] == ticket
+            assert decoy not in str(listing["text"])
             client.call(
                 "ext_call",
                 {
                     "token": register["token"],
                     "tool": "board_claim",
-                    "args": {"id": ticket},
+                    "args": {"id": listing["id"]},
                 },
             )
+        with records.connect() as db:
+            row = db.execute("SELECT state, assignee FROM tasks WHERE id=?", (decoy,)).fetchone()
+            assert tuple(row) == ("open", None)
         assert keeper.starts == 1
         assert logical_dispatches(files) == []
 
