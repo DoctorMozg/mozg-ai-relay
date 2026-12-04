@@ -285,6 +285,47 @@ def test_terminal_before_running_reconciliation(
         assert keeper.starts == 1
 
 
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("harness", [Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE])
+@pytest.mark.parametrize("has_evidence", [False, True])
+def test_initial_terminal_adoption_requires_process_evidence_for_supervised_harnesses(
+    runtime: Runtime,
+    phase: KeeperPhase,
+    harness: Harness,
+    has_evidence: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    prepare = FakeKeeper.prepare
+
+    def prepare_as_harness(keeper: FakeKeeper, request: LaunchRequest) -> AttemptAuth:
+        profile = replace(request.profile, harness=harness)
+        return prepare(keeper, replace(request, profile=profile))
+
+    monkeypatch.setattr(FakeKeeper, "prepare", prepare_as_harness)
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    usage = UsageSnapshot(31, 7)
+    owner = keeper.state.keeper
+    assert owner is not None
+    dead = replace(owner, birth_ticks=owner.birth_ticks + 1) if has_evidence else None
+    native = NativeSession("same-session", dead.pid if dead is not None else None)
+    keeper.state = replace(
+        keeper.state, phase=phase, native=native, native_process=dead, usage=usage
+    )
+
+    recovered = make()
+    recovered.reconcile("first")
+    after = recovered.status("first")[0].attempt
+    admissible = has_evidence or harness is Harness.OPENCODE
+    assert after.native_session_id == (native.reference if admissible else None)
+    expected = usage if admissible else UsageSnapshot()
+    assert recovered.records.lifetime_usage(ref.worker_id) == expected
+    assert keeper.starts == 1
+
+
 def test_reconcile_records_usage_from_the_bound_keeper_session(runtime: Runtime) -> None:
     make, _, keepers, _, _ = runtime
     supervisor = make()

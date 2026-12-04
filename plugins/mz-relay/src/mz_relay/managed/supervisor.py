@@ -255,7 +255,9 @@ class ManagedSupervisor:
             else:
                 self._fail(project, row, "launch_preparation_failed", ProcessState.EXITED)
 
-    def _keeper_status(self, keeper: KeeperClient, row: AttemptStatus) -> KeeperStatus:
+    def _keeper_status(
+        self, keeper: KeeperClient, row: AttemptStatus
+    ) -> tuple[KeeperStatus, Harness]:
         ref = row.attempt.ref
         with keeper.open_directory() as directory:
             request = keeper.read_launch(directory)
@@ -284,16 +286,17 @@ class ManagedSupervisor:
             snapshot.native is None or snapshot.native.reference != expected
         ):
             raise KeeperError("native session no longer matches")
+        harness = request.profile.harness
         if snapshot.phase is not KeeperPhase.RUNNING:
-            return snapshot
+            return snapshot, harness
         process = snapshot.native_process
         native_dead = process is not None and _confirmed_dead(process)
         if snapshot.keeper is None or not snapshot.keeper.is_current() or snapshot.native is None:
             if native_dead:
                 usage = snapshot.usage
-                if request.profile.harness in (Harness.CODEX, Harness.CLAUDE):
+                if harness in (Harness.CODEX, Harness.CLAUDE):
                     usage = incomplete_usage(usage)
-                return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage)
+                return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage), harness
             raise KeeperError("keeper process or native session is unverified")
         # A live keeper can finalize cached usage even after its native PID has exited.
         observed = keeper.inspect() if native_dead or ref in self._probes else keeper.attach()
@@ -306,14 +309,14 @@ class ManagedSupervisor:
             raise KeeperError("keeper changed identity during observation")
         if native_dead and observed.phase not in _STOPPED:
             raise KeeperError("keeper did not finalize the dead native process")
-        return observed
+        return observed, harness
 
     def _observe(self, project: str, row: AttemptStatus) -> None:
         ref = row.attempt.ref
         now = self.deps.now()
         keeper = self.deps.keeper(ref)
         try:
-            state = self._keeper_status(keeper, row)
+            state, harness = self._keeper_status(keeper, row)
         except _SpawnNotRecorded:
             self._fail(project, row, "interrupted_before_spawn", ProcessState.LOST)
             return
@@ -335,6 +338,7 @@ class ManagedSupervisor:
                         and state.phase in (KeeperPhase.EXITED, KeeperPhase.STOPPED)
                         and native is not None
                         and owner is not None
+                        and (process is not None or harness not in (Harness.CODEX, Harness.CLAUDE))
                         and native.pid == (process.pid if process is not None else None)
                     ):
                         # Bind first so reconciliation can resume after an interrupted ledger write.
