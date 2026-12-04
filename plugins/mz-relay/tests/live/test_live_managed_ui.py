@@ -33,7 +33,15 @@ from mz_relay.managed.keeper_client import KeeperClient, KeeperPhase, KeeperStat
 from mz_relay.relayd import DaemonConfig
 from mz_relay.roster import Harness
 from relay_rig import SRC, daemon_pid, paths_in, wait_until
-from test_managed_control import ATTEMPT_ENV, ManagedFiles, call, catalog, post, worker_specs
+from test_managed_control import (
+    ATTEMPT_ENV,
+    OPERATOR,
+    ManagedFiles,
+    call,
+    catalog,
+    post,
+    worker_specs,
+)
 from test_managed_control import managed_files as managed_files
 from test_managed_daemon import OfflineKeeper, dispatch
 
@@ -394,9 +402,12 @@ class Session:
             self.chrome._session,
         )
 
-    def capture(self, name: str) -> None:
+    def capture(self, name: str, *, at_top: bool = False) -> None:
         folder = os.environ.get("MZ_RELAY_UI_EVIDENCE_DIR")
         if folder:
+            if at_top:
+                self.chrome.evaluate("window.scrollTo(0, 0)")
+                self.until("window.scrollY === 0")
             result = self.chrome.call("Page.captureScreenshot", session=self.chrome._session)
             (Path(folder) / f"{name}.png").write_bytes(base64.b64decode(wire_text(result["data"])))
 
@@ -951,8 +962,14 @@ def test_signed_in_team_activity_and_recovery(
         ui.action("notes_add", project="team", title="Team only note", body="Keep this scoped")
         ticket = post(files)
 
+        ui.until(
+            "document.querySelector('main:not([hidden])')?.classList.contains('view-dashboard')"
+        )
+        ui.click("^Held for you", within=".app-header", keyboard=True)
+        ui.until("document.activeElement?.id === 'held-for-you'")
+        ui.until("document.documentElement.scrollWidth <= window.innerWidth")
         ui.observe_managed_requests()
-        ui.click("^dashboard$")
+        ui.click("^dashboard$", within="nav[aria-label=Views]")
         editor_round_trip(ui, files)
         start_saved_editor_team(ui, files)
         restart_second_editor_worker(ui, files, width)
@@ -984,8 +1001,21 @@ def test_signed_in_team_activity_and_recovery(
             ui.text(r"Presence\s+Online", r"Job\s+Succeeded", within=".managed-team")
             sent = dispatch(controller, worker_id, ticket)
             ui.text("Delivered", "Awaiting acknowledgement", within=".managed-activity")
+            trace = '[aria-label="Selected handoff"]'
+            ui.text("Implement", "opencode", "Delivered", "Awaiting acknowledgement", within=trace)
+            ui.until(f"!!document.querySelector('{trace} [title={json.dumps(worker_id)}]')")
+            ui.until("document.fonts.check('700 20px Archivo')")
+            assert (
+                ui.await_js(
+                    "fetch('/static/archivo-700-latin.woff2').then(r => "
+                    "r.ok && r.headers.get('Content-Type') === 'font/woff2')"
+                )
+                is True
+            )
+            ui.until("document.documentElement.scrollWidth <= window.innerWidth")
+            ui.capture(f"agent-trace-dashboard-{width}", at_top=True)
             worker.tool("ack", id=wire_text(sent["message_id"]))
-            ui.text(r"\bAcked\b", r"\bAcknowledged\b", within=".managed-activity")
+            ui.text(r"\bAcked\b", r"\bAcknowledged\b", within=trace)
             worker.tool("board_claim", id=ticket)
             ui.text("In progress", within=".managed-board")
             worker.tool("board_update", id=ticket, state="review", note="Offline worker report")
@@ -995,6 +1025,35 @@ def test_signed_in_team_activity_and_recovery(
         ui.click("^Implement$", within=".managed-board")
         ui.text("Offline worker report", within=f'[aria-label="Task {ticket}"]')
         ui.until("document.querySelector('.board select[aria-label=Project]')?.value === 'team'")
+        ui.until("document.documentElement.scrollWidth <= window.innerWidth")
+        ui.capture(f"agent-trace-board-{width}", at_top=True)
+        drawer = f'[aria-label="Task {ticket}"]'
+        card = f'.board button[data-ticket="{ticket}"]'
+        with files.client() as operator:
+            operator.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "approve",
+                    "args": {"id": ticket},
+                    "operator_credential": OPERATOR,
+                },
+            )
+        ui.click("^Archive task$", within=drawer, keyboard=True)
+        ui.until(f"!document.querySelector({json.dumps(card)})")
+        ui.click("^Archived$", within=".board", keyboard=True)
+        ui.click("Implement", within=".board .columns", keyboard=True)
+        ui.text("Offline worker report", within=drawer)
+        ui.click("^Restore task$", within=drawer, keyboard=True)
+        ui.until(f"!document.querySelector({json.dumps(card)})")
+        ui.click("^Archived$", within=".board", keyboard=True)
+        ui.click("Implement", within=".board .columns", keyboard=True)
+        ui.text("Offline worker report", within=drawer)
+        ui.click("^dashboard$", within="nav[aria-label=Views]")
+        stats = "#dashboard-statistics"
+        ui.fill("Statistics project", "team", within=stats)
+        ui.click("^Done", within=stats, keyboard=True)
+        ui.text("Offline worker report", within=drawer)
         ui.click("^dashboard$")
         ui.fill("Project", "other", within=".managed")
         ui.text("No tickets in this project", within=".managed-board")
@@ -1035,6 +1094,27 @@ def test_signed_in_team_activity_and_recovery(
             assert not ui.requests(f"/api/ext/notes/{action}")
         ui.click("^notes$", within="nav[aria-label=Views]")
         ui.text("Team only note")
+        ui.until("document.documentElement.scrollWidth <= window.innerWidth")
+        ui.capture(f"agent-trace-notes-{width}", at_top=True)
+
+        ui.click("^relay$", within="nav[aria-label=Views]")
+        ui.fill("To", "alice", within=".composer")
+        ui.fill("Message", "Please review the latest ticket report.", within=".composer")
+        ui.click("^Send$", within=".composer", keyboard=True)
+        ui.click(r"you\s*→\s*alice", within=".relay-view .messages", keyboard=True)
+        ui.text("Message status", "queued", within=".relay-view .message-trace")
+        ui.text(r"alice\s+offline", within=".relay-view .agents")
+        ui.until("""
+            (() => {
+              const form = document.querySelector('.composer');
+              const edge = form.getBoundingClientRect().right;
+              return Array.from(form.elements).every(
+                (control) => control.getBoundingClientRect().right <= edge + 1
+              );
+            })()
+        """)
+        ui.until("document.documentElement.scrollWidth <= window.innerWidth")
+        ui.capture(f"agent-trace-relay-{width}", at_top=True)
 
 
 def test_signed_in_backend_authorizes_aliases_and_replays_writes(

@@ -406,6 +406,36 @@ def test_usage_lifetime_is_nullable_monotonic_and_scoped_to_worker(
     assert reopened.lifetime_usage(first.worker_id) == expected
 
 
+def test_dashboard_history_records_bound_managed_usage_only(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> None:
+    first, resumed, _, other = usage_attempts
+    session = NativeSession("native-1")
+    records.record_usage(first, session, UsageSnapshot(input_tokens=10), now=3601, model="codex")
+    records.record_usage(
+        resumed,
+        session,
+        UsageSnapshot(input_tokens=15, context_tokens=100),
+        now=3602,
+        model="codex",
+    )
+    with pytest.raises(RelayError, match="bound native session"):
+        records.record_usage(
+            AttemptRef(other.worker_id, first.attempt_id),
+            session,
+            UsageSnapshot(input_tokens=999),
+            now=3603,
+            model="codex",
+        )
+    with records.connect() as db:
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT bucket,agent,model,input_tokens,context_tokens FROM dashboard_usage"
+            )
+        ] == [(3600, first.worker_id, "codex", "5", 100)]
+
+
 def test_concurrent_usage_writes_keep_the_highest_count_per_field(
     records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
 ) -> None:

@@ -873,6 +873,8 @@ async function openChrome(t, binary) {
     navigate: (url) => call("Page.navigate", { url }, sessionId),
     evaluate,
     until: (expression) => until(() => evaluate(expression), expression),
+    focusPage: () => call("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId),
+    movePointer: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, sessionId),
     resize: (width, height) => call("Emulation.setDeviceMetricsOverride", {
       width, height, deviceScaleFactor: 1, mobile: false,
     }, sessionId),
@@ -894,7 +896,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], relayState = {}, usageCards = {} } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], relayState = {}, usageCards = {}, dashboardStats = () => ({ projects: [] }) } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -930,10 +932,17 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     next_cursor: "7:mz-worker-b",
   }]]);
   let heldSnapshot;
-  const mime = { html: "text/html", js: "text/javascript", css: "text/css" };
+  const mime = { html: "text/html", js: "text/javascript", css: "text/css", woff2: "font/woff2" };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/dashboard") return json(dashboardStats(url.searchParams));
+    if (url.pathname === "/api/message" && url.searchParams.get("id") === "historical-message") {
+      return json({ status: "acked", envelope: {
+        source: "roster-agent", to: "user", kind: "done", context_id: "historical-context",
+        hop: 0, body: "Historical delivery fixture",
+      } });
+    }
     if (pool && url.pathname === "/api/managed/pool_list") {
       return json({ project_id: "atlas", pools: [pool], next_cursor: null });
     }
@@ -1011,21 +1020,36 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     }
     if (url.pathname === "/api/ext/board/overview") {
       boardOverviewReads++;
-      return json({ projects: boardProjects.map(boardProject), tasks: boards });
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { archived = false, project, after } = JSON.parse(Buffer.concat(chunks));
+      const tasks = boards.filter((task) => Boolean(task.archived) === archived && (!project || task.project === project));
+      const start = after ? tasks.findIndex((task) => task.id === after) + 1 : 0;
+      return json({
+        projects: boardProjects.map(boardProject),
+        tasks: archived ? tasks.slice(start, start + 1) : tasks,
+        next_cursor: archived && tasks.length > start + 1 ? tasks[start].id : null,
+      });
     }
-    if (["/api/ext/board/task", "/api/ext/board/reprioritize"].includes(url.pathname)) {
+    const boardAction = url.pathname.match(/^\/api\/ext\/board\/(task|reprioritize|archive_task|restore_task)$/)?.[1];
+    if (boardAction) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const { id, priority } = JSON.parse(Buffer.concat(chunks));
-      if (hiddenDetails.has(id)) return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
       const task = boards.find((item) => item.id === id);
-      if (url.pathname.endsWith("/reprioritize")) {
-        task.priority = priority;
-        const seq = head + 1;
-        emit("ext", seq, { kind: "ext", ext: "board", action: "reprioritize", seq });
-        return json({ text: `${id} priority is now ${priority}` });
+      if (!task || hiddenDetails.has(id)) {
+        return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
       }
-      return json({ task, deps: [], events: boardEvents.get(id) ?? [] });
+      if (boardAction === "task") return json({ task, deps: [], events: boardEvents.get(id) ?? [] });
+      const seq = head + 1;
+      if (boardAction === "reprioritize") task.priority = priority;
+      if (boardAction === "archive_task" || boardAction === "restore_task") {
+        task.archived = boardAction === "archive_task";
+        const events = boardEvents.get(id) ?? [];
+        boardEvents.set(id, [...events, { at: seq, actor: "user", kind: boardAction, note: "" }]);
+      }
+      emit("ext", seq, { kind: "ext", ext: "board", action: boardAction, seq });
+      return json({ ok: true });
     }
     if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
     const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
@@ -1110,9 +1134,13 @@ async function openDashboard(t, url, script) {
   const browser = await openChrome(t, chrome);
   await browser.resize(1280, 800);
   await browser.navigate(url);
-  await browser.until(`!!${nav("dashboard")}`);
-  if (script) await browser.evaluate(script);
-  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(`${nav("dashboard")}?.getAttribute('aria-pressed') === 'true' && !!${nav("board")}`);
+  if (script) {
+    await browser.evaluate(`${nav("relay")}.click()`);
+    await browser.until("!document.querySelector('.managed')");
+    await browser.evaluate(script);
+    await browser.evaluate(`${nav("dashboard")}.click()`);
+  }
   await browser.until(`${picker}?.value === 'atlas'`);
   return browser;
 }
@@ -1208,14 +1236,19 @@ test("renders exact worker usage and last-seen context at desktop and narrow wid
     };
   })()`);
   const facts = (scope) => `[...document.querySelectorAll('${scope} .worker-usage > div')]
-    .map(row => [row.firstElementChild.textContent, row.lastElementChild.textContent])`;
+    .map(row => {
+      const label = row.querySelector('dt .worker-usage-hidden').textContent;
+      return [label, row.getAttribute('aria-label').slice(label.length + 2)];
+    })`;
   const relay = ".relay-view .agents";
+  await browser.focusPage();
   const operator = ".managed-agent-graph";
   const fits = (scope) => `(() => {
     const usage = document.querySelector('${scope} .worker-usage');
     return usage.getBoundingClientRect().width > 0 &&
       usage.getBoundingClientRect().right <= innerWidth &&
-      [...usage.querySelectorAll('dt, dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1);
+      [...usage.querySelectorAll('dt svg')].length === 5 &&
+      [...usage.children].every(item => item.getBoundingClientRect().right <= innerWidth);
   })()`;
 
   for (const width of [1280, 390]) {
@@ -1242,6 +1275,24 @@ test("renders exact worker usage and last-seen context at desktop and narrow wid
       ["Lifetime output tokens", "Unavailable"],
     ]);
     assert.ok(await browser.evaluate(fits(relay)));
+    const metric = `document.querySelector('${relay} .worker-usage > div')`;
+    const tooltip = `${metric}.querySelector('.worker-usage-tooltip')`;
+    const visible = `getComputedStyle(${tooltip}).display !== 'none'`;
+    await browser.evaluate(`${metric}.blur()`);
+    await browser.movePointer(0, 0);
+    assert.equal(await browser.evaluate(visible), false);
+    const [x, y] = await browser.evaluate(`(() => {
+      const cell = ${metric};
+      cell.scrollIntoView({ block: 'center' });
+      const {left,top,width,height} = cell.getBoundingClientRect();
+      return [left + width / 2, top + height / 2];
+    })()`);
+    await browser.movePointer(x, y);
+    await browser.until(visible);
+    assert.equal(await browser.evaluate(`${tooltip}.textContent`), "Model: relay-fixture-model");
+    await browser.movePointer(0, 0);
+    await browser.evaluate(`${metric}.focus()`);
+    await browser.until(visible);
     await browser.until("usageTimers() === 1");
   }
 
@@ -1281,6 +1332,10 @@ for (const panel of ["relay", "dashboard"]) {
     const browser = await openChrome(t, chrome);
     await browser.navigate(ui.url);
     await browser.until(`!!${nav(panel)} && document.querySelector('.stream.live') !== null`);
+    if (panel === "dashboard") {
+      await browser.evaluate(`${nav("relay")}.click()`);
+      await browser.until("!document.querySelector('.managed')");
+    }
     await browser.evaluate(`(() => {
       const interval = window.setInterval.bind(window);
       const fetch = window.fetch.bind(window);
@@ -1299,13 +1354,7 @@ for (const panel of ["relay", "dashboard"]) {
     const agents = panel === "relay" ? ".relay-view .agents" : ".managed-context .agents";
     const facts = `document.querySelector('${agents} .worker-usage')?.textContent`;
     await browser.until(`${facts}?.includes('original-model')`);
-    // Relay loads before timer instrumentation. Re-enter the panel to install the manual poll.
-    if (panel === "relay") {
-      await browser.evaluate(`${nav("dashboard")}.click()`);
-      await browser.until(`document.querySelector('.relay-view .worker-usage') === null`);
-      await browser.evaluate(`${nav("relay")}.click()`);
-      await browser.until(`${facts}?.includes('original-model')`);
-    }
+    await browser.until("typeof window.pollUsage === 'function'");
     const reads = ui.usageReads();
     next = delayed.promise;
     await browser.evaluate(`(() => {
@@ -1315,12 +1364,13 @@ for (const panel of ["relay", "dashboard"]) {
     await until(() => ui.usageReads() > reads, "the old lifecycle usage request");
     next = replacement.promise;
     if (panel === "relay") {
+      const presence = `document.querySelector('${agents} .agent-identity .status')?.textContent.trim()`;
       ui.emit("presence", 21, { kind: "presence", seq: 21, agent: name, online: false });
-      await browser.until(`!!document.querySelector('${agents} .dot.off')`);
+      await browser.until(`${presence} === 'offline'`);
       await browser.until("window.heldUsageSignal?.aborted === true");
       const offlineReads = ui.usageReads();
       ui.emit("presence", 22, { kind: "presence", seq: 22, agent: name, online: true });
-      await browser.until(`!!document.querySelector('${agents} .dot.on')`);
+      await browser.until(`${presence} === 'online'`);
       await until(() => ui.usageReads() > offlineReads, "the replacement lifecycle usage request");
     } else {
       ui.emit("reset", 22);
@@ -1584,6 +1634,147 @@ test("hands keyboard focus to a scoped Board drawer and restores it on close", b
   assert.equal(await browser.evaluate("document.activeElement.closest('.board') !== null"), true);
 });
 
+test("filters Dashboard history and opens its matching ticket, message, and agent", browserOnly, async (t) => {
+  const queries = [];
+  const to = 1796205600;
+  const active = "mzr-dashboard-worker";
+  const previous = "mzr-retired-worker";
+  const { url } = await serveUi(t, {
+    relayState: {
+      status: { agents: [{ name: active, online: true }], extensions: ["board", "notes"] },
+      peers: { agents: [{ name: active, label: "personal", harness: "codex", role: "builder" }] },
+    },
+    dashboardStats(query) {
+      const hours = Number(query.get("hours"));
+      const project = query.get("project");
+      queries.push({ hours, project });
+      return {
+        hours, project, from: to - hours * 3600, to,
+        projects: [{ id: "atlas", title: "Atlas Search" }, { id: "harbor", title: "Harbor CLI" }],
+        links: { board: true },
+        tickets: {
+          stages: [{ key: "review", count: project === "harbor" ? 3 : 11, project: project ?? "atlas",
+            ticket: project === "harbor" ? harborTicket.id : ticket.id }],
+          throughput: [{ at: to - 3600, opened: 12, done: 5, cancelled: 1 }],
+          time_in_stage: [{ key: "in_progress", count: 2, median_s: 75, p95_s: 152 }],
+        },
+        relay: {
+          outcomes: [{ key: "acked", count: 8, source: "roster-agent", id: "historical-message" }],
+          activity: [{ at: to - 14400, sent: 3, delivered: 0, acked: 0 },
+            { at: to - 9000, sent: 2, delivered: 1, acked: 2 },
+            { at: to - 3600, sent: 10, delivered: 9, acked: 8, source: "roster-agent", id: "historical-message" }],
+          observed_from: to - 7200,
+          delivery: { count: 2, median_s: 1.5, p95_s: 3 },
+          ack: { count: 0, median_s: null, p95_s: null },
+        },
+        agents: {
+          presence: [{ agent: active, online_s: 3600, observed_s: 7200 },
+            { agent: previous, online_s: 0, observed_s: 3600 }],
+          jobs: [{ key: "running", count: 2, agent: active }],
+        },
+        schedules: [{ key: "succeeded", count: 4 }],
+        decisions: [{ key: "pending", count: 1 }],
+        usage: [{ model: "codex-fixture", input_tokens: "9007199254740993", output_tokens: "18",
+          agents: [{ agent: active, input_tokens: "9007199254740993", output_tokens: "18",
+            context_tokens: 10, context_capacity: 100, context_at: to - 5 }] },
+          { model: "context-only", input_tokens: null, output_tokens: null, agents: [] }],
+        lifetime_usage: [{ agent: active, input_tokens: "9007199254740999", output_tokens: "0" }],
+      };
+    },
+  });
+  const browser = await openDashboard(t, url);
+  const stats = "document.querySelector('#dashboard-statistics')";
+  const range = "document.querySelector('[aria-label=\"Time range\"]')";
+  const choose = (selector, value) => browser.evaluate(`(() => {
+    const control = ${selector};
+    control.value = ${JSON.stringify(value)};
+    control.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  const button = (text) => `[...(${stats}).querySelectorAll('button')].find(button => ${text}.test(button.textContent.trim()))`;
+  await browser.until(hasText(stats, /codex-fixture.*9,007,199,254,740,993/s));
+  await browser.until(hasText(stats, /context-only\s*No token changes recorded/));
+  assert.match(await browser.evaluate(
+    `${stats}.querySelector('table[aria-label="Lifetime tokens by agent"]').innerText`,
+  ), /9,007,199,254,740,999\s+0/);
+  assert.deepEqual(queries[0], { hours: 168, project: null });
+  assert.equal(await browser.evaluate(`[...${range}.options].map(option => option.value).join(',')`), "24,168,720");
+  await choose("document.querySelector('[aria-label=\"Statistics project\"]')", "harbor");
+  await choose(range, "24");
+  await browser.until(`!!(${button(/Review\s*3$/)})`);
+  assert.ok(queries.some(({ hours, project }) => hours === 24 && project === "harbor"));
+  await browser.resize(390, 844);
+  assert.equal(await browser.evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+  await browser.evaluate(`(${button(/Review\s*3$/)}).focus()`);
+  await browser.enter();
+  await browser.until(hasText("document.querySelector('.board .drawer')", /Harbor criterion/));
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(`!!(${button(/Acknowledged\s*8$/)})`);
+  await browser.evaluate(`[...(${stats}).querySelectorAll('summary')]
+    .find(summary => summary.textContent.includes('recorded message activity')).click()`);
+  const values = await browser.evaluate(`(${stats}).querySelector('figure details[open] tbody')?.innerText`);
+  assert.match(values, /3\s+Unavailable\s+Unavailable/);
+  assert.match(values, /2\s+1 recorded\s+2 recorded/);
+  await browser.evaluate(`(${button(/^Open message$/)}).click()`);
+  await browser.until(hasText("document.querySelector('main.relay-view')", /Historical delivery fixture/));
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  const model = `${stats}.querySelector('.stats-models summary')`;
+  await browser.until(`!!${model}`);
+  await browser.evaluate(`${model}.click()`);
+  await browser.evaluate(`(${button(/^mzr-dashboard-worker$/)}).click()`);
+  await browser.until(`document.activeElement.dataset.agent === '${active}'`);
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  await browser.until(`!!(${button(/^mzr-retired-worker/)})`);
+  await browser.evaluate(`(${button(/^mzr-retired-worker/)}).click()`);
+  await browser.until(hasText("document.querySelector('#relay-agents')", /Historical agent mzr-retired-worker/));
+});
+
+test("archives and restores closed Board tickets while keeping their history and links", browserOnly, async (t) => {
+  const complete = {
+    ...ticket, id: "atlas-4", project: "atlas", title: "Close rollout", state: "done",
+    creator: "user", acceptance: "Deployment verified", body: "Rollout checklist", ready: false,
+  };
+  const cancelled = { ...complete, id: "atlas-5", title: "Abandoned rollout", state: "cancelled", archived: 1 };
+  const { url, emit, setSnapshot } = await serveUi(t, { extraBoardTasks: [complete, cancelled] });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const card = (id) => `document.querySelector('button[data-ticket="${id}"]')`;
+  const drawer = "document.querySelector('.board .drawer')";
+  const boardView = "document.querySelector('.board')";
+  const button = (label, scope = drawer) =>
+    `[...(${scope})?.querySelectorAll('button') ?? []].find(b => b.textContent.trim() === '${label}')`;
+  const archiveToggle = button("Archived", "document.querySelector('.board .toolbar')");
+  await browser.until(`!!${card(ticket.id)} && !!${card(complete.id)}`);
+  await browser.evaluate(`${card(ticket.id)}.click()`);
+  await browser.until(hasText(drawer, /Atlas criterion/));
+  assert.equal(await browser.evaluate(`!!(${button("Archive task")})`), false);
+  await browser.evaluate(`(${button("Close")}).click()`);
+  await browser.evaluate(`${card(complete.id)}.click()`);
+  await browser.until(`!!(${button("Archive task")})`);
+  await browser.evaluate(`(${button("Archive task")}).click()`);
+  await browser.until(`!${card(complete.id)} && !!(${button("Restore task")}) && !!${card(ticket.id)}`);
+  assert.equal(await browser.evaluate(`!!${card(cancelled.id)}`), false);
+  await browser.evaluate(`(${archiveToggle}).click()`);
+  await browser.until(`!!${card(complete.id)} && !!(${button("Load more archived tasks", boardView)}) && !${card(ticket.id)}`);
+  assert.equal(await browser.evaluate(`!!${card(cancelled.id)}`), false);
+  await browser.evaluate(`(${button("Load more archived tasks", boardView)}).click()`);
+  await browser.until(`!!${card(complete.id)} && !!${card(cancelled.id)}`);
+  assert.equal(await browser.evaluate(`(${archiveToggle}).getAttribute('aria-pressed')`), "true");
+
+  setSnapshot(snapshot("atlas", { tickets: [complete], revision: 8, watch_seq: 22 }));
+  emit("reset", 22);
+  await browser.evaluate(`${nav("dashboard")}.click()`);
+  const archivedLink = `[...document.querySelectorAll('main:not([hidden]) button')]
+    .find(control => control.textContent.includes('Close rollout'))`;
+  await browser.until(`!!(${archivedLink})`);
+  await browser.evaluate(`(${archivedLink}).click()`);
+  await browser.until(hasText(drawer, /Deployment verified.*archive_task/s));
+  assert.equal(await browser.evaluate(`!!${card(complete.id)}`), false);
+  assert.equal(await browser.evaluate(`!!(${drawer})?.querySelector('[aria-label="Move to"]')`), false);
+  await browser.evaluate(`(${button("Restore task")}).click()`);
+  await browser.until(`!!${card(complete.id)} && !!(${button("Archive task")})`);
+  await browser.until(hasText(drawer, /done.*archive_task.*restore_task/s));
+});
+
 const controlledActivityClock = `(() => {
   const realSet = window.setTimeout.bind(window);
   const realClear = window.clearTimeout.bind(window);
@@ -1662,10 +1853,13 @@ test("renders explicit inbox and other-channel receipts and leaves unknown sende
     ["operator-b", "Another delivery channel", "Awaiting acknowledgement"],
     ["Sender unavailable", "Unavailable", "Awaiting acknowledgement"],
   ]) {
-    const row = `[...document.querySelectorAll('.managed-activity li')]
+    const row = `[...document.querySelectorAll('.dispatch-row')]
       .find(item => item.textContent.includes(${JSON.stringify(sender)}))`;
     await browser.until(`!!(${row})`);
-    const text = await browser.evaluate(`(${row}).innerText`);
+    await tabTo(browser, `document.activeElement === (${row})`);
+    await browser.enter();
+    await browser.until(`(${row}).getAttribute('aria-pressed') === 'true'`);
+    const text = await browser.evaluate(`document.querySelector('[aria-label="Selected handoff"]').innerText`);
     assert.ok(text.includes(`Pull receipt: ${receipt}`));
     assert.ok(text.includes(ack));
   }
@@ -1673,13 +1867,17 @@ test("renders explicit inbox and other-channel receipts and leaves unknown sende
 
 for (const [label, catalogError, notice, controls] of [
   ["setup", { status: 404, error: { code: "managed_setup_required" } }, /managed\.toml/i, false],
-  ["lost sign-in", { status: 401, error: { message: "not signed in" } }, /reopen.*sign-in/i, false],
+  ["expired session", { status: 401, error: { message: "not signed in" } }, /reload.*reconnect/i, false],
   ["permission denied", { status: 403, error: { code: "bad_token", message: "operator capability required" } }, /operator capability required/i, false],
   ["failed request", { status: 503, error: { code: "daemon_unavailable", message: "relay fixture offline" } }, /relay fixture offline.*retry/is, false],
   ["empty catalog", null, /no managed projects yet/i, true],
 ]) {
   test(`keeps the relay Dashboard usable with ${label}`, browserOnly, async (t) => {
-    const ui = await serveUi(t, { catalogError, catalogEmpty: !catalogError });
+    const messages = Array.from({ length: 24 }, (_, index) => logRow({
+      id: `preview-${index}`, preview: `Ticket: atlas-3 · event ${index + 1}`,
+      time: new Date(Date.parse(eventTime) + index * 1000).toISOString(),
+    }));
+    const ui = await serveUi(t, { catalogError, catalogEmpty: !catalogError, relayState: { log: { messages } } });
     const browser = await openChrome(t, chrome);
     await browser.navigate(ui.url);
     await browser.until(`!!${nav("dashboard")}`);
@@ -1695,6 +1893,29 @@ for (const [label, catalogError, notice, controls] of [
       await browser.until(`!${hasText(dashboard, /Atlas Search/)}`);
       await browser.evaluate(`[...${dashboard}.querySelectorAll('button')].find(button => button.textContent.includes('Harbor CLI')).click()`);
       await browser.until(`${picker}?.value === 'harbor'`);
+    } else if (label === "permission denied") {
+      const activity = "document.querySelector('.timeline-compact')";
+      assert.equal(await browser.evaluate(
+        `Boolean(document.querySelector('#dashboard-statistics').compareDocumentPosition(${activity}) & Node.DOCUMENT_POSITION_FOLLOWING)`,
+      ), true);
+      assert.equal(await browser.evaluate(`${activity}.querySelectorAll('.messages > li').length`), 5);
+      assert.equal(await browser.evaluate(`!${activity}.querySelector('.filters')`), true);
+      await browser.evaluate(`${activity}.querySelector('button[aria-label="Older messages"]').focus()`);
+      await browser.enter();
+      await browser.until(hasText(activity, /6–10 of 24/));
+      assert.match(await browser.evaluate(`${activity}.querySelector('.preview').textContent`), /event 19$/);
+      await browser.evaluate(`${activity}.querySelector('h2 button').click()`);
+      const relay = "document.querySelector('.relay-view .timeline')";
+      await browser.until(hasText(relay, /1–20 of 24/));
+      await browser.evaluate(`${relay}.querySelector('button[aria-label="Older messages"]').click()`);
+      await browser.until(hasText(relay, /21–24 of 24/));
+      await browser.evaluate(`(() => {
+        const search = ${relay}.querySelector('[type="search"]');
+        search.value = 'event 24';
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await browser.until(`${relay}.querySelectorAll('.messages > li').length === 1`);
+      assert.match(await browser.evaluate(`${relay}.querySelector('.preview').textContent`), /event 24$/);
     }
   });
 }

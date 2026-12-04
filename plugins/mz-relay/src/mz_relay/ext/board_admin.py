@@ -284,6 +284,8 @@ class BoardAdmin:
         return [
             HumanAction("create_project", self.create_project),
             HumanAction("archive_project", self.archive_project),
+            HumanAction("archive_task", self.archive_task),
+            HumanAction("restore_task", self.restore_task),
             HumanAction("set_access", self.set_access),
             HumanAction("move", self.move),
             HumanAction("reprioritize", self.reprioritize),
@@ -327,22 +329,51 @@ class BoardAdmin:
             return {"text": f"{project} default access is now {access}"}
         return {"text": f"{agent} on {project}: {access}"}
 
+    def archive_task(self, call: HumanCall) -> dict[str, object]:
+        return self._set_task_archive(call, archived=True)
+
+    def restore_task(self, call: HumanCall) -> dict[str, object]:
+        return self._set_task_archive(call, archived=False)
+
+    def _set_task_archive(self, call: HumanCall, *, archived: bool) -> dict[str, object]:
+        ticket = board_args(call.args, {"id"}).text("id")
+        change = "archived" if archived else "restored"
+        with data.transaction(call.db):
+            task = data.any_task(call.db, ticket)
+            if archived and task["state"] not in ("done", "cancelled"):
+                raise ExtensionError("conflict", f"{ticket} must be done or cancelled to archive")
+            if bool(task["archived"]) != archived:
+                call.db.execute(
+                    "UPDATE tasks SET archived = ?, version = version + 1, updated_at = ? "
+                    "WHERE id = ?",
+                    (archived, call.now, ticket),
+                )
+                data.add_event(call.db, ticket, call.now, USER_NAME, change)
+        return {"text": f"{change} {ticket}", "id": ticket, "archived": archived}
+
     def move(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "state"})
         state = args.choice("state", data.STATES)
         with data.transaction(call.db):
-            task = data.any_task(call.db, args.text("id"))
+            task = self._unarchived_task(call.db, args.text("id"))
             if state == "in_progress" and data.managed_project(call.db, task["project"]):
                 raise ExtensionError("conflict", "a managed worker must claim the ticket")
             data.set_state(call.db, task["id"], state, call.now, keep_assignee=state != "open")
             data.add_event(call.db, task["id"], call.now, "user", f"moved_{state}")
         return {"text": f"moved {task['id']} to {state}"}
 
+    @staticmethod
+    def _unarchived_task(db: sqlite3.Connection, ticket: str) -> sqlite3.Row:
+        task = data.any_task(db, ticket)
+        if task["archived"]:
+            raise ExtensionError("conflict", f"restore {ticket} before changing it")
+        return task
+
     def reprioritize(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "priority"})
         priority = args.integer("priority", 0, data.PRIORITY_MIN, data.PRIORITY_MAX)
         with data.transaction(call.db):
-            task = data.any_task(call.db, args.text("id"))
+            task = self._unarchived_task(call.db, args.text("id"))
             call.db.execute(
                 "UPDATE tasks SET priority = ?, version = version + 1, updated_at = ? WHERE id = ?",
                 (priority, call.now, task["id"]),
@@ -482,7 +513,7 @@ class BoardAdmin:
         agent = args.optional_text("agent")
         db = call.db
         with data.transaction(db):
-            task = data.any_task(db, args.text("id"))
+            task = self._unarchived_task(db, args.text("id"))
             managed = data.managed_project(db, task["project"])
             if managed:
                 if task["state"] not in data.ACTIVE:
@@ -531,7 +562,7 @@ class BoardAdmin:
     def cancel(self, call: HumanCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "reason"})
         with data.transaction(call.db):
-            task = data.any_task(call.db, args.text("id"))
+            task = self._unarchived_task(call.db, args.text("id"))
             data.set_state(call.db, task["id"], "cancelled", call.now, keep_assignee=True)
             data.add_event(
                 call.db, task["id"], call.now, "user", "cancelled", args.optional_text("reason")
@@ -555,12 +586,19 @@ class BoardAdmin:
         return {"text": f"{len(projects)} projects", "projects": projects, "next_cursor": cursor}
 
     def overview(self, call: HumanCall) -> dict[str, object]:
-        """Every project with its grants and tasks; the user sees all, whatever the access."""
-        board_args(call.args, set())
+        """Show the active Board or a page of archived tasks for a selected project."""
+        args = board_args(call.args, {"archived", "project", "after"})
+        archived = args.flag("archived")
+        project, after = args.optional_text("project"), args.optional_text("after")
+        if (not archived and project is not None) or (
+            after is not None and (not archived or project is None)
+        ):
+            raise ExtensionError("invalid_args", "archive filters require an archived project view")
         db = call.db
         with data.transaction(db):
-            data.reclaim(db, call.now)
-            data.retire_ineligible_reservations(db, call.static_agents, call.now)
+            if not archived:
+                data.reclaim(db, call.now)
+                data.retire_ineligible_reservations(db, call.static_agents, call.now)
             grants: dict[str, dict[str, str]] = {}
             for row in db.execute("SELECT project, agent, access FROM grants ORDER BY agent"):
                 grants.setdefault(row["project"], {})[row["agent"]] = row["access"]
@@ -574,15 +612,46 @@ class BoardAdmin:
                 }
                 for row in db.execute("SELECT * FROM projects ORDER BY name")
             ]
+            if archived:
+                rows = self._archived_page(db, project, after)
+                next_cursor = (
+                    rows[PROJECT_PAGE_SIZE - 1]["id"] if len(rows) > PROJECT_PAGE_SIZE else None
+                )
+                rows = rows[:PROJECT_PAGE_SIZE]
+            else:
+                rows = db.execute(
+                    "SELECT * FROM tasks WHERE archived = 0 ORDER BY project, priority DESC, n"
+                ).fetchall()
+                next_cursor = None
             tasks = [
                 {
                     **{key: row[key] for key in data.TASK_FIELDS},
+                    "archived": bool(row["archived"]),
                     "ready": row["state"] == "open" and data.ready(db, row["id"]),
                 }
-                for row in db.execute("SELECT * FROM tasks ORDER BY project, priority DESC, n")
+                for row in rows
             ]
         text = f"{len(projects)} projects, {len(tasks)} tasks"
-        return {"text": text, "projects": projects, "tasks": tasks}
+        return {"text": text, "projects": projects, "tasks": tasks, "next_cursor": next_cursor}
+
+    @staticmethod
+    def _archived_page(
+        db: sqlite3.Connection, project: str | None, after: str | None
+    ) -> list[sqlite3.Row]:
+        if project is None:
+            return []
+        number = 0
+        if after is not None:
+            row = db.execute(
+                "SELECT n FROM tasks WHERE project = ? AND id = ?", (project, after)
+            ).fetchone()
+            if row is None:
+                raise ExtensionError("invalid_args", "invalid Board archive cursor")
+            number = int(row["n"])
+        return db.execute(
+            "SELECT * FROM tasks WHERE project = ? AND archived = 1 AND n > ? ORDER BY n LIMIT ?",
+            (project, number, PROJECT_PAGE_SIZE + 1),
+        ).fetchall()
 
     def task_detail(self, call: HumanCall) -> dict[str, object]:
         task_id = board_args(call.args, {"id"}).text("id")
@@ -603,7 +672,10 @@ class BoardAdmin:
         ).fetchall()
         return {
             "text": data.task_text(db, task, call.now),
-            "task": {key: task[key] for key in (*data.TASK_FIELDS, "body", "acceptance")},
+            "task": {
+                **{key: task[key] for key in (*data.TASK_FIELDS, "body", "acceptance")},
+                "archived": bool(task["archived"]),
+            },
             "deps": [dict(dep) for dep in deps],
             "events": [dict(event) for event in events],
         }

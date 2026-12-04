@@ -433,33 +433,59 @@ function TicketReports({ reports, tickets, openTicket }) {
     </section>`;
 }
 
+function DispatchTrace({ messages, tickets, workers, openTicket }) {
+  const [selectedId, select] = useState(null);
+  const message = messages.find(({ id }) => id === selectedId) ?? messages[0];
+  const ticket = tickets.find(({ id }) => id === message.ticketId);
+  const workerNames = new Map(workers.map((worker) => [worker.worker_id, worker.slot_key]));
+  const workerName = (id) => workerNames.get(id) ?? id;
+  return html`
+    <section class="managed-activity-group" aria-labelledby="managed-dispatch-heading">
+      <h3 id="managed-dispatch-heading">Dispatches</h3>
+      <div class="dispatch-layout">
+        <ul aria-label="Recent dispatches">
+          ${messages.map((entry) => html`
+            <li key=${entry.id}>
+              <button class="plain dispatch-row" aria-pressed=${entry === message}
+                onClick=${() => select(entry.id)}>
+                <span class="managed-activity-row">
+                  <strong title=${entry.recipient}>${entry.source ?? "Sender unavailable"} → ${workerName(entry.recipient)}</strong>
+                  <${StatusValue} status=${entry.status ?? entry.state} />
+                </span>
+                <span class="muted">${entry.ticketId}</span>
+              </button>
+            </li>`)}
+        </ul>
+        <section class="trace-surface" aria-label="Selected handoff">
+          <h3>${openTicket && message.ticketId ? html`
+            <button class="link" onClick=${() => openTicket(message.ticketId)}>${ticket?.title ?? message.ticketId}</button>
+          ` : ticket?.title ?? message.ticketId ?? "Dispatch"}</h3>
+          <dl class="trace-stops">
+            <div><dt>Sender</dt><dd>${message.source ?? "Unavailable"}</dd></div>
+            <div><dt>Recipient</dt><dd title=${message.recipient}>${workerName(message.recipient)}</dd></div>
+            <div><dt>Delivery</dt><dd><${StatusValue}
+              status=${message.status ?? message.state} /></dd></div>
+          </dl>
+          <div class="trace-receipt">
+            <${StatusValue} status=${message.acknowledged ? "acked" : null} text=${acknowledgementLabel(message)} />
+            <span>Pull receipt: ${pullReceiptLabel(message.pullReceived)}</span>
+            ${message.delivered && message.status !== "delivered" && html`<span>Delivery recorded</span>`}
+          </div>
+        </section>
+      </div>
+    </section>`;
+}
+
 function Activity({ data, openTicket }) {
   const hasActivity = data.workers.length || data.reports.length || data.messages.length;
   return html`
     <section class="panel managed-activity">
       <h2>Recent activity</h2>
       ${!hasActivity && html`<p class="muted">No recent activity.</p>`}
+      ${data.messages.length > 0 && html`
+        <${DispatchTrace} messages=${data.messages} tickets=${data.tickets} workers=${data.workers} openTicket=${openTicket} />`}
       ${data.reports.length > 0 && html`
         <${TicketReports} reports=${data.reports} tickets=${data.tickets} openTicket=${openTicket} />`}
-      ${data.messages.length > 0 && html`
-        <section class="managed-activity-group" aria-labelledby="managed-dispatch-heading">
-          <h3 id="managed-dispatch-heading">Dispatches</h3>
-          <ul>
-            ${data.messages.map((message) => html`
-              <li key=${message.id}>
-                <div class="managed-activity-row">
-                  <strong>${message.source ?? "Sender unavailable"} → ${message.recipient}</strong>
-                  <${StatusValue} status=${message.status ?? message.state} />
-                </div>
-                <p class="muted">
-                  ${message.ticketId} · <${StatusValue}
-                    status=${message.acknowledged ? "acked" : message.status === "delivered" ? "queued" : null}
-                    text=${acknowledgementLabel(message)} /> · Pull receipt: ${pullReceiptLabel(message.pullReceived)}
-                  ${message.delivered && message.status !== "delivered" && " · Delivery recorded"}
-                </p>
-              </li>`)}
-          </ul>
-        </section>`}
       ${data.workers.length > 0 && html`
         <section class="managed-activity-group" aria-labelledby="managed-worker-activity-heading">
           <h3 id="managed-worker-activity-heading">Worker activity</h3>
@@ -604,7 +630,10 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
   useLayoutEffect(() => {
     const stopActions = controls?.subscribe(() => setActionState(controls.getState()));
     const sync = (next) => {
-      if (grid.current?.contains(document.activeElement)) previousFocus.current = document.activeElement;
+      const focused = document.activeElement;
+      if (grid.current?.contains(focused) && !focused.closest(".managed-actions")) {
+        previousFocus.current = focused;
+      }
       controls?.setContext({
         projectId: next.projectId, snapshot: next.snapshot,
         refresh: dashboard.refresh, refreshProjects: dashboard.refreshProjects,
@@ -655,15 +684,13 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
           </div>
           ${data && html`<${ProjectOverview} data=${data} partialTeam=${Boolean(snapshot.next_cursor)} />`}
         </section>`}
-      ${controls && canManage && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
-        state=${actionState} projectId=${projectId} snapshot=${snapshot}
-        loading=${!snapshot && (status === "idle" || status === "loading")} />`}
       ${state.stream === "reconnecting" && html`<p role="status" class="muted">Reconnecting to the relay…</p>`}
       ${state.missingProjectId && html`<p role="status" class="muted">Project ${state.missingProjectId} is no longer available.</p>`}
       ${state.error && html`<p role="alert" class="error">
-        ${status === "signed-out" ? "Your relay browser session ended. Reopen the launcher’s sign-in page. " : ""}
+        ${status === "signed-out" ? "Reload this page to reconnect to Relay. " : ""}
         ${status === "denied" ? "Managed access denied. Check the local operator capability. " : ""}${state.error.message}
         <button disabled=${state.retrying} onClick=${dashboard.retry}>Retry</button></p>`}
+      ${!data && relayOverview}
       ${status === "setup" && html`
         <section class="panel dashboard-setup">
           <h2>Set up Managed Relay</h2>
@@ -672,17 +699,21 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
         </section>`}
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
       ${(status === "idle" || status === "loading") && html`<p class="panel muted" role="status">Loading ${projectId ? "project" : "projects"}…</p>`}
-      ${data && html`
-        <div class="managed-grid" key=${projectId} ref=${grid}>
-          <${Activity} data=${data} openTicket=${openTicket} />
-          <div class="managed-context">
-            <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
-              openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
+      ${(data || canManage) && html`
+        <div class="managed-grid" ref=${grid}>
+          <div class="managed-primary">
+            ${data && html`<${Activity} key=${projectId} data=${data} openTicket=${openTicket} />`}
+            ${controls && canManage && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
+              state=${actionState} projectId=${projectId} snapshot=${snapshot}
+              loading=${!snapshot && (status === "idle" || status === "loading")} />`}
+          </div>
+          ${data && html`<div class="managed-context" key=${projectId}>
             <${Team} data=${data} state=${state} work=${work} usage=${usage}
               loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
               onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
-          </div>
+            <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
+              openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
+          </div>`}
         </div>`}
-      ${!data && relayOverview}
     </div>`;
 }

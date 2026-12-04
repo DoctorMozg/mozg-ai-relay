@@ -12,6 +12,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from mz_relay.clock import Clock, iso_utc
+from mz_relay.dashboard_history import (
+    UsageObservation,
+    initialize_history,
+    prune_history,
+    reconcile_presence,
+    record_usage,
+    restart_boundary,
+)
 from mz_relay.envelope import TERMINAL, Envelope, Kind, Status
 from mz_relay.errors import NotFound, PolicyViolation, StoreError
 from mz_relay.human_decisions import SCHEMA as DECISION_SCHEMA
@@ -40,6 +48,13 @@ WORK_SCHEMA = (
     "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
     "attempt_id TEXT, updated_at REAL NOT NULL)"
 )
+STATIC_USAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS static_session_usage(
+    harness TEXT NOT NULL, session_id TEXT NOT NULL, agent TEXT NOT NULL,
+    input_tokens INTEGER, output_tokens INTEGER,
+    PRIMARY KEY (harness, session_id)
+)
+"""
 MANAGED_CLOSE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_closures(
     attempt_id TEXT PRIMARY KEY, generation INTEGER
 )"""
@@ -240,6 +255,16 @@ def _check_name(value: str, what: str) -> None:
         raise ValueError(f"{what} must be a non-empty string, got {value!r}")
 
 
+def _usage_total(rows: list[sqlite3.Row], key: str) -> str | None:
+    total = 0
+    for row in rows:
+        value = row[key]
+        if type(value) is not int:
+            return None
+        total += value
+    return str(total) if rows and total < 2**63 else None
+
+
 def _check_recipients(recipients: Collection[str]) -> tuple[str, ...]:
     # A bare string is a Collection too, and would be read as one recipient per character.
     if isinstance(recipients, str):
@@ -382,6 +407,7 @@ class Store:
                 conn.execute("ALTER TABLE message_wakes ADD COLUMN board_operation_id TEXT")
             conn.execute(CODEX_CUTOVER_SCHEMA)
             conn.execute(MANAGED_CLOSE_SCHEMA)
+            conn.execute(STATIC_USAGE_SCHEMA)
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
             if row is None:
                 for statement in SCHEMA.split(";"):
@@ -391,6 +417,7 @@ class Store:
                 conn.execute(WORK_SCHEMA)
                 for statement in EVENT_STATEMENTS:
                     conn.execute(statement)
+                initialize_history(conn)
                 for statement in DECISION_SCHEMA:
                     conn.execute(statement)
                 conn.execute(
@@ -415,6 +442,7 @@ class Store:
             conn.execute(WORK_SCHEMA)
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
+            initialize_history(conn)
             if version < 4:
                 for statement in DECISION_SCHEMA:
                     conn.execute(statement)
@@ -1175,6 +1203,41 @@ class Store:
                 (report.updated_at, WORK_EVENT_SOURCE),
             )
 
+    def static_usage_totals(
+        self,
+        agent: str,
+        harness: Harness,
+        observed: tuple[str, int | None, int | None] | None,
+        *,
+        history: UsageObservation | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Keep one monotonic sample per native session, including after agent reconnects."""
+        with self._transaction() as db:
+            if observed is not None:
+                row = db.execute(
+                    """INSERT INTO static_session_usage
+                    (agent, harness, session_id, input_tokens, output_tokens)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(harness, session_id) DO UPDATE SET
+                        input_tokens = COALESCE(MAX(input_tokens, excluded.input_tokens),
+                                                input_tokens, excluded.input_tokens),
+                        output_tokens = COALESCE(MAX(output_tokens, excluded.output_tokens),
+                                                 output_tokens, excluded.output_tokens)
+                    WHERE static_session_usage.agent = excluded.agent
+                    RETURNING agent""",
+                    (agent, harness.value, *observed),
+                ).fetchone()
+                if row is None:
+                    return None, None
+                if history is not None:
+                    record_usage(db, history)
+            rows = db.execute(
+                "SELECT input_tokens, output_tokens FROM static_session_usage "
+                "WHERE agent = ? AND harness = ?",
+                (agent, harness.value),
+            ).fetchall()
+        return _usage_total(rows, "input_tokens"), _usage_total(rows, "output_tokens")
+
     def work_report(self, agent: str) -> WorkReport | None:
         return self.work_reports((agent,)).get(agent)
 
@@ -1199,10 +1262,26 @@ class Store:
             for row in rows
         }
 
-    def mark_all_offline(self) -> None:
+    def maintain_dashboard(
+        self,
+        now: float,
+        *,
+        agents: Collection[str] | None = None,
+        attempts: Mapping[str, str] | None = None,
+    ) -> None:
+        with self._transaction() as db:
+            if agents is not None:
+                reconcile_presence(db, now, agents, self.online_names(attempts))
+            prune_history(db, now)
+
+    def mark_all_offline(self, now: float | None = None) -> None:
         with self._transaction() as conn:
+            if now is not None:
+                restart_boundary(conn, now)
             changed = conn.execute(
-                "UPDATE registrations SET online=0, mcp_probe=0, mcp_ready=0 WHERE online=1"
+                "UPDATE registrations SET online=0, mcp_probe=0, mcp_ready=0, "
+                "last_seen=COALESCE(?,last_seen) WHERE online=1",
+                (now,),
             ).rowcount
         log.info("marked %d registrations offline", changed)
 

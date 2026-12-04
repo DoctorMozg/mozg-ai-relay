@@ -141,7 +141,7 @@ running. Re-enrollment keeps that pause in place until you enable wake again.
 
 The sample uses dedicated Git worktrees. Before starting the team, create an owner-only `worktrees/` directory in the Relay state directory, outside the source checkout and Git store. With `MZ_RELAY_HOME` set, this is `$MZ_RELAY_HOME/state/worktrees`. Otherwise it is `${XDG_STATE_HOME:-$HOME/.local/state}/mz-relay/worktrees` for the local OS account. Use mode `0700` for the directory.
 
-Start the daemon from a local operator terminal and keep it open. If a relay daemon is already running for this relay home, stop it with `mz-relay stop` before starting the UI. Open the local sign-in page if the browser fails to open. Use `--ui-port PORT` to select a loopback port. The Managed view can create projects, edit teams, start workers and handle recovery and archives.
+Start the daemon from a local operator terminal and keep it open. If a relay daemon is already running for this relay home, stop it with `mz-relay stop` before starting the UI. If the browser fails to open, visit the UI’s loopback address directly. Use `--ui-port PORT` to select a loopback port. The Managed view can create projects, edit teams, start workers and handle recovery and archives.
 
 ```bash
 mz-relay daemon --ui
@@ -215,6 +215,8 @@ After approval, call `project_dispatch` with the matching project, ticket, worke
 - The assignee uses `board_update` (`mcp__relay__board_update` for the managed Pi worker) with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
 - Use `notes_search` with `project` and an optional `query` to recover prior decisions. Use `notes_add` with `project`, `title` and `body` to leave a durable decision for later attempts.
 
+To clear finished work from the Board, open a Done or Cancelled ticket and choose **Archive task**. Use **Archived** to browse the selected project's archived tasks and **Restore task** to return one to its original state on the Board. Archiving preserves the ticket ID, history and dependencies. Agents can read an archived ticket by ID with `board_get`.
+
 ### Route a static Board ticket with planner authority
 
 In the signed-in Board view, choose **New project…**, enter `planner-board` as the project name, leave **Default access** at `none`, and choose **Create**. This example uses a separate Board-only project alongside the managed `demo-team`. Open **Access to planner-board** and set access to `write` for the sample `planner` and the static worker you want to receive the ticket. Post the ticket in `planner-board`.
@@ -270,6 +272,14 @@ When an attempt fails, is lost or is explicitly stopped, inspect its status and 
 `project_save` takes `project` and `operation_id` and returns a local `checkpoint_id`. `project_export` takes the same fields and returns an `export_id` for a portable archive. The operator can save a checkpoint, download an export, or select **Restore archive** from the Managed view.
 
 The archive carries the desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Before restoring, configure the destination's roster, repository alias and profiles. Supply the referenced guides and required skills. Register each static agent named by an archived Board or peer grant in the destination roster, including `planner` in this example. Restore refuses an existing project, local Notes for the same slug, or a worker, ticket, attempt or note ID that is already in use. Use a separate Relay home for a restore rehearsal. After restore, check for missing or conflicting refs and reconcile the dormant worker records before approving a restart.
+
+## Read Dashboard statistics
+
+The Dashboard opens on all projects for the last seven days. Choose a project or a 24-hour or 30-day range to narrow the charts. Use linked rows to open a related ticket, message or agent. Ticket stages show the current Board, including a separate archived count. Timing summaries use records with both timestamps available. Relay traffic and static agent activity without a project association appear in **All projects**.
+
+Relay keeps up to 30 days of new statistics history in its local databases. Uptime measures agent presence during observed time. Gaps in collection stay outside that calculation. Token usage is estimated from counter changes between samples grouped by the reported model, with ambiguous changes grouped as **Unattributed model**. The first sample and samples after a gap of more than five minutes establish a new baseline. Existing Board records and retained delivery events can show activity from before collection began.
+
+**Lifetime tokens by agent** shows recorded session totals for the selected project. The time range applies to usage by model and other historical charts. A context observation can appear before Relay records a token increase.
 
 ## Verify release artifacts
 

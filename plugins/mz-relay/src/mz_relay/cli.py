@@ -27,7 +27,7 @@ from mz_relay.errors import (
     ProtocolMismatch,
     RelayError,
 )
-from mz_relay.extensions import BOARD_RESERVATION_ACTIONS
+from mz_relay.extensions import BOARD_OPERATOR_PROOF_ACTIONS
 from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
 from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
@@ -322,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     snippet.add_argument("--name", required=True, metavar="N", help="the agent's roster name")
     commands.add_parser("doctor", help="check the setup without starting relayd")
     for ext, examples in (
-        ("board", "overview, create_project, set_access, approve"),
+        ("board", "overview, create_project, set_access, approve, archive_task, restore_task"),
         ("notes", "list, delete"),
     ):
         ext_parser = commands.add_parser(ext, help=f"run a {ext} action as the user")
@@ -332,7 +332,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if ext == "board":
             ext_parser.add_argument(
-                "--operator", action="store_true", help="use local operator proof for reservations"
+                "--operator", action="store_true", help="use local operator proof for Board actions"
             )
     ui = commands.add_parser("ui", help="serve the web UI on 127.0.0.1 until Ctrl-C")
     ui.add_argument("--port", type=_port, default=0, metavar="N", help="default: a free port")
@@ -812,7 +812,7 @@ class UserCommands:
             return EXIT_USAGE
         request: dict[str, object] = {"ext": ext, "action": action, "args": args}
         try:
-            if operator and ext == "board" and action in BOARD_RESERVATION_ACTIONS:
+            if operator and ext == "board" and action in BOARD_OPERATOR_PROOF_ACTIONS:
                 request["operator_credential"] = read_operator_proof(self._paths)
             with closing(
                 DaemonLauncher(self._paths, clock=SystemClock()).connect(client="cli")

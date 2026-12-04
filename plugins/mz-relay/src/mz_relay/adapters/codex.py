@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mz_relay.adapters.codex_threads import (
+    THREAD_ID_RE,
     CodexThreadMissing,
     find_rollout,
     lookup_thread,
@@ -30,7 +31,6 @@ from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness
 log = logging.getLogger(__name__)
 
 QUEUED_RE = re.compile(r"^Queued message (\S+) for thread (\S+)", re.MULTILINE)
-_THREAD_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CODEX = "codex"
 _KEEPER = "keeper"
 # Rows that end by TTL never reach the adapter, so the oldest watches are dropped past this.
@@ -136,7 +136,7 @@ class CodexAdapter:
                 )
             thread_id = found.thread.id
         # Codex interprets a non-UUID argument as an active session name.
-        if _THREAD_ID_RE.fullmatch(thread_id) is None:
+        if THREAD_ID_RE.fullmatch(thread_id) is None:
             return DeliveryResult(Outcome.PULL_ONLY, "invalid UUID in Codex session index")
         owner = None if job.codex_thread_owner is None else job.codex_thread_owner(thread_id)
         if owner is not None and owner != env.to:
@@ -161,7 +161,7 @@ class CodexAdapter:
                     found = lookup_thread(target.codex_home, target.codex_thread)
                 except (CodexThreadMissing, OSError):
                     return DeliveryResult(Outcome.HANDED_OFF)
-                if found.count != 1 or _THREAD_ID_RE.fullmatch(found.thread.id) is None:
+                if found.count != 1 or THREAD_ID_RE.fullmatch(found.thread.id) is None:
                     return DeliveryResult(Outcome.HANDED_OFF)
                 thread_id = found.thread.id
             watch = _Watch(target.codex_home, thread_id, None, 0)
@@ -260,7 +260,7 @@ def _target(binding: DeliveryBinding) -> _Target:
         raise BindingError("codex delivery needs codex_home, codex_thread and codex_bin strings")
     native_id = binding.data.get("native_id")
     if native_id is not None and (
-        not isinstance(native_id, str) or _THREAD_ID_RE.fullmatch(native_id) is None
+        not isinstance(native_id, str) or THREAD_ID_RE.fullmatch(native_id) is None
     ):
         raise BindingError("invalid bound Codex UUID")
     return _Target(

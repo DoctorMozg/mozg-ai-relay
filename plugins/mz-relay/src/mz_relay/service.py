@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
 from mz_relay import texts
-from mz_relay.adapters.codex_threads import CodexThreadMissing, lookup_thread
+from mz_relay.adapters.codex_threads import CodexThreadMissing, configured_thread_id, lookup_thread
 from mz_relay.clock import Clock, iso_utc
+from mz_relay.dashboard import dashboard_stats
 from mz_relay.delivery import LEASE_S, HarnessAdapter
 from mz_relay.envelope import Envelope, Kind, Status, render_text
 from mz_relay.errors import (
@@ -49,6 +50,7 @@ from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection, ManagedConfigError, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, ControlAction
 from mz_relay.managed.records import MutationScope
+from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT
 from mz_relay.mcp_server import INBOX_LIMIT_DEFAULT, INBOX_LIMIT_MAX, INBOX_LIMIT_MIN
 from mz_relay.paths import Paths
 from mz_relay.policy import ParentFacts, Policy, PolicyFacts, Sender, SendRequest, UserSender
@@ -72,6 +74,7 @@ from mz_relay.roster import (
     RosterCache,
     ToolMode,
 )
+from mz_relay.static_usage import static_usage_card
 from mz_relay.store import (
     CodexCutover,
     DuplicateMessage,
@@ -345,6 +348,8 @@ class RelayService:
             "work_report": self._work_report,
             "work_get": self._work_get,
             "work_list": self._work_list,
+            "static_usage": self._static_usage,
+            "dashboard_stats": self._dashboard_stats,
             "inbox": self._inbox,
             "ack": self._ack,
             "held": self._held,
@@ -395,6 +400,7 @@ class RelayService:
                 "work_get",
                 "work_list",
                 "work_report",
+                "dashboard_stats",
             }:
                 fences.enter_context(self.project_lock())
             if op in {"send", "peers", "inbox", "ack", "confirm", "work_report"}:
@@ -1306,6 +1312,44 @@ class RelayService:
             result["next_cursor"] = page[-1]
         return result
 
+    def _static_usage(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "static_usage")
+        args.only({"agent_ids"})
+        ids = args.raw("agent_ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) > USAGE_PAGE_LIMIT
+            or any(
+                not isinstance(name, str)
+                or name.startswith(MANAGED_PREFIX)
+                or not NAME_RE.fullmatch(name)
+                for name in ids
+            )
+        ):
+            raise EnvelopeError("static_usage: invalid agent_ids", {"field": "agent_ids"})
+        agents = self._deps.roster.current().agents
+        return {
+            "usage": {
+                name: static_usage_card(agents[name], self._deps.store)
+                for name in dict.fromkeys(ids)
+                if name in agents
+            }
+        }
+
+    def _dashboard_stats(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "dashboard_stats")
+        args.only({"project", "hours"})
+        hours = args.integer("hours", 24, 720, 168)
+        project = args.optional_text("project")
+        if hours not in {24, 168, 720}:
+            raise EnvelopeError("dashboard_stats: invalid range", {"field": "hours"})
+        if project is not None and PROJECT_RE.fullmatch(project) is None:
+            raise EnvelopeError("dashboard_stats: invalid project", {"field": "project"})
+        result = dashboard_stats(self._deps.paths, self._deps.clock.now(), hours, project)
+        if "board" not in self._deps.extensions.names():
+            result["links"] = {"board": False}
+        return result
+
     def _inbox(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
         me = self._caller(roster, args)
@@ -1900,6 +1944,9 @@ def _check_cutover_route(spec: AgentSpec, native_id: str) -> None:
         or spec.codex_thread is None
     ):
         raise PolicyViolation("not_allowed", "Codex cutover requires two static Codex identities")
+    pinned_id = configured_thread_id(spec.codex_thread)
+    if pinned_id is not None and pinned_id != native_id:
+        raise PolicyViolation("not_allowed", "configured Codex UUID conflicts with the cutover")
     try:
         indexed = lookup_thread(spec.codex_home, spec.codex_thread)
     except CodexThreadMissing:

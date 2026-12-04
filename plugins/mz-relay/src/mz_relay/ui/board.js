@@ -96,14 +96,14 @@ function Card({ task, onOpen }) {
     </li>`;
 }
 
-function Drawer({ id, projectId, available, api, agents, act, tick, onClose, entryFocus }) {
+function Drawer({ id, projectId, api, agents, act, tick, onClose, entryFocus }) {
   const [result, setResult] = useState(null);
   const [priorityDraft, setPriorityDraft] = useState(null);
   const [reason, setReason] = useState("");
+  const [changingArchive, setChangingArchive] = useState(false);
   const heading = useRef(null);
   const needsFocus = useRef(true);
   useEffect(() => {
-    if (!available) return;
     let current = true;
     api("/api/ext/board/task", { id }).then((detail) => {
       if (!current) return;
@@ -118,8 +118,8 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
         : { error: error.message });
     });
     return () => { current = false; };
-  }, [api, available, id, projectId, tick]);
-  const missing = !available || result?.missing;
+  }, [api, id, projectId, tick]);
+  const missing = result?.missing;
   const detail = !missing && result?.detail;
   const t = detail?.task;
   const priority = priorityDraft ?? String(t?.priority ?? "");
@@ -135,7 +135,14 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
     if (focus === document.body || (needsFocus.current && focus === entryFocus)) heading.current?.focus();
     needsFocus.current = false;
   }, [settled, missing, entryFocus]);
-  const title = missing ? `Ticket ${id} is unavailable` : t ? `${id} · ${t.state.replace("_", " ")}` : `Ticket ${id}`;
+  const title = t
+    ? `${id} · ${t.state.replace("_", " ")}${t.archived ? " · archived" : ""}`
+    : `Ticket ${id}${missing ? " is unavailable" : ""}`;
+  const changeArchive = async () => {
+    setChangingArchive(true);
+    await act(t.archived ? "restore_task" : "archive_task", { id });
+    setChangingArchive(false);
+  };
   return html`
     <aside class="panel drawer" aria-label=${`Task ${id}`} aria-busy=${!settled}>
       <div class="row">
@@ -152,26 +159,31 @@ function Drawer({ id, projectId, available, api, agents, act, tick, onClose, ent
         <p>depends on ${detail.deps.map((d) => html`<code key=${d.id}>${d.id}</code> (${d.state}) `)}</p>`}
       <p><b>Acceptance:</b> ${t.acceptance}</p>
       <pre class="body">${t.body}</pre>
-      <div class="actions">
-        ${t.state === "review" && html`<button class="approve" onClick=${() => act("approve", { id })}>Approve</button>`}
-        <select aria-label="Move to" value=${t.state} onChange=${(e) => act("move", { id, state: e.target.value })}>
-          ${STATES.map((s) => html`<option value=${s}>${s.replace("_", " ")}</option>`)}
-        </select>
-        <select aria-label="Holder" value=${t.assignee ?? ""}
-          onChange=${(e) => act("reassign", e.target.value ? { id, agent: e.target.value } : { id })}>
-          <option value="">nobody</option>
-          ${agents.map((a) => html`<option value=${a.name}>${a.name}</option>`)}
-        </select>
-      </div>
-      <div class="actions">
-        <input type="number" min="-100" max="100" aria-label="Priority" value=${priority}
-          onInput=${(e) => setPriorityDraft(e.target.value)} />
-        <button onClick=${savePriority}>Set priority</button>
-      </div>
-      ${t.state !== "cancelled" && html`
+      ${!t.archived && html`
         <div class="actions">
-          <input aria-label="Cancel reason" placeholder="reason" value=${reason} onInput=${(e) => setReason(e.target.value)} />
-          <button class="deny" onClick=${() => act("cancel", reason.trim() ? { id, reason: reason.trim() } : { id })}>Cancel task</button>
+          ${t.state === "review" && html`<button class="approve" onClick=${() => act("approve", { id })}>Approve</button>`}
+          <select aria-label="Move to" value=${t.state} onChange=${(e) => act("move", { id, state: e.target.value })}>
+            ${STATES.map((s) => html`<option value=${s}>${s.replace("_", " ")}</option>`)}
+          </select>
+          <select aria-label="Holder" value=${t.assignee ?? ""}
+            onChange=${(e) => act("reassign", e.target.value ? { id, agent: e.target.value } : { id })}>
+            <option value="">nobody</option>
+            ${agents.map((a) => html`<option value=${a.name}>${a.name}</option>`)}
+          </select>
+        </div>
+        <div class="actions">
+          <input type="number" min="-100" max="100" aria-label="Priority" value=${priority}
+            onInput=${(e) => setPriorityDraft(e.target.value)} />
+          <button onClick=${savePriority}>Set priority</button>
+        </div>
+        ${t.state !== "cancelled" && html`
+          <div class="actions">
+            <input aria-label="Cancel reason" placeholder="reason" value=${reason} onInput=${(e) => setReason(e.target.value)} />
+            <button class="deny" onClick=${() => act("cancel", reason.trim() ? { id, reason: reason.trim() } : { id })}>Cancel task</button>
+          </div>`}`}
+      ${(t.archived || t.state === "done" || t.state === "cancelled") && html`
+        <div class="actions">
+          <button disabled=${changingArchive} onClick=${changeArchive}>${t.archived ? "Restore task" : "Archive task"}</button>
         </div>`}
       <h3>Events</h3>
       <ul class="events">
@@ -189,19 +201,31 @@ export function Board({ api, agents, tick, commentTick = 0, target }) {
   const [selection, setSelection] = useState({ id: target?.projectId ?? "", scoped: Boolean(target?.projectId) });
   const [openTicket, setOpenTicket] = useState(target?.ticketId ? target : null);
   const [cancelled, setCancelled] = useState(false);
+  const [archived, setArchived] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const board = useRef(null);
   const toolbar = useRef(null);
   const picker = useRef(null);
-  useEffect(() => {
-    let current = true;
-    act("overview").then((r) => { if (current && r) setView(r); });
-    return () => { current = false; };
-  }, [tick]);
   const current = view?.projects.find((p) => p.name === selection.id) ?? (selection.scoped ? null : view?.projects[0]);
+  const archiveProject = archived ? current?.name ?? "" : null;
+  useEffect(() => {
+    let pending = true;
+    const args = archived ? { archived: true, project: archiveProject || undefined } : {};
+    act("overview", args).then((r) => { if (pending && r) setView({ ...r, archiveProject }); });
+    return () => { pending = false; };
+  }, [act, archived, archiveProject, tick]);
   const missingProject = Boolean(view && selection.scoped && !current);
-  const columns = current ? boardColumns(view.tasks, current.name, { cancelled }) : {};
+  const loaded = view?.archiveProject === archiveProject;
+  const columns = current && loaded ? boardColumns(view.tasks, current.name, { cancelled: archived || cancelled }) : {};
   const openId = openTicket?.projectId === current?.name ? openTicket?.ticketId : null;
-  const ticketAvailable = openId && view.tasks.some((task) => task.id === openId && task.project === current.name);
+  const loadMore = async () => {
+    setLoadingMore(true);
+    const next = await act("overview", { archived: true, project: archiveProject, after: view.next_cursor });
+    if (next) {
+      setView((latest) => latest === view ? { ...latest, tasks: [...latest.tasks, ...next.tasks], next_cursor: next.next_cursor } : latest);
+    }
+    setLoadingMore(false);
+  };
   useLayoutEffect(() => {
     if (target?.projectId) toolbar.current?.focus();
   }, []);
@@ -217,7 +241,7 @@ export function Board({ api, agents, tick, commentTick = 0, target }) {
   return html`
     <div class="board" ref=${board}>
       <div class="row toolbar" role="group" aria-label="Board controls" tabIndex="-1" ref=${toolbar}>
-        ${!view && !error && html`<span role="status" class="muted">Loading Board…</span>`}
+        ${!loaded && !error && html`<span role="status" class="muted">Loading Board…</span>`}
         ${view?.projects.length > 0 && html`
           <select ref=${picker} aria-label="Project" value=${current?.name ?? ""} onChange=${(event) => {
             setSelection({ id: event.target.value, scoped: false });
@@ -227,25 +251,32 @@ export function Board({ api, agents, tick, commentTick = 0, target }) {
             ${view.projects.map((p) => html`<option value=${p.name}>${p.title} (${p.name})</option>`)}
           </select>`}
         ${view && html`
-          <label><input type="checkbox" checked=${cancelled} onChange=${(e) => setCancelled(e.target.checked)} /> cancelled</label>
+          ${!archived && html`<label><input type="checkbox" checked=${cancelled} onChange=${(e) => setCancelled(e.target.checked)} /> cancelled</label>`}
+          <button aria-pressed=${archived} disabled=${!current} onClick=${() => {
+            setArchived(!archived);
+            setOpenTicket(null);
+          }}>Archived</button>
           <${NewProject} act=${act} />`}
       </div>
       ${error && html`<p class="banner error" role="alert">${error}</p>`}
       ${missingProject && html`<p role="status" class="muted">Project ${selection.id} is unavailable.</p>`}
       ${view && !current && !missingProject && html`<p class="muted">No projects yet. Agents can only post to projects you create.</p>`}
       ${current && html`<${AccessPanel} project=${current} agents=${agents} act=${act} />`}
+      ${archived && current && loaded && !view.tasks.length && html`<p class="muted">No archived tasks.</p>`}
       <div class="board-body">
         <div class="columns">
-          ${Object.entries(columns).map(([state, tasks]) => html`
+          ${Object.entries(columns).filter(([state]) => !archived || state === "done" || state === "cancelled").map(([state, tasks]) => html`
             <section class="panel column" key=${state}>
               <h2>${state.replace("_", " ")} <span class="count">${tasks.length}</span></h2>
               <ul>${tasks.map((t) => html`<${Card} key=${t.id} task=${t}
                 onOpen=${(ticketId, entryFocus) => setOpenTicket({ projectId: current.name, ticketId, entryFocus })} />`)}</ul>
             </section>`)}
         </div>
-        ${openId && html`<${Drawer} key=${openId} id=${openId} projectId=${current.name} available=${ticketAvailable}
+        ${openId && html`<${Drawer} key=${openId} id=${openId} projectId=${current.name}
           api=${api} agents=${agents} act=${act} tick=${tick + commentTick} onClose=${closeDrawer}
           entryFocus=${openTicket.entryFocus ?? toolbar.current} />`}
       </div>
+      ${archived && loaded && view.next_cursor && html`
+        <button disabled=${loadingMore} onClick=${loadMore}>Load more archived tasks</button>`}
     </div>`;
 }

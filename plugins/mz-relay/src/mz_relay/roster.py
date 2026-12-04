@@ -160,8 +160,6 @@ class _RosterParser:
             raise self.error(unknown[0], f"unknown top-level key {unknown[0]!r}")
         policy = self.parse_policy(self.table(doc, "policy", required=False))
         agents_table = self.table(doc, "agents", required=True)
-        if not agents_table:
-            raise self.error("agents", "the roster needs at least one [agents.<name>] table")
         names = frozenset(agents_table)
         agents = {name: self.parse_agent(name, raw, names) for name, raw in agents_table.items()}
         extensions = self.parse_extensions(self.table(doc, "extensions", required=False))

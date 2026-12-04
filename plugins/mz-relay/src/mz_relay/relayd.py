@@ -62,6 +62,7 @@ from mz_relay.presence import MAX_PROOF, _credential
 from mz_relay.protocol import LineReader, Response, decode_request, encode
 from mz_relay.roster import BOARD_SIGNAL_SOURCE, AgentSpec, Harness, PlannerScope, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
+from mz_relay.static_usage import static_usage_card
 from mz_relay.store import DuplicateMessage, Store
 from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
 
@@ -70,6 +71,7 @@ log = logging.getLogger(__name__)
 EXIT_OK = 0
 EXIT_CONFIG = 2
 DEFAULT_IDLE_EXIT_S = 600.0
+DASHBOARD_SAMPLE_S = 60.0
 SOCKET_MODE = 0o600
 LOCK_MODE = 0o600
 POLL_S = 0.1
@@ -293,7 +295,7 @@ class RelayDaemon:
                 board_signal_admission=self._service.board_signal_admission,
             )
         )
-        store.mark_all_offline()
+        store.mark_all_offline(self._clock.now())
         self._message_wake.recover()
         requeued = self._engine.recover()
         if requeued:
@@ -360,13 +362,14 @@ class RelayDaemon:
             for harness in self._adapters
         ]
         sweep = threading.Thread(target=self._sweep, name="relayd-sweep")
+        dashboard = threading.Thread(target=self._sample_dashboard, name="relayd-dashboard")
         wake = threading.Thread(target=self._wake_messages, name="relayd-message-wake")
         pumps = []
         if self._extensions.names():
             pumps.append(threading.Thread(target=self._pump, name="relayd-extensions"))
         if self._managed is not None:
             pumps.append(threading.Thread(target=self._reconcile, name="relayd-managed"))
-        return [accept, *workers, sweep, wake, *pumps]
+        return [accept, *workers, sweep, dashboard, wake, *pumps]
 
     @contextlib.contextmanager
     def _signals_stop(self) -> Iterator[None]:
@@ -517,6 +520,26 @@ class RelayDaemon:
                 continue
             if swept:
                 self._notify()
+
+    def _sample_dashboard(self) -> None:
+        while not self._stop.is_set():
+            try:
+                with self._service.project_lock():
+                    roster = self._service.effective_roster()
+                    now = self._clock.now()
+                    self._store.maintain_dashboard(
+                        now, agents=roster.agents.keys(), attempts=roster.attempts
+                    )
+                    if self._managed is not None:
+                        self._managed.records.prune_usage_history(now)
+                for name in self._store.online_names():
+                    if self._stop.is_set():
+                        break
+                    if (agent := roster.agents.get(name)) is not None:
+                        static_usage_card(agent, self._store, now=now)
+            except (OSError, RelayError, sqlite3.Error):
+                log.exception("dashboard history collection failed")
+            self._stop.wait(DASHBOARD_SAMPLE_S)
 
     def _pump(self) -> None:
         """Hands committed events to the extensions, after the write that made them."""

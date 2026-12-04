@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
+from mz_relay.dashboard_history import UsageObservation, initialize_usage, prune_usage, record_usage
 from mz_relay.errors import RelayError
 from mz_relay.ext.board_admin import insert_project
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProjectSpec, WorkerSpec
-from mz_relay.managed.driver import NativeSession, UsageSnapshot
+from mz_relay.managed.driver import NativeSession, UsageSnapshot, safe_identifier
 from mz_relay.managed.schedules import SCHEDULE_SCHEMA
 from mz_relay.managed.team_data import (
     TEAM_SCHEMA,
@@ -200,6 +201,7 @@ def migrate_managed(db: sqlite3.Connection) -> None:
         db.execute("SELECT name FROM projects LIMIT 0")
         for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA, *SCHEDULE_SCHEMA, *_POOL_SCHEMA):
             db.execute(statement)
+        initialize_usage(db)
         columns = {row[1] for row in db.execute("PRAGMA table_info(managed_session_usage)")}
         for column in ("input_incomplete", "output_incomplete"):
             if column not in columns:
@@ -263,7 +265,13 @@ class ManagedRecords:
             return worker_record(db, worker_id)
 
     def record_usage(
-        self, attempt: AttemptRef, session: NativeSession, usage: UsageSnapshot
+        self,
+        attempt: AttemptRef,
+        session: NativeSession,
+        usage: UsageSnapshot,
+        *,
+        now: float | None = None,
+        model: str | None = None,
     ) -> None:
         """Advance lifetime counters only for an exact persisted attempt/session binding."""
         if (
@@ -283,6 +291,20 @@ class ManagedRecords:
             ).fetchone()
             if bound is None:
                 raise RelayError("conflict", "usage does not match the bound native session")
+            if now is not None:
+                record_usage(
+                    db,
+                    UsageObservation(
+                        attempt.worker_id,
+                        session.reference,
+                        now,
+                        model if model is not None and safe_identifier(model, 128) else None,
+                        None if usage.input_incomplete else usage.input_tokens,
+                        None if usage.output_incomplete else usage.output_tokens,
+                        usage.context_tokens,
+                        usage.context_capacity,
+                    ),
+                )
             if (
                 usage.input_tokens is None
                 and usage.output_tokens is None
@@ -318,6 +340,10 @@ class ManagedRecords:
                 # Check the aggregate before commit so overflow cannot poison subsequent reads.
                 self._lifetime_usage(db, attempt.worker_id)
                 log.debug("updated lifetime usage for managed worker %s", attempt.worker_id)
+
+    def prune_usage_history(self, now: float) -> None:
+        with self.connect() as db, transaction(db):
+            prune_usage(db, now)
 
     def lifetime_usage(self, worker_id: str) -> UsageSnapshot:
         if not (

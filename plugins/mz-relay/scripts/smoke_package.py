@@ -32,7 +32,7 @@ from typing import BinaryIO
 from urllib.parse import urlsplit
 
 TIMEOUT = 15
-LOGIN_URL = re.compile(r"http://127\.0\.0\.1:[0-9]+/\?token=[\w-]+")
+LOGIN_URL = re.compile(r"http://127\.0\.0\.1:[0-9]+/")
 CREDENTIAL = re.compile(r"(?i)((?:[?&]|\b)token=)[\w%.-]+|((?:set-)?cookie:\s*)[^\r\n]+")
 VERSION = re.compile(r"mz-relay ([0-9][\w.+-]*)")
 PROJECT = "package-smoke"
@@ -260,9 +260,10 @@ enabled = ["board", "notes"]
                 match = LOGIN_URL.search(page.read_text(encoding="utf-8"))
                 if match:
                     url = match[0]
-                    self.private_values.add(url.partition("token=")[2])
                     try:
-                        return UI.sign_in(url)
+                        ui = UI.sign_in(url)
+                        self.private_values.add(ui.cookie.partition("=")[2])
+                        return ui
                     except OSError:
                         continue
             time.sleep(0.05)
@@ -306,7 +307,7 @@ class UI:
             raise SmokeError("UI URL has no loopback port")
         connection = http.client.HTTPConnection("127.0.0.1", parsed.port, timeout=3)
         try:
-            connection.request("GET", f"/?{parsed.query}")
+            connection.request("GET", parsed.path)
             response = connection.getresponse()
             cookie = response.getheader("Set-Cookie", "").partition(";")[0]
             response.read()

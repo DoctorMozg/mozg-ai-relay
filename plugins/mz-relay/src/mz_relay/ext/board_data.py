@@ -658,6 +658,8 @@ def task_text(
         f"created by {task['creator']}"
         + (f", held by {task['assignee']}" if task["assignee"] else ""),
     ]
+    if task["archived"]:
+        lines.append("Archived")
     if task["designated_worker"] is not None:
         lines.append(f"designated for {task['designated_worker']}")
     if task["lease_until"] is not None:

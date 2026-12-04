@@ -4,12 +4,23 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
+### Added
+
+- Managed Relay can launch and supervise mixed-harness teams, route Board work, and run recurring jobs and worker pools. The operator UI handles approvals, recovery, and portable team archives.
+- The dashboard charts ticket progress, delivery, agent uptime, and token usage. Agents can report their current work, and the roster shows model, context, and lifetime usage where the harness reports it.
+- The Board supports task comments and reversible archiving for done or cancelled tickets.
+- The project ships a Python wheel and a standalone Linux x86-64 GNU build. See the [operator guide](plugins/mz-relay/docs/managed-relay.md) for setup and package checks.
+
 ### Changed
 
 - README: the Quick start walks through all four harnesses, from roster to first message. A new section, "Adding agents to a running relay", says which sessions join a running relay and which need a restart or resume. UNTESTED lists one open claim: whether an in-session `/plugin install` or `/reload-plugins` loads mz-relay into a running Claude session.
 
 ### Fixed
 
+- Codex delivery can target an exact thread UUID, so title changes and duplicate names do not break routing.
+- An explicit empty roster keeps the relay UI, Board, and Notes available while all agents are stopped.
 - A queued message whose sender has left the roster is now `undeliverable` at once, with the reason "sender <name> is no longer in the roster". It used to be retried every 2 s until its ttl ran out.
 - `make live-codex` also deletes the approval-review threads Codex starts in the test's work dir, so a run no longer leaves sessions in the real `CODEX_HOME`.
 

@@ -40,7 +40,7 @@ from relay_rig import (
 REPO = PLUGIN.parents[1].resolve()
 UI = SRC / "mz_relay" / "ui"
 TIMEOUT = 15
-SIGN_IN_URL = re.compile(r"http://127\.0\.0\.1:[0-9]+/\?token=[\w-]+")
+SIGN_IN_URL = re.compile(r"http://127\.0\.0\.1:[0-9]+/")
 
 
 class McpRequest(TypedDict):
@@ -716,7 +716,7 @@ def test_installed_daemon_serves_ui_and_mcp_from_outside_source(
     assert url.port is not None
     connection = HTTPConnection(url.hostname, url.port, timeout=TIMEOUT)
     try:
-        connection.request("GET", f"/?{url.query}")
+        connection.request("GET", url.path)
         response = connection.getresponse()
         assert response.status == 200
         cookie = response.getheader("Set-Cookie")

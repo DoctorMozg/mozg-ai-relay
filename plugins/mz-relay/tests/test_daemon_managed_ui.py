@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
 import pytest
 from mz_relay import relayd
@@ -46,7 +47,7 @@ from test_relayd_lifecycle import Home, lock_is_free, run_cli
 MANAGED = "/api/managed"
 CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "op-create"}
 NOTE = {"project": "team", "title": "Decision", "body": "Keep the relay local"}
-URL_PATTERN = re.compile(r"http://127\.0\.0\.1:[0-9]+/\?token=[\w-]+")
+URL_PATTERN = re.compile(r"http://127\.0\.0\.1:[0-9]+/")
 FORGED_OPERATOR_PROOF = "browser-proof"
 
 
@@ -162,11 +163,10 @@ class DaemonUi:
     process: subprocess.Popen[bytes]
     stdout: Path
     stderr: Path
-    token: str
     page: Path
 
     def sign_in(self) -> None:
-        with self.browser.request(f"/?token={self.token}") as response:
+        with self.browser.request("/") as response:
             cookie = response.getheader("Set-Cookie") or ""
             assert response.status == 200
             assert "HttpOnly" in cookie
@@ -174,7 +174,7 @@ class DaemonUi:
             assert OPERATOR not in cookie
             html = response.read()
             assert OPERATOR.encode() not in html
-            assert b'content="0;url=/"' in html
+            assert b"/static/app.js" in html
         self.browser.cookie = cookie.split(";", 1)[0]
 
     def assert_clean_logs(self, *, standalone: bool = False) -> None:
@@ -184,14 +184,9 @@ class DaemonUi:
         if any(value and (value in stdout or value in stderr) for value in forbidden):
             pytest.fail("UI output contained the session cookie or an operator proof")
         if standalone:
-            launch = f"mz-relay UI: http://127.0.0.1:{self.browser.port}/?token={self.token}\n"
-            lines = stdout.splitlines(keepends=True)
-            if lines.count(launch) != 1:
-                pytest.fail("standalone UI did not print exactly one expected sign-in line")
-            lines.remove(launch)
-            stdout = "".join(lines)
-        if self.token in stdout or self.token in stderr:
-            pytest.fail("UI diagnostics contained the sign-in token")
+            launch = f"mz-relay UI: http://127.0.0.1:{self.browser.port}/\n"
+            if stdout.splitlines(keepends=True).count(launch) != 1:
+                pytest.fail("standalone UI did not print exactly one expected address")
 
 
 def home_for(files: ManagedFiles, env: Mapping[str, str]) -> Home:
@@ -337,12 +332,12 @@ def launch_ui(
             url = urlsplit(address)
             assert url.port is not None
             assert url.port == port if port else url.port > 0
-            token = url.query.removeprefix("token=")
-            assert token not in str(page)
+            assert url.path == "/"
+            assert not url.query
             if not standalone:
                 with closing(home.connect(process)) as relay:
                     assert relay.call("status", {})["pid"] == process.pid
-            yield DaemonUi(Browser(url.port), process, stdout, stderr, token, page)
+            yield DaemonUi(Browser(url.port), process, stdout, stderr, page)
             return
         pytest.fail("fixed UI port was claimed during startup in all three attempts")
     finally:
@@ -595,6 +590,51 @@ def test_signed_in_schedule_actions(
     ui.assert_clean_logs(standalone=standalone)
 
 
+def test_signed_in_board_archives_and_restores_managed_tasks(
+    signed_in_ui: DaemonUi, managed_files: ManagedFiles
+) -> None:
+    browser = signed_in_ui.browser
+    browser.ok(f"{MANAGED}/create", CREATE)
+    board = ManagedRecords(managed_files.paths.state_dir / "ext" / "board.db")
+    now = time.time()
+    with board.connect() as db:
+        db.execute(
+            "INSERT INTO tasks (id, project, n, title, body, acceptance, state, creator, "
+            "created_at, updated_at) VALUES ('team-1', 'team', 1, 'Finished work', 'Body', "
+            "'Acceptance', 'done', 'user', ?, ?)",
+            (now, now),
+        )
+
+    archive = "/api/ext/board/archive_task"
+    restore = "/api/ext/board/restore_task"
+    overview = "/api/ext/board/overview"
+    ticket = {"id": "team-1"}
+    browser.expect(401, archive, ticket, headers={"Cookie": ""})
+    browser.expect(403, archive, ticket, headers={"Origin": "http://other.example"})
+    assert browser.ok(archive, ticket)["archived"] is True
+    assert browser.ok(overview, {})["tasks"] == []
+    assert browser.ok(f"{MANAGED}?project=team")["tickets"] == []
+    (archived,) = rows(browser.ok(overview, {"project": "team", "archived": True}), "tasks")
+    assert (archived["id"], archived["state"], archived["archived"]) == ("team-1", "done", True)
+    assert browser.ok(restore, ticket)["archived"] is False
+    (restored,) = rows(browser.ok(overview, {}), "tasks")
+    assert (restored["id"], restored["state"], restored["archived"]) == ("team-1", "done", False)
+
+
+def test_dashboard_statistics_are_signed_in_and_validate_the_query(signed_in_ui: DaemonUi) -> None:
+    browser = signed_in_ui.browser
+    route = "/api/dashboard"
+    browser.expect(401, route, headers={"Cookie": ""})
+    assert browser.ok(route)["hours"] == 168
+    for suffix in ("?hours=", "?hours=0", "?hours=24&hours=168", "?project=", "?other=1"):
+        browser.expect(400, route + suffix)
+    browser.ok(f"{MANAGED}/create", CREATE)
+    result = browser.ok(route + "?hours=24&project=team")
+    assert result["hours"] == 24
+    assert result["project"] == "team"
+    assert FORGED_OPERATOR_PROOF not in json.dumps(result)
+
+
 def test_dashboard_board_catalog_contains_only_project_summaries(signed_in_ui: DaemonUi) -> None:
     browser = signed_in_ui.browser
     route = "/api/ext/board/projects"
@@ -754,11 +794,79 @@ def test_static_ui_keeps_relay_and_board_available(
     managed_home: Home, managed_files: ManagedFiles, operator_tty: int, standalone: bool
 ) -> None:
     managed_files.config.unlink()
+    codex_home = managed_files.repo / "codex"
+    day = codex_home / "sessions" / "2026" / "10" / "01"
+    day.mkdir(parents=True)
+    native_id = str(uuid4())
+    entries = [
+        {"type": "session_meta", "payload": {"id": native_id}},
+        {"type": "turn_context", "payload": {"model": "fixture-model"}},
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 120, "output_tokens": 30},
+                    "last_token_usage": {"total_tokens": 90},
+                    "model_context_window": 200_000,
+                },
+            },
+        },
+    ]
+    (day / f"rollout-2026-10-01T08-00-00-{native_id}.jsonl").write_text(
+        "".join(json.dumps(entry) + "\n" for entry in entries)
+    )
+    (codex_home / "session_index.jsonl").write_text(
+        json.dumps(
+            {
+                "id": native_id,
+                "thread_name": "fixture",
+                "updated_at": "2026-10-01T08:00:00Z",
+            }
+        )
+        + "\n"
+    )
+    managed_home.paths.roster.write_text(
+        managed_files.roster
+        + f'''
+[agents.telemetry]
+harness = "codex"
+label = "personal"
+role = "test"
+description = "Static Codex telemetry fixture"
+codex_home = "{codex_home}"
+codex_thread = "fixture"
+'''
+    )
     if standalone:
         managed_home.connect(managed_home.start()).close()
     with launch_ui(managed_home, operator_tty, standalone=standalone) as ui:
+        usage_path = "/api/usage?worker_id=alice&worker_id=telemetry&worker_id=unknown-agent"
+        ui.browser.expect(401, usage_path)
         ui.sign_in()
         browser = ui.browser
+        usage = wire_object(browser.ok(usage_path)["usage"])
+        assert set(usage) == {"alice", "telemetry"}
+        assert wire_object(usage["alice"]) == {
+            "attempt_id": None,
+            "native_session_id": None,
+            "model": None,
+            "context_tokens": None,
+            "context_capacity": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "context_current": False,
+        }
+        assert wire_object(usage["telemetry"]) == {
+            "attempt_id": None,
+            "native_session_id": native_id,
+            "model": "fixture-model",
+            "context_tokens": "90",
+            "context_capacity": "200000",
+            "input_tokens": "120",
+            "output_tokens": "30",
+            "context_current": False,
+        }
         response = browser.expect(404, MANAGED)
         assert wire_object(response["error"])["code"] == "managed_setup_required"
         browser.expect(404, f"{MANAGED}/create", CREATE)

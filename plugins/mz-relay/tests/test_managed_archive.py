@@ -439,6 +439,9 @@ def test_managed_disconnect_retires_registration_during_restore_recovery(
                 session.tool("peers")
                 assert wait_until(lambda: is_ready(cli, ref), PROC_WAIT_S)
                 journal.write_text("{}")
+                with pytest.raises(RelayError) as stats:
+                    cli.call("dashboard_stats", {})
+                assert stats.value.code == "restore_pending"
             assert wait_until(retired, PROC_WAIT_S)
         finally:
             journal.unlink(missing_ok=True)
@@ -1487,6 +1490,60 @@ def test_restore_rejects_ticket_with_inconsistent_identity(
         assert refused.value.code == "invalid_args"
         assert rows(legacy(client, "board", "overview"), "projects") == []
         assert archive_files(files) == {}
+
+
+@pytest.mark.parametrize("state", ["done", "cancelled"])
+def test_restore_and_reexport_preserve_archived_ticket_history(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+    state: str,
+) -> None:
+    snapshot, content = portable
+    source = read_archive(content)
+    (ticket,) = rows(source, "tickets")
+    archived = {**ticket, "state": state, "archived": 1, "designated_worker": None}
+    dependent_id = f"{PROJECT}-2"
+    dependent = {**ticket, "id": dependent_id, "n": 2}
+    source["tickets"] = [archived, dependent]
+    source["dependencies"] = [{"task": dependent_id, "depends_on": snapshot.ticket}]
+    source["reports"] = [
+        *rows(source, "reports"),
+        {"task": snapshot.ticket, "actor": "user", "at": 2, "kind": "archived", "note": None},
+    ]
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        assert restore(client, seal(source))["project_id"] == PROJECT
+        exported = human(client, "export", **ARGS)
+        reexported = read_archive(download(client, export_id(exported)))
+        assert reexported["tickets"] == [archived, dependent]
+        assert reexported["dependencies"] == source["dependencies"]
+        assert reexported["reports"] == source["reports"]
+    assert sql_rows(files, "board", "SELECT id,state,archived FROM tasks ORDER BY n") == [
+        (snapshot.ticket, state, 1),
+        (dependent_id, "open", 0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("state", "flag"), [("open", 1), ("in_progress", 1), ("review", 1), ("done", 2), ("done", True)]
+)
+def test_restore_rejects_invalid_archived_ticket(
+    destination: OfflineRuntime,
+    portable: tuple[Snapshot, str],
+    state: str,
+    flag: object,
+) -> None:
+    _, content = portable
+    source = read_archive(content)
+    (ticket,) = rows(source, "tickets")
+    source["tickets"] = [{**ticket, "state": state, "archived": flag}]
+    files = destination.files
+    with destination.daemon(), files.client() as client:
+        with pytest.raises(RelayError) as refused:
+            restore(client, seal(source))
+        assert refused.value.code == "invalid_args"
+        assert rows(legacy(client, "board", "overview"), "projects") == []
+    assert archive_files(files) == {}
 
 
 def test_archive_preserves_exact_current_attempt_at_same_revision(

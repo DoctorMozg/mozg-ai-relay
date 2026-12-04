@@ -45,9 +45,8 @@ export function createUsageReader(read, publish) {
 }
 
 export function useWorkerUsage(api, workers, active = true, paused = false) {
-  const scope = JSON.stringify(workers.filter(({ worker_id }) => worker_id.startsWith("mzr-"))
-    .map(({ worker_id, attempt_id, native_session_id, usageEpoch }) =>
-      [worker_id, attempt_id, native_session_id, usageEpoch]));
+  const scope = JSON.stringify(workers.map(({ worker_id, attempt_id, native_session_id, usageEpoch }) =>
+    [worker_id, attempt_id, native_session_id, usageEpoch]));
   const [sample, setSample] = useState(null);
   useLayoutEffect(() => {
     if (!active || scope === "[]") {
@@ -111,6 +110,14 @@ export function formatTokenCount(value) {
     : null;
 }
 
+const usageIcons = {
+  model: "M4 4h8v8H4zM6 2v2m4-2v2M6 12v2m4-2v2M2 6h2m-2 4h2m8-4h2m-2 4h2",
+  context: "M3 3h10v10H3zM5.5 6h5m-5 4h5",
+  capacity: "M6 3H3v3m7-3h3v3M3 10v3h3m7-3v3h-3",
+  input: "M8 2v8m-3-3 3 3 3-3M3 12v2h10v-2",
+  output: "M8 10V2M5 5l3-3 3 3M3 12v2h10v-2",
+};
+
 export function WorkerUsage({ usage, online }) {
   if (!usage) return null;
 
@@ -118,12 +125,28 @@ export function WorkerUsage({ usage, online }) {
   const model = usage.model || null;
   const context = formatTokenCount(usage.context_tokens);
   const capacity = formatTokenCount(usage.context_capacity);
+  const facts = [
+    ["model", !current && model ? "Last seen model" : "Model", model],
+    ["context", !current && context !== null ? "Last seen context" : "Context", context],
+    ["capacity", !current && capacity !== null ? "Last seen capacity" : "Context capacity", capacity],
+    ["input", "Lifetime input tokens", formatTokenCount(usage.input_tokens)],
+    ["output", "Lifetime output tokens", formatTokenCount(usage.output_tokens)],
+  ];
   return html`
     <dl class="worker-usage" aria-label="Worker usage">
-      <div><dt class="muted">${!current && model ? "Last seen model" : "Model"}</dt><dd>${model ?? "Unavailable"}</dd></div>
-      <div><dt class="muted">${!current && context !== null ? "Last seen context" : "Context"}</dt><dd>${context ?? "Unavailable"}</dd></div>
-      <div><dt class="muted">${!current && capacity !== null ? "Last seen capacity" : "Context capacity"}</dt><dd>${capacity ?? "Unavailable"}</dd></div>
-      <div><dt class="muted">Lifetime input tokens</dt><dd>${formatTokenCount(usage.input_tokens) ?? "Unavailable"}</dd></div>
-      <div><dt class="muted">Lifetime output tokens</dt><dd>${formatTokenCount(usage.output_tokens) ?? "Unavailable"}</dd></div>
+      ${facts.map(([key, label, value]) => {
+        const description = `${label}: ${value ?? "Unavailable"}`;
+        return html`<div key=${key} tabindex="0" aria-label=${description}>
+          <dt>
+            <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+              <path d=${usageIcons[key]} />
+            </svg>
+            <span class="worker-usage-hidden">${label}</span>
+            <span class="worker-usage-tooltip" aria-hidden="true">${description}</span>
+          </dt>
+          <dd>${value ?? html`<span aria-hidden="true">—</span><span class="worker-usage-hidden">Unavailable</span>`}</dd>
+        </div>`;
+      })}
     </dl>`;
 }

@@ -7,18 +7,18 @@ related_targets: ["plugins/mz-relay/src/mz_relay/ui/managed.js", "plugins/mz-rel
 
 ## Scope
 
-Mode: Operate. Refine the authenticated web UI across Dashboard, Relay, Board and Notes. The developer should be able to spot recent work and ticket progress quickly. Board and ticket links retain the selected project.
+Mode: Operate. Redesign the authenticated Dashboard, Relay, Board and Notes. Keep project scope on Board and ticket links.
 
 ## Direction contract
 
-**THESIS:** Recent work leads. Open with the project’s ticket stages, worker availability, and dispatch outcomes. Place the records that explain them immediately below.
+**THESIS:** Recent work leads. Open Dashboard with project progress and a dispatch list. A selected dispatch shows its ticket, sender, recipient, delivery, acknowledgment and pull receipt.
 
-**OWN-WORLD:** A navy masthead anchors the app. A blue-tinted project band holds the status breakdown, with neutral light and dark surfaces for the detailed work.
+**OWN-WORLD:** Agent Trace uses SGON.AI’s cool paper, bold Archivo headings, graphite rules and gold accents. The selected handoff sits on an ink surface. Gold picks out the current path and the active view. Status still has an icon and a label.
 
-**STORY:** Pick a project and read reports and dispatch receipts before opening worker tool details. Use ticket cards for progress and the agent graph for the current ticket, last tool, and job state. Keep IDs available for exact reference. Keep the disclosure trigger in place for keyboard use.
+**STORY:** Pick a project, select a dispatch and follow its ticket to Board. Open Team status for work previews and worker state. Use the top navigation to switch views or jump straight to Held for you. In Relay, select a message to see its route and body. Board uses stage columns and a ticket drawer. Notes uses a searchable list.
 
-**FIRST VIEWPORT:** Put the project heading, picker, and compact status breakdown above the content. Lead with recent activity, with Board context and team status in separate columns on wide desktop, a stacked right column on smaller desktop, and below the activity on narrow screens. In Relay, give messages the center column on desktop and the first position on narrow screens.
+**FIRST VIEWPORT:** Put the project picker and status breakdown above recent activity. On desktop, the dispatch list and selected handoff share the wide column, with Team status and Board context alongside. On narrow screens, activity comes before Team and Board context. In Relay, messages come before Agents, Held for you, and the inbox.
 
-**FORM:** Code-led extension. `seed: none (pinned)` “Activity first — recent work leads, with team status and Board context alongside”.
+**FORM:** Code-led replacement. `seed:1e86c45963ed6856`, round 1, “Agent Trace”.
 
-**FINISH:** unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+**FINISH:** Check signed-in views at 1280 px and 390 px, exercise keyboard navigation and verify delivered and acknowledged states. Record the shipped tokens in DESIGN.md and its sidecar.

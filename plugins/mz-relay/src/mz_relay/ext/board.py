@@ -40,7 +40,7 @@ _POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 class Board:
     name = "board"
-    schema_version = 10
+    schema_version = 11
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -78,6 +78,16 @@ class Board:
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_handoff_origins'"
             ).fetchone():
                 board_planner.migrate_origin(db)
+        if from_version < 11:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
+            if "archived" not in columns:
+                db.execute(
+                    "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (archived = 0 OR (archived = 1 AND state IN ('done', 'cancelled')))"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS tasks_archive ON tasks(project, n) WHERE archived = 1"
+            )
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -650,7 +660,7 @@ class Board:
     ) -> str:
         data.require(db, me, project, "read")
         state = args.optional_choice("state", data.STATES)
-        query = "SELECT * FROM tasks WHERE project = ?"
+        query = "SELECT * FROM tasks WHERE project = ? AND archived = 0"
         params: list[object] = [project]
         if state is not None:
             query += " AND state = ?"

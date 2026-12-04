@@ -3,7 +3,7 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.1-blue" alt="version 0.2.1">
+  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version 0.3.0">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
@@ -147,6 +147,8 @@ Runtime requirements: Linux, Python 3.12 or newer with the standard library only
 
 ## Install
 
+The [release page](https://github.com/DoctorMozg/mozg-ai-relay/releases/latest) provides a wheel for Python 3.12 or newer and a standalone `mz-relay` binary for x86-64 GNU/Linux. The standalone build is verified on glibc 2.39. See the [Managed Relay operator guide](plugins/mz-relay/docs/managed-relay.md) for team setup, Board routing, and recovery.
+
 Write the [roster](#roster) first, since it is the single source of identity. The examples below write `mz-relay` for the plugin's launcher, `plugins/mz-relay/bin/mz-relay`. Put it on `PATH` (a symlink to it works) or call it by path.
 
 ### Claude Code
@@ -239,7 +241,7 @@ After installing, run `mz-relay doctor`.
 
 If a session's MCP server serves the tools but the session hasn't registered, it tries to register again on each relay tool call until that succeeds (`LateRegistrationBackend`). The tool list is fixed when that MCP server initializes, so the session has the four core tools and no extension tools.
 
-Delivery into Codex goes through `codex queue` to the thread the roster names as `codex_thread`, independent of the session's MCP registration. A running Codex thread therefore receives peer messages once it is `/rename`d to that name and its agent is in the roster.
+Delivery into Codex goes through `codex queue` to the thread configured as `codex_thread` in the roster, independently of the session's MCP registration. Use `id:<native-codex-thread-uuid>` to keep routing stable across renames, or set a unique thread name with `/rename`.
 
 Changing `[extensions]` is different: it needs `mz-relay stop` and new sessions (see [Extensions](#extensions)).
 
@@ -303,7 +305,7 @@ codex_thread = "reviewer"
 | `cwd`               | no                    |                  | tells apart sessions that share a harness and config dir. Longest prefix wins |
 | `claude_config_dir` | claude only, required |                  | the account's `CLAUDE_CONFIG_DIR`                                             |
 | `codex_home`        | codex only            | `~/.codex`       | the account's `CODEX_HOME`                                                    |
-| `codex_thread`      | codex only, required  |                  | thread name set with `/rename`                                                |
+| `codex_thread`      | codex only, required  |                  | `id:<native-codex-thread-uuid>` or unique name set with `/rename`             |
 | `codex_bin`         | codex only            | `codex`          | absolute path or `PATH` name                                                  |
 
 A leading `~` expands against the passwd home. A session that matches no agent, or several equally, fails to register with `identity_unresolved` or `identity_ambiguous`. Set `relay_name` or `MZ_RELAY_NAME`, or give each agent a distinct `cwd`.
@@ -441,7 +443,7 @@ Every agent may message `user`, unheld. Such a message waits seven days for `mz-
 
 ```console
 $ mz-relay ui [--port N] [--no-open]
-mz-relay UI: http://127.0.0.1:41873/?token=...
+mz-relay UI: http://127.0.0.1:41873/
 Ctrl-C stops it.
 ```
 
@@ -462,20 +464,19 @@ The stream resumes from the browser's `Last-Event-ID`. When relayd's event buffe
 Security model, each item enforced in `ui_server.py`:
 
 - **Loopback only.** The listener is `127.0.0.1`. A request whose `Host` is not `127.0.0.1:<port>` or `localhost:<port>` gets 403, which stops DNS rebinding.
-- **One-time sign-in.** Each `mz-relay ui` run makes a fresh token (`secrets.token_urlsafe(32)`). Unless `--no-open` is given, the browser opens a launch page `<runtime dir>/ui-<pid>.html` (mode 0600, forwards to the token address, deleted on exit) rather than the address, so the token never appears in the browser's argv. Opening that address sets the cookie `mzr_ui_<port>` (`HttpOnly`, `SameSite=Strict`) and answers with a page that refreshes to `/`, which drops the token from the address bar and history. A redirect would not do: inside the navigation the `file://` launch page started, it counts as cross-site and the browser leaves the `Strict` cookie off it. Tokens are compared in constant time. The cookie name carries the port because cookies ignore ports.
-- **Signed in for everything else.** Pages, static files and the API answer 401 without the cookie.
+- **Automatic browser session.** Opening `/` directly serves the UI and establishes a per-run `mzr_ui_<port>` cookie with `HttpOnly` and `SameSite=Strict`. Direct navigation works after restarts. API and static requests require the cookie.
 - **POST checks.** `Origin` must equal `http://<Host>`, the content type must be `application/json`, and the body must be a JSON object of at most 64 KiB (65536 bytes). A failure is refused with 403, 415, 413 or 400.
 - **Response headers.** Every answer carries a CSP (`default-src 'self'`, `frame-ancestors 'none'`, `form-action 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. No CORS header is ever sent.
-- **No token in logs.** The access log keeps the method and path only, so the query string of the sign-in address is dropped.
+- **No token in logs.** The access log keeps the method and path only, so query parameters stay out of diagnostics.
 - **Static files.** Only plain names with a known suffix (`.html`, `.js`, `.css`, `.svg`) from the bundled `ui/` folder are served.
 
-The UI acts as the user, so the speed-bump caveat above covers it too. A local process of the same user that reads the 0600 launch page or the terminal output can sign in.
+The UI acts as the user, so the speed-bump caveat above covers it too. Anyone who can reach the loopback listener can open the UI.
 
 ## Inspecting: status, log, doctor
 
 ```console
 $ mz-relay status
-relayd pid 4242, protocol 1, version 0.2.1, 3 connection(s)
+relayd pid 4242, protocol 1, version 0.3.0, 3 connection(s)
 db: /home/u/.local/state/mz-relay/relay.db
 roster: /home/u/.config/mz-relay/roster.toml
 agents:
@@ -694,7 +695,7 @@ Logs are `relayd.log` and `hooks.log` in the state directory (`~/.local/state/mz
 One claim is open: whether Claude Code's in-session `/plugin install` or `/reload-plugins` brings the MCP server and the three hooks into a running session (see [Adding agents](#adding-agents-to-a-running-relay)). Three earlier claims were closed on 2026-11-15, after the `SessionStart` change in [Claude Code](#claude-code) (`make live-board` then passed 10 runs in a row):
 
 - **Late async `Stop` on Claude.** `make live-claude` replays the first turn's `Stop` with its `prompt_id` after the peer turn has replied, against the real transcript. The recorded turn end stays before the peer line and the gate denies `Write`. The same `Stop` replayed without `prompt_id` opens the gate. The replay sets the order; it does not make Claude Code run a `Stop` late on its own.
-- **Web UI launch and reconnect.** `make live-ui` (see [Development](#development)) drives the page in headless Chrome from the browser launch through a `relayd` restart. Its first run found that sign-in through the launch page never completed, because the redirect lost the `Strict` cookie. Sign-in now refreshes instead (see [Web UI](#web-ui)).
+- **Web UI launch and reconnect.** `make live-ui` (see [Development](#development)) drives the page in headless Chrome from the browser launch through a `relayd` restart. The browser establishes its session when it opens the page (see [Web UI](#web-ui)).
 - **Board lease in real time.** `tests/test_board.py` lets a 1-second lease lapse on the system clock inside a running relayd. The claim holds until relay activity arrives, then the task reopens. A fake clock covers the 30-minute value.
 
 ## Writing an extension

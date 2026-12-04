@@ -638,7 +638,7 @@ class ProjectControl:
             ).fetchall()
             tickets = db.execute(
                 "SELECT id,title,state,priority,assignee,designated_worker FROM tasks "
-                "WHERE project=? ORDER BY n DESC LIMIT ?",
+                "WHERE project=? AND archived=0 ORDER BY n DESC LIMIT ?",
                 (slug, limit),
             ).fetchall()
             reports = db.execute(

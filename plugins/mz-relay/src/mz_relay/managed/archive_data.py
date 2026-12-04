@@ -232,6 +232,7 @@ _TICKET_FIELDS = {
     "version": _integer(low=1),
     "created_at": _date,
     "updated_at": _date,
+    "archived": _integer(high=1),
 }
 _DEPENDENCY_FIELDS = {"task": _ticket_id, "depends_on": _ticket_id}
 _REPORT_FIELDS = {
@@ -276,6 +277,13 @@ def _row(raw: object, fields: Mapping[str, Predicate]) -> Row:
 
 def _rows(raw: object, fields: Mapping[str, Predicate]) -> list[Row]:
     return [_row(row, fields) for row in wire_items(raw)]
+
+
+def _archive_ticket(raw: object) -> Row:
+    ticket = _row({"archived": 0, **wire_object(raw)}, _TICKET_FIELDS)
+    if ticket["archived"] == 1 and ticket["state"] not in ("done", "cancelled"):
+        raise ValueError("archived ticket must be done or cancelled")
+    return ticket
 
 
 def _archive_worker(value: object) -> ArchiveWorker:
@@ -353,7 +361,7 @@ def _parse_payload(raw: object) -> ParsedArchive:
         "project": project,
         "workers": list(map(wire_object, wire_items(top["workers"]))),
         "grants": _rows(top["grants"], _GRANT_FIELDS),
-        "tickets": _rows(top["tickets"], _TICKET_FIELDS),
+        "tickets": [_archive_ticket(ticket) for ticket in wire_items(top["tickets"])],
         "dependencies": _rows(top["dependencies"], _DEPENDENCY_FIELDS),
         "reports": _rows(top["reports"], _REPORT_FIELDS),
         "notes": _rows(top["notes"], _NOTE_FIELDS),
@@ -466,12 +474,15 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
     tickets = _select(
         db,
         "SELECT id,n,title,body,acceptance,state,priority,creator,designated_worker,"
-        "version,created_at,updated_at FROM tasks WHERE project=? ORDER BY n",
+        "version,created_at,updated_at,archived FROM tasks WHERE project=? ORDER BY n",
         project,
     )
     for ticket in tickets:
         if ticket["state"] == "in_progress":
             ticket["state"] = "open"
+        if ticket["archived"] == 0:
+            # Keep exports without archived tickets readable by older Relay versions.
+            ticket.pop("archived")
     if db.execute(
         "SELECT 1 FROM task_deps d JOIN tasks t ON t.id=d.task"
         " JOIN tasks p ON p.id=d.depends_on WHERE t.project=? AND p.project<>t.project LIMIT 1",
@@ -1076,8 +1087,8 @@ def restore_board(
             clean = {**row, "state": "open"} if row["state"] == "in_progress" else row
             db.execute(
                 "INSERT INTO tasks(project,id,n,title,body,acceptance,state,priority,creator,"
-                " designated_worker,version,created_at,updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " designated_worker,version,created_at,updated_at,archived)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (slug, *_values(clean, _TICKET_FIELDS)),
             )
         db.executemany(

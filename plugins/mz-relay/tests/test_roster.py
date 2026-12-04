@@ -99,6 +99,14 @@ class TestExample:
 
 
 class TestValidation:
+    def test_explicit_empty_roster_keeps_extensions(self) -> None:
+        roster = parse_roster(
+            versioned('[agents]\n[extensions]\nenabled = ["board", "notes"]\n'),
+            pw_home=PW_HOME,
+        )
+        assert not roster.agents
+        assert set(roster.extensions) == {"board", "notes"}
+
     @pytest.mark.parametrize(
         ("text", "key"),
         [

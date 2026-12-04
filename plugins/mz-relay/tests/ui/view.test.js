@@ -380,14 +380,14 @@ test("worker usage requires a sample and marks only observed context and model a
     input_tokens: null, output_tokens: "0", context_current: false,
   };
   const facts = WorkerUsage({ usage, online: true }).props.children.map(
-    (row) => row.props.children.map((cell) => cell.props.children),
+    (row) => row.props["aria-label"],
   );
   assert.deepEqual(facts, [
-    ["Last seen model", "model"],
-    ["Last seen context", "0"],
-    ["Context capacity", "Unavailable"],
-    ["Lifetime input tokens", "Unavailable"],
-    ["Lifetime output tokens", "0"],
+    "Last seen model: model",
+    "Last seen context: 0",
+    "Context capacity: Unavailable",
+    "Lifetime input tokens: Unavailable",
+    "Lifetime output tokens: 0",
   ]);
 });
 

@@ -19,6 +19,7 @@ from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import LEASE_S
 from mz_relay.human_decisions import DecisionAnswer, DecisionRequest
 from mz_relay.ids import new_id
+from mz_relay.managed.driver import wire_object
 from mz_relay.paths import Paths
 from mz_relay.service import ConnState
 from relay_rig import (
@@ -31,6 +32,7 @@ from relay_rig import (
     running_daemon,
     wait_until,
 )
+from test_managed_control import rows
 
 REVIEWER = """
 [agents.dave]
@@ -171,6 +173,110 @@ class TestPosting:
 
         assert b.refused("alice", "post", project="web", **TASK).code == "cap_reached"
         assert b.post("bob") == "web-3"
+
+
+class TestTaskArchive:
+    def test_existing_ticket_stays_visible_when_the_archive_column_is_added(self) -> None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            Board().migrate(db, 0)
+            db.execute("DROP INDEX tasks_archive")
+            db.execute("ALTER TABLE tasks DROP COLUMN archived")
+            db.execute("INSERT INTO projects VALUES ('web', 'Website', 'write', 0, 1)")
+            db.execute(
+                "INSERT INTO tasks (id, project, n, title, body, acceptance, state, creator, "
+                "created_at, updated_at) VALUES ('web-1', 'web', 1, 'Fix login', 'Body', "
+                "'Acceptance', 'done', 'alice', 1, 2)"
+            )
+            board_data.add_event(db, "web-1", 2, "bob", "approve")
+
+            Board().migrate(db, 10)
+
+            assert db.execute("SELECT id, state, archived FROM tasks").fetchall() == [
+                ("web-1", "done", 0)
+            ]
+            assert db.execute("SELECT task, actor, kind FROM task_events").fetchall() == [
+                ("web-1", "bob", "approve")
+            ]
+
+    def test_archive_preserves_history_and_completed_dependencies(self, b: BoardRig) -> None:
+        finished = b.post()
+        dependent = b.post(depends_on=[finished])
+        cancelled = b.post()
+        b.human("move", id=finished, state="done")
+        b.human("cancel", id=cancelled, reason="No longer needed")
+        cli = b.rig.hello(client="cli")
+
+        def action(name: str, **args: object) -> dict[str, object]:
+            return b.rig.call(cli, "ext_human", ext="board", action=name, args=args)
+
+        for ticket in (finished, cancelled):
+            action("archive_task", id=ticket)
+            action("archive_task", id=ticket)
+        assert [task["id"] for task in rows(action("overview"), "tasks")] == [dependent]
+        hidden = action("overview", project="web", archived=True)
+        assert [(task["id"], task["state"]) for task in rows(hidden, "tasks")] == [
+            (finished, "done"),
+            (cancelled, "cancelled"),
+        ]
+        assert finished not in b.text("bob", "list", project="web", state="done")
+        assert f"{dependent} [open, ready]" in b.text("bob", "list", project="web")
+        assert "Archived" in b.text("bob", "get", id=finished)
+        detail = action("task", id=cancelled)
+        assert wire_object(detail["task"])["archived"] is True
+        assert [(event["kind"], event["note"]) for event in rows(detail, "events")][-2:] == [
+            ("cancelled", "No longer needed"),
+            ("archived", None),
+        ]
+
+        with pytest.raises(RelayError, match="restore") as blocked:
+            action("move", id=finished, state="open")
+        assert blocked.value.code == "conflict"
+        action("restore_task", id=cancelled)
+        action("restore_task", id=cancelled)
+        restored = action("task", id=cancelled)
+        restored_task = wire_object(restored["task"])
+        assert restored_task["archived"] is False
+        assert restored_task["state"] == "cancelled"
+        assert [event["kind"] for event in rows(restored, "events")].count("restored") == 1
+
+    @pytest.mark.parametrize("state", ["open", "in_progress", "review"])
+    def test_archive_refuses_active_tasks(self, b: BoardRig, state: str) -> None:
+        ticket = b.post()
+        b.human("move", id=ticket, state=state)
+
+        with pytest.raises(RelayError, match="done or cancelled") as refused:
+            b.human("archive_task", id=ticket)
+
+        assert refused.value.code == "conflict"
+        assert b.state(ticket) == state
+
+    def test_archive_page_can_continue_after_its_cursor_is_restored(self, b: BoardRig) -> None:
+        for _ in range(101):
+            ticket = b.post()
+            b.human("move", id=ticket, state="done")
+            b.human("archive_task", id=ticket)
+
+        cli = b.rig.hello(client="cli")
+
+        def page(**args: object) -> dict[str, object]:
+            return b.rig.call(
+                cli,
+                "ext_human",
+                ext="board",
+                action="overview",
+                args={"project": "web", "archived": True, **args},
+            )
+
+        first = page()
+        assert [task["id"] for task in rows(first, "tasks")] == [
+            f"web-{number}" for number in range(1, 101)
+        ]
+        cursor = first["next_cursor"]
+        assert cursor == "web-100"
+        b.human("restore_task", id=cursor)
+        second = page(after=cursor)
+        assert [task["id"] for task in rows(second, "tasks")] == ["web-101"]
+        assert second["next_cursor"] is None
 
 
 class TestReadyQueue:

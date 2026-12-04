@@ -529,6 +529,8 @@ class ManagedSupervisor:
             or (
                 usage.input_tokens is None
                 and usage.output_tokens is None
+                and usage.context_tokens is None
+                and usage.context_capacity is None
                 and not usage.input_incomplete
                 and not usage.output_incomplete
             )
@@ -537,7 +539,7 @@ class ManagedSupervisor:
         ):
             return
         try:
-            self.records.record_usage(ref, native, usage)
+            self.records.record_usage(ref, native, usage, now=self.deps.now(), model=state.model)
         except RelayError as exc:
             log.warning("could not record token usage for %s: %s", ref.worker_id, exc.code)
 

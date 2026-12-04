@@ -68,7 +68,7 @@ def decision_ui(
         assert UI_OPERATOR_PROOF not in ui.stdout.read_text()
         stderr = ui.stderr.read_text()
         assert UI_OPERATOR_PROOF not in stderr
-        assert ui.token not in stderr
+        assert ui.browser.cookie.partition("=")[2] not in stderr
     else:
         ui.assert_clean_logs()
 

@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
-from mz_relay.extensions import BOARD_RESERVATION_ACTIONS
+from mz_relay.extensions import BOARD_OPERATOR_PROOF_ACTIONS
 from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
@@ -40,6 +40,7 @@ _MANAGED_BODY_BUDGETS = {"restore": RESTORE_BODY_BYTES, "team_save": MAX_LINE_BY
 MANAGED_PATH = "/api/managed"
 USAGE_PATH = "/api/usage"
 WORK_PATH = "/api/work"
+DASHBOARD_PATH = "/api/dashboard"
 MANAGED_ACTIONS = frozenset(
     {
         "create",
@@ -87,6 +88,7 @@ CONTENT_TYPES = {
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
 }
 ERROR_STATUS = {
     "bad_token": HTTPStatus.FORBIDDEN,
@@ -100,14 +102,6 @@ ERROR_STATUS = {
     "archive_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
     "restore_outcome_unknown": HTTPStatus.GATEWAY_TIMEOUT,
 }
-SIGNED_IN = (
-    '<!doctype html><meta charset=utf-8><meta http-equiv="refresh" content="0;url=/">'
-    "<title>mz-relay</title>"
-)
-NOT_SIGNED_IN = (
-    "<!doctype html><meta charset=utf-8><title>mz-relay</title>"
-    "<p>Open the address that <code>mz-relay ui</code> printed in its terminal.</p>"
-)
 
 
 class RelayCalls(Protocol):
@@ -167,7 +161,7 @@ class UiServer(http.server.ThreadingHTTPServer):
         return int(self.server_address[1])
 
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.port}/?token={self.cfg.token}"
+        return f"http://127.0.0.1:{self.port}/"
 
     def shutdown(self) -> None:
         self.stopping.set()
@@ -180,7 +174,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     sys_version = ""
 
     def log_message(self, format: str, *args: object) -> None:
-        # The default line holds the request target, and with it the token on sign-in.
+        # Keep query parameters out of diagnostics.
         log.debug("%s %s", self.command, urlsplit(self.path).path)
 
     def do_GET(self) -> None:
@@ -193,7 +187,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         target = urlsplit(self.path)
         try:
             self._check_host()
-            keep_blank = target.path in {MANAGED_PATH, WORK_PATH, USAGE_PATH}
+            keep_blank = target.path in {MANAGED_PATH, WORK_PATH, USAGE_PATH, DASHBOARD_PATH}
             route(target.path, parse_qs(target.query, keep_blank_values=keep_blank))
         except _Refused as exc:
             log.info("refused %s %s: %s", self.command, target.path, exc.message)
@@ -223,30 +217,39 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         )
 
     def _get(self, path: str, query: dict[str, list[str]]) -> None:
-        if path == "/" and "token" in query:
-            self._sign_in(query["token"][0])
+        if path == "/":
+            if self.headers.get("Sec-Fetch-Dest") not in {None, "document"} or (
+                self.headers.get("Sec-Fetch-Mode") not in {None, "navigate"}
+            ):
+                raise _Refused(HTTPStatus.FORBIDDEN, "open the UI as a page")
+            self._static("index.html", start_session=not self._signed_in())
             return
         if not self._signed_in():
-            if path == "/":
-                self._send(HTTPStatus.UNAUTHORIZED, NOT_SIGNED_IN.encode(), CONTENT_TYPES[".html"])
-                return
             raise _Refused(HTTPStatus.UNAUTHORIZED, "not signed in")
-        if path == "/":
-            self._static("index.html")
-        elif path.startswith("/static/"):
+        if path.startswith("/static/"):
             self._static(path.removeprefix("/static/"))
         elif path == "/api/state":
             self._json(HTTPStatus.OK, self._state())
+        elif path == DASHBOARD_PATH:
+            if query.keys() - {"project", "hours"} or any(
+                len(values) != 1 or not values[0] for values in query.values()
+            ):
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid dashboard query")
+            hours = _one(query, "hours") or "168"
+            if hours not in {"24", "168", "720"}:
+                raise _Refused(HTTPStatus.BAD_REQUEST, "invalid dashboard range")
+            args: dict[str, object] = {"hours": int(hours)}
+            if project := _one(query, "project"):
+                args["project"] = project
+            self._json(HTTPStatus.OK, self._relay("dashboard_stats", args))
         elif path == USAGE_PATH:
             names = query.get("worker_id", [])
-            invalid = any(
-                not name.startswith(MANAGED_PREFIX) or not NAME_RE.fullmatch(name) for name in names
-            )
+            invalid = any(not NAME_RE.fullmatch(name) for name in names)
             if query.keys() - {"worker_id"} or len(names) > 4 * USAGE_PAGE_LIMIT or invalid:
                 raise _Refused(HTTPStatus.BAD_REQUEST, "invalid telemetry worker IDs")
             self._json(HTTPStatus.OK, {"usage": self._agent_usage(list(dict.fromkeys(names)))})
         elif path == "/api/log":
-            args: dict[str, object] = {"limit": _limit(_one(query, "limit"))}
+            args = {"limit": _limit(_one(query, "limit"))}
             context = _one(query, "context")
             if context:
                 args["context_id"] = context
@@ -310,7 +313,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             args = {"ext": ext, "action": action, "args": body}
             relay = (
                 self._operator_relay
-                if ext == "board" and action in BOARD_RESERVATION_ACTIONS
+                if ext == "board" and action in BOARD_OPERATOR_PROOF_ACTIONS
                 else self._relay
             )
             self._json(HTTPStatus.OK, relay("ext_human", args))
@@ -338,24 +341,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if "operator_credential" in args:
             raise _Refused(HTTPStatus.BAD_REQUEST, "invalid managed UI arguments")
         self._json(HTTPStatus.OK, call(action, args))
-
-    def _sign_in(self, offered: str) -> None:
-        if not hmac.compare_digest(offered.encode(), self.server.cfg.token.encode()):
-            raise _Refused(HTTPStatus.UNAUTHORIZED, "wrong token")
-        log.info("browser signed in to the UI")
-        # A 303 here, inside the launch page's cross-site navigation, would arrive without the
-        # Strict cookie. A refresh is same-origin and replaces the token entry in the history.
-        body = SIGNED_IN.encode()
-        self.send_response(HTTPStatus.OK)
-        self.send_header(
-            "Set-Cookie",
-            f"{self.server.cookie}={self.server.cfg.token}; HttpOnly; SameSite=Strict; Path=/",
-        )
-        self.send_header("Content-Type", CONTENT_TYPES[".html"])
-        self.send_header("Content-Length", str(len(body)))
-        self._security_headers()
-        self.end_headers()
-        self.wfile.write(body)
 
     def _read_json(self, budget: int = MAX_BODY_BYTES) -> dict[str, object]:
         if self.headers.get_content_type() != "application/json":
@@ -414,19 +399,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         raise RelayError("state_unstable", "relay state changed during each snapshot read")
 
     def _agent_usage(self, names: list[str]) -> dict[str, object]:
-        call = self.server.cfg.managed
-        if call is None:
-            return {}
         usage: dict[str, object] = {}
-        for offset in range(0, len(names), USAGE_PAGE_LIMIT):
-            batch = names[offset : offset + USAGE_PAGE_LIMIT]
-            try:
-                page = call("usage", {"worker_ids": batch}).get("usage")
-            except RelayError as exc:
-                log.debug("signed-in agent telemetry unavailable: %s", exc.code)
+        managed = [name for name in names if name.startswith(MANAGED_PREFIX)]
+        static = [name for name in names if not name.startswith(MANAGED_PREFIX)]
+        for scope, call, action, field in (
+            (managed, self.server.cfg.managed, "usage", "worker_ids"),
+            (static, self._relay, "static_usage", "agent_ids"),
+        ):
+            if call is None:
                 continue
-            if isinstance(page, dict):
-                usage.update({worker: page[worker] for worker in batch if worker in page})
+            for offset in range(0, len(scope), USAGE_PAGE_LIMIT):
+                batch = scope[offset : offset + USAGE_PAGE_LIMIT]
+                try:
+                    page = call(action, {field: batch}).get("usage")
+                except RelayError as exc:
+                    log.debug("signed-in agent telemetry unavailable: %s", exc.code)
+                    continue
+                if isinstance(page, dict):
+                    usage.update({name: page[name] for name in batch if name in page})
         return usage
 
     def _events(self) -> None:
@@ -506,7 +496,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(frame.encode())
         self.wfile.flush()
 
-    def _static(self, name: str) -> None:
+    def _static(self, name: str, *, start_session: bool = False) -> None:
         # Only plain names in the bundled folder; no slashes, so no path can climb out of it.
         suffix = name[name.rfind(".") :] if "." in name else ""
         if "/" in name or name.startswith(".") or suffix not in CONTENT_TYPES:
@@ -514,13 +504,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         item = self.server.cfg.static / name
         if not item.is_file():
             raise _Refused(HTTPStatus.NOT_FOUND, f"no static file {name}")
-        self._send(HTTPStatus.OK, item.read_bytes(), CONTENT_TYPES[suffix])
+        self._send(
+            HTTPStatus.OK, item.read_bytes(), CONTENT_TYPES[suffix], start_session=start_session
+        )
 
     def _json(self, status: HTTPStatus, payload: Mapping[str, object]) -> None:
         self._send(status, json.dumps(payload).encode(), "application/json")
 
-    def _send(self, status: HTTPStatus, body: bytes, content_type: str) -> None:
+    def _send(
+        self, status: HTTPStatus, body: bytes, content_type: str, *, start_session: bool = False
+    ) -> None:
         self.send_response(status)
+        if start_session:
+            self.send_header(
+                "Set-Cookie",
+                f"{self.server.cookie}={self.server.cfg.token}; HttpOnly; SameSite=Strict; Path=/",
+            )
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self._security_headers()
@@ -553,7 +552,7 @@ def _error_body(exc: RelayError) -> dict[str, object]:
 
 
 def write_launch_page(directory: Path, url: str) -> Path:
-    """A 0600 page that forwards to url; opening it keeps the token out of the browser's argv."""
+    """Write the local browser launch page."""
     page = directory / f"ui-{os.getpid()}.html"
     html = f'<!doctype html><meta charset=utf-8><meta http-equiv="refresh" content="0;url={url}">'
     fd = os.open(page, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

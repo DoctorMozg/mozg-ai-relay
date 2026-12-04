@@ -28,6 +28,22 @@ def codex_home(tmp_path: Path) -> Path:
 
 
 class TestResolveThread:
+    def test_uuid_stays_bound_after_a_rename(self, codex_home: Path) -> None:
+        thread_id = "019a0000-0000-7000-8000-000000000001"
+        write_index(codex_home, {**OLD, "id": thread_id}, NEW, {**OTHER, "id": thread_id})
+
+        assert resolve_thread(codex_home, f"id:{thread_id}") == CodexThread(
+            id=thread_id, name="other", updated_at=OTHER["updated_at"]
+        )
+
+    def test_missing_uuid_does_not_match_another_threads_title(self, codex_home: Path) -> None:
+        thread_id = "019a0000-0000-7000-8000-000000000001"
+        write_index(codex_home, {**NEW, "thread_name": thread_id})
+
+        with pytest.raises(CodexThreadMissing, match="no Codex thread with ID"):
+            resolve_thread(codex_home, f"id:{thread_id}")
+        assert resolve_thread(codex_home, thread_id).id == NEW["id"]
+
     def test_a_single_match_is_that_thread(self, codex_home: Path) -> None:
         write_index(codex_home, OLD, OTHER)
 

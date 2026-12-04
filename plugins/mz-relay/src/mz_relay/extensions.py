@@ -35,6 +35,7 @@ BOARD_RESERVATION_ACTIONS = frozenset(
         "repair_managed_reservation",
     }
 )
+BOARD_OPERATOR_PROOF_ACTIONS = BOARD_RESERVATION_ACTIONS | {"archive_task", "restore_task"}
 CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS mz_ext_cursor("
     "id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"

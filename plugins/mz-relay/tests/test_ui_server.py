@@ -171,7 +171,7 @@ def test_work_pages_require_sign_in_and_read_the_latest_report(work_ui: Ui) -> N
     agent, token = ui.agent("carol")
     assert ui.request("GET", "/api/work").status == 401
     assert ui.request("GET", "/api/work?after=bob").status == 401
-    signed_in = ui.request("GET", f"/?token={ui.server.cfg.token}")
+    signed_in = ui.request("GET", "/")
     assert signed_in.status == 200
     cookie = (signed_in.getheader("Set-Cookie") or "").split(";")[0]
     signed_in.read()
@@ -199,40 +199,35 @@ def test_work_pages_reject_bad_queries(work_ui: Ui, query: str) -> None:
     assert work_ui.get(f"/api/work?{query}").status == 400
 
 
-REFRESH_TO_ROOT = b'<meta http-equiv="refresh" content="0;url=/">'
-
-
-class TestSignIn:
-    def test_the_token_trades_for_a_strict_httponly_cookie_and_leaves_the_address(
-        self, ui: Ui
-    ) -> None:
-        resp = ui.request("GET", f"/?token={ui.server.cfg.token}")
+class TestBrowserSession:
+    def test_root_serves_the_app_and_sets_a_strict_httponly_cookie(self, ui: Ui) -> None:
+        resp = ui.request(
+            "GET",
+            "/",
+            headers={
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Dest": "document",
+            },
+        )
 
         cookie = resp.getheader("Set-Cookie") or ""
-        # A same-origin refresh, not a 303: a redirect in a navigation the file:// launch page
-        # started is cross-site, so the browser would leave the Strict cookie off it.
         assert resp.status == 200
-        assert REFRESH_TO_ROOT in resp.read()
+        assert b"/static/app.js" in resp.read()
         assert cookie.startswith(f"mzr_ui_{ui.server.port}=")
         assert {"HttpOnly", "SameSite=Strict", "Path=/"} <= {
             part.strip() for part in cookie.split(";")
         }
+        assert (
+            ui.request("GET", "/api/state", headers={"Cookie": cookie.split(";")[0]}).status == 200
+        )
+        assert ui.request("GET", "/api/state").status == 401
 
-    def test_a_wrong_token_is_refused(self, ui: Ui) -> None:
-        resp = ui.request("GET", "/?token=" + "x" * 43)
+    @pytest.mark.parametrize(("dest", "mode"), [("iframe", "navigate"), ("empty", "cors")])
+    def test_embedded_requests_do_not_start_a_session(self, ui: Ui, dest: str, mode: str) -> None:
+        resp = ui.request("GET", "/", headers={"Sec-Fetch-Dest": dest, "Sec-Fetch-Mode": mode})
 
-        assert resp.status == 401
+        assert resp.status == 403
         assert resp.getheader("Set-Cookie") is None
-
-    def test_without_the_cookie_the_page_says_where_to_sign_in_and_the_api_refuses(
-        self, ui: Ui
-    ) -> None:
-        page = ui.request("GET", "/")
-        api = ui.request("GET", "/api/state")
-
-        assert page.status == 401
-        assert b"mz-relay ui" in page.read()
-        assert api.status == 401
 
     def test_a_cookie_named_for_another_port_does_not_sign_in(self, ui: Ui) -> None:
         other = f"mzr_ui_{ui.server.port + 1}={ui.server.cfg.token}"
@@ -242,7 +237,7 @@ class TestSignIn:
     def test_the_token_is_never_logged(self, ui: Ui, caplog: pytest.LogCaptureFixture) -> None:
         caplog.set_level(logging.DEBUG)
 
-        ui.request("GET", f"/?token={ui.server.cfg.token}").read()
+        ui.request("GET", "/").read()
         ui.get("/api/state").read()
 
         assert ui.server.cfg.token not in caplog.text
@@ -607,7 +602,7 @@ class TestUiCommand:
     def test_the_launch_page_is_owner_only_and_forwards_to_the_address(
         self, tmp_path: Path
     ) -> None:
-        url = "http://127.0.0.1:5/?token=abc"
+        url = "http://127.0.0.1:5/"
 
         page = write_launch_page(tmp_path, url)
 

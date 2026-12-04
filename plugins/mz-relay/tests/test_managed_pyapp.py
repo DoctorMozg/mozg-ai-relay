@@ -1218,7 +1218,7 @@ def ui_cookies(wires: list[Wire]) -> set[str]:
     cookies = set()
     streams = tcp_streams(wires)
     for (client, server), request in streams.items():
-        if not request.startswith(b"GET /?token="):
+        if not request.startswith((b"GET / HTTP/", b"GET /?token=")):
             continue
         response = streams.get((server, client), b"")
         if response.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 ")):
