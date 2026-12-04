@@ -321,14 +321,36 @@ class ManagedSupervisor:
             state = None
         if state is not None:
             if state.phase in _STOPPED:
-                self._record_usage(row, state)
                 process = state.native_process
                 if process is not None and not _confirmed_dead(process):
+                    self._record_usage(row, state)
                     self._probes.pop(ref, None)
                     self._fail(
                         project, row, "native_transport_unresolved", row.attempt.process_state
                     )
                 else:
+                    native, owner = state.native, state.keeper
+                    if (
+                        row.attempt.native_state is NativeSessionState.UNBOUND
+                        and state.phase in (KeeperPhase.EXITED, KeeperPhase.STOPPED)
+                        and native is not None
+                        and owner is not None
+                        and native.pid == (process.pid if process is not None else None)
+                    ):
+                        # Bind first so reconciliation can resume after an interrupted ledger write.
+                        bound = replace(
+                            row,
+                            keeper_pid=owner.pid,
+                            attempt=replace(
+                                row.attempt,
+                                native_state=NativeSessionState.BOUND,
+                                native_session_id=native.reference,
+                            ),
+                        )
+                        if not self._save(project, row, bound):
+                            return
+                        row = bound
+                    self._record_usage(row, state)
                     self._fail(project, row, state.phase, ProcessState.EXITED)
                 return
             owner, native = state.keeper, state.native

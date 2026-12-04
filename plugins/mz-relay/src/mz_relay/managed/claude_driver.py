@@ -30,6 +30,7 @@ from mz_relay.managed.driver import (
     NativeSession,
     ProbeRequest,
     UsageSnapshot,
+    incomplete_usage,
     safe_identifier,
     usage_count,
     wire_object,
@@ -217,7 +218,11 @@ class _Stream:
         except OSError:
             log.debug("Claude native output closed during read")
         else:
-            self.output_drained = complete
+            with self.state:
+                turn = self.turn
+                if self.identity_verified and turn is not None and turn.replayed and not turn.done:
+                    self.usage = incomplete_usage(self.usage)
+                self.output_drained = complete
         finally:
             with self.state:
                 self.closed = True
@@ -246,8 +251,12 @@ class _Stream:
         if turn is None or frame.get("parent_tool_use_id") is not None:
             return
         if kind == "user" and frame.get("isReplay") is True and frame.get("uuid") == turn.token:
-            if not turn.replayed and turn.on_accept is not None:
-                turn.on_accept()
+            if not turn.replayed:
+                # A result seen before acceptance could not contribute a verified delta.
+                if turn.done and self.identity_verified:
+                    self.usage = incomplete_usage(self.usage)
+                if turn.on_accept is not None:
+                    turn.on_accept()
             turn.replayed = True
             return
         if turn.done:

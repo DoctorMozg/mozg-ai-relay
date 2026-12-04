@@ -701,6 +701,40 @@ def test_inspect_empty_delta_leaves_usage_unknown(
         assert driver.inspect(stream.reference).usage is None
 
 
+@pytest.mark.parametrize("last_result", ["exact", "missing", "foreign", "unaccepted", "early"])
+def test_clean_eof_finalizes_accepted_turn_usage(
+    usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream], last_result: str
+) -> None:
+    driver, stream = usage_stream
+    with stream.state:
+        stream.identity_verified = True
+        first = _usage_result(stream)
+        _ack_usage_turn(stream, first)
+        stream._observe(first)
+        last = _usage_result(stream)
+        if last_result == "early":
+            stream._observe(last)
+        if last_result != "unaccepted":
+            _ack_usage_turn(stream, last)
+        if last_result == "exact":
+            stream._observe(last)
+        elif last_result == "foreign":
+            stream._observe({**last, "session_id": "foreign"})
+
+    stream.close_input()
+    stream.process.wait(timeout=2)
+    assert driver.drain_usage(stream.reference, 2)
+    usage = driver.inspect(stream.reference).usage
+    if last_result == "exact":
+        assert usage == UsageSnapshot(68, 44, None, 200000)
+    elif last_result == "unaccepted":
+        assert usage == UsageSnapshot(34, 22, None, 200000)
+    else:
+        assert usage == UsageSnapshot(
+            context_capacity=200000, input_incomplete=True, output_incomplete=True
+        )
+
+
 @pytest.mark.parametrize("missing_field", ["result_index", "model_usage_since_last_result"])
 def test_inspect_unusable_result_preserves_turn_completion(
     usage_stream: tuple[claude_driver.ClaudeDriver, claude_driver._Stream],

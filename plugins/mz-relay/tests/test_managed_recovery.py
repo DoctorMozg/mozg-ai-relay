@@ -36,6 +36,7 @@ from test_managed_identity import managed_rig as managed_rig
 from test_managed_routing import configure_dispatch
 
 if TYPE_CHECKING:
+    from mz_relay.managed.attempts import AttemptStatus
     from mz_relay.managed.supervisor import ManagedSupervisor
 
 
@@ -221,6 +222,67 @@ def test_recovery_records_final_usage_only_from_same_keeper_and_native(
     assert recovered.status("first")[0].attempt.process_state is (
         ProcessState.EXITED if foreign is None else ProcessState.RUNNING
     )
+
+
+@pytest.mark.parametrize("phase", [KeeperPhase.EXITED, KeeperPhase.STOPPED])
+@pytest.mark.parametrize("case", ["clean", "incomplete", "foreign", "unverified", "wrong-pid"])
+def test_terminal_before_running_reconciliation(
+    runtime: Runtime, phase: KeeperPhase, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make, _, keepers, _, _ = runtime
+    supervisor = make()
+    supervisor.start_team("first", 0, operation_id="start-first", scope=SCOPE)
+    supervisor.reconcile("first")
+    ref, keeper = next(iter(keepers.items()))
+    before = supervisor.status("first")[0].attempt
+    assert before.process_state is ProcessState.STARTING
+    assert before.native_session_id is None
+    owner = keeper.state.keeper
+    assert owner is not None
+    dead = replace(owner, birth_ticks=owner.birth_ticks + 1)
+    native = NativeSession("same-session", dead.pid + (case == "wrong-pid"))
+    usage = (
+        UsageSnapshot(input_incomplete=True, output_incomplete=True)
+        if case == "incomplete"
+        else UsageSnapshot(31, 7)
+    )
+    keeper.state = replace(
+        keeper.state,
+        attempt=AttemptRef.fresh(ref.worker_id) if case == "foreign" else ref,
+        phase=phase,
+        native=native,
+        native_process=dead,
+        keeper=None if case == "unverified" else owner,
+        usage=usage,
+    )
+
+    verified = case in {"clean", "incomplete"}
+    if verified:
+        transition = supervisor.attempts.transition
+
+        def interrupted(old: AttemptStatus, new: AttemptStatus, now: float) -> bool:
+            if new.attempt.process_state is ProcessState.EXITED:
+                return False
+            return transition(old, new, now)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(supervisor.attempts, "transition", interrupted)
+            supervisor.reconcile("first")
+        assert supervisor.status("first")[0].attempt.process_state is ProcessState.STARTING
+        assert supervisor.records.lifetime_usage(ref.worker_id) == usage
+
+    for _ in range(2):
+        recovered = make()
+        recovered.reconcile("first")
+        after = recovered.status("first")[0].attempt
+        if not verified:
+            assert after.native_session_id is None
+            assert recovered.records.lifetime_usage(ref.worker_id) == UsageSnapshot()
+        else:
+            assert after.native_session_id == native.reference
+            assert after.process_state is ProcessState.EXITED
+            assert recovered.records.lifetime_usage(ref.worker_id) == usage
+        assert keeper.starts == 1
 
 
 def test_reconcile_records_usage_from_the_bound_keeper_session(runtime: Runtime) -> None:
