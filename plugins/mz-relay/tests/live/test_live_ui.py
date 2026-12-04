@@ -9,6 +9,7 @@ import pty
 import secrets
 import signal
 import subprocess
+import time
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +19,9 @@ import pytest
 from cdp_pipe import HeadlessChrome
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
+from mz_relay.human_decisions import DecisionAnswer, DecisionRequest
 from mz_relay.ids import new_id
+from mz_relay.store import Store
 from relay_rig import BIN, daemon_pid, paths_in, pull_roster, stop_daemon, wait_until
 from test_ui_server import Ui
 from test_ui_server import work_ui as work_ui
@@ -116,6 +119,12 @@ def test_the_ui_opens_signs_in_and_reconnects_after_a_relayd_restart(
 
         show_tab(chrome, "board")
         assert wait_until(lambda: chrome.evaluate(BOARD_READS) == 1, START_S, POLL_S)
+        decision_reads = (
+            "performance.getEntriesByName(location.origin + '/api/managed/decision_list').length"
+        )
+        assert wait_until(lambda: chrome.evaluate(f"{decision_reads} > 0") is True, START_S)
+        prior_decision_reads = chrome.evaluate(decision_reads)
+        assert isinstance(prior_decision_reads, int)
 
         before = daemon_pid(paths.socket)
         stop_daemon(paths.socket)
@@ -124,6 +133,9 @@ def test_the_ui_opens_signs_in_and_reconnects_after_a_relayd_restart(
         # page says "live" only after that relayd has answered.
         assert wait_until(lambda: chrome.evaluate(STREAM) == "live", START_S, POLL_S)
         assert wait_until(lambda: chrome.evaluate(work_reads) == 2, START_S, POLL_S)
+        assert wait_until(
+            lambda: chrome.evaluate(f"{decision_reads} > {prior_decision_reads}") is True, START_S
+        )
         assert chrome.evaluate(BOARD_READS) == 1
         after = daemon_pid(paths.socket)
         assert after not in (None, before), f"relayd pid {before} -> {after}"
@@ -198,3 +210,189 @@ def test_work_report_reaches_both_agent_views_and_managed_rows(
         assert not shows(chrome, "Offline", row_report)
         agent.close()
         assert wait_until(lambda: shows(chrome, "Offline", row_report), 5)
+
+
+@pytest.mark.live_ui
+def test_held_decision_appears_in_browser_after_requester_disconnects(
+    chrome_bin: str, work_ui: Ui, tmp_path: Path
+) -> None:
+    with contextlib.closing(
+        work_ui.post("/api/ext/board/create_project", {"name": "team", "default_access": "write"})
+    ) as created:
+        assert created.status == 200
+    requester, token = work_ui.agent("alice")
+    requester.call(
+        "ext_call",
+        {
+            "token": token,
+            "tool": "board_post",
+            "args": {
+                "project": "team",
+                "title": "Release candidate",
+                "body": "Review the candidate",
+                "acceptance": "Record the release decision.",
+            },
+        },
+    )
+    requester.close()
+    legacy_hold = work_ui.agent_send("carol", "alice")
+    work_ui.clients[-1].close()
+
+    approval: Mapping[str, object] = {
+        "operation_id": "release",
+        "kind": "approval",
+        "question": "Deploy this revision?",
+    }
+    requests: list[Mapping[str, object]] = [
+        approval,
+        {
+            "operation_id": "color",
+            "kind": "choice",
+            "question": "Which color?",
+            "choices": ["Staging blue", "Production green"],
+        },
+        {"operation_id": "when", "kind": "clarification", "question": "When should we retry?"},
+        {**approval, "operation_id": "separate-release", "question": "Deploy to staging?"},
+    ]
+    page_cursors: list[int] = []
+    answers: list[int] = []
+    lookups: list[int] = []
+    chrome = HeadlessChrome(chrome_bin, tmp_path / "profile", tmp_path / "chrome.log")
+    with contextlib.closing(Store(work_ui.paths.db)) as store, contextlib.closing(chrome):
+
+        def managed(action: str, args: Mapping[str, object]) -> dict[str, object]:
+            if action == "decision_list":
+                after = args.get("after", 0)
+                assert isinstance(after, int)
+                page_cursors.append(after)
+                return store.decisions.pending(after, 1)
+            if action in {"decision_answer", "decision_result"}:
+                decision_id = args["id"]
+                assert isinstance(decision_id, int)
+                if action == "decision_result":
+                    lookups.append(decision_id)
+                    return store.decisions.result_by_id(decision_id)
+                answers.append(decision_id)
+                answer = DecisionAnswer.parse(
+                    str(args["status"]), args.get("answer"), args.get("reason")
+                )
+                return store.decisions.answer(decision_id, answer, time.time(), operator="user")
+            raise AssertionError(f"unexpected managed action: {action}")
+
+        work_ui.server.cfg = replace(work_ui.server.cfg, managed=managed)
+        resize_browser(chrome, 1280)
+        chrome.navigate(work_ui.server.url())
+        assert wait_until(lambda: chrome.evaluate(STREAM) == "live", 5)
+        show_tab(chrome, "board")
+        assert wait_until(lambda: chrome.evaluate(BOARD_READS) == 1, 5)
+        decisions = [
+            store.decisions.submit(
+                "alice",
+                DecisionRequest.parse(
+                    {
+                        "ticket": "team-1",
+                        "context": "Checks passed on the candidate.",
+                        **request,
+                    }
+                ),
+                time.time(),
+            )
+            for request in requests
+        ]
+        assert wait_until(lambda: shows(chrome, "Deploy this revision?", ".decision-request"), 5)
+        assert wait_until(lambda: decisions[-2]["id"] in page_cursors, 5)
+        assert chrome.evaluate(BOARD_READS) == 1
+        show_tab(chrome, "relay")
+        assert shows(chrome, "alice", ".decision-request")
+        assert shows(chrome, "Checks passed on the candidate.", ".decision-request")
+        click_decision_button(chrome, "Deploy this revision?", "team-1")
+        assert wait_until(
+            lambda: shows(chrome, "Release candidate", 'aside[aria-label="Task team-1"]'), 5
+        )
+        show_tab(chrome, "relay")
+
+        resize_browser(chrome, 390)
+        assert chrome.evaluate("innerWidth") == 390
+        assert chrome.evaluate("document.documentElement.scrollWidth <= innerWidth") is True
+        assert chrome.evaluate("document.querySelectorAll('.decision-request').length") == 4
+        assert (
+            chrome.evaluate("""(() => {
+            const fetchResponse = window.fetch;
+            window.fetch = async (...args) => {
+                const response = await fetchResponse(...args);
+                if (args[0] === '/api/managed/decision_answer' && !window.lostAnswer) {
+                    window.lostAnswer = true;
+                    throw new TypeError('Fixture dropped the committed response');
+                }
+                return response;
+            };
+            return true;
+        })()""")
+            is True
+        )
+        click_decision_button(chrome, "Deploy this revision?", "Deny…")
+        change_decision_input(chrome, "Deploy this revision?", "textarea", "Wait for review.")
+        click_decision_button(chrome, "Deploy this revision?", "Deny")
+        assert wait_until(lambda: shows(chrome, "Denied", ".decision-receipt"), 5)
+        assert shows(chrome, "Wait for review.", ".decision-receipt")
+        assert answers == [decisions[0]["id"]]
+        assert lookups == [decisions[0]["id"]]
+
+        change_decision_input(chrome, "Which color?", "select", "Production green")
+        click_decision_button(chrome, "Which color?", "Submit answer")
+        change_decision_input(chrome, "When should we retry?", "textarea", "After review.")
+        click_decision_button(chrome, "When should we retry?", "Submit answer")
+        click_decision_button(chrome, "Deploy to staging?", "Approve")
+        count = "document.querySelectorAll('.decision-request').length"
+        assert wait_until(lambda: chrome.evaluate(count) == 0, 5)
+        color = store.decisions.result("alice", "team", "color")
+        when = store.decisions.result("alice", "team", "when")
+        release = store.decisions.result("alice", "team", "separate-release")
+        assert (color["status"], color["answer"]) == ("answered", "Production green")
+        assert (when["status"], when["answer"]) == ("answered", "After review.")
+        assert release["status"] == "approved"
+        assert work_ui.query("message", {"source": "carol", "id": legacy_hold})["status"] == "held"
+
+
+def resize_browser(chrome: HeadlessChrome, width: int) -> None:
+    targets = chrome.call("Target.getTargets")["targetInfos"]
+    page = next(target for target in targets if target["type"] == "page")
+    session = chrome.call("Target.attachToTarget", {"targetId": page["targetId"], "flatten": True})
+    chrome.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": width, "height": 850, "deviceScaleFactor": 1, "mobile": False},
+        str(session["sessionId"]),
+    )
+
+
+def decision_row(question: str) -> str:
+    return (
+        "[...document.querySelectorAll('.decision-request')]"
+        f".find(row => row.innerText.includes({question!r}))"
+    )
+
+
+def click_decision_button(chrome: HeadlessChrome, question: str, label: str) -> None:
+    assert (
+        chrome.evaluate(f"""(() => {{
+        const button = [...{decision_row(question)}.querySelectorAll('button')]
+            .find(button => button.textContent.trim() === {label!r});
+        if (!button || button.disabled) return false;
+        button.click();
+        return true;
+    }})()""")
+        is True
+    )
+
+
+def change_decision_input(chrome: HeadlessChrome, question: str, selector: str, value: str) -> None:
+    assert (
+        chrome.evaluate(f"""(() => {{
+        const field = {decision_row(question)}.querySelector({selector!r});
+        field.value = {value!r};
+        const event = field.matches('select') ? 'change' : 'input';
+        field.dispatchEvent(new Event(event, {{ bubbles: true }}));
+        return field.value === {value!r};
+    }})()""")
+        is True
+    )

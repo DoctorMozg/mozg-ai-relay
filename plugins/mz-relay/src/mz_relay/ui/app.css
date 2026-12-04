@@ -383,6 +383,49 @@ li {
   margin-top: 8px;
 }
 
+.decision-request,
+.decision-receipt {
+  overflow-wrap: anywhere;
+}
+
+.decision-question {
+  margin: 0;
+  font-size: inherit;
+}
+
+.decision-meta,
+.decision-context {
+  margin: 4px 0 8px;
+}
+
+.decision-context {
+  white-space: pre-wrap;
+}
+
+.decision-request label {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.decision-request textarea,
+.decision-request select {
+  width: 100%;
+}
+
+.decision-request textarea {
+  resize: vertical;
+}
+
+.decision-receipt,
+.decision-requests + ul {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.decision-receipt {
+  margin-bottom: 8px;
+}
+
 button,
 input,
 select,
