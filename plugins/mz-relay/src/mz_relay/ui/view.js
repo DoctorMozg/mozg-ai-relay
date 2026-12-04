@@ -40,7 +40,7 @@ export function modelFromState(state, previous = emptyModel()) {
   let usageEpoch = previous.usageEpoch ?? 0;
   const agents = state.peers.agents.map((card) => {
     const old = prior.get(card.name);
-    const flag = old && state.head < previous.head ? old.online : online.get(card.name) ?? card.online;
+    const flag = online.get(card.name) ?? card.online;
     if (!card.name.startsWith("mzr-")) return { ...card, online: flag };
     return { ...card, online: flag, usageEpoch: old && old.online === flag ? old.usageEpoch : ++usageEpoch };
   });
@@ -57,27 +57,43 @@ export function modelFromState(state, previous = emptyModel()) {
 
 const sameMessage = (a, b) => a.source === b.source && a.id === b.id;
 
-export function invalidateAgentUsage(model) {
+export function invalidateAgentUsage(model, worker) {
   let usageEpoch = model.usageEpoch ?? 0;
-  const agents = model.agents.map((card) => card.name.startsWith("mzr-")
+  const agents = model.agents.map((card) => card.name.startsWith("mzr-") && (worker === undefined || worker === card.name)
     ? { ...card, usageEpoch: ++usageEpoch }
     : card);
   return { ...model, agents, usageEpoch };
 }
 
 export function createRelayStateReader(read, current, publish, onError) {
+  const replayLimit = 256;
   let pending;
+  let snapshotHead = -1;
+  const invalidate = () => {
+    const request = pending;
+    pending = undefined;
+    request?.controller.abort();
+  };
+  const reset = (head) => {
+    invalidate();
+    snapshotHead = -1;
+    const model = current();
+    if (head < model.head) return { ...emptyModel(), usageEpoch: model.usageEpoch, head };
+    return { ...invalidateAgentUsage(model), head };
+  };
   return {
     async reload() {
-      const request = { head: current().head, events: new Map() };
+      invalidate();
+      const request = { head: current().head, events: new Map(), controller: new AbortController() };
       pending = request;
       try {
-        const state = await read();
+        const state = await read(request.controller.signal);
         if (pending !== request || state.head < request.head) return;
         let model = modelFromState(state, current());
         for (const event of request.events.values()) {
-          if (event.seq >= state.head) model = applyEvent(model, event).model;
+          if (event.seq > state.head) model = applyEvent(model, event).model;
         }
+        snapshotHead = state.head;
         publish(model);
       } catch (error) {
         if (pending === request) onError(error);
@@ -86,23 +102,29 @@ export function createRelayStateReader(read, current, publish, onError) {
       }
     },
     observe(event) {
+      const model = current();
+      const result = applyEvent(model, event);
+      if (event.kind !== "ext" && event.seq <= snapshotHead) {
+        // Preserve the lifecycle signal without putting an older presence flag back on screen.
+        const observed = event.kind === "presence" ? invalidateAgentUsage(model, event.agent) : model;
+        return { ...result, model: observed };
+      }
       if (pending && event.kind !== "ext") {
         const key = event.kind === "presence" ? [event.kind, event.agent] : [event.kind, event.source, event.id];
-        pending.events.set(JSON.stringify(key), event);
+        const lookup = JSON.stringify(key);
+        if (pending.events.size >= replayLimit && !pending.events.has(lookup)) {
+          invalidate();
+          return { ...result, refresh: true };
+        }
+        pending.events.set(lookup, event);
       }
-      return applyEvent(current(), event);
+      return result;
     },
-    reset(head) {
-      pending = undefined;
-      const model = current();
-      if (head < model.head) {
-        return { ...emptyModel(), usageEpoch: model.usageEpoch, head };
-      }
-      return { ...invalidateAgentUsage(model), head };
+    hello(head) {
+      return head < current().head ? reset(head) : null;
     },
-    invalidate() {
-      pending = undefined;
-    },
+    reset,
+    invalidate,
   };
 }
 

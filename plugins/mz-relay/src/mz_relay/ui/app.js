@@ -319,7 +319,7 @@ function App() {
   const latest = useRef(model);
 
   const [stateReader] = useState(() => createRelayStateReader(
-    () => api("/api/state"),
+    (signal) => api("/api/state", undefined, signal),
     () => latest.current,
     (fresh) => {
       latest.current = fresh;
@@ -404,6 +404,13 @@ function App() {
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
     // Hello confirms relayd answered. Board reconciles through replay or a reset.
     source.addEventListener("hello", (event) => {
+      const { head, last_seq: cursor } = JSON.parse(event.data);
+      const recreated = stateReader.hello(head ?? cursor);
+      if (recreated) {
+        latest.current = recreated;
+        setModel(recreated);
+        setRelayRead("loading");
+      }
       setStream("live");
       reload();
       workReports.refresh();

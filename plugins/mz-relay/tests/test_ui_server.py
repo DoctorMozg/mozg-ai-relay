@@ -17,7 +17,7 @@ import pytest
 from mz_relay import service
 from mz_relay.cli import Terminal, main
 from mz_relay.client import RelayClient
-from mz_relay.errors import RelayError
+from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 from mz_relay.paths import Paths
 from mz_relay.roster import USER_NAME
@@ -304,6 +304,54 @@ class TestRequestGuards:
 
 
 class TestActions:
+    @pytest.mark.parametrize("settles", [False, True])
+    def test_state_only_returns_rows_with_a_stable_event_head(self, settles: bool) -> None:
+        relay = Mock()
+        heads = iter([10, 12, 12, 12] if settles else [10, 11, 11, 12, 12, 13])
+        samples: list[int] = []
+
+        def call(op: str, _args: dict[str, object]) -> dict[str, object]:
+            if op == "watch":
+                samples.append(next(heads))
+                return {"last_seq": samples[-1]}
+            if op == "peers":
+                return {"agents": []}
+            if op == "log":
+                return {"messages": [{"status": "acked", "read_head": samples[-1]}]}
+            return {}
+
+        relay.call.side_effect = call
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
+
+        if settles:
+            state = handler._state()
+            assert state["head"] == 12
+            assert state["log"] == {"messages": [{"status": "acked", "read_head": 12}]}
+            assert samples == [10, 12, 12, 12]
+        else:
+            with pytest.raises(DaemonUnavailable):
+                handler._state()
+            assert samples == [10, 11, 11, 12, 12, 13]
+
+    def test_stream_hello_distinguishes_the_resume_cursor_from_daemon_head(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        relay = Mock()
+        relay.call.return_value = {"last_seq": 2}
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static())
+        handler.server.stopping = Mock(is_set=Mock(return_value=True))
+        send = Mock()
+        monkeypatch.setattr(handler, "_event", send)
+
+        handler._stream(90)
+
+        relay.call.assert_called_once_with("watch", {})
+        send.assert_called_once_with("hello", {"last_seq": 90, "head": 2}, 90)
+
     @pytest.mark.parametrize("later_batch_fails", [False, True])
     def test_agent_usage_is_batched_only_after_browser_sign_in(
         self, monkeypatch: pytest.MonkeyPatch, later_batch_fails: bool

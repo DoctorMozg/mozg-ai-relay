@@ -61,6 +61,7 @@ MANAGED_ACTIONS = frozenset(
 # A comment line this often keeps proxies and the browser from dropping an idle stream.
 KEEPALIVE_S = 15
 STATE_LOG_LIMIT = 100
+STATE_READ_ATTEMPTS = 3
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
@@ -379,15 +380,20 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
-            # The UI replays events that can overlap these individual reads.
-            head = relay.call("watch", {})["last_seq"]
-            return {
-                "status": relay.call("status", {}),
-                "peers": {"agents": peer_cards(relay.call)},
-                "held": relay.call("held", {}),
-                "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
-                "head": head,
-            }
+            # Message transitions and presence events commit with the rows they describe.
+            # Retry a mixed read without holding the Store lock during roster lookups.
+            for _ in range(STATE_READ_ATTEMPTS):
+                head = relay.call("watch", {})["last_seq"]
+                state = {
+                    "status": relay.call("status", {}),
+                    "peers": {"agents": peer_cards(relay.call)},
+                    "held": relay.call("held", {}),
+                    "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
+                    "head": head,
+                }
+                if head == relay.call("watch", {})["last_seq"]:
+                    return state
+        raise DaemonUnavailable("relay state changed during each snapshot read")
 
     def _agent_usage(self, names: list[str]) -> dict[str, object]:
         call = self.server.cfg.managed
@@ -424,10 +430,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _stream(self, since: int | None) -> None:
         # One relayd connection per stream: watch blocks it while nothing happens.
         with closing(self.server.cfg.connect()) as relay:
+            head = int(str(relay.call("watch", {})["last_seq"]))
             if since is None:
-                since = int(str(relay.call("watch", {})["last_seq"]))
+                since = head
             # Only now is relayd known to answer; the page shows "live" on this event.
-            self._event("hello", {"last_seq": since}, since)
+            self._event("hello", {"last_seq": since, "head": head}, since)
             while not self.server.stopping.is_set():
                 page = relay.call(
                     "watch", {"since": since, "timeout_s": KEEPALIVE_S}, timeout_s=KEEPALIVE_S + 5
