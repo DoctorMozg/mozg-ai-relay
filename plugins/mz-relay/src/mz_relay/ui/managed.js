@@ -1,6 +1,7 @@
 import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
 import { createManagedControls, ManagedActions } from "./managed_controls.js";
 import { StatusValue } from "./status.js";
+import { WorkerUsage } from "./usage.js";
 import { BOARD_COLUMNS } from "./view.js";
 import { WorkReport } from "./work.js";
 
@@ -520,6 +521,7 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, wo
               <div><dt>Presence</dt><dd><${StatusValue} status=${presence} kind="worker" /></dd></div>
               <div><dt>Job</dt><dd><${StatusValue} status=${worker.job} kind="worker" /></dd></div>
             </dl>
+            <${WorkerUsage} usage=${worker.usage} online=${presence === "online"} />
             <${WorkReport} report=${report} online=${online} now=${work?.now} />
             <details class="managed-agent-details">
               <summary>Worker details</summary>

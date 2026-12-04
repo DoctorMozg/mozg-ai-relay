@@ -21,12 +21,13 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
-from mz_relay.managed.contracts import AttemptRef, ProcessState
+from mz_relay.managed.contracts import AttemptRef
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
-from mz_relay.managed.keeper_client import KeeperClient, KeeperError
+from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, migrate_managed
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
+from mz_relay.managed.usage_view import UsageCard, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
 from mz_relay.service import RelayService
@@ -201,7 +202,7 @@ class ManagedRuntime:
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
         self._after_worker: dict[str, str] = {}
-        self._activity: dict[str, tuple[AttemptRef, tuple[DriverEvent, ...]]] = {}
+        self._activity: dict[str, KeeperStatus] = {}
         self.supervisor = ManagedSupervisor(
             self.records,
             self.attempts,
@@ -229,6 +230,7 @@ class ManagedRuntime:
                 self._attempt_activity,
                 self._attestation_live,
                 self.archive,
+                self._usage_cards,
             )
         )
 
@@ -297,7 +299,10 @@ class ManagedRuntime:
 
     def _attempt_activity(self, ref: AttemptRef) -> tuple[DriverEvent, ...]:
         observed = self._activity.get(ref.worker_id)
-        return () if observed is None or observed[0] != ref else observed[1]
+        return () if observed is None or observed.attempt != ref else observed.events
+
+    def _usage_cards(self, worker_ids: tuple[str, ...]) -> dict[str, UsageCard]:
+        return usage_cards(self.records, worker_ids, self._activity)
 
     def _online(self, ref: AttemptRef) -> bool:
         return ref.worker_id in self._deps.store.online_names({ref.worker_id: ref.attempt_id})
@@ -352,9 +357,28 @@ class ManagedRuntime:
             self._after_worker.pop(project, None)
         for row in page:
             attempt = row.attempt
-            if attempt.process_state is ProcessState.RUNNING:
-                try:
-                    events = self.keeper(attempt.ref).snapshot().events
-                    self._activity[attempt.ref.worker_id] = (attempt.ref, events)
-                except (KeeperError, OSError, ValueError):
-                    log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)
+            worker = attempt.ref.worker_id
+            seen = self._activity.get(worker)
+            if attempt.native_session_id is None:
+                self._activity.pop(worker, None)
+                continue
+            if (
+                seen is not None
+                and seen.attempt == attempt.ref
+                and seen.native is not None
+                and seen.native.reference == attempt.native_session_id
+                and seen.phase in {KeeperPhase.EXITED, KeeperPhase.STOPPED}
+            ):
+                continue
+            try:
+                snapshot = self.keeper(attempt.ref).snapshot()
+                if (
+                    snapshot.attempt != attempt.ref
+                    or snapshot.native is None
+                    or snapshot.native.reference != attempt.native_session_id
+                ):
+                    raise KeeperError("keeper activity does not match the bound native session")
+                self._activity[worker] = snapshot
+            except (KeeperError, OSError, ValueError):
+                self._activity.pop(worker, None)
+                log.debug("keeper activity unavailable for %s", attempt.ref.attempt_id)

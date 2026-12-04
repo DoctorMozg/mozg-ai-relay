@@ -9,7 +9,9 @@ import os
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from mz_relay import service
@@ -23,6 +25,7 @@ from mz_relay.ui_server import (
     MAX_BODY_BYTES,
     UiConfig,
     UiServer,
+    _Handler,
     bundled_static,
     new_token,
     write_launch_page,
@@ -301,6 +304,50 @@ class TestRequestGuards:
 
 
 class TestActions:
+    def test_agent_usage_is_batched_only_after_browser_sign_in(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        names = [f"mzr-worker-{number}" for number in range(65)]
+        agent_cards = [{"name": name} for name in [*names, "legacy"]]
+        telemetry = {"input_tokens": "0"}
+        relay = Mock()
+        relay.call.side_effect = lambda op, _: {
+            "peers": {"agents": agent_cards},
+            "watch": {"last_seq": 0},
+        }.get(op, {})
+        managed = Mock(
+            side_effect=lambda _, args: {
+                "usage": {**dict.fromkeys(args["worker_ids"], telemetry), "foreign": telemetry}
+            }
+        )
+        handler = object.__new__(_Handler)
+        handler.server = Mock(spec=UiServer)
+        handler.server.cfg = UiConfig(lambda: relay, new_token(), bundled_static(), managed)
+        handler.server.cookie = "relay-test"
+        handler.server.allowed_hosts = {"127.0.0.1"}
+        handler.headers = http.client.HTTPMessage()
+        handler.headers["Host"] = "127.0.0.1"
+        handler.path = "/api/state"
+        handler.command = "GET"
+        send = Mock()
+        monkeypatch.setattr(handler, "_json", send)
+
+        handler.do_GET()
+        assert send.call_args.args[0] == HTTPStatus.UNAUTHORIZED
+        managed.assert_not_called()
+        relay.call.assert_not_called()
+
+        handler.headers["Cookie"] = f"relay-test={handler.server.cfg.token}"
+        handler.do_GET()
+        status, response = send.call_args.args
+        assert status == HTTPStatus.OK
+        assert response["usage"] == dict.fromkeys(names, telemetry)
+        assert [call.args for call in managed.call_args_list] == [
+            ("usage", {"worker_ids": names[:64]}),
+            ("usage", {"worker_ids": names[64:]}),
+        ]
+        assert "usage" not in response["peers"]
+
     def test_state_lists_agents_held_messages_the_log_and_the_event_head(self, ui: Ui) -> None:
         held_id = ui.agent_send("carol", "alice")
 

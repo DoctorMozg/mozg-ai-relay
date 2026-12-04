@@ -37,8 +37,9 @@ from mz_relay.managed.records import (
 )
 from mz_relay.managed.supervisor import ManagedSupervisor
 from mz_relay.managed.team_data import _WORKER_SELECT, _worker, current_attempt, worker_record
+from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT, UsageCard
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
-from mz_relay.roster import NAME_RE, RosterCache
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, RosterCache
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
 from mz_relay.store import Store, StoredMessage
 
@@ -119,6 +120,7 @@ class ControlDeps:
     activity: Callable[[AttemptRef], tuple[DriverEvent, ...]]
     attestation_live: Callable[[AttemptRef], bool]
     archive: ProjectArchive
+    usage: Callable[[tuple[str, ...]], dict[str, UsageCard]]
 
 
 class ProjectControl:
@@ -506,9 +508,15 @@ class ProjectControl:
             "watch_seq": self.deps.store.events_after(None, 1).last_seq,
         }
         count = min(limit, len(workers))
+        worker_cards = [dict(row) for row in workers[:count]]
+        if operator:
+            usage = self.deps.usage(tuple(card["worker_id"] for card in worker_cards))
+            for card in worker_cards:
+                if card["worker_id"] in usage:
+                    card["usage"] = usage[card["worker_id"]]
         while True:
             page = workers[:count]
-            result["workers"] = [dict(row) for row in page]
+            result["workers"] = worker_cards[:count]
             result["attempts"] = [
                 attempts[row["worker_id"]] for row in page if row["worker_id"] in attempts
             ]
@@ -592,6 +600,19 @@ class ProjectControl:
         restart: Callable[[RestartApproval], str],
     ) -> dict[str, object]:
         args = _Args(action, arguments)
+        if action == "usage":
+            if arguments.keys() != {"worker_ids"}:
+                raise RelayError("invalid_args", "usage requires worker IDs")
+            try:
+                worker_ids = tuple(map(wire_text, wire_items(arguments["worker_ids"])))
+            except ValueError as exc:
+                raise RelayError("invalid_args", "invalid usage worker IDs") from exc
+            if len(worker_ids) > USAGE_PAGE_LIMIT or any(
+                not worker_id.startswith(MANAGED_PREFIX) or not NAME_RE.fullmatch(worker_id)
+                for worker_id in worker_ids
+            ):
+                raise RelayError("invalid_args", "invalid usage worker IDs")
+            return {"usage": self.deps.usage(worker_ids)}
         if action == "list":
             limit = args.integer("limit", 1, STATUS_PAGE_LIMIT, _PAGE)
             after = args.optional_text("after") or ""

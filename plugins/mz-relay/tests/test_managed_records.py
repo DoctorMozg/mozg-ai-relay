@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from threading import Barrier
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from mz_relay.errors import RelayError
@@ -29,10 +30,21 @@ from mz_relay.managed.contracts import (
     WorkerAction,
     WorkerSpec,
 )
-from mz_relay.managed.driver import DriverInspection, NativeSession, UsageSnapshot
+from mz_relay.managed.control import ControlDeps, ProjectControl
+from mz_relay.managed.driver import (
+    DriverInspection,
+    NativeSession,
+    UsageSnapshot,
+    wire_items,
+    wire_object,
+)
+from mz_relay.managed.keeper_client import KeeperPhase, KeeperStatus
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.team_data import current_attempt
+from mz_relay.managed.usage_view import usage_cards
 from mz_relay.roster import NAME_RE, Harness
+from mz_relay.service import _Args
+from mz_relay.store import Store
 
 PROJECT = ProjectSpec("managed", "Managed project", "main")
 WORKER = WorkerSpec(
@@ -122,6 +134,175 @@ def usage_attempts(records: ManagedRecords, scope: MutationScope) -> tuple[Attem
             ],
         )
     return refs
+
+
+@pytest.fixture
+def usage_card_attempt(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...]
+) -> AttemptRef:
+    _, active, _, _ = usage_attempts
+    with records.connect() as db:
+        db.execute(
+            "UPDATE managed_attempts SET is_current=1, process_state='running' WHERE attempt_id=?",
+            (active.attempt_id,),
+        )
+    return active
+
+
+@pytest.mark.parametrize(
+    ("observation", "process", "has_context", "is_current"),
+    [
+        ("matching", ProcessState.RUNNING, True, True),
+        ("exited", ProcessState.EXITED, True, False),
+        ("stopped", ProcessState.RUNNING, True, False),
+        ("matching", ProcessState.EXITED, True, False),
+        ("obsolete", ProcessState.RUNNING, False, False),
+        ("foreign-worker", ProcessState.RUNNING, False, False),
+        ("foreign-native", ProcessState.RUNNING, False, False),
+        ("unbound", ProcessState.RUNNING, False, False),
+        ("missing", ProcessState.RUNNING, False, False),
+    ],
+)
+def test_usage_card_context_requires_exact_current_attempt_and_native(
+    records: ManagedRecords,
+    usage_attempts: tuple[AttemptRef, ...],
+    usage_card_attempt: AttemptRef,
+    observation: str,
+    process: ProcessState,
+    has_context: bool,
+    is_current: bool,
+) -> None:
+    obsolete, _, _, other = usage_attempts
+    active = usage_card_attempt
+    worker = active.worker_id
+    session = NativeSession("native-1")
+    with records.connect() as db:
+        db.execute(
+            "UPDATE managed_attempts SET process_state=? WHERE attempt_id=?",
+            (process.value, active.attempt_id),
+        )
+    large_count = 2**63 - 1
+    records.record_usage(
+        obsolete, session, UsageSnapshot(input_tokens=large_count, output_tokens=0)
+    )
+    records.record_usage(other, session, UsageSnapshot(input_tokens=19, output_tokens=5))
+    status = KeeperStatus(
+        active,
+        KeeperPhase.RUNNING,
+        native=session,
+        model="observed-model",
+        usage=UsageSnapshot(
+            input_tokens=11, output_tokens=22, context_tokens=0, context_capacity=large_count
+        ),
+    )
+    observation_changes = {
+        "exited": replace(status, phase=KeeperPhase.EXITED),
+        "stopped": replace(status, phase=KeeperPhase.STOPPED),
+        "obsolete": replace(status, attempt=obsolete),
+        "foreign-worker": replace(status, attempt=other),
+        "foreign-native": replace(status, native=NativeSession("native-2")),
+        "unbound": replace(status, native=None),
+    }
+    observations = {other.worker_id: replace(status, attempt=other)}
+    if observation != "missing":
+        observations[worker] = observation_changes.get(observation, status)
+
+    assert usage_cards(records, (worker,), observations) == {
+        worker: {
+            "model": "observed-model" if has_context else None,
+            "context_tokens": "0" if has_context else None,
+            "context_capacity": str(large_count) if has_context else None,
+            "context_current": is_current,
+            "input_tokens": str(large_count),
+            "output_tokens": "0",
+        }
+    }
+
+
+@pytest.mark.parametrize("input_incomplete", [True, False])
+def test_usage_cards_batch_nullable_independent_lifetime_totals(
+    records: ManagedRecords, usage_attempts: tuple[AttemptRef, ...], input_incomplete: bool
+) -> None:
+    first, _, next_session, other = usage_attempts
+    records.record_usage(
+        first, NativeSession("native-1"), UsageSnapshot(input_tokens=10, output_tokens=20)
+    )
+    records.record_usage(
+        next_session,
+        NativeSession("native-2"),
+        UsageSnapshot(
+            input_tokens=3,
+            output_tokens=4,
+            input_incomplete=input_incomplete,
+            output_incomplete=not input_incomplete,
+        ),
+    )
+    empty = {
+        "model": None,
+        "context_tokens": None,
+        "context_capacity": None,
+        "context_current": False,
+        "input_tokens": None,
+        "output_tokens": None,
+    }
+    assert usage_cards(records, (), {}) == {}
+    assert usage_cards(records, (first.worker_id, other.worker_id), {}) == {
+        first.worker_id: {
+            **empty,
+            "input_tokens": None if input_incomplete else "13",
+            "output_tokens": "24" if input_incomplete else None,
+        },
+        other.worker_id: empty,
+    }
+
+
+def test_project_status_exposes_usage_only_to_operator(
+    records: ManagedRecords, usage_card_attempt: AttemptRef, tmp_path: Path
+) -> None:
+    ref = usage_card_attempt
+    session = NativeSession("native-1")
+    records.record_usage(ref, session, UsageSnapshot(input_tokens=42, output_tokens=0))
+    observation = KeeperStatus(
+        ref,
+        KeeperPhase.RUNNING,
+        native=session,
+        usage=UsageSnapshot(context_tokens=12, context_capacity=100),
+        model="observed-model",
+    )
+    usage = Mock(
+        side_effect=partial(usage_cards, records, observations={ref.worker_id: observation})
+    )
+    with closing(Store(tmp_path / "status.db")) as store:
+        deps = Mock(
+            spec=ControlDeps,
+            records=records,
+            store=store,
+            supervisor=Mock(status=Mock(return_value=[])),
+            usage=usage,
+        )
+        control = ProjectControl(deps)
+        args = _Args("project_status", {})
+        peer = control.status(PROJECT.slug, args, operator=False)
+        usage.assert_not_called()
+        operator = control.status(PROJECT.slug, args, operator=True)
+
+    peer_workers = tuple(map(wire_object, wire_items(peer["workers"])))
+    operator_workers = tuple(map(wire_object, wire_items(operator["workers"])))
+    usage.assert_called_once_with(tuple(row["worker_id"] for row in peer_workers))
+    assert all("usage" not in row for row in peer_workers)
+    operator_workers_without_usage = tuple(
+        {key: value for key, value in row.items() if key != "usage"} for row in operator_workers
+    )
+    assert operator_workers_without_usage == peer_workers
+    (worker,) = (row for row in operator_workers if row["worker_id"] == ref.worker_id)
+    assert worker["usage"] == {
+        "model": "observed-model",
+        "context_tokens": "12",
+        "context_capacity": "100",
+        "context_current": True,
+        "input_tokens": "42",
+        "output_tokens": "0",
+    }
 
 
 def test_usage_lifetime_is_nullable_monotonic_and_scoped_to_worker(

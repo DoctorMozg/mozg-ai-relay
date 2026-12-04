@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
+import { formatTokenCount, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
 import {
   accessOf,
   applyEvent,
@@ -43,6 +44,51 @@ describe("modelFromState", () => {
     assert.deepEqual(built.relay, { pid: 7, version: "0.1.1" });
   });
 });
+
+test("reads usage from the signed-in snapshot by exact worker name", () => {
+  const usage = { input_tokens: "0", output_tokens: "9223372036854775807" };
+  const state = {
+    status: { agents: [] },
+    peers: { agents: [{ name: "worker" }, { name: "Worker" }, { name: "static", usage }] },
+    usage: { worker: usage },
+    log: { messages: [] },
+    held: { messages: [] },
+  };
+  const model = modelFromState(state);
+  const offline = applyEvent(model, { kind: "presence", agent: "worker", online: false }).model;
+  assert.equal(offline.usage, model.usage);
+  assert.equal(offline.usage.get("worker"), usage);
+  assert.equal(offline.usage.has("Worker"), false);
+  assert.equal(offline.usage.has("static"), false);
+  assert.equal(modelFromState({ ...state, usage: undefined }).usage.size, 0);
+});
+
+test("formats exact decimal token counts and keeps zero distinct from unavailable", () => {
+  assert.equal(formatTokenCount("9223372036854775807"), "9,223,372,036,854,775,807");
+  assert.equal(formatTokenCount("0"), "0");
+  for (const invalid of [null, undefined, 0, "1.5", "-1", ""]) {
+    assert.equal(formatTokenCount(invalid), null);
+  }
+});
+
+test("worker usage requires a sample and marks only observed context and model as last seen", () => {
+  assert.equal(WorkerUsage({ online: true }), null);
+  const usage = {
+    model: "model", context_tokens: "0", context_capacity: null,
+    input_tokens: null, output_tokens: "0", context_current: false,
+  };
+  const facts = WorkerUsage({ usage, online: true }).props.children.map(
+    (row) => row.props.children.map((cell) => cell.props.children),
+  );
+  assert.deepEqual(facts, [
+    ["Last seen model", "model"],
+    ["Last seen context", "0"],
+    ["Context capacity", "Unavailable"],
+    ["Lifetime input tokens", "Unavailable"],
+    ["Lifetime output tokens", "0"],
+  ]);
+});
+
 
 describe("applyEvent", () => {
   test("a presence event flips one agent and moves the head", () => {

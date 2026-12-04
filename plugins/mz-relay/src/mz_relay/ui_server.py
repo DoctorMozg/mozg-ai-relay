@@ -25,7 +25,9 @@ from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
+from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT
 from mz_relay.protocol import MAX_LINE_BYTES
+from mz_relay.roster import MANAGED_PREFIX
 
 log = logging.getLogger(__name__)
 
@@ -369,13 +371,37 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _state(self) -> dict[str, object]:
         with closing(self.server.cfg.connect()) as relay:
-            return {
+            agents = peer_cards(relay.call)
+            state: dict[str, object] = {
                 "status": relay.call("status", {}),
-                "peers": {"agents": peer_cards(relay.call)},
+                "peers": {"agents": agents},
                 "held": relay.call("held", {}),
                 "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
                 "head": relay.call("watch", {})["last_seq"],
             }
+        state["usage"] = self._agent_usage(agents)
+        return state
+
+    def _agent_usage(self, agents: list[dict[str, object]]) -> dict[str, object]:
+        call = self.server.cfg.managed
+        if call is None:
+            return {}
+        names = [
+            name
+            for agent in agents
+            if isinstance(name := agent.get("name"), str) and name.startswith(MANAGED_PREFIX)
+        ]
+        usage: dict[str, object] = {}
+        for offset in range(0, len(names), USAGE_PAGE_LIMIT):
+            batch = names[offset : offset + USAGE_PAGE_LIMIT]
+            try:
+                page = call("usage", {"worker_ids": batch}).get("usage")
+            except RelayError as exc:
+                log.debug("signed-in agent telemetry unavailable: %s", exc.code)
+                return {}
+            if isinstance(page, dict):
+                usage.update({worker: page[worker] for worker in batch if worker in page})
+        return usage
 
     def _events(self) -> None:
         last = self.headers.get("Last-Event-ID")

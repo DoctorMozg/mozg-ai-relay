@@ -894,7 +894,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [] } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], relayState = {} } = {}) {
   const streams = new Set();
   const requests = [];
   let head = 20;
@@ -907,6 +907,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   const hiddenDetails = new Set();
   const boardEvents = new Map();
   let boardOverviewReads = 0;
+  let relayStateReads = 0;
   function emit(type, seq, data = { last_seq: seq }) {
     assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
     head = seq;
@@ -963,11 +964,12 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       return;
     }
     if (url.pathname === "/api/state") {
+      relayStateReads++;
       if (relayStateError) return json({ error: { message: "Relay state read failed" } }, 503);
       return json({
         status: { agents: [{ name: "roster-agent", online: true }], extensions: ["board", "notes"], pid: 42, version: "fixture" },
         peers: { agents: [{ name: "roster-agent", label: "personal", harness: "codex", role: "builder" }] },
-        log: { messages: [logRow()] }, held: { messages: [held] }, head,
+        log: { messages: [logRow()] }, held: { messages: [held] }, ...relayState, head,
       });
     }
     if (url.pathname === "/api/inbox") return json({ messages: [], awaiting_ack: [inbox] });
@@ -1024,6 +1026,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
     boardOverviewReads: () => boardOverviewReads,
+    relayStateReads: () => relayStateReads,
     commentOnBoard: (id, note) => {
       const seq = head + 1;
       const events = boardEvents.get(id) ?? [];
@@ -1126,6 +1129,105 @@ test("wires live App, scoped Board tickets, Notes, Relay and the managed action 
   const count = requestsFor("atlas");
   await browser.evaluate(`(${action}).click()`);
   await until(() => requestsFor("atlas") > count, "the action slot to refresh its selected project");
+});
+
+test("renders exact worker usage and last-seen context at desktop and narrow widths", browserOnly, async (t) => {
+  const relayUsage = {
+    model: "relay-fixture-model", context_tokens: "0", context_capacity: null,
+    input_tokens: "9223372036854775807", output_tokens: null, context_current: true,
+  };
+  const { url, setSnapshot, emit, relayStateReads } = await serveUi(t, {
+    relayState: {
+      status: {
+        agents: [{ name: "mzr-roster-agent", online: true }],
+        extensions: ["board", "notes"], pid: 42, version: "fixture",
+      },
+      peers: { agents: [
+        { name: "mzr-roster-agent", label: "personal", harness: "codex", role: "builder" },
+        { name: "Static", label: "personal", harness: "codex", role: "builder", usage: relayUsage },
+      ] },
+      usage: { "mzr-roster-agent": relayUsage, static: relayUsage },
+    },
+  });
+  const operatorUsage = {
+    model: "operator-fixture-model", context_tokens: null, context_capacity: "200000",
+    input_tokens: null, output_tokens: "0", context_current: true,
+  };
+  setSnapshot(snapshot("atlas", {
+    workers: [{ ...worker(attempt.worker_id), usage: operatorUsage }],
+    attempts: [attempt],
+  }));
+
+  const browser = await openDashboard(t, url, `(() => {
+    const interval = window.setInterval.bind(window);
+    const clear = window.clearInterval.bind(window);
+    const scheduled = new Map();
+    let next = -1;
+    let hidden = false;
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay !== 5000) return interval(callback, delay, ...args);
+      const id = next--;
+      scheduled.set(id, () => callback(...args));
+      return id;
+    };
+    window.clearInterval = (id) => { if (!scheduled.delete(id)) clear(id); };
+    Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+    window.usageTimers = () => scheduled.size;
+    window.usageTick = async (hide) => {
+      hidden = hide;
+      await Promise.all([...scheduled.values()].map((tick) => tick()));
+    };
+  })()`);
+  const facts = (scope) => `[...document.querySelectorAll('${scope} .worker-usage > div')]
+    .map(row => [row.firstElementChild.textContent, row.lastElementChild.textContent])`;
+  const relay = ".relay-view .agents";
+  const operator = ".managed-agent-graph";
+  const fits = (scope) => `(() => {
+    const usage = document.querySelector('${scope} .worker-usage');
+    return usage.getBoundingClientRect().width > 0 &&
+      usage.getBoundingClientRect().right <= innerWidth &&
+      [...usage.querySelectorAll('dt, dd')].every(cell => cell.scrollWidth <= cell.clientWidth + 1);
+  })()`;
+
+  for (const width of [1280, 390]) {
+    await browser.resize(width, 844);
+    await browser.evaluate(`${nav("dashboard")}.click()`);
+    await browser.until(`${facts(operator)}.length === 5`);
+    assert.deepEqual(await browser.evaluate(facts(operator)), [
+      ["Last seen model", "operator-fixture-model"],
+      ["Context", "Unavailable"],
+      ["Last seen capacity", "200,000"],
+      ["Lifetime input tokens", "Unavailable"],
+      ["Lifetime output tokens", "0"],
+    ]);
+    assert.ok(await browser.evaluate(fits(operator)));
+    await browser.until("usageTimers() === 0");
+
+    await browser.evaluate(`${nav("relay")}.click()`);
+    await browser.until(`${facts(relay)}.length === 5`);
+    assert.deepEqual(await browser.evaluate(facts(relay)), [
+      ["Model", "relay-fixture-model"],
+      ["Context", "0"],
+      ["Context capacity", "Unavailable"],
+      ["Lifetime input tokens", "9,223,372,036,854,775,807"],
+      ["Lifetime output tokens", "Unavailable"],
+    ]);
+    assert.ok(await browser.evaluate(fits(relay)));
+    await browser.until("usageTimers() === 1");
+  }
+
+  const before = relayStateReads();
+  await browser.evaluate("usageTick(true)");
+  assert.equal(relayStateReads(), before);
+  for (let seq = 21; seq < 26; seq++) emit("ext", seq, { kind: "ext", ext: "managed", seq });
+  await setTimeout(350);
+  assert.equal(relayStateReads(), before, "managed events leave the roster poll on its own cadence");
+  await browser.evaluate("usageTick(false)");
+  assert.equal(relayStateReads(), before + 1);
+
+  emit("presence", 26, { kind: "presence", seq: 26, agent: "mzr-roster-agent", online: false });
+  await browser.until(`${facts(relay)}[0]?.[0] === 'Last seen model'`);
+  assert.deepEqual((await browser.evaluate(facts(relay)))[1], ["Last seen context", "0"]);
 });
 
 test("renders activity first at both widths and opens inline work details from the keyboard", browserOnly, async (t) => {
