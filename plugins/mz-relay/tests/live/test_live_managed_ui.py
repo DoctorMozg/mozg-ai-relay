@@ -645,9 +645,15 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     path = "/api/managed/team_save"
     ui.chrome.evaluate("window.relayTest.invalidProfile = true")
     ui.click(SAVE, within=EDITOR)
-    ui.text(r"profile", r"unknown|unavailable|invalid|not allowed", within='[role="alert"]')
+    ui.text("unknown local harness profile", within='[role="alert"]')
+    (denied,) = ui.requests(path)
+    assert denied["status"] == 403
+    assert wire_object(denied["result"])["error"] == {
+        "code": "managed_config_invalid",
+        "message": "unknown local harness profile",
+    }
     assert ui.status(project)["revision"] == 0
-    assert ui.requests(path)[0]["status"] == 400
+    assert worker_definitions(ui, project, revision=0) == {}
 
     (files.paths.config_dir / "team-save-unavailable").touch()
     ui.click(SAVE, within=EDITOR)
@@ -1046,31 +1052,47 @@ def test_signed_in_backend_authorizes_aliases_and_replays_writes(
             ui.request("/api/managed?project=team&definitions=1", signed_in=False)["status"] == 401
         )
         assert ui.request("/api/managed/create", create, signed_in=False)["status"] == 401
-        assert (
-            ui.request("/api/managed/create", {**create, "operator_credential": "fixture"})[
-                "status"
-            ]
-            == 400
-        )
+        injected = ui.request("/api/managed/create", {**create, "operator_credential": "fixture"})
+        assert injected["status"] == 400
+        assert injected["body"]["error"] == {
+            "code": "refused",
+            "message": "invalid managed UI arguments",
+        }
         assert not rows(ui.request("/api/managed")["body"], "projects")
         assert {r["alias"] for r in rows(ui.action("repositories"), "repositories")} == {"local"}
         assert {p["id"] for p in rows(ui.action("profiles"), "profiles")} == {
             harness.value for harness in Harness
         }
 
-        for alias in ("unlisted", str(managed_files.repo)):
+        for alias, status, code, message in (
+            ("unlisted", 403, "managed_config_invalid", "unknown local repository alias"),
+            (str(managed_files.repo), 400, "invalid_args", "invalid repository alias"),
+        ):
             denied = ui.request("/api/managed/create", {**create, "repo_alias": alias})
-            assert denied["status"] == 400
+            assert denied["status"] == status
+            assert denied["body"]["error"] == {"code": code, "message": message}
+            assert not rows(ui.request("/api/managed")["body"], "projects")
         receipt = ui.action("create", **create)
         assert ui.action("create", **create) == receipt
         assert ui.request("/api/managed/create", {**create, "title": "Changed"})["status"] == 409
 
         workers = worker_specs((Harness.OPENCODE,))
         save = {"project": "team", "expected_revision": 0, "operation_id": "save-team-0"}
-        for profile in ("unlisted", "codex"):
+        for profile, status, code, message in (
+            ("unlisted", 403, "managed_config_invalid", "unknown local harness profile"),
+            (
+                "codex",
+                403,
+                "managed_config_invalid",
+                "profile harness does not match worker harness",
+            ),
+            ("/bad/profile", 400, "invalid_args", "invalid managed worker specification"),
+        ):
             invalid_workers = [{**workers[0], "profile_id": profile}]
             denied = ui.request("/api/managed/team_save", {**save, "workers": invalid_workers})
-            assert denied["status"] == 400
+            assert denied["status"] == status
+            assert denied["body"]["error"] == {"code": code, "message": message}
+            assert worker_definitions(ui, "team", revision=0) == {}
         assert ui.status()["revision"] == 0
         saved = ui.action("team_save", **save, workers=workers)
         assert ui.action("team_save", **save, workers=workers) == saved
