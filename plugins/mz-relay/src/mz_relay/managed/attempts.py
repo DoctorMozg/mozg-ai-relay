@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from contextlib import nullcontext
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from os import stat_result
 from typing import cast
@@ -30,7 +31,13 @@ from mz_relay.managed.records import (
     _Mutation,
     project_record,
 )
-from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.managed.team_data import (
+    CurrentAttempt,
+    current_attempt,
+    pool_allows_work,
+    team_records,
+    worker_record,
+)
 from mz_relay.managed.workspace import WorkspaceRequest
 from mz_relay.roster import NAME_RE
 
@@ -138,6 +145,68 @@ class AttemptRecords:
         )
         return job_id
 
+    @classmethod
+    def _queue_pool(cls, db: sqlite3.Connection, worker: str, revision: int, owner: str) -> str:
+        job = cls._queue(db, worker, revision, owner)
+        db.execute(
+            """UPDATE managed_pool_workers SET spawn_attempt=(
+                   SELECT attempt_id FROM managed_launch_jobs WHERE job_id=?
+               ) WHERE worker_id=?""",
+            (job, worker),
+        )
+        return job
+
+    @contextmanager
+    def spawn_admission(self, ref: AttemptRef) -> Iterator[bool]:
+        """Keep a pool cancellation or disable ordered against the actual keeper spawn."""
+        with self.records.connect() as db:
+            pooled = db.execute(
+                "SELECT 1 FROM managed_pool_workers WHERE worker_id=?", (ref.worker_id,)
+            ).fetchone()
+            if pooled is None:
+                yield True
+                return
+            with transaction(db):
+                allowed = db.execute(
+                    """SELECT 1 FROM managed_pool_workers s
+                       JOIN managed_launch_jobs j ON j.attempt_id=s.spawn_attempt
+                       JOIN managed_attempts a USING(attempt_id)
+                       JOIN managed_workers w ON w.worker_id=s.worker_id
+                       JOIN managed_projects p USING(project)
+                       WHERE s.worker_id=? AND s.spawn_attempt=? AND a.is_current=1
+                         AND a.process_state=? AND p.revision=a.revision AND j.stage=?""",
+                    (ref.worker_id, ref.attempt_id, ProcessState.STARTING, LaunchStage.HANDED_OFF),
+                ).fetchone()
+                if allowed is None or not pool_allows_work(db, ref.worker_id):
+                    yield False
+                    return
+                yield True
+                db.execute(
+                    "UPDATE managed_pool_workers SET spawn_attempt=NULL WHERE worker_id=?",
+                    (ref.worker_id,),
+                )
+
+    def adopt_queued_pool(self, row: AttemptStatus, owner: str) -> AttemptStatus | None:
+        """A queued pool intent has never reached keeper preparation."""
+        ref = row.attempt.ref
+        with self.records.connect() as db, transaction(db):
+            if not db.execute(
+                """UPDATE managed_launch_jobs SET owner=? WHERE attempt_id=? AND owner=? AND stage=?
+                   AND EXISTS (SELECT 1 FROM managed_pool_workers w
+                     JOIN managed_attempts a ON a.worker_id=w.worker_id
+                     WHERE a.attempt_id=? AND a.is_current=1 AND a.process_state=?)""",
+                (
+                    owner,
+                    ref.attempt_id,
+                    row.owner,
+                    LaunchStage.QUEUED,
+                    ref.attempt_id,
+                    ProcessState.STARTING,
+                ),
+            ).rowcount:
+                return None
+            return self._hydrate(db, row.attempt)
+
     def start(
         self, project: str, revision: int, *, operation_id: str, scope: MutationScope, owner: str
     ) -> StartResult:
@@ -205,7 +274,14 @@ class AttemptRecords:
                 team = team_records(db, project)
             else:
                 exact = worker_record(db, worker_id)
-                if exact is None or exact.project != project or exact.spec is None:
+                if (
+                    exact is None
+                    or exact.project != project
+                    or exact.spec is None
+                    or db.execute(
+                        "SELECT 1 FROM managed_pool_slots WHERE worker_id=?", (worker_id,)
+                    ).fetchone()
+                ):
                     raise RelayError("not_found", "no configured worker in the managed project")
                 team = (exact,)
             selection = ControlSelection(
@@ -331,7 +407,32 @@ class AttemptRecords:
                 (current.ref.attempt_id,),
             )
             release_attempt_claims(db, approval.old, now)
-            job = self._queue(db, worker.worker_id, approval.revision, owner)
+            pool = db.execute(
+                """SELECT p.maximum,
+                          (SELECT count(*) FROM managed_pool_slots peers
+                           LEFT JOIN managed_attempts a
+                             ON a.worker_id=peers.worker_id AND a.is_current=1
+                           WHERE (peers.project,peers.pool)=(s.project,s.pool)
+                             AND (a.process_state IN ('starting','running')
+                                  OR peers.reservation_operation IS NOT NULL
+                                  OR (peers.ordinal>p.maximum AND EXISTS (
+                                      SELECT 1 FROM tasks t WHERE t.project=peers.project
+                                        AND t.assignee=peers.worker_id
+                                        AND t.state IN ('in_progress','review')
+                                  )))) AS occupied
+                   FROM managed_pool_slots s JOIN managed_worker_pools p
+                     ON (p.project,p.name)=(s.project,s.pool) WHERE s.worker_id=?""",
+                (worker.worker_id,),
+            ).fetchone()
+            if pool is not None:
+                if (
+                    not pool_allows_work(db, worker.worker_id)
+                    or pool["occupied"] >= pool["maximum"]
+                ):
+                    raise RelayError("conflict", "managed pool cannot admit an approved restart")
+                job = self._queue_pool(db, worker.worker_id, approval.revision, owner)
+            else:
+                job = self._queue(db, worker.worker_id, approval.revision, owner)
             db.execute(
                 "INSERT INTO managed_restart_receipts VALUES (?, ?)",
                 (approval.receipt_id, approval.old.attempt_id),
@@ -384,7 +485,9 @@ class AttemptRecords:
             workers = db.execute(
                 "SELECT w.worker_id FROM managed_workers w "
                 "JOIN managed_attempts a ON a.worker_id=w.worker_id AND a.is_current=1 "
-                "WHERE w.project=? AND w.profile_id IS NOT NULL AND w.worker_id>? "
+                "LEFT JOIN managed_pool_workers s ON s.worker_id=w.worker_id "
+                "WHERE w.project=? AND COALESCE(w.profile_id,s.profile_id) IS NOT NULL "
+                "AND w.worker_id>? "
                 "ORDER BY w.worker_id LIMIT ?",
                 (project, after or "", limit),
             )
@@ -436,6 +539,16 @@ class AttemptRecords:
                 return False
             if update.attempt.ref != ref or update.job_id != previous.job_id:
                 raise ValueError("transition cannot change attempt or job identity")
+            if (
+                update.job is JobState.RELEASED
+                and previous.job is JobState.FAILED
+                and db.execute(
+                    "SELECT 1 FROM managed_pool_slots WHERE worker_id=?", (ref.worker_id,)
+                ).fetchone()
+                is not None
+            ):
+                # Close the process without turning the failure into an automatic retry.
+                update = replace(update, job=JobState.FAILED, reason=previous.reason)
             updated = update.attempt
             if previous.stage is LaunchStage.PREPARING and update.stage is LaunchStage.HANDED_OFF:
                 worker = worker_record(db, ref.worker_id)
@@ -471,4 +584,16 @@ class AttemptRecords:
             changed = db.total_changes
             if update.job in {JobState.FAILED, JobState.RELEASED, JobState.STOPPED}:
                 release_attempt_claims(db, ref, now)
+            if update.attempt.process_state is not ProcessState.STARTING:
+                db.execute(
+                    "UPDATE managed_pool_slots SET reservation_principal=NULL,"
+                    "reservation_operation=NULL WHERE worker_id=? "
+                    "AND reservation_operation IS NOT NULL",
+                    (ref.worker_id,),
+                )
+                db.execute(
+                    "UPDATE managed_pool_workers SET spawn_attempt=NULL "
+                    "WHERE worker_id=? AND spawn_attempt=?",
+                    (ref.worker_id, ref.attempt_id),
+                )
             return update != previous or db.total_changes != changed

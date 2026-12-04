@@ -18,7 +18,7 @@ from mz_relay.extensions import ManagedAccess
 from mz_relay.managed.config import ControlSelection, ManagedConfig
 from mz_relay.managed.contracts import AttemptRef, ControlAction, ProcessState
 from mz_relay.managed.records import ManagedRecords
-from mz_relay.managed.team_data import CurrentAttempt, current_attempt, team_records, worker_record
+from mz_relay.managed.team_data import CurrentAttempt, current_attempt, project_peers, worker_record
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, Label, Roster, ToolMode
 
 log = logging.getLogger(__name__)
@@ -211,7 +211,7 @@ class ManagedIdentity:
             db.execute("BEGIN")
             for row in db.execute("SELECT project, repo_alias FROM managed_projects"):
                 project, repo_alias = row
-                team = team_records(db, project)
+                team = project_peers(db, project)
                 profiles = {
                     member.worker_id: matched
                     for member in team

@@ -49,11 +49,25 @@ TEAM_SCHEMA = (
         CHECK(native_session_id IS NULL OR length(trim(native_session_id)) > 0))""",
     """CREATE UNIQUE INDEX IF NOT EXISTS managed_current_attempt
         ON managed_attempts(worker_id) WHERE is_current = 1""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_workers(
+        worker_id TEXT PRIMARY KEY REFERENCES managed_workers(worker_id),
+        profile_id TEXT NOT NULL, launch_spec TEXT NOT NULL, limits TEXT NOT NULL,
+        spawn_attempt TEXT REFERENCES managed_attempts(attempt_id))""",
 )
 
 _WORKER_SELECT = """
     SELECT w.*, COALESCE(g.access, p.default_access) AS board_access
     FROM managed_workers w JOIN projects p ON p.name = w.project
+    LEFT JOIN grants g ON g.project = w.project AND g.agent = w.worker_id"""
+
+EFFECTIVE_WORKER_SELECT = """
+    SELECT w.worker_id, w.project, w.slot_key,
+           COALESCE(w.profile_id, s.profile_id) AS profile_id,
+           COALESCE(w.launch_spec, s.launch_spec) AS launch_spec,
+           COALESCE(w.limits, s.limits) AS limits,
+           COALESCE(g.access, p.default_access) AS board_access
+    FROM managed_workers w JOIN projects p ON p.name = w.project
+    LEFT JOIN managed_pool_workers s ON s.worker_id = w.worker_id
     LEFT JOIN grants g ON g.project = w.project AND g.agent = w.worker_id"""
 
 
@@ -174,8 +188,31 @@ def _worker(row: sqlite3.Row) -> ManagedWorker:
 
 
 def worker_record(db: sqlite3.Connection, worker_id: str) -> ManagedWorker | None:
-    row = db.execute(f"{_WORKER_SELECT} WHERE w.worker_id = ?", (worker_id,)).fetchone()
+    row = db.execute(f"{EFFECTIVE_WORKER_SELECT} WHERE w.worker_id = ?", (worker_id,)).fetchone()
     return None if row is None else _worker(row)
+
+
+def project_peers(db: sqlite3.Connection, project: str) -> tuple[ManagedWorker, ...]:
+    return tuple(
+        _worker(row)
+        for row in db.execute(
+            f"SELECT * FROM ({EFFECTIVE_WORKER_SELECT}) "
+            "WHERE project=? AND profile_id IS NOT NULL ORDER BY slot_key",
+            (project,),
+        )
+    )
+
+
+def pool_allows_work(db: sqlite3.Connection, worker_id: str) -> bool:
+    """Pool reductions block new work while the existing attempt can still report."""
+    row = db.execute(
+        """SELECT p.enabled AND NOT b.archived AND s.ordinal<=p.maximum AS active
+           FROM managed_pool_slots s
+           JOIN managed_worker_pools p ON (p.project,p.name)=(s.project,s.pool)
+           JOIN projects b ON b.name=s.project WHERE s.worker_id=?""",
+        (worker_id,),
+    ).fetchone()
+    return row is None or bool(row["active"])
 
 
 def team_records(db: sqlite3.Connection, project: str) -> tuple[ManagedWorker, ...]:

@@ -909,6 +909,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   let boardOverviewReads = 0;
   let relayStateReads = 0;
   let usageReads = 0;
+  let pool;
   function emit(type, seq, data = { last_seq: seq }) {
     assert.ok(streams.size, "the App must subscribe to the existing SSE endpoint");
     head = seq;
@@ -933,11 +934,25 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (pool && url.pathname === "/api/managed/pool_list") {
+      return json({ project_id: "atlas", pools: [pool], next_cursor: null });
+    }
+    if (pool && url.pathname === "/api/managed/pool_status") {
+      return json({
+        project_id: "atlas", revision: 7, pool: pool.name, settings: pool, slots: [],
+        availability: { ready: 0, starting: 0, occupied: 0, shortfall: pool.minimum,
+          at_capacity: false, recovery_blocked: false },
+      });
+    }
     if (url.pathname === "/api/managed" && req.method === "GET") {
       const project = url.searchParams.get("project");
       const after = url.searchParams.get("after");
       const request = { project, after, status: 200 };
       requests.push(request);
+      if (pool && project === "atlas" && url.searchParams.has("definitions")) {
+        return json({ project_id: project, revision: 7, next_cursor: null,
+          workers: [{ definition: { slot_key: pool.template_slot, role: pool.role } }] });
+      }
       if (!project && !after) {
         if (catalogError) return json({ error: catalogError.error }, catalogError.status);
         if (catalogEmpty) return json(projects([], null, head));
@@ -1033,6 +1048,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     requests,
+    setPool: (value) => { pool = value; },
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
     boardOverviewReads: () => boardOverviewReads,
@@ -1439,6 +1455,47 @@ test("pages project and worker controls through App fetch and applies a normal m
   emit("ext", 21, managedChange(21));
   await browser.until(`${hasText(team, /\bmz-worker-d\b/)} && !${hasText(team, /\bmz-worker-c\b/)}`);
   assert.equal(await browser.evaluate(`${picker}.value`), "atlas");
+});
+
+test("watches pool settings without overwriting an unsaved draft", browserOnly, async (t) => {
+  const ui = await serveUi(t);
+  const original = {
+    name: "build", template_slot: "builder", role: "builder",
+    minimum: 1, maximum: 4, enabled: true, settings_revision: 1,
+  };
+  ui.setPool(original);
+  const browser = await openDashboard(t, ui.url);
+  const panel = `document.querySelector('section[aria-label="Worker pools"]')`;
+  const button = (text, scope = dashboard) => `[...(${scope}).querySelectorAll('button')]
+    .find(el => el.textContent.trim() === ${JSON.stringify(text)})`;
+  const poolSelect = `(${panel})?.querySelector('select')`;
+  const maximum = `[...(${panel}).querySelectorAll('label')]
+    .find(el => el.textContent.trim() === 'Maximum')?.querySelector('input')`;
+  const enabled = `(${panel}).querySelector('input[type="checkbox"]')`;
+  await browser.until(`!!(${button("Worker pools")})`);
+  await browser.evaluate(`(${button("Worker pools")}).click()`);
+  await browser.until(`[...(${poolSelect}?.options ?? [])].some(option => option.value === 'build')`);
+  await browser.evaluate(`(() => {
+    const select = ${poolSelect};
+    select.value = "build";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await browser.until(`(${maximum})?.value === "4" && (${enabled}).checked`);
+  await browser.evaluate(`(() => {
+    const input = ${maximum};
+    input.value = "5";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+
+  ui.setPool({ ...original, enabled: false, settings_revision: 2 });
+  ui.emit("ext", 21, managedChange(21));
+  const discard = button("Discard draft and reload settings", panel);
+  await browser.until(`!!(${discard})`);
+  assert.equal(await browser.evaluate(`(${maximum}).value`), "5");
+  assert.equal(await browser.evaluate(`(${button("Save pool", panel)}).disabled`), true);
+  assert.equal(await browser.evaluate(`(${button("Scale up", panel)}).disabled`), true);
+  await browser.evaluate(`(${discard}).click()`);
+  await browser.until(`(${maximum}).value === "4" && !(${enabled}).checked`);
 });
 
 test("keeps an expanded later-page disclosure focused through a same-revision SSE refresh", browserOnly, async (t) => {

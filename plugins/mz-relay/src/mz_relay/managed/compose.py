@@ -21,15 +21,15 @@ from mz_relay.ids import new_id
 from mz_relay.managed.archive import RESTORE_INTENT, ArchiveDeps, ProjectArchive
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, PreparedLaunch, RestartApproval
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError, load_managed_config
-from mz_relay.managed.contracts import AttemptRef, JobState, ProcessState
+from mz_relay.managed.contracts import AttemptRef, ControlAction, JobState, ProcessState
 from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
 from mz_relay.managed.inbox_wake import ManagedInboxWake
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
-from mz_relay.managed.records import ManagedRecords, migrate_managed
+from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.managed.schedule_runtime import ScheduleRuntime
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
-from mz_relay.managed.team_data import CurrentAttempt
+from mz_relay.managed.team_data import CurrentAttempt, pool_allows_work
 from mz_relay.managed.usage_view import UsageCard, UsageObservation, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
@@ -243,6 +243,7 @@ class ManagedRuntime:
         self._epochs: dict[str, _Attestation] = {}
         self._after_project = ""
         self._after_worker: dict[str, str] = {}
+        self._after_pool: dict[str, str] = {}
         self._activity: dict[str, UsageObservation] = {}
         self.supervisor = ManagedSupervisor(
             self.records,
@@ -392,7 +393,12 @@ class ManagedRuntime:
             self.attempts.has_live_claim(ref, now)
             or self.control.has_pending_handoff(ref)
             or self.schedules.has_pending(ref)
+            or self.supervisor.protect_pool_idle(ref)
         )
+
+    def allows_new_work(self, worker: str) -> bool:
+        with self.records.connect() as db:
+            return pool_allows_work(db, worker)
 
     def _notify(self, actor: str) -> None:
         self._deps.store.record_ext_change("managed", actor, self._deps.clock.now())
@@ -480,8 +486,38 @@ class ManagedRuntime:
         self._after_project = projects[-1]["project"] if len(projects) == _BATCH else ""
         for row in projects:
             project = row["project"]
+            with self.project_lock:
+                self._maintain_pools(project)
             self.supervisor.reconcile(project)
             self._read_activity(project)
+
+    def _maintain_pools(self, project: str) -> None:
+        keys = self.control.pools.enabled_page(project, self._after_pool.get(project, ""), _BATCH)
+        if len(keys) == _BATCH:
+            self._after_pool[project] = keys[-1].name
+        else:
+            self._after_pool.pop(project, None)
+        if not keys:
+            return
+        try:
+            config = self.config()
+        except ManagedConfigError as exc:
+            log.debug("pool floor deferred for %s: %s", project, exc.code)
+            return
+        scope = MutationScope(
+            "mzr-pool-floor",
+            lambda selection: (
+                selection.action is ControlAction.POOL_SCALE
+                and selection.project == project
+                and selection.repo_alias in config.repositories
+                and selection.profile_ids <= config.profiles.keys()
+            ),
+        )
+        for key in keys:
+            try:
+                self.supervisor.scale_pool(key, operation_id=new_id(), scope=scope)
+            except RelayError as exc:
+                log.debug("pool floor deferred for %s/%s: %s", key.project, key.name, exc.code)
 
     def _read_activity(self, project: str) -> None:
         page = self.attempts.status(project, after=self._after_worker.get(project), limit=_BATCH)

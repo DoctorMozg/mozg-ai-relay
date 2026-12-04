@@ -44,6 +44,7 @@ from mz_relay.managed.keeper_client import (
     KeeperStatus,
     ProcessIdentity,
 )
+from mz_relay.managed.pool_records import PoolKey, PoolSpec
 from mz_relay.managed.resources import ResolvedResources
 from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.presence import AttemptAuth
@@ -51,7 +52,8 @@ from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.service import RelayService
 from mz_relay.store import StatusChange, Store
 from relay_rig import FakeClock, ServiceRig, envelope, mid
-from test_managed_identity import SCOPE, WORKER, add_worker, launch
+from test_managed_identity import SCOPE, WORKER, add_worker, launch, register
+from test_managed_recovery import FakeKeeper
 from test_managed_routing import configure_dispatch
 
 
@@ -367,6 +369,325 @@ def test_live_claim_defers_release_and_broker_restart_reads_admission_receipt(
             )
             recovered._reconcile_close(keeper, due)
             assert keeper.releases == [8]
+
+
+@pytest.mark.parametrize("dispatch_gate", ["queued", "held", "approved"])
+def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
+    relay_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dispatch_gate: str,
+) -> None:
+    with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        if dispatch_gate != "queued":
+            rig.roster_path.write_text(
+                rig.roster_path.read_text().replace('label = "personal"', 'label = "corporate"', 1)
+            )
+        configure_dispatch(rig)
+        config_path = rig.paths.config_dir / "managed.toml"
+        operator_key = rig.paths.config_dir / "operator.key"
+        operator_key.touch(mode=0o600)
+        operator_key.write_text("pool-operator-fixture\n")
+        config_path.write_text(
+            'operator_capability = "operator.key"\n'
+            + config_path.read_text().replace(
+                'actions = ["dispatch"]', 'actions = ["dispatch", "pool_scale"]'
+            )
+        )
+        keepers: dict[AttemptRef, FakeKeeper] = {}
+
+        def keeper(root: Path, ref: AttemptRef) -> FakeKeeper:
+            return keepers.setdefault(ref, FakeKeeper(root, ref))
+
+        runtime = ManagedRuntime(
+            ManagedDeps(rig.paths, rig.store, rig.roster, rig.extensions, rig.clock, keeper)
+        )
+        monkeypatch.setattr(
+            runtime.supervisor,
+            "deps",
+            replace(
+                runtime.supervisor.deps,
+                prepare=lambda request: PreparedWorkspace(
+                    request.repository, request.repository, "base", None
+                ),
+            ),
+        )
+        rig.service = RelayService(
+            replace(
+                rig.service._deps,
+                managed=runtime.identity,
+                managed_control=runtime.control,
+                runtime=runtime,
+            )
+        )
+        worker = replace(
+            WORKER,
+            grants=GrantSet(
+                board_read=True,
+                board_write=True,
+                actions=frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE}),
+            ),
+        )
+        key = PoolKey("first", "build")
+        runtime.records.create_project(
+            ProjectSpec(key.project, "Project", "repo"),
+            workers=(worker,),
+            scope=SCOPE,
+            operation_id=new_id(),
+        )
+        spec = PoolSpec(worker.slot_key, 1, 2)
+        settings = {
+            "project": key.project,
+            "pool": key.name,
+            "template_slot": spec.template_slot,
+            "minimum": spec.minimum,
+            "maximum": spec.maximum,
+            "enabled": spec.enabled,
+            "expected_revision": 0,
+            "operation_id": new_id(),
+        }
+        cli = rig.hello(client="cli")
+        with pytest.raises(AuthError):
+            rig.call(
+                cli,
+                "managed_human",
+                action="pool_configure",
+                args=settings,
+                operator_credential="wrong-proof",
+            )
+        assert (
+            rig.call(
+                cli,
+                "managed_human",
+                action="pool_configure",
+                args=settings,
+                operator_credential="pool-operator-fixture",
+            )["pool"]
+            == key.name
+        )
+        other = PoolKey("other", key.name)
+        runtime.records.create_project(
+            ProjectSpec(other.project, "Other", "repo"),
+            workers=(worker,),
+            scope=SCOPE,
+            operation_id=new_id(),
+        )
+        runtime.control.pools.configure(other, replace(spec, minimum=0), scope=SCOPE)
+
+        # Reconciliation starts the floor without a scale or ordinary team start request.
+        runtime.reconcile(rig.service)
+        (warm,) = runtime.supervisor.status(key.project)
+        ref = warm.attempt.ref
+        assert warm.reason is None
+        assert keepers[ref].starts == 1
+        assert ref.worker_id in rig.service.effective_roster().agents
+        alice, token = rig.connect("alice")
+        for project, proof in (
+            (key.project, "wrong-proof"),
+            (other.project, "alice-fixture-proof"),
+        ):
+            with pytest.raises(RelayError, match="not authorized"):
+                rig.call(
+                    alice,
+                    "managed_control",
+                    token=token,
+                    orchestrator_credential=proof,
+                    action="pool_scale",
+                    args={
+                        "project": project,
+                        "pool": key.name,
+                        "count": 1,
+                        "operation_id": new_id(),
+                    },
+                )
+        scaled = rig.call(
+            alice,
+            "managed_control",
+            token=token,
+            orchestrator_credential="alice-fixture-proof",
+            action="pool_scale",
+            args={"project": key.project, "pool": key.name, "count": 1, "operation_id": new_id()},
+        )
+        assert len(scaled["jobs"]) == 1
+        assert len(runtime.supervisor.status(key.project)) == 2
+        runtime.reconcile(rig.service)
+        assert sum(member.starts for member in keepers.values()) == 2
+        assert runtime.control.pools.slots(other) == ()
+
+        pooled = keepers[ref]
+        with pooled.open_directory() as directory:
+            credential = pooled.read_auth(directory).credential
+        conn = rig.hello()
+        pooled_token = register(
+            rig, conn, ref, cwd=str(rig.paths.config_dir), managed_credential=credential
+        )
+        rig.call(conn, "peers", token=pooled_token)
+        rig.call(conn, "mcp_ready", token=pooled_token)
+        pooled.state = replace(pooled.state, probe=ProbeState.SUCCEEDED)
+        runtime.reconcile(rig.service)
+        assert runtime.supervisor.pool_status(key).availability.ready == 1
+
+        close = CloseClient(runtime.keeper_root, ref)
+        offered = KeeperStatus(ref, KeeperPhase.RUNNING, idle_generation=3)
+        runtime._reconcile_close(close, offered)
+        assert close.deferred == 1
+        assert close.releases == []
+        now = rig.clock.now()
+        with runtime.records.connect() as db:
+            db.executemany(
+                "INSERT INTO tasks(id,project,n,title,body,acceptance,state,creator,created_at,"
+                "updated_at) VALUES (?, 'first', ?, 'title', 'body', 'test', 'open', "
+                "'alice', ?, ?)",
+                [(f"first-{number}", number, now, now) for number in (1, 2, 3)],
+            )
+            db.execute(
+                "UPDATE tasks SET assignee=?, attempt_id=?, lease_until=?, state='in_progress' "
+                "WHERE id='first-1'",
+                (ref.worker_id, ref.attempt_id, now + 900),
+            )
+        held = envelope(new_id(), to=ref.worker_id, at=now)
+        rig.store.insert_message(held, Status.HELD, now, next_attempt_at=None)
+        admitted = rig.call(
+            alice,
+            "managed_control",
+            token=token,
+            orchestrator_credential="alice-fixture-proof",
+            action="dispatch",
+            args={
+                "project": key.project,
+                "ticket_id": "first-3",
+                "worker_id": ref.worker_id,
+                "operation_id": new_id(),
+            },
+        )
+        dispatch_id = str(admitted["message_id"])
+        if dispatch_gate != "queued":
+            with runtime.project_lock:
+                assert runtime.control.drain(rig.service.dispatch_to_worker)
+            with runtime.records.connect() as db:
+                row = db.execute(
+                    "SELECT state FROM managed_dispatch_outbox WHERE message_id=?", (dispatch_id,)
+                ).fetchone()
+                assert row["state"] == "processed"
+            delivery = rig.store.get("alice", dispatch_id)
+            assert delivery is not None
+            assert delivery.status is Status.HELD
+            if dispatch_gate == "approved":
+                approval = rig.call(
+                    cli, "decide", id=dispatch_id, source="alice", decision="approve"
+                )
+                assert approval["status"] == Status.QUEUED
+        disabled = {**settings, "enabled": False, "expected_revision": 1, "operation_id": new_id()}
+        rig.call(
+            cli,
+            "managed_human",
+            action="pool_configure",
+            args=disabled,
+            operator_credential="pool-operator-fixture",
+        )
+        with pytest.raises(RelayError, match="draining"):
+            rig.call(cli, "decide", id=held.id, source=held.source, decision="approve")
+        blocked = rig.store.get(held.source, held.id)
+        assert blocked is not None
+        assert blocked.status is Status.HELD
+        assert (
+            rig.call(cli, "decide", id=held.id, source=held.source, decision="deny")["status"]
+            == Status.DENIED
+        )
+        ordinary = (
+            envelope(new_id(), to=ref.worker_id, kind="inform", at=now),
+            replace(envelope(new_id(), to=ref.worker_id, at=now), in_reply_to=new_id()),
+        )
+        for message in ordinary:
+            rig.store.insert_message(message, Status.HELD, now, next_attempt_at=None)
+            approved = rig.call(
+                cli, "decide", id=message.id, source=message.source, decision="approve"
+            )
+            assert approved["status"] == Status.QUEUED
+            assert rig.store.update(
+                message.source, message.id, StatusChange(Status.ACKED), now, expected=Status.QUEUED
+            )
+        with pytest.raises(RelayError, match="draining"):
+            rig.call(
+                alice,
+                "managed_control",
+                token=token,
+                orchestrator_credential="alice-fixture-proof",
+                action="dispatch",
+                args={
+                    "project": key.project,
+                    "ticket_id": "first-2",
+                    "worker_id": ref.worker_id,
+                    "operation_id": new_id(),
+                },
+            )
+        with pytest.raises(RelayError, match="draining"):
+            rig.call(
+                cli,
+                "send_as_user",
+                id=new_id(),
+                to=ref.worker_id,
+                kind="request",
+                body="New work after disable",
+            )
+        with pytest.raises(RelayError, match="draining"):
+            rig.call(
+                conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-2"}
+            )
+        if dispatch_gate == "queued":
+            with runtime.project_lock:
+                assert runtime.control.drain(rig.service.dispatch_to_worker)
+        if dispatch_gate == "held":
+            with pytest.raises(RelayError, match="draining"):
+                rig.call(cli, "decide", id=dispatch_id, source="alice", decision="approve")
+            with pytest.raises(RelayError, match="draining"):
+                rig.call(
+                    conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
+                )
+            with runtime.records.connect() as db:
+                task = db.execute("SELECT state,assignee FROM tasks WHERE id='first-3'").fetchone()
+                assert tuple(task) == ("open", None)
+            assert (
+                rig.call(cli, "decide", id=dispatch_id, source="alice", decision="deny")["status"]
+                == Status.DENIED
+            )
+        else:
+            assert (
+                rig.call(
+                    conn, "ext_call", token=pooled_token, tool="board_claim", args={"id": "first-3"}
+                )["id"]
+                == "first-3"
+            )
+            assert rig.store.update(
+                "alice", dispatch_id, StatusChange(Status.ACKED), now, expected=Status.QUEUED
+            )
+        rig.call(
+            conn,
+            "ext_call",
+            token=pooled_token,
+            tool="board_update",
+            args={"id": "first-1", "note": "Existing work report"},
+        )
+        runtime._reconcile_close(close, offered)
+        assert close.deferred == 2
+        with runtime.records.connect() as db:
+            retained = db.execute(
+                "SELECT assignee,lease_until FROM tasks WHERE id='first-1'"
+            ).fetchone()
+            assert retained["assignee"] == ref.worker_id
+            assert retained["lease_until"] >= now + 900
+            report = db.execute(
+                "SELECT actor,note FROM task_events WHERE task='first-1' AND kind='note'"
+            ).fetchone()
+            assert tuple(report) == (ref.worker_id, "Existing work report")
+            assert (
+                db.execute("SELECT designated_worker FROM tasks WHERE id='first-2'").fetchone()[0]
+                is None
+            )
+            db.execute(
+                "UPDATE tasks SET state='done', lease_until=NULL WHERE id IN ('first-1','first-3')"
+            )
+        runtime._reconcile_close(close, offered)
+        assert close.releases == [3]
 
 
 def test_operator_stop_overrides_pending_idle_and_survives_store_restart(relay_home: Path) -> None:

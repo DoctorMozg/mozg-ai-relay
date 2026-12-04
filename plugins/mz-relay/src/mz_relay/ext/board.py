@@ -22,6 +22,7 @@ from mz_relay.extensions import (
 from mz_relay.human_decisions import DECISION_EVENT_SOURCE
 from mz_relay.managed import schedule_board
 from mz_relay.managed.contracts import WorkerAction
+from mz_relay.managed.team_data import pool_allows_work
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, PlannerScope, ToolMode
 from mz_relay.store import WORK_EVENT_SOURCE, Event
 
@@ -349,6 +350,9 @@ class Board:
         db, me = call.db, call.caller
         with data.transaction(db):
             self._tick(call, WorkerAction.CLAIM)
+            draining = call.managed is not None and not pool_allows_work(db, me.name)
+            if draining and task_id is None:
+                raise ExtensionError("conflict", "managed pool worker is draining")
             if task_id is not None:
                 task = data.task_for(call, task_id, "write")
                 static = call.managed is None and not data.managed_project(db, task["project"])
@@ -363,6 +367,8 @@ class Board:
                     raise ExtensionError("conflict", f"{task_id} is {task['state']}{holder}")
                 if not data.ready(db, task_id):
                     raise ExtensionError("conflict", f"{task_id} waits on unfinished dependencies")
+                if draining and not data.has_admitted_dispatch(db, task, call.managed):
+                    raise ExtensionError("conflict", "managed pool worker is draining")
             else:
                 if call.managed is not None and call.managed.project != project:
                     raise data.not_found(f"project {project}")
