@@ -105,18 +105,21 @@ The list governs new sends and dispatch retries. Messages already in Relay's que
 
 ## Enroll a static worker for automatic wake
 
-From the operator terminal, enroll an existing Codex or Claude roster identity
-using the local operator capability. The repository alias in `managed.toml`
-must point to the worker's roster workspace. The profile must match the
-worker's harness and account label, and its `account` must be the absolute
-path to the roster's Codex home or Claude config directory. Use an existing
-session UUID from that account and workspace. Relay verifies the roster
-owner and rejects ambiguous routes, UUIDs saved under another identity even
-when offline, and persisted Codex cutover routes. If another online
-registration could be using that account and Relay cannot verify its
-session, disconnect it or establish its native binding before enrolling.
-Reconcile a retained foreign UUID through its owning identity before
-attempting an automatic wake.
+Run enrollment from the operator terminal with the local operator capability.
+Choose an existing Codex or Claude roster identity and a session UUID from
+its account and workspace. The repository alias in `managed.toml` must point
+to the workspace in the roster. The profile must match the harness and
+account label. Its `account` must be the absolute path of the roster's Codex
+home or Claude config directory.
+
+Relay checks who owns the session. It rejects ambiguous routes, UUIDs saved
+under another identity (even one that is offline), and identities or sessions
+with a persisted Codex cutover. If another online registration could use
+the same account and Relay cannot verify its session, disconnect that
+registration or establish its native binding before retrying. Resolve a
+retained UUID through the identity that owns it.
+
+Replace the example roster name, repository alias and profile with your own.
 
 ```sh
 mz-relay wake enroll build-agent --repository main --profile local-codex --session "$session_id"
@@ -124,15 +127,15 @@ mz-relay wake stop build-agent
 mz-relay wake enable build-agent
 ```
 
-Static wake currently supports Codex 0.173.0 and Claude Code 2.1.332. The
-enrollment command checks the executable version and local sign-in status
-separately. On wake, Relay resumes the exact session and supplies its MCP
-configuration with the enrolled roster name. Named orchestrator
-capabilities remain protected even with an empty managed scope. Automatic
-wake for a proof-scoped planner needs separate enrollment support.
-Stopping pauses future launches
-while leaving the current process alone. Re-enrolling a stopped identity
-keeps it stopped until the operator enables it.
+Static wake supports Codex 0.173.0 and Claude Code 2.1.332. Enrollment
+checks the executable version and local sign-in separately. On wake, Relay
+resumes the enrolled session UUID and supplies the MCP configuration with
+the worker's roster name. A named orchestrator capability protects the
+identity even if its managed scope is empty. A planner with this proof still
+needs a session you start yourself.
+
+The stop command pauses future launches and leaves the current process
+running. Re-enrollment keeps that pause in place until you enable wake again.
 
 ## Create, save and start the team
 
@@ -212,15 +215,53 @@ After approval, call `project_dispatch` with the matching project, ticket, worke
 - The assignee uses `board_update` (`mcp__relay__board_update` for the managed Pi worker) with the ticket `id`, a `note` recording the result and evidence, and `state = "review"`. A different worker with the review grant calls `board_review` with `id` and `decision = "approve"` or `"reject"`. Rejection requires a `note` explaining what needs work.
 - Use `notes_search` with `project` and an optional `query` to recover prior decisions. Use `notes_add` with `project`, `title` and `body` to leave a durable decision for later attempts.
 
+### Route a static Board ticket with planner authority
+
+In the signed-in Board view, choose **New project…**, enter `planner-board` as the project name, leave **Default access** at `none`, and choose **Create**. This example uses a separate Board-only project alongside the managed `demo-team`. Open **Access to planner-board** and set access to `write` for the sample `planner` and the static worker you want to receive the ticket. Post the ticket in `planner-board`.
+
+In `roster.toml`, add `[planner]` with `principal = "planner"` and `project = "planner-board"` to give the sample planner tools for that Board project.
+
+On the planner's host, start its named MCP process with the existing `[orchestrators.planner]` capability and the private proof file described above. Start the proof-scoped static planner yourself. If the planner only uses the Board, you can leave `profiles`, `repositories` and `actions` empty. To require approval, include `"planner-board"` in `projects` and set `human_decisions = true` and `dispatch_approval = true` in the planner's `managed.toml` entry before the first handoff.
+
+1. Read `board_planner_notices` for the ticket version and `ready_generation`, then read the ticket with `board_get`. Once you've handled the notice, acknowledge it with `board_planner_ack`, passing the notice `id` and `ticket_id`. To edit the ticket, pass its `id`, `expected_version`, a `reason` and the changed fields to `board_planner_edit`. Use the current version and generation for the handoff.
+1. Choose a worker with Board claim access. The planner's outbound rules and the worker's inbound rules must allow the route. Call `board_planner_handoff` with the ticket `id`, `expected_version`, `ready_generation` and the exact static roster name as `worker`.
+1. When approval is required and the handoff lacks matching approval, Relay rejects it and includes the operation ID in the error. Call `decision_request` with `kind = "approval"`, a `question`, a short `context` explaining the handoff, the `ticket`, that `operation_id`, and `dispatch` containing `worker_id`, `ticket_version` and `ready_generation`. The operator sees the request in **Held for you**. Check the outcome with `decision_result` using `project = "planner-board"` and the operation ID. Once approved, repeat the handoff with the same inputs and pass the decision ID as `decision_id`. A change to the ticket version, generation or worker requires fresh approval.
+1. The worker reads its reservation with `board_reservation` and passes the ticket's `id` to `board_claim`. Repeat the exact handoff to recover its reservation receipt.
+
+## Schedule recurring Board work
+
+Run the schedule commands from a local operator terminal while the daemon is running with its operator capability configured. Choose a managed worker in the project with Board claim and update grants. Copy its exact ID from project status into `worker_id`. This example uses a one-hour interval.
+
+```sh
+mz-relay schedule create hourly-check demo-team "$worker_id" 3600 'Check the build and report regressions on the Board.'
+mz-relay schedule runs hourly-check
+mz-relay schedule pause hourly-check
+mz-relay schedule resume hourly-check
+```
+
+The `runs` output shows the Board ticket ID once a ticket is assigned. Retry a failed run only while the schedule is enabled and after any active run has finished. Copy the failed run's ID and current generation into `run_id` and `generation`.
+
+```sh
+mz-relay schedule retry "$run_id" "$generation"
+```
+
+## Set up a worker pool
+
+Sign in to the Dashboard, select the managed project and open **Worker pools**. Choose **New pool**, enter a name such as `build-pool`, and select an existing team slot as the template. Set **Minimum** to `1` and **Maximum** to `4`. Check **Enabled**, then choose **Save pool**.
+
+With these settings, Relay works toward one ready worker and can use up to four slots. Check the ready, starting and occupied counts before adding capacity with **Additional workers** and **Scale up**. Each slot keeps its own worker ID, distinct from the template's ID and the other pool IDs. For dispatch, copy the ID of the ready worker you want. When you lower the cap or disable the pool, workers that enter draining can finish work Relay has already admitted. Relay blocks new work for those workers.
+
+An orchestrator can call `project_pool_scale` if the operator explicitly grants `pool_scale` in `managed.toml` and scopes the grant to the pool's project, repository and profile.
+
 ## Wake managed workers for inbox messages
 
-To enable managed inbox wake, add a top-level `inbox_wake_workers` array to the private `managed.toml`. List the exact managed `worker_id` values from project status. The local operator capability must be configured. Removing a worker from the array prevents a pending wake from launching it.
+Configure the local operator capability and add a top-level `inbox_wake_workers` array to the private `managed.toml`. Use the exact managed `worker_id` values from project status. To prevent a pending inbox wake from launching a worker, remove its ID from the array.
 
-A deliverable message can start a never-started or cleanly released worker. Warm workers keep their current session. The inbox keeps the message until normal authenticated delivery or pickup. Use `mz-relay status` to see the last wake result. Relay makes at most three launch attempts per pending batch and retries only failures it can prove occurred before spawn. Uncertain, stopped, or lost attempts still need explicit restart approval.
+A deliverable message can start a worker that has never run or was cleanly released. Warm workers keep their session. The message stays in the inbox for normal authenticated delivery or pickup. Run `mz-relay status` to see the worker's wake status when one is available. Relay allows up to three wake attempts per pending batch, including setup failures. It retries only when it can prove the failure happened before spawn. Uncertain, stopped or lost attempts still need explicit restart approval.
 
 ## Restart or restore
 
-Keeper-owned Codex and Claude sessions stay available for five minutes after verified idle and drained work. To override that interval, set a positive `keep_alive_s` in the worker's managed profile. Queued work and live ticket claims defer release. Once the keeper confirms release, status shows `released` and an authorized `project_start` can start a fresh attempt.
+The Keeper starts the 300-second idle timer for managed Codex, Claude, Pi and OpenCode sessions once it can verify that the native session is idle and its work has drained. New work resets the timer, and live ticket claims defer release. Set a positive `keep_alive_s` in the worker's managed profile to change the interval. After the Keeper confirms release, status shows `released`. An authorized `project_start` can then start a fresh attempt. Static sessions, including workers enrolled for automatic wake, keep their own lifecycle.
 
 The managed operator API supports `stop` with `project`, `expected_revision`, `worker_id` and `attempt_id`. It closes work admission for that attempt immediately. After the keeper verifies the stop, status shows `stopped` and a replacement needs explicit restart approval.
 
