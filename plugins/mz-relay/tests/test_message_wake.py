@@ -491,6 +491,81 @@ def test_preupgrade_exhaustion_keeps_its_cap_until_newer_work(rig: Rig) -> None:
         assert rig.inbox(worker) == [new]
 
 
+@pytest.mark.parametrize("old_status", [Status.QUEUED, Status.DELIVERING])
+@pytest.mark.parametrize("tries", [MAX_ATTEMPTS, MAX_ATTEMPTS - 1], ids=["exhausted", "last-retry"])
+def test_preupgrade_batch_keeps_outstanding_messages_through_restart(
+    rig: Rig,
+    old_status: Status,
+    tries: int,
+) -> None:
+    rig.enroll(stopped=True)
+    cutoff, old, newer = rig.clock.now(), new_id(), new_id()
+    rig.clock.advance(RETRY_S)
+    now = rig.clock.now()
+    with (
+        closing(Store(rig.paths.db)) as store,
+        closing(sqlite3.connect(rig.paths.db, isolation_level=None)) as db,
+    ):
+        store.insert_message(
+            envelope(old, source="user", at=cutoff),
+            Status.QUEUED,
+            cutoff,
+            next_attempt_at=None,
+        )
+        db.execute(
+            "INSERT INTO message_wakes(agent,state,tries,changed_at) VALUES('bob','failed',?,?)",
+            (tries, cutoff),
+        )
+        assert store.wake_recipient("bob", now) == 1
+        store.insert_message(
+            envelope(newer, source="user", at=now),
+            Status.QUEUED,
+            now,
+            next_attempt_at=None,
+        )
+        with rig.daemon(run_delivery=False) as operator:
+            if old_status is Status.DELIVERING:
+                assert store.update(
+                    "user",
+                    old,
+                    StatusChange(old_status),
+                    now,
+                    expected=Status.QUEUED,
+                )
+            rig.launcher.error = FileNotFoundError() if tries < MAX_ATTEMPTS else None
+            rig.enroll()
+            rig.running.reconcile_wake()
+            attempts_used = MAX_ATTEMPTS - tries
+            if attempts_used:
+                assert wait_until(
+                    lambda: (
+                        len(rig.launcher.calls) == attempts_used
+                        and rig.wake_state(operator) == "failed"
+                    ),
+                    3,
+                )
+                assert db.execute("SELECT source,id FROM message_wake_batch").fetchall() == [
+                    ("user", old)
+                ]
+                rig.clock.advance(RETRY_S)
+                rig.running.reconcile_wake()
+            assert len(rig.launcher.calls) == attempts_used
+            assert rig.wake_state(operator) == "failed"
+            assert rig.parked(newer)
+            rig.launcher.error = None
+            assert store.update(
+                "user",
+                old,
+                StatusChange(Status.DELIVERED),
+                rig.clock.now(),
+                expected=old_status,
+            )
+            assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
+            assert len(rig.launcher.calls) == attempts_used + 1
+            with rig.client("mcp") as worker:
+                assert rig.inbox(worker) == [newer]
+
+
 def test_registered_batch_is_not_drained_while_its_message_is_rearmed(
     relay_paths: Paths,
 ) -> None:

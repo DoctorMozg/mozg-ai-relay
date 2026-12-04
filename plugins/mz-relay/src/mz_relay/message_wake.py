@@ -48,10 +48,15 @@ _PENDING = f"""SELECT source, id, rowid AS sequence, created_at FROM messages
     WHERE recipient = ? AND {_ELIGIBLE}
 """
 # An attempted message still owns its budget while native delivery is in progress.
-_OUTSTANDING_BATCH = """SELECT 1 FROM message_wake_batch AS batch
-    JOIN messages AS msg ON msg.source = batch.source AND msg.id = batch.id
-    WHERE batch.agent = ? AND msg.recipient = batch.agent AND msg.created_at + msg.ttl_s >= ?
+_OUTSTANDING = """msg.created_at + msg.ttl_s >= ?
     AND msg.status IN ('queued', 'delivering', 'handed_off', 'fallback', 'leased')
+"""
+_OUTSTANDING_BATCH = f"""SELECT 1 FROM message_wake_batch AS batch
+    JOIN messages AS msg ON msg.source = batch.source AND msg.id = batch.id
+    WHERE batch.agent = ? AND msg.recipient = batch.agent AND {_OUTSTANDING}
+"""
+_LEGACY_OUTSTANDING = f"""SELECT msg.source, msg.id, msg.rowid AS sequence, msg.created_at
+    FROM messages AS msg WHERE msg.recipient = ? AND {_OUTSTANDING} AND msg.created_at <= ?
 """
 _ONLINE = "SELECT 1 FROM registrations WHERE name = ? AND online = 1 AND attempt_id IS NULL"
 
@@ -192,9 +197,13 @@ class WakeRecords:
             old_remains = db.execute(_OUTSTANDING_BATCH, (name, now)).fetchone() is not None
         else:
             # A pre-upgrade record has no exact membership. Treat equal timestamps as old.
-            legacy_batch = tuple(msg for msg in pending if msg.created_at <= record["changed_at"])
+            legacy_cutoff = float(record["changed_at"])
+            legacy_batch = tuple(
+                _PendingMessage(row["source"], row["id"], row["sequence"], row["created_at"])
+                for row in db.execute(_LEGACY_OUTSTANDING, (name, now, legacy_cutoff))
+            )
             old_remains = bool(legacy_batch)
-            has_newer = len(legacy_batch) < len(pending)
+            has_newer = any(msg.created_at > legacy_cutoff for msg in pending)
         if has_newer and not old_remains:
             return _Claim(0, pending)
         tries = int(record["tries"])
