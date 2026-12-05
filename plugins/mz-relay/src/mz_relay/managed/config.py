@@ -118,6 +118,7 @@ class ManagedConfig:
     _paths: Paths = field(repr=False)
     _orchestrators: Mapping[str, _Authority] = field(repr=False)
     _operator_digest: bytes | None = field(repr=False)
+    template_roots: tuple[Path, ...] = ()
 
     def resolve_repository(self, project: ProjectSpec) -> Path:
         repo = self.repositories.get(project.repo_alias)
@@ -147,6 +148,18 @@ class ManagedConfig:
             and (selection.repo_alias is None or selection.repo_alias in authority.repositories)
             and selection.profile_ids <= authority.profiles
             and authority.allows_project(selection.project)
+        )
+
+    def allows_orchestrator_project(
+        self, principal: str, action: ControlAction, project: str
+    ) -> bool:
+        """Check project scope before resolving a repository and its profiles."""
+        authority = self._orchestrators.get(principal)
+        return (
+            authority is not None
+            and authority.digest is not None
+            and action in authority.actions
+            and authority.allows_project(project)
         )
 
     def allows_human_decisions(
@@ -320,7 +333,7 @@ class _ConfigParser:
         except ValueError:
             raise ManagedConfigError(f"{key} has an unsupported value") from None
 
-    def canonical(self, value: object, key: str) -> Path:
+    def canonical(self, value: object, key: str, *, follow_symlinks: bool = True) -> Path:
         # Resource availability must not decide whether the operator can inspect or recover.
         try:
             path = self.paths.expand(self.string(value, key))
@@ -328,6 +341,8 @@ class _ConfigParser:
             raise ManagedConfigError(f"{key} must reference a valid absolute path") from None
         if not path.is_absolute() or ".." in path.parts:
             raise ManagedConfigError(f"{key} must reference a valid absolute path")
+        if not follow_symlinks:
+            return path
         try:
             return path.resolve(strict=False)
         except (OSError, RuntimeError):
@@ -437,7 +452,8 @@ class _ConfigParser:
             doc,
             "managed.toml",
             "repositories profiles orchestrators "
-            "executable_roots guide_roots skill_roots operator_capability inbox_wake_workers",
+            "executable_roots guide_roots skill_roots template_roots "
+            "operator_capability inbox_wake_workers",
         )
         roots = {
             key: tuple(self.canonical(path, key) for path in self.names(table.get(key, []), key))
@@ -480,6 +496,10 @@ class _ConfigParser:
                 }
             ),
             _operator_digest=self.capability(operator) if operator is not None else None,
+            template_roots=tuple(
+                self.canonical(path, "template_roots", follow_symlinks=False)
+                for path in self.names(table.get("template_roots", []), "template_roots")
+            ),
         )
 
 

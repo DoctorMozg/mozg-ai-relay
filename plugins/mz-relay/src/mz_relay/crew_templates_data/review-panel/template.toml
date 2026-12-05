@@ -1,0 +1,24 @@
+schema_version = 1
+id = "review-panel"
+title = "Independent Review Panel"
+description = "Collect separate Claude, Codex, and Pi reviews of the same pinned candidate."
+guide = "orchestrator.md"
+
+[[slots]]
+slot_key = "claude-review"
+role = "Reviewer"
+harness = "claude"
+brief = "reviewer.md"
+
+[[slots]]
+slot_key = "codex-review"
+role = "Reviewer"
+harness = "codex"
+brief = "reviewer.md"
+
+[[slots]]
+slot_key = "pi-review"
+role = "Reviewer"
+harness = "pi"
+provider = "openrouter"
+brief = "reviewer.md"

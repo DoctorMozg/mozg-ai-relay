@@ -337,6 +337,7 @@ class RelayService:
             "mcp_ready": self._mcp_ready,
             "managed_control": self._managed_control,
             "managed_discover": self._managed_discover,
+            "crew_templates": self._crew_templates,
             "managed_human": self._managed_human,
             "decision_request": self._decision_request,
             "decision_result": self._decision_result,
@@ -394,6 +395,7 @@ class RelayService:
                 "ext_call",
                 "ext_human",
                 "managed_control",
+                "crew_templates",
                 "managed_human",
                 "mcp_ready",
                 "inbox",
@@ -813,6 +815,7 @@ class RelayService:
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.control import tool_catalog
+        from mz_relay.managed.crew_preview import crew_tool_catalog
 
         managed = self._deps.managed
         if managed is None or self._deps.managed_control is None:
@@ -830,11 +833,32 @@ class RelayService:
             else config.discover_actions(reg, self._deps.roster.current(), proof)
         )
         tools = tool_catalog(actions)
+        if ControlAction.TEAM_SAVE in actions:
+            tools.extend(crew_tool_catalog())
         if config is not None and config.allows_human_decisions(
             reg, self._deps.roster.current(), proof
         ):
             tools.extend(decision_tools())
         return {"tools": tools}
+
+    def _crew_templates(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        from mz_relay.managed.crew_preview import CrewPreview
+
+        reg = self._static_mcp(conn, args)
+        proof = args.text("orchestrator_credential")
+        managed = self._managed_identity()
+        config = managed.config()
+        roster = self._deps.roster.current()
+        if config is None or ControlAction.TEAM_SAVE not in config.discover_actions(
+            reg, roster, proof
+        ):
+            raise AuthError("crew templates require managed team-save authority")
+        scope = MutationScope(
+            reg.name, lambda selection: config.allows_orchestrator(reg.name, selection)
+        )
+        return CrewPreview(managed.records, config, scope).query(
+            args.text("tool"), _object(args, "args")
+        )
 
     def _decision_request(self, conn: ConnState, args: _Args) -> dict[str, object]:
         reg = self._static_mcp(conn, args)

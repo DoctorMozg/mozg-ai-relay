@@ -31,6 +31,7 @@ from mz_relay.errors import (
 from mz_relay.human_decisions import WORKFLOW_OPS
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.managed.contracts import ControlAction
+from mz_relay.managed.crew_preview import CREW_TOOLS
 from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs, WorkOp
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import (
@@ -187,7 +188,11 @@ class RelayToolBackend:
             for entry in tools
             if isinstance(entry, dict)
             and isinstance(entry.get("name"), str)
-            and (entry["name"] in CONTROL_TOOLS or entry["name"] in WORKFLOW_OPS)
+            and (
+                entry["name"] in CONTROL_TOOLS
+                or entry["name"] in WORKFLOW_OPS
+                or entry["name"] in CREW_TOOLS
+            )
         ]
 
     def ext_call(self, name: str, arguments: Mapping[str, object]) -> str:
@@ -195,6 +200,8 @@ class RelayToolBackend:
             return self.managed_control(action, arguments)
         if name in WORKFLOW_OPS:
             return self._workflow_call(name, arguments)
+        if name in CREW_TOOLS:
+            return self._workflow_call("crew_templates", {"tool": name, "args": dict(arguments)})
         wire: dict[str, object] = {"tool": name, "args": dict(arguments)}
         if (
             name in PLANNER_TOOLS
@@ -217,6 +224,13 @@ class RelayToolBackend:
             result = self._result(op, {**arguments, "orchestrator_credential": proof})
         except RelayError as exc:
             code = exc.code if exc.code in CONTROL_ERROR_CODES else "internal_error"
+            if op == "crew_templates" and code in {
+                "invalid_args",
+                "conflict",
+                "not_found",
+                "not_allowed",
+            }:
+                raise RelayError(code, exc.message) from None
             raise RelayError(code, "managed control request failed") from None
         return json.dumps(result, ensure_ascii=False)
 

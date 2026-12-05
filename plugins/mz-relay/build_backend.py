@@ -110,6 +110,9 @@ def build_wheel(
         for path in sorted((SOURCE / "mz_relay" / "ui").iterdir()):
             if path.is_file():
                 wheel.add(path.relative_to(SOURCE).as_posix(), path.read_bytes())
+        for path in sorted((SOURCE / "mz_relay" / "crew_templates_data").rglob("*")):
+            if path.suffix in {".toml", ".md"} and not path.is_symlink() and path.is_file():
+                wheel.add(path.relative_to(SOURCE).as_posix(), path.read_bytes())
         for path_name in NATIVE_FILES:
             wheel.add(f"{NATIVE}/{path_name}", (ROOT / path_name).read_bytes())
         wheel.add(f"{NATIVE}/bin/mz-relay", NATIVE_LAUNCHER.encode(), executable=True)
