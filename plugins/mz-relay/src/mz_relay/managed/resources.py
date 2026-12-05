@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -75,35 +77,72 @@ def _relative_parts(reference: str, *, skill: bool) -> tuple[str, ...]:
     return parts
 
 
-def _read_file(root: Path, parts: tuple[str, ...]) -> str | None:
+@contextmanager
+def _descend(parent: int, parts: tuple[str, ...]) -> Iterator[int]:
+    # Pin each directory while opening its child so symlink changes cannot redirect the read.
+    current = os.dup(parent)
+    try:
+        for name in parts:
+            child = os.open(name, _DIRECTORY_FLAGS, dir_fd=current)
+            os.close(current)
+            current = child
+        yield current
+    finally:
+        os.close(current)
+
+
+@contextmanager
+def open_resource_root(root: Path) -> Iterator[int]:
     if root.anchor != "/" or ".." in root.parts:
         raise ResourceError("configured resource root must be an absolute local directory")
-    # Pin each directory while opening its child so symlink changes cannot redirect the read.
+    fd = os.open("/", _DIRECTORY_FLAGS)
     try:
-        parent = os.open("/", _DIRECTORY_FLAGS)
-        try:
-            for name in (*root.parts[1:], *parts[:-1]):
-                child = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=parent)
+        with _descend(fd, root.parts[1:]) as parent:
+            yield parent
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def open_resource_directory(parent: int, reference: str) -> Iterator[int]:
+    with _descend(parent, _relative_parts(reference, skill=False)) as directory:
+        yield directory
+
+
+def _read_text(parent: int, parts: tuple[str, ...], limit: int) -> str | None:
+    try:
+        with _descend(parent, parts[:-1]) as directory:
+            fd = os.open(parts[-1], _FILE_FLAGS, dir_fd=directory)
             with os.fdopen(fd, "rb") as file:
                 if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                     raise ResourceError("resource must be a regular file")
-                data = file.read(_MAX_RESOURCE_BYTES + 1)
-        finally:
-            os.close(parent)
+                data = file.read(limit + 1)
     except FileNotFoundError:
         return None
     except OSError:
         log.debug("managed resource could not be opened inside a trusted root")
         raise ResourceError("cannot read resource safely from configured roots") from None
-    if len(data) > _MAX_RESOURCE_BYTES:
+    if len(data) > limit:
         raise ResourceError("resource exceeds the maximum file size")
     try:
         return data.decode("utf-8")
     except UnicodeError:
         raise ResourceError("resource must be UTF-8 text") from None
+
+
+def read_resource_text(parent: int, reference: str, *, limit: int) -> str | None:
+    return _read_text(parent, _relative_parts(reference, skill=False), limit)
+
+
+def _read_file(root: Path, parts: tuple[str, ...]) -> str | None:
+    try:
+        with open_resource_root(root) as parent:
+            return _read_text(parent, parts, _MAX_RESOURCE_BYTES)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        log.debug("managed resource root could not be opened safely")
+        raise ResourceError("cannot read resource safely from configured roots") from None
 
 
 def _find(roots: tuple[Path, ...], parts: tuple[str, ...], reference: str) -> ResolvedGuide | None:

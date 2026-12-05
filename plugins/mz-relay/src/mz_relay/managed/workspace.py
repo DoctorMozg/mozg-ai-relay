@@ -165,7 +165,7 @@ def _common_dir(path: Path) -> Path:
         raise WorkspaceError("could not resolve Git common directory") from None
 
 
-def _commit(repo: Path, ref: str) -> str:
+def resolve_commit(repo: Path, ref: str) -> str:
     message = "workspace base ref must name an unambiguous commit"
     if not _OBJECT_ID.fullmatch(ref) and (
         ref.startswith("-") or _git(repo, "check-ref-format", "--allow-onelevel", ref).returncode
@@ -228,7 +228,7 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     """Snapshot the current checkout or prepare an attempt-specific worktree."""
     repo = request.repository
     common = _common_dir(repo)
-    base = _commit(repo, request.spec.base_ref or "HEAD")
+    base = resolve_commit(repo, request.spec.base_ref or "HEAD")
     if request.spec.mode is WorkspaceMode.CURRENT:
         return PreparedWorkspace(repo, common, base, _working_ref(repo))
 
@@ -309,7 +309,7 @@ def prepare_workspace(request: WorkspaceRequest) -> PreparedWorkspace:
     if result.returncode:
         log.warning("Git declined managed worktree creation")
         raise WorkspaceError("could not create reserved Git worktree; local work retained", path)
-    if not _matches_worktree(repo, workspace, ref) or _commit(path, "HEAD") != base:
+    if not _matches_worktree(repo, workspace, ref) or resolve_commit(path, "HEAD") != base:
         raise WorkspaceError("could not verify created worktree; local work retained", path)
     # A registered path and HEAD may appear before Git has checked out the files.
     ready = _git(repo, "update-ref", "--no-deref", completion, base, "0" * len(base))
@@ -325,7 +325,7 @@ def verify_prepared_workspace(request: WorkspaceRequest, workspace: PreparedWork
     repo = request.repository
     if (
         _common_dir(repo) != workspace.common_dir
-        or _commit(repo, request.spec.base_ref or "HEAD") != workspace.base_commit
+        or resolve_commit(repo, request.spec.base_ref or "HEAD") != workspace.base_commit
     ):
         raise WorkspaceError("prepared repository binding changed", workspace.path)
     if request.spec.mode is WorkspaceMode.CURRENT:
@@ -340,7 +340,7 @@ def verify_prepared_workspace(request: WorkspaceRequest, workspace: PreparedWork
         workspace.path != root / f"{attempt.worker_id}.{attempt.attempt_id}"
         or workspace.working_ref != ref
         or not _matches_worktree(repo, workspace, ref)
-        or _commit(workspace.path, "HEAD") != workspace.base_commit
+        or resolve_commit(workspace.path, "HEAD") != workspace.base_commit
     ):
         raise WorkspaceError("prepared worktree changed", workspace.path)
 
@@ -350,7 +350,7 @@ def inspect_workspace(workspace: PreparedWorkspace) -> WorkspaceView:
     path = workspace.path
     if _common_dir(path) != workspace.common_dir:
         raise WorkspaceError("workspace Git common directory changed", path)
-    head = _commit(path, "HEAD")
+    head = resolve_commit(path, "HEAD")
     ref = _working_ref(path)
     result = _git(
         path,

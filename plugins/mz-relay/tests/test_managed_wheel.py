@@ -386,6 +386,23 @@ def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> N
     assert (REPO / "LICENSE").read_bytes() in licenses
 
 
+def test_wheel_loads_bundled_crew_templates(installed_wheel: InstalledWheel) -> None:
+    result = run(
+        [
+            str(installed_wheel.python),
+            "-I",
+            "-c",
+            "from mz_relay.managed.crew_templates import load_catalog; "
+            "catalog = load_catalog(()); "
+            "assert not catalog.diagnostics, catalog.diagnostics; "
+            "print(*catalog.templates)",
+        ],
+        cwd=installed_wheel.cwd,
+        env=installed_wheel.env,
+    )
+    assert result.stdout.split() == ["development-crew", "review-panel"]
+
+
 def is_private_child(process: Path, home: Path) -> bool:
     tag = f"MZ_RELAY_HOME={home}".encode()
     with suppress(FileNotFoundError, PermissionError, ProcessLookupError):

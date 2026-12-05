@@ -1,0 +1,37 @@
+schema_version = 1
+id = "development-crew"
+title = "Development Crew"
+description = "Plan, test, implement, and independently review a scoped change."
+guide = "orchestrator.md"
+
+[[slots]]
+slot_key = "researcher"
+role = "Researcher"
+brief = "researcher.md"
+
+[[slots]]
+slot_key = "test-writer"
+role = "Test Writer"
+brief = "test-writer.md"
+workspace_write = true
+after = ["researcher"]
+
+[[slots]]
+slot_key = "code-writer"
+role = "Code Writer"
+brief = "code-writer.md"
+workspace_write = true
+after = ["test-writer"]
+
+[[slots]]
+slot_key = "reviewer"
+role = "Reviewer"
+brief = "reviewer.md"
+after = ["code-writer"]
+
+[[slots]]
+slot_key = "blind-reviewer"
+role = "Blind Reviewer"
+brief = "blind-reviewer.md"
+after = ["code-writer"]
+isolation = "blind"

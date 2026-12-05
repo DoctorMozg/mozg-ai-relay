@@ -33,6 +33,10 @@ CONTROL_TOOLS = {
     "project_start",
     "project_status",
     "project_dispatch",
+    "crew_template_list",
+    "crew_template_get",
+    "crew_template_profiles",
+    "crew_template_preview",
 }
 TICKET = {"title": "Implement", "body": "Make it work", "acceptance": "Tests pass"}
 NOTE = {"project": "team", "title": "Decision", "body": "Keep it"}
@@ -249,6 +253,170 @@ def test_scoped_tools_retry_and_page_over_stdio(
             assert "error" in reply or reply["result"]["isError"]
             assert "project_status" not in catalog(mcp)
             assert "project_create" in catalog(mcp)
+
+
+def test_composed_crew_preview_over_stdio(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    local_root = files.config.parent / "templates"
+    package = local_root / "local-review"
+    package.mkdir(parents=True, mode=0o700)
+    (package / "template.toml").write_text(
+        'schema_version = 1\nid = "local-review"\ntitle = "Local review"\n'
+        'description = "Review with a separate brief"\nguide = "guide.md"\n'
+        '[[slots]]\nslot_key = "reviewer"\nrole = "Reviewer"\nbrief = "guide.md"\n'
+    )
+    guide = package / "guide.md"
+    guide.write_text("Wait for the candidate handoff.\n")
+    files.edit_config(
+        "operator_capability", f'template_roots = ["{local_root}"]\noperator_capability'
+    )
+    files.edit_config(
+        'profiles = ["claude", "codex", "pi", "opencode"]',
+        'profiles = ["claude", "codex", "pi", "opencode", "alternate"]',
+    )
+    files.edit_config(
+        "[profiles.pi]",
+        '[profiles.alternate]\nharness = "claude"\n'
+        f'executable = "{files.config.parent / "runner"}"\n'
+        'account = "fixture"\nmodel = "alternate-model"\nlabel = "personal"\n'
+        'tools = "full"\nscope = "workspace"\n[profiles.pi]',
+    )
+    files.edit_config(
+        'account = "fixture"\nmodel = "fixture-pi"',
+        'account = "openrouter"\nmodel = "fixture-pi"',
+    )
+    with running_daemon(files.paths, roster_text=files.roster):
+        with files.mcp(files.orchestrator(relay_env)) as mcp:
+            assert "crew_template_preview" in catalog(mcp)
+            create(mcp)
+            dev = call(mcp, "crew_template_get", template_id="development-crew")
+            panel = call(mcp, "crew_template_get", template_id="review-panel")
+            local = call(mcp, "crew_template_get", template_id="local-review")
+            listed = call(mcp, "crew_template_list")
+            assert {item["template_id"] for item in rows(listed, "templates")} == {
+                "development-crew",
+                "review-panel",
+                "local-review",
+            }
+            profiles = call(
+                mcp,
+                "crew_template_profiles",
+                project="team",
+                template_id="review-panel",
+                slot_key="codex-review",
+            )
+            assert [p["profile_id"] for p in rows(profiles, "profiles")] == ["codex"]
+            writing_profiles = call(
+                mcp,
+                "crew_template_profiles",
+                project="team",
+                template_id="development-crew",
+                slot_key="code-writer",
+            )
+            assert "codex" not in {p["profile_id"] for p in rows(writing_profiles, "profiles")}
+            assert "alternate" in {p["profile_id"] for p in rows(writing_profiles, "profiles")}
+            slots: list[dict[str, object]] = [
+                {
+                    "template_id": "development-crew",
+                    "source_slot": "researcher",
+                    "slot_key": "research",
+                    "profile_id": "claude",
+                },
+                {
+                    "template_id": "development-crew",
+                    "source_slot": "researcher",
+                    "slot_key": "alternate-research",
+                    "profile_id": "alternate",
+                    "rationale": "Compare research from another model",
+                },
+                {
+                    "template_id": "review-panel",
+                    "source_slot": "codex-review",
+                    "slot_key": "review",
+                    "profile_id": "codex",
+                    "after": ["research"],
+                },
+                {
+                    "template_id": "review-panel",
+                    "source_slot": "pi-review",
+                    "slot_key": "pi-review",
+                    "profile_id": "pi",
+                },
+                {
+                    "template_id": "review-panel",
+                    "source_slot": "claude-review",
+                    "slot_key": "claude-review",
+                    "profile_id": "claude",
+                },
+                {
+                    "template_id": "local-review",
+                    "source_slot": "reviewer",
+                    "slot_key": "local",
+                    "profile_id": "claude",
+                },
+            ]
+            args: dict[str, object] = {
+                "project": "team",
+                "expected_revision": 0,
+                "template_digests": {
+                    "development-crew": dev["sha256"],
+                    "review-panel": panel["sha256"],
+                    "local-review": local["sha256"],
+                },
+                "slots": slots,
+            }
+            preview = call(mcp, "crew_template_preview", **args)
+            cards = {str(card["slot_key"]): card for card in rows(preview, "slots")}
+            assert wire_object(cards["alternate-research"]["profile"])["model"] == "alternate-model"
+            assert cards["alternate-research"]["rationale"] == "Compare research from another model"
+            assert wire_object(cards["pi-review"]["profile"])["provider"] == "openrouter"
+            assert cards["review"]["after"] == ["research"]
+            workers = rows(preview, "workers")
+            assert all(
+                wire_object(w["workspace"])["base_ref"] == preview["base_ref"] for w in workers
+            )
+            assert all(wire_object(w["grants"])["send_peers"] == ["alice"] for w in workers)
+            panel_keys = {"review", "pi-review", "claude-review"}
+            assert len({w["initial_prompt"] for w in workers if w["slot_key"] in panel_keys}) == 1
+            assert all(
+                "Wait for a Relay assignment from alice" in str(w["initial_prompt"])
+                for w in workers
+            )
+            cycle = {**args, "slots": [{**slots[0], "after": ["review"]}, *slots[1:]]}
+            assert mcp.tool_result("crew_template_preview", **cycle)["isError"]
+            blind = {
+                **slots[0],
+                "source_slot": "blind-reviewer",
+                "dependency_bindings": {"code-writer": {"evidence": "fixture-candidate"}},
+            }
+            rejected = mcp.tool_result(
+                "crew_template_preview", **{**args, "slots": [blind, *slots[1:]]}
+            )
+            assert rejected["isError"]
+            assert "blind isolation is unavailable" in str(rejected["content"])
+            guide.write_text("Changed guide.\n")
+            assert mcp.tool_result("crew_template_preview", **args)["isError"]
+            guide.write_text("Wait for the candidate handoff.\n")
+            assert call(mcp, "project_status", project="team")["workers"] == []
+            assert [worker["slot_key"] for worker in workers] == [
+                slot["slot_key"] for slot in slots
+            ]
+            saved = call(
+                mcp,
+                "project_team_save",
+                project="team",
+                expected_revision=0,
+                operation_id="save-crew",
+                workers=preview["workers"],
+            )
+            assert saved["revision"] == 1
+            assert mcp.tool_result("crew_template_preview", **args)["isError"]
+        with files.mcp(relay_env, name="bob") as outsider:
+            assert "crew_template_list" not in catalog(outsider)
+            reply = outsider.request("tools/call", {"name": "crew_template_list", "arguments": {}})
+            assert "error" in reply
 
 
 def test_discovery_refreshes_capability_on_same_stdio_connection(

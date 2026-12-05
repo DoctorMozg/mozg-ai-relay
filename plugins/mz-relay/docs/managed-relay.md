@@ -198,6 +198,26 @@ Relay grants control Board access, actions (`claim`, `update`, `review`, `note`)
 
 Resolve `guides` relative to the configured guide roots and use skill IDs such as `review` for `review/SKILL.md` under a skill root. `preload` asks the harness to admit the skill natively. `request` adds a request to the initial prompt. A missing required skill or unavailable required preload fails the launch. An unavailable optional skill produces a warning and the launch can continue.
 
+## Compose a crew from templates
+
+Relay ships two crew templates. **Development crew** splits research, test writing, implementation, review and blind review. **Independent review panel** gives Claude Code, Codex and Pi with OpenRouter the same review brief and pinned revision. Reviewers work separately and report to the orchestrator, who compares their findings after all reviews are in.
+
+The template MCP tools are available to managed orchestrators with existing `team_save` authority. Use `crew_template_list` to discover templates and `crew_template_get` to read the guides, source slots and content digest. Call `crew_template_profiles` with the project, template and slot to see compatible profiles within your scope. Pick the profile and model for each worker based on the task and the operator's preferences. For a Pi slot constrained to OpenRouter, choose a matching local Pi profile with the requested model.
+
+Call `crew_template_preview` with the project, current `expected_revision`, `template_digests` keyed by template ID, and the selected `slots`. Each slot names its `template_id`, `source_slot`, a unique crew `slot_key`, and the selected `profile_id`. You can reuse a source slot with a different crew key or combine slots from different templates. Add an optional slot `rationale` to explain a model choice in the preview.
+
+For example, give the development code writer the crew key `dev-code`, then add `after: ["dev-code"]` to a reviewer selected from the independent panel. Use `dependency_bindings` to map an existing source prerequisite to another selected slot or to declare a completed handoff with an `evidence` reference. The orchestrator uses the preview order to send each worker a direct Relay assignment when its inputs are ready. For independent code review, wait for the candidate commit and set the review crew's `base_ref` to that commit so each reviewer starts from identical code in a separate worktree.
+
+Review the proposed workers, models, handoffs, grants, and changes to the existing team. Use the `existing_slots` map to mark matching slots `keep` or explicitly `replace` a conflicting definition. Resolve any blockers and preview again. Blind review requires a separately verified context boundary. A fresh session or worktree alone does not establish that boundary. Preview does not save workers or start attempts. After reviewing the preview, pass its `workers` list to `project_team_save`, with the preview's `revision` as `expected_revision` and a new `operation_id`. Start the saved team separately with `project_start`. Preview again if a selected profile changes before saving or launching.
+
+### Install a local template
+
+Add an absolute folder to the optional top-level `template_roots` array in `managed.toml`. Put a line such as `template_roots = ["/srv/relay/crew-templates"]` before the TOML tables.
+
+Under that root, create one directory per template. Start from the bundled manifest and keep `schema_version = 1`. For a template with ID `docs-review`, use `docs-review/template.toml`, give the template a title and description, and set `guide` to the relative path of the orchestrator's Markdown file. Each `[[slots]]` entry gives the slot a `slot_key`, a `role`, and a relative Markdown path in `brief`. [Example manifest](../src/mz_relay/crew_templates_data/review-panel/template.toml)
+
+Keep all Markdown files inside the package. Give the orchestrator an order of work and acceptance checks, and give each slot a focused assignment. Slots can specify `harness`, `provider`, an `after` array of other source slot keys, and `workspace_write = true` for roles that edit files. Use distinct IDs for local templates so catalog entries remain unambiguous. Install templates from authors you trust because their briefs become instructions for workers. Profile selection and authority come from the relay host and the orchestrator's current scope.
+
 ## Hand off, claim and review work
 
 In the Board view, give the static orchestrator write access to the project. This is separate from its managed project authority. The orchestrator can then call `board_post` with `project`, `title`, `body` and `acceptance`. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
