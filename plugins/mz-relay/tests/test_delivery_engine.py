@@ -7,11 +7,22 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 import pytest
-from mz_relay.delivery import DeliveryBinding, DeliveryJob, Outcome
-from mz_relay.envelope import Status
-from mz_relay.roster import AgentSpec, Harness
+from mz_relay.delivery import DeliveryBinding, DeliveryJob, Outcome, zone_route_rejection
+from mz_relay.envelope import Kind, Status
+from mz_relay.roster import REQUEST_REMINDER_SOURCE, AgentSpec, Harness, PlannerScope
 from mz_relay.store import StoredMessage
-from relay_rig import BOB_SOCKET, DAVE_PI, NATIVE, REWAKE, EngineRig, FakeAdapter, MakeRig, result
+from relay_rig import (
+    BOB_SOCKET,
+    DAVE_PI,
+    NATIVE,
+    REWAKE,
+    EngineRig,
+    FakeAdapter,
+    MakeRig,
+    envelope,
+    mid,
+    result,
+)
 
 OPENCODE = Harness.OPENCODE
 
@@ -408,3 +419,106 @@ class TestDepartedSender:
         assert rig.engine.next_wakeup(OPENCODE) is None, "the row is still scheduled for retry"
         # Should alice come back, her inbox carries the notice.
         assert [r.envelope.id for r in rig.store.notices_for("alice")] == [msg_id]
+
+
+class TestRequestReminders:
+    def test_reminds_the_handler_and_then_the_original_requester_during_an_active_request(
+        self, make_rig: MakeRig
+    ) -> None:
+        adapter = FakeAdapter()
+        rig = make_rig(adapter)
+        rig.register("bob", BOB_SOCKET)
+        request = rig.queue(status=Status.DELIVERED)
+        assert rig.ack(request)
+
+        rig.at(899)
+        assert rig.engine.sweep() == 0
+        rig.at(900)
+        assert rig.engine.sweep() == 1
+        assert rig.engine.sweep() == 0
+        assert rig.engine.run_once(OPENCODE) == 1
+        job = adapter.delivered[0]
+        assert job.message.envelope.source == REQUEST_REMINDER_SOURCE
+        assert job.message.envelope.to == "bob"
+        assert job.message.envelope.kind is Kind.INFORM
+        assert not job.message.envelope.ack_required
+        assert request in job.text
+        assert "finished=true" in job.text
+        assert rig.row(request).envelope.body not in job.text
+        assert rig.row(request).status is Status.ACKED
+
+        rig.at(1800)
+        assert rig.engine.sweep() == 1
+        assert rig.engine.sweep() == 0
+        [escalation] = rig.store.pull_for(
+            "alice", 10, rig.clock.now(), guard=lambda row: zone_route_rejection(rig.roster, row)
+        )
+        assert escalation.envelope.source == REQUEST_REMINDER_SOURCE
+        assert request in escalation.envelope.body
+        assert "bob" in escalation.envelope.body
+        assert rig.row(request).envelope.body not in escalation.envelope.body
+
+    def test_stored_reminder_cannot_follow_the_handler_into_a_new_zone(
+        self, make_rig: MakeRig
+    ) -> None:
+        adapter = FakeAdapter()
+        rig = make_rig(adapter)
+        rig.register("bob", BOB_SOCKET)
+        request = rig.queue(status=Status.DELIVERED)
+        assert rig.ack(request)
+        rig.at(900)
+        assert rig.engine.sweep() == 1
+        agents = {**rig.roster.agents, "bob": replace(rig.roster.get("bob"), zone="company-b")}
+        rig.roster = replace(rig.roster, agents=agents)
+
+        assert rig.engine.run_once(OPENCODE) == 1
+        assert adapter.delivered == []
+        [notice] = rig.store.sent_by(REQUEST_REMINDER_SOURCE)
+        assert notice.status is Status.DENIED
+        assert notice.reason == "request reminder recipient zone changed before delivery"
+
+    def test_managed_request_escalation_prefers_matching_project_coordinator(
+        self, make_rig: MakeRig
+    ) -> None:
+        rig = make_rig(FakeAdapter())
+        handler = "mzr-handler"
+        sender = "mzr-analyst"
+        agents = {
+            **rig.roster.agents,
+            handler: replace(rig.roster.get("bob"), name=handler),
+            sender: replace(rig.roster.get("bob"), name=sender),
+        }
+        # The effective roster only grants a static principal access to a managed worker
+        # when that principal is authorized for the worker's exact project and profile.
+        agents["alice"] = replace(agents["alice"], may_send_to=frozenset({handler}))
+        rig.roster = replace(
+            rig.roster,
+            agents=agents,
+            projects={handler: "app", sender: "app"},
+            planner=PlannerScope("alice", "app"),
+        )
+        request = envelope(mid(1234), source=sender, to=handler, at=rig.clock.now())
+        rig.store.insert_message(request, Status.DELIVERED, rig.clock.now(), next_attempt_at=None)
+        assert rig.ack(request.id, source=sender)
+
+        rig.at(1800)
+        assert rig.engine.sweep() == 2
+        recipients = {row.envelope.to for row in rig.store.sent_by(REQUEST_REMINDER_SOURCE)}
+        assert recipients == {handler, "alice"}
+
+    def test_user_is_the_escalation_target_only_when_the_user_sent_the_request(
+        self, make_rig: MakeRig
+    ) -> None:
+        rig = make_rig(FakeAdapter())
+        request = envelope(mid(1235), source="user", to="bob", at=rig.clock.now())
+        rig.store.insert_message(request, Status.DELIVERED, rig.clock.now(), next_attempt_at=None)
+        assert rig.ack(request.id, source="user")
+
+        rig.at(1800)
+        assert rig.engine.sweep() == 2
+        [escalation] = rig.store.pull_for(
+            "user", 10, rig.clock.now(), guard=lambda row: zone_route_rejection(rig.roster, row)
+        )
+        assert escalation.envelope.source == REQUEST_REMINDER_SOURCE
+        assert request.id in escalation.envelope.body
+        assert request.body not in escalation.envelope.body

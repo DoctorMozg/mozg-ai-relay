@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from mz_relay.ext import board_data as data
+from mz_relay.ext import board_handoff
 from mz_relay.extensions import ExtensionError, ToolCall
 from mz_relay.managed.contracts import WorkerAction
 from mz_relay.managed.team_data import worker_record
@@ -20,9 +21,23 @@ class ReviewRequest:
     message_id: str
     worker: str
     ticket: str
+    panel: tuple[int, str] | None = None
 
     @property
     def body(self) -> str:
+        if self.panel is not None:
+            review_round, candidate = self.panel
+            return (
+                f"Ticket: {self.ticket}\n"
+                f"Review round: {review_round}\nCandidate commit: {candidate}\n"
+                "Acknowledge the request on receipt. Read the ticket with board_get. "
+                "If this round and candidate are still in review, inspect the exact commit "
+                "independently. Record your verdict and findings only through board_review. "
+                f"Set review_round={review_round}, candidate_commit={candidate}, "
+                "decision=approve for PASS or decision=reject for changes, and include a note. "
+                "When you're done, finish the Relay request with ack(id, finished=true). "
+                "If the submission is stale, finish this request without voting."
+            )
         return (
             f"Ticket: {self.ticket}\n"
             "Read this submission with board_get. If it is still in review, use board_review "
@@ -49,6 +64,11 @@ def request_review(call: ToolCall) -> dict[str, object]:
             raise ExtensionError("conflict", f"{ticket} version changed")
         if not _eligible(call, task, worker):
             raise ExtensionError("not_allowed", f"{worker} is not an eligible reviewer")
+        panel = board_handoff.panel_review_target(call.db, ticket, worker)
+        if panel is not None:
+            review_round, _ = panel
+            identity = sha256(f"board-review:{ticket}:{review_round}:{worker}".encode()).hexdigest()
+            return send_review(ReviewRequest(identity, worker, ticket, panel))
 
         # The submission event survives comments and metadata edits to the ticket.
         submitted = call.db.execute(

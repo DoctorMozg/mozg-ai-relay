@@ -104,7 +104,7 @@ function TestHandoffEvidence({ handoff, workerName }) {
       <p>Test writer <strong>${workerName(handoff.test_writer)}</strong></p>
       <p>Base commit <code>${handoff.base_commit}</code></p>
       ${implementation && html`
-        <p>Reviewer <strong>${workerName(handoff.reviewer)}</strong></p>
+        ${!handoff.review_panel && html`<p>Reviewer <strong>${workerName(handoff.reviewer)}</strong></p>`}
         <p>Coder paths <code>${handoff.owned_paths.join(", ")}</code></p>
         ${handoff.requests.length > 0 && html`<ul>
           ${handoff.requests.map((request) => html`<li key=${request.request_id}>
@@ -119,6 +119,42 @@ function TestHandoffEvidence({ handoff, workerName }) {
         <pre class="body">${report.details}</pre>
       ` : html`<p class="muted">Waiting for ${implementation ? "GREEN evidence" : "the test writer's report"}.</p>`}
       ${handoff.red_exception && html`<p><strong>Recorded RED exception</strong> ${handoff.red_exception}</p>`}
+    </section>`;
+}
+
+function ReviewPanel({ panel, workerName }) {
+  const { reviewers, current, history } = panel;
+  return html`
+    <section aria-label="Review panel">
+      <h3>Review panel</h3>
+      <p>Reviewers <strong>${reviewers.map(workerName).join(", ")}</strong></p>
+      ${current ? html`
+        <p role="status">
+          <strong>${reviewers.length - current.pending.length} of ${reviewers.length} verdicts submitted</strong>
+          ${current.pending.length > 0 && html`<br /><span>Waiting for ${current.pending.map(workerName).join(", ")}</span>`}
+        </p>
+        <p>Pinned candidate</p>
+        <pre class="body">${current.candidate_commit}</pre>
+      ` : history.length === 0 && html`<p class="muted">Waiting for a candidate.</p>`}
+      ${history.map((round, index) => html`
+        <details key=${round.id} open=${index === 0}>
+          <summary>
+            <strong class=${round.outcome === "approve" ? "tone-ok" : "tone-bad"}>
+              ${round.outcome === "approve" ? "All reviewers passed" : "Changes requested"}
+            </strong>
+            <code>${round.candidate_commit.slice(0, 12)}</code>
+          </summary>
+          <pre class="body">${round.candidate_commit}</pre>
+          <ul class="events">
+            ${round.verdicts.map((verdict) => html`<li key=${verdict.reviewer}>
+              <b>${workerName(verdict.reviewer)}</b>${" "}
+              <strong class=${verdict.decision === "approve" ? "tone-ok" : "tone-bad"}>
+                ${verdict.decision === "approve" ? "PASS" : "REJECT"}
+              </strong>
+              <pre class="body">${verdict.note}</pre>
+            </li>`)}
+          </ul>
+        </details>`)}
     </section>`;
 }
 
@@ -283,6 +319,7 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
       <p><b>Acceptance:</b> ${t.acceptance}</p>
       <pre class="body">${t.body}</pre>
       ${handoff && html`<${TestHandoffEvidence} handoff=${handoff} workerName=${workerName} />`}
+      ${handoff?.review_panel && html`<${ReviewPanel} panel=${handoff.review_panel} workerName=${workerName} />`}
       <${ItemLinks} links=${t.links} onOpenTicket=${onOpenTicket}
         onOpenNote=${onOpenNote && ((noteId) => onOpenNote(projectId, noteId))} />
       ${detail.watchers && html`<${Watchers} id=${id} watchers=${detail.watchers}

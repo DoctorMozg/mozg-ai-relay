@@ -241,6 +241,7 @@ def test_schedule_pause_cancels_unadmitted_run_and_future_slot_keeps_daemon_aliv
     rig = service.rig
     daemon = RelayDaemon(DaemonConfig(rig.paths, rig.clock, idle_exit_s=1), {})
     monkeypatch.setattr(daemon, "_managed", service.runtime, raising=False)
+    monkeypatch.setattr(daemon, "_store", rig.store, raising=False)
     configure(scenario)
     rig.clock.advance(60)
     assert daemon._idle_for() == 0

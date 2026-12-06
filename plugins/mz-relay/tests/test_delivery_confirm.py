@@ -375,7 +375,7 @@ class TestTTL:
         msg_id = row_in(rig, status)
         rig.at(10.0**6)
 
-        assert rig.engine.sweep() == 0
+        rig.engine.sweep()
 
         assert rig.row(msg_id).status is status
 

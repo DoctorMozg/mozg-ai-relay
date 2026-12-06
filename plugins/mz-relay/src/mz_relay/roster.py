@@ -23,6 +23,7 @@ NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 # The human behind the CLI and UI; relayd routes it without a roster entry.
 USER_NAME = "user"
 BOARD_SIGNAL_SOURCE = "relay-board"
+REQUEST_REMINDER_SOURCE = "relay-request"
 MANAGED_PREFIX = "mzr-"
 ROLE_MAX = 40
 DESCRIPTION_MAX = 300
@@ -345,6 +346,8 @@ class _RosterParser:
             raise self.error(prefix, f"agent name {name!r} is reserved for the human user")
         if name == BOARD_SIGNAL_SOURCE:
             raise self.error(prefix, f"agent name {name!r} is reserved for Relay Board signals")
+        if name == REQUEST_REMINDER_SOURCE:
+            raise self.error(prefix, f"agent name {name!r} is reserved for Relay request reminders")
         if name.startswith(MANAGED_PREFIX):
             raise self.error(prefix, f"agent name {name!r} uses the reserved managed prefix")
         if not isinstance(raw, dict):

@@ -28,11 +28,18 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
 from mz_relay.message_wake import BOARD_WAKE_SCHEMA, WakeRecords
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
-from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, USER_NAME, Harness, Label
+from mz_relay.roster import (
+    BOARD_SIGNAL_SOURCE,
+    MANAGED_PREFIX,
+    REQUEST_REMINDER_SOURCE,
+    USER_NAME,
+    Harness,
+    Label,
+)
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 BUSY_TIMEOUT_MS = 5000
 TTL_REASON = "ttl"
 
@@ -63,6 +70,18 @@ REQUEST_ACTIVE_INDEX = (
     "CREATE INDEX IF NOT EXISTS messages_active_request ON messages(recipient) "
     f"WHERE requires_finish=1 AND status IN {_ACTIVE_REQUEST_STATUSES}"
 )
+REQUEST_ESCALATION_S = 1800
+_REQUEST_REMINDER_DELAYS = (900, REQUEST_ESCALATION_S)
+_REQUEST_REMINDER_SCHEMA = """CREATE TABLE IF NOT EXISTS request_reminders(
+    request_source TEXT NOT NULL, request_id TEXT NOT NULL,
+    stage INTEGER NOT NULL CHECK(stage IN (1, 2)),
+    PRIMARY KEY(request_source, request_id, stage),
+    FOREIGN KEY(request_source, request_id) REFERENCES messages(source, id)
+)"""
+_REQUEST_REMINDER_INDEX = (
+    "CREATE INDEX IF NOT EXISTS messages_unfinished_ack ON messages(updated_at) "
+    "WHERE requires_finish=1 AND status='acked'"
+)
 _REQUEST_AVAILABLE = (
     "(messages.requires_finish=0 OR NOT EXISTS (SELECT 1 FROM messages AS active "
     "WHERE active.recipient=messages.recipient AND active.requires_finish=1 "
@@ -87,6 +106,8 @@ CREATE INDEX messages_id ON messages(id);
 CREATE INDEX messages_recipient_status ON messages(recipient, status);
 CREATE INDEX messages_due ON messages(status, next_attempt_at);
 {REQUEST_ACTIVE_INDEX};
+{_REQUEST_REMINDER_SCHEMA};
+{_REQUEST_REMINDER_INDEX};
 {CONTEXT_INDEX};
 CREATE TABLE contexts(context_id TEXT PRIMARY KEY, turns INTEGER NOT NULL, turn_cap INTEGER,
   closed_at REAL, closed_by TEXT);
@@ -506,6 +527,8 @@ class Store:
                     (USER_NAME, BOARD_SIGNAL_SOURCE),
                 )
             conn.execute(REQUEST_ACTIVE_INDEX)
+            conn.execute(_REQUEST_REMINDER_SCHEMA)
+            conn.execute(_REQUEST_REMINDER_INDEX)
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
             initialize_history(conn)
@@ -646,47 +669,66 @@ class Store:
             raise ValueError(f"env must be an Envelope, got {type(env).__name__}")
         if not isinstance(status, Status):
             raise ValueError(f"status must be a Status, got {status!r}")
-        requires_finish = (
-            env.kind is Kind.REQUEST and env.to != USER_NAME and env.source != BOARD_SIGNAL_SOURCE
-        )
-        with self._transaction() as conn:
-            inserted = conn.execute(
-                "INSERT INTO messages(source, id, recipient, kind, context_id, in_reply_to, "
-                "hop, created_at, ttl_s, label, ack_required, body, status, next_attempt_at, "
-                "updated_at, source_zone, recipient_zone, zone_approved, requires_finish) "
-                f"VALUES({_placeholders(19)}) ON CONFLICT(source, id) DO NOTHING",
-                (
-                    env.source,
-                    env.id,
-                    env.to,
-                    env.kind.value,
-                    env.context_id,
-                    env.in_reply_to,
-                    env.hop,
-                    now,
-                    env.ttl_s,
-                    env.label.value,
-                    int(env.ack_required),
-                    env.body,
-                    status.value,
-                    next_attempt_at,
-                    now,
-                    None if route_zones is None else route_zones.source,
-                    None if route_zones is None else route_zones.recipient,
-                    int(zone_approved),
-                    int(requires_finish),
-                ),
-            )
-            if inserted.rowcount == 0:
-                log.warning("duplicate message %s from %s", env.id, env.source)
-                raise DuplicateMessage(f"message {env.id} from {env.source} is already stored")
-            conn.execute(
-                "INSERT INTO contexts(context_id, turns) VALUES(?, 1) "
-                "ON CONFLICT(context_id) DO UPDATE SET turns = turns + 1",
-                (env.context_id,),
+        with self._transaction():
+            self._insert_message(
+                env,
+                status,
+                now,
+                next_attempt_at=next_attempt_at,
+                route_zones=route_zones,
+                zone_approved=zone_approved,
             )
             if close_by is not None:
                 self._close_context(env.context_id, close_by, now)
+
+    def _insert_message(
+        self,
+        env: Envelope,
+        status: Status,
+        now: float,
+        *,
+        next_attempt_at: float | None,
+        route_zones: RouteZones | None = None,
+        zone_approved: bool = False,
+    ) -> None:
+        requires_finish = (
+            env.kind is Kind.REQUEST and env.to != USER_NAME and env.source != BOARD_SIGNAL_SOURCE
+        )
+        inserted = self._conn.execute(
+            "INSERT INTO messages(source, id, recipient, kind, context_id, in_reply_to, "
+            "hop, created_at, ttl_s, label, ack_required, body, status, next_attempt_at, "
+            "updated_at, source_zone, recipient_zone, zone_approved, requires_finish) "
+            f"VALUES({_placeholders(19)}) ON CONFLICT(source, id) DO NOTHING",
+            (
+                env.source,
+                env.id,
+                env.to,
+                env.kind.value,
+                env.context_id,
+                env.in_reply_to,
+                env.hop,
+                now,
+                env.ttl_s,
+                env.label.value,
+                int(env.ack_required),
+                env.body,
+                status.value,
+                next_attempt_at,
+                now,
+                None if route_zones is None else route_zones.source,
+                None if route_zones is None else route_zones.recipient,
+                int(zone_approved),
+                int(requires_finish),
+            ),
+        )
+        if inserted.rowcount == 0:
+            log.warning("duplicate message %s from %s", env.id, env.source)
+            raise DuplicateMessage(f"message {env.id} from {env.source} is already stored")
+        self._conn.execute(
+            "INSERT INTO contexts(context_id, turns) VALUES(?, 1) "
+            "ON CONFLICT(context_id) DO UPDATE SET turns = turns + 1",
+            (env.context_id,),
+        )
 
     def get(self, source: str, msg_id: str) -> StoredMessage | None:
         found = self._select("source = ? AND id = ?", (source, msg_id))
@@ -777,6 +819,64 @@ class Store:
             return self._apply(
                 source, msg_id, StatusChange(Status.FINISHED), now, (Status.ACKED.value,)
             )
+
+    def due_request_reminders(self, now: float) -> list[tuple[StoredMessage, int]]:
+        """Return unqueued reminder stages in deadline order, timed from receipt."""
+        with self._lock:
+            rows = self._conn.execute(
+                "WITH deadlines(stage, delay) AS (VALUES (1, ?), (2, ?)) "
+                f"SELECT {MESSAGE_COLUMNS}, deadlines.stage FROM deadlines CROSS JOIN messages "
+                "WHERE requires_finish=1 AND status='acked' AND updated_at <= ? - deadlines.delay "
+                "AND NOT EXISTS (SELECT 1 FROM request_reminders "
+                "WHERE request_source=messages.source AND request_id=messages.id "
+                "AND stage=deadlines.stage) "
+                "ORDER BY updated_at + deadlines.delay, messages.rowid, deadlines.stage",
+                (*_REQUEST_REMINDER_DELAYS, now),
+            ).fetchall()
+        return [(_message(row), int(row["stage"])) for row in rows]
+
+    def enqueue_request_reminder(
+        self, row: StoredMessage, stage: int, env: Envelope, now: float, *, route_zones: RouteZones
+    ) -> bool:
+        """Recheck that the request is open and record the notification in one transaction."""
+        if type(stage) is not int or not 1 <= stage <= len(_REQUEST_REMINDER_DELAYS):
+            raise ValueError("invalid request reminder stage")
+        if (
+            env.source != REQUEST_REMINDER_SOURCE
+            or env.kind is not Kind.INFORM
+            or env.ack_required
+            or env.context_id != env.id
+            or env.in_reply_to is not None
+            or (stage == 1 and env.to != row.envelope.to)
+        ):
+            raise ValueError("request reminders must be standalone informational messages")
+        source, msg_id = row.envelope.source, row.envelope.id
+        deadline = now - _REQUEST_REMINDER_DELAYS[stage - 1]
+        with self._transaction() as conn:
+            inserted = conn.execute(
+                "INSERT INTO request_reminders(request_source, request_id, stage) "
+                "SELECT source, id, ? FROM messages "
+                "WHERE source=? AND id=? AND requires_finish=1 AND status='acked' "
+                "AND updated_at <= ? ON CONFLICT(request_source, request_id, stage) DO NOTHING",
+                (stage, source, msg_id, deadline),
+            )
+            if inserted.rowcount == 0:
+                return False
+            self._insert_message(
+                env, Status.QUEUED, now, next_attempt_at=now, route_zones=route_zones
+            )
+        log.info("enqueued stage %d reminder for request %s from %s", stage, msg_id, source)
+        return True
+
+    def has_active_request_for_reminders(self, ack_since: float) -> bool:
+        """Keep a delivery window open after reminder stages have been enqueued."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM messages WHERE requires_finish=1 AND status='acked' "
+                "AND updated_at >= ? LIMIT 1",
+                (ack_since,),
+            ).fetchone()
+        return row is not None
 
     def update_closing_context(
         self,

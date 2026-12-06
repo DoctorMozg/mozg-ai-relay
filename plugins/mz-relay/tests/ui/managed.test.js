@@ -2057,6 +2057,71 @@ test("shows test-writer evidence and requires a reason for recording a RED excep
   assert.equal(await browser.evaluate(`!!(${save})`), false);
 });
 
+test("shows panel progress and publishes verdict notes together when review closes", browserOnly, async (t) => {
+  const implementation = {
+    ...ticket, id: "atlas-4", project: "atlas", title: "Implement the rollout", state: "review",
+    creator: "user", acceptance: "Rollout verified", body: "Review the candidate", ready: false,
+  };
+  const candidate = "b".repeat(40);
+  const verdicts = [
+    { reviewer: "claude", decision: "approve", note: "Rollout paths checked." },
+    { reviewer: "codex", decision: "approve", note: "Regression checks passed." },
+    { reviewer: "pi", decision: "reject", note: "Handle the retry failure." },
+  ];
+  const reviewPanel = {
+    reviewers: ["claude", "codex", "pi"],
+    current: { id: 43, candidate_commit: candidate, pending: ["codex", "pi"], verdicts: [verdicts[0]] },
+    history: [],
+  };
+  const handoff = {
+    role: "implementation", base_commit: "a".repeat(40), test_writer: "test-writer",
+    reviewer: "claude", owned_paths: ["src"], requests: [], review_panel: reviewPanel,
+  };
+  const { url, emit } = await serveUi(t, {
+    extraBoardTasks: [implementation], boardHandoffs: { [implementation.id]: handoff },
+  });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const card = 'document.querySelector(\'[data-ticket="atlas-4"]\')';
+  await browser.until(`!!${card}`);
+  await browser.evaluate(`${card}.click()`);
+  const panel = "document.querySelector('.board .drawer section[aria-label=\"Review panel\"]')";
+  await browser.until(hasText(panel, /1 of 3 verdicts submitted/));
+  assert.match(await browser.evaluate(`${panel}.innerText`), /Waiting for codex, pi/);
+  assert.match(await browser.evaluate(`${panel}.innerText`), new RegExp(candidate));
+  assert.doesNotMatch(await browser.evaluate(`${panel}.textContent`), /Rollout paths checked/);
+
+  implementation.state = "in_progress";
+  reviewPanel.current = null;
+  reviewPanel.history = [{ id: 43, candidate_commit: candidate, outcome: "reject", verdicts }];
+  emit("ext", 21, { kind: "ext", ext: "board", action: "review", seq: 21 });
+  await browser.until(hasText(panel, /Handle the retry failure/));
+  const published = await browser.evaluate(`${panel}.innerText`);
+  for (const { note } of verdicts) assert.ok(published.includes(note));
+  assert.match(published, /Changes requested/);
+
+  const revision = "c".repeat(40);
+  implementation.state = "review";
+  reviewPanel.current = { id: 57, candidate_commit: revision, pending: reviewPanel.reviewers };
+  emit("ext", 22, { kind: "ext", ext: "board", action: "update", seq: 22 });
+  await browser.until(hasText(panel, /0 of 3 verdicts submitted/));
+  assert.match(await browser.evaluate(`${panel}.innerText`), new RegExp(revision));
+  assert.match(await browser.evaluate(`${panel}.textContent`), /Handle the retry failure/);
+
+  implementation.state = "done";
+  reviewPanel.current = null;
+  reviewPanel.history.unshift({
+    id: 57, candidate_commit: revision, outcome: "approve",
+    verdicts: verdicts.map(({ reviewer }) => ({ reviewer, decision: "approve", note: "Revision verified." })),
+  });
+  emit("ext", 23, { kind: "ext", ext: "board", action: "review", seq: 23 });
+  await browser.until(hasText(panel, /All reviewers passed/));
+  assert.match(await browser.evaluate(`${panel}.querySelector('details[open]').innerText`), /Revision verified/);
+  assert.match(await browser.evaluate(`${panel}.querySelector('details:not([open])').textContent`), /Handle the retry failure/);
+  await browser.resize(390, 844);
+  assert.equal(await browser.evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+});
+
 test("archives and restores closed Board tickets while keeping their history and links", browserOnly, async (t) => {
   const complete = {
     ...ticket, id: "atlas-4", project: "atlas", title: "Close rollout", state: "done",

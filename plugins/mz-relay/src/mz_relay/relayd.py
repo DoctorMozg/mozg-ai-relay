@@ -64,7 +64,7 @@ from mz_relay.protocol import LineReader, Response, decode_request, encode
 from mz_relay.roster import BOARD_SIGNAL_SOURCE, AgentSpec, Harness, PlannerScope, RosterCache
 from mz_relay.service import ConnState, RelayService, ServiceDeps
 from mz_relay.static_usage import static_usage_card
-from mz_relay.store import DuplicateMessage, Store
+from mz_relay.store import REQUEST_ESCALATION_S, DuplicateMessage, Store
 from mz_relay.ui_server import UiConfig, UiServer, bundled_static, new_token, write_launch_page
 
 log = logging.getLogger(__name__)
@@ -409,13 +409,19 @@ class RelayDaemon:
         with self._conn_lock:
             if self._open:
                 return 0.0
-            idle_for = self._clock.now() - self._idle_since
-        if idle_for >= self._cfg.idle_exit_s and self._managed is not None:
+            now = self._clock.now()
+            idle_for = now - self._idle_since
+        if idle_for >= self._cfg.idle_exit_s:
             try:
-                if self._managed.schedules.has_background_work():
+                # Give the sweep time to queue the escalation and wake delivery workers
+                # even when the last client disconnected long before the reminder was due.
+                reminder_window = REQUEST_ESCALATION_S + 2 * self._cfg.sweep_s
+                if self._store.has_active_request_for_reminders(now - reminder_window):
+                    return 0.0
+                if self._managed is not None and self._managed.schedules.has_background_work():
                     return 0.0
             except (RelayError, sqlite3.OperationalError):
-                log.warning("could not check scheduled work before idle shutdown", exc_info=True)
+                log.warning("could not check background work before idle shutdown", exc_info=True)
                 return 0.0
         return idle_for
 

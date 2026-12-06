@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from os import fsdecode
 from pathlib import Path, PurePosixPath
+from typing import TypedDict
 
 from mz_relay.ext import item_links
 from mz_relay.extensions import ExtArgs, ExtensionError, HumanCall, ToolCall, object_schema
@@ -37,6 +38,18 @@ _SCHEMA = (
         ticket TEXT PRIMARY KEY REFERENCES tasks(id), commit_sha TEXT NOT NULL,
         reason TEXT NOT NULL)""",
 )
+_PANEL_SCHEMA = (
+    """CREATE TABLE board_review_rounds(
+        id INTEGER PRIMARY KEY REFERENCES task_events(id),
+        ticket TEXT NOT NULL REFERENCES board_acceptance_policy(ticket),
+        candidate_commit TEXT NOT NULL, outcome TEXT CHECK(outcome IN ('approve', 'reject')))""",
+    """CREATE INDEX board_review_rounds_ticket ON board_review_rounds(ticket, id)""",
+    """CREATE TABLE board_review_votes(
+        round_id INTEGER NOT NULL REFERENCES board_review_rounds(id),
+        reviewer TEXT NOT NULL, decision TEXT NOT NULL CHECK(decision IN ('approve', 'reject')),
+        note TEXT NOT NULL,
+        PRIMARY KEY(round_id, reviewer))""",
+)
 _COMMIT = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 COMMIT_SCHEMA = {"type": "string", "pattern": f"^{_COMMIT}$"}
 _TEXT_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 2000}
@@ -54,6 +67,7 @@ GREEN_REPORT_SCHEMA = object_schema(
 )
 _REPORT_LIMITS = {"command": 2000, "details": 2000, "expected_behavior": 2000}
 _DIFF_BYTES = 1024 * 1024
+_PANEL_NOTE_BYTES = 2000
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -66,6 +80,7 @@ class AcceptancePolicy:
     test_writer: str
     reviewer: str
     red_ticket: str
+    panel_reviewers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -73,6 +88,45 @@ class ReviewApproval:
     actor: str
     candidate_commit: str
     note: str
+
+
+@dataclass(frozen=True)
+class PanelVote:
+    approval: ReviewApproval
+    round_id: int
+    decision: str
+
+
+@dataclass(frozen=True)
+class PanelProgress:
+    pending: int
+    outcome: str | None
+    replay: bool = False
+
+
+class CurrentRound(TypedDict):
+    id: int
+    candidate_commit: str
+    pending: list[str]
+
+
+class PublishedVerdict(TypedDict):
+    reviewer: str
+    decision: str
+    note: str
+
+
+class PublishedRound(TypedDict):
+    id: int
+    candidate_commit: str
+    outcome: str
+    verdicts: list[PublishedVerdict]
+
+
+class ReviewPanelEvidence(TypedDict):
+    reviewers: list[str]
+    current: CurrentRound | None
+    history: list[PublishedRound]
 
 
 @dataclass(frozen=True)
@@ -91,6 +145,15 @@ class _TestScope:
 
 def migrate(db: sqlite3.Connection) -> None:
     for sql in _SCHEMA:
+        db.execute(sql)
+    migrate_panels(db)
+
+
+def migrate_panels(db: sqlite3.Connection) -> None:
+    db.execute(
+        "ALTER TABLE board_acceptance_policy ADD COLUMN panel_reviewers TEXT NOT NULL DEFAULT '[]'"
+    )
+    for sql in _PANEL_SCHEMA:
         db.execute(sql)
 
 
@@ -204,6 +267,7 @@ def _policy(row: sqlite3.Row) -> AcceptancePolicy:
         test_writer=row["test_writer"],
         reviewer=row["reviewer"],
         red_ticket=row["red_ticket"],
+        panel_reviewers=tuple(json.loads(row["panel_reviewers"])),
     )
 
 
@@ -253,16 +317,20 @@ def install_policy(db: sqlite3.Connection, ticket_id: str, policy: AcceptancePol
             "invalid_args", "use disjoint, repository-relative code and test paths"
         )
     _pin(policy.repository, policy.base_commit)
-    actors = {policy.coder, policy.test_writer, policy.reviewer}
+    reviewers = policy.panel_reviewers or (policy.reviewer,)
+    if policy.panel_reviewers and (len(reviewers) < 2 or reviewers[0] != policy.reviewer):
+        raise ExtensionError("invalid_args", "panel must include two or more designated reviewers")
+    actors = {policy.coder, policy.test_writer, *reviewers}
+    placeholders = ", ".join("?" for _ in actors)
     known = db.execute(
         "SELECT count(*) FROM managed_workers WHERE project=? AND profile_id IS NOT NULL "
-        "AND worker_id IN (?, ?, ?)",
-        (ticket["project"], policy.coder, policy.test_writer, policy.reviewer),
+        f"AND worker_id IN ({placeholders})",
+        (ticket["project"], *actors),
     ).fetchone()[0]
-    if len(actors) != 3 or known != 3:
-        raise ExtensionError("invalid_args", "acceptance requires three distinct project workers")
+    if len(actors) != len(reviewers) + 2 or known != len(actors):
+        raise ExtensionError("invalid_args", "acceptance requires distinct project workers")
     db.execute(
-        "INSERT INTO board_acceptance_policy VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO board_acceptance_policy VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             ticket_id,
             str(policy.repository),
@@ -273,6 +341,7 @@ def install_policy(db: sqlite3.Connection, ticket_id: str, policy: AcceptancePol
             policy.test_writer,
             policy.reviewer,
             policy.red_ticket,
+            json.dumps(policy.panel_reviewers),
         ),
     )
     db.execute(
@@ -426,6 +495,8 @@ def record_submission(
         if not _descends(policy.repository, base, commit):
             raise ExtensionError("conflict", "implementation candidate must descend from its base")
         green = _checked_report(green_report, test=False)
+        if policy.panel_reviewers:
+            _check_candidate(policy, base, commit, _required_test_commits(call.db, ticket, policy))
         call.db.execute(
             "INSERT OR REPLACE INTO board_green_reports VALUES (?, ?, ?, ?, ?, ?, ?)",
             (ticket, actor, attempt, base, commit, green.text("command"), green.text("details")),
@@ -592,6 +663,119 @@ def _check_candidate(
         raise ExtensionError("conflict", "candidate changed files outside the coder's owned paths")
 
 
+def _review_submission_id(db: sqlite3.Connection, ticket: str) -> int | None:
+    value = db.execute(
+        "SELECT max(id) FROM task_events WHERE task=? AND kind IN ('to_review', 'moved_review')",
+        (ticket,),
+    ).fetchone()[0]
+    return int(value) if value is not None else None
+
+
+def open_panel_round(db: sqlite3.Connection, ticket: str) -> None:
+    policy = _implementation(db, ticket)
+    if policy is None or not policy.panel_reviewers:
+        return
+    green = db.execute(
+        "SELECT commit_sha FROM board_green_reports WHERE ticket=?", (ticket,)
+    ).fetchone()
+    round_id = _review_submission_id(db, ticket)
+    if green is None or round_id is None:
+        raise RuntimeError("panel review requires a recorded GREEN submission")
+    db.execute(
+        "INSERT INTO board_review_rounds(id,ticket,candidate_commit) VALUES (?,?,?)",
+        (round_id, ticket, green["commit_sha"]),
+    )
+
+
+def _latest_panel_round(db: sqlite3.Connection, ticket: str) -> sqlite3.Row | None:
+    row: sqlite3.Row | None = db.execute(
+        "SELECT * FROM board_review_rounds WHERE ticket=? AND id=?",
+        (ticket, _review_submission_id(db, ticket)),
+    ).fetchone()
+    return row
+
+
+def _pending_reviewers(
+    db: sqlite3.Connection, reviewers: tuple[str, ...], round_id: int
+) -> list[str]:
+    submitted = {
+        row["reviewer"]
+        for row in db.execute(
+            "SELECT reviewer FROM board_review_votes WHERE round_id=?", (round_id,)
+        )
+    }
+    return [reviewer for reviewer in reviewers if reviewer not in submitted]
+
+
+def panel_review_target(
+    db: sqlite3.Connection, ticket: str, reviewer: str
+) -> tuple[int, str] | None:
+    policy = _implementation(db, ticket)
+    if policy is None or not policy.panel_reviewers:
+        return None
+    if reviewer not in policy.panel_reviewers:
+        raise ExtensionError("not_allowed", "worker is not a selected panel reviewer")
+    current = _latest_panel_round(db, ticket)
+    if current is None or current["outcome"] is not None or _task(db, ticket)["state"] != "review":
+        raise ExtensionError("conflict", "ticket has no active panel review round")
+    if reviewer not in _pending_reviewers(db, policy.panel_reviewers, current["id"]):
+        raise ExtensionError("conflict", "reviewer already submitted a verdict this round")
+    return current["id"], current["candidate_commit"]
+
+
+def record_panel_vote(call: ToolCall, task: sqlite3.Row, vote: PanelVote) -> PanelProgress | None:
+    """Record a sealed verdict and compute the round outcome in the caller's transaction."""
+    db, ticket = call.db, task["id"]
+    policy = _implementation(db, ticket)
+    if policy is None or not policy.panel_reviewers:
+        return None
+    actor, candidate, note = (
+        vote.approval.actor,
+        vote.approval.candidate_commit,
+        vote.approval.note,
+    )
+    if call.managed is None or actor not in policy.panel_reviewers:
+        raise ExtensionError("not_allowed", "only a selected panel reviewer can submit a verdict")
+    if not note:
+        raise ExtensionError("invalid_args", "a panel verdict requires a review note")
+    if len(json.dumps(note)) > _PANEL_NOTE_BYTES:
+        raise ExtensionError(
+            "invalid_args", f"panel review note must fit in {_PANEL_NOTE_BYTES} JSON bytes"
+        )
+    if vote.round_id == 0:
+        raise ExtensionError("invalid_args", "review_round is required for a panel verdict")
+    current = _latest_panel_round(db, ticket)
+    if current is None or vote.round_id != current["id"]:
+        raise ExtensionError("conflict", "verdict must match the current review round")
+    if candidate != current["candidate_commit"]:
+        raise ExtensionError("conflict", "verdict must match the pinned candidate")
+    previous = db.execute(
+        "SELECT decision,note FROM board_review_votes WHERE round_id=? AND reviewer=?",
+        (vote.round_id, actor),
+    ).fetchone()
+    if previous is not None:
+        if (previous["decision"], previous["note"]) != (vote.decision, note):
+            raise ExtensionError("conflict", "you already submitted a verdict for this round")
+        remaining = len(_pending_reviewers(db, policy.panel_reviewers, vote.round_id))
+        return PanelProgress(remaining, current["outcome"], replay=True)
+    if task["state"] != "review" or current["outcome"] is not None:
+        raise ExtensionError("conflict", "the panel review round is closed")
+    db.execute(
+        "INSERT INTO board_review_votes VALUES (?,?,?,?)",
+        (vote.round_id, actor, vote.decision, note),
+    )
+    pending = _pending_reviewers(db, policy.panel_reviewers, vote.round_id)
+    if pending:
+        return PanelProgress(len(pending), None)
+    rejected = db.execute(
+        "SELECT 1 FROM board_review_votes WHERE round_id=? AND decision='reject' LIMIT 1",
+        (vote.round_id,),
+    ).fetchone()
+    outcome = "reject" if rejected else "approve"
+    db.execute("UPDATE board_review_rounds SET outcome=? WHERE id=?", (outcome, vote.round_id))
+    return PanelProgress(0, outcome)
+
+
 def require_done(db: sqlite3.Connection, ticket: str, approval: ReviewApproval | None) -> None:
     policy, scope = _implementation(db, ticket), _test_scope(db, ticket)
     if policy is None and scope is None:
@@ -605,10 +789,19 @@ def require_done(db: sqlite3.Connection, ticket: str, approval: ReviewApproval |
         _require_test_report(db, task, scope)
         return
     assert policy is not None
-    if approval is None or approval.actor != policy.reviewer or not approval.note.strip():
+    reviewers = policy.panel_reviewers or (policy.reviewer,)
+    if approval is None or approval.actor not in reviewers or not approval.note.strip():
         raise ExtensionError(
             "not_allowed", "the selected reviewer must verify the owned paths and acceptance"
         )
+    if policy.panel_reviewers:
+        closed = _latest_panel_round(db, ticket)
+        if (
+            closed is None
+            or closed["outcome"] != "approve"
+            or closed["candidate_commit"] != approval.candidate_commit
+        ):
+            raise ExtensionError("conflict", "all panel reviewers must approve the current round")
     green = db.execute("SELECT * FROM board_green_reports WHERE ticket=?", (ticket,)).fetchone()
     if (
         green is None
@@ -626,6 +819,47 @@ def require_done(db: sqlite3.Connection, ticket: str, approval: ReviewApproval |
             "conflict", "candidate baseline is stale; submit against the current base"
         )
     _check_candidate(policy, base, candidate, _required_test_commits(db, ticket, policy))
+
+
+def _panel_evidence(
+    db: sqlite3.Connection, ticket: str, reviewers: tuple[str, ...]
+) -> ReviewPanelEvidence:
+    current = _latest_panel_round(db, ticket)
+    active: CurrentRound | None = None
+    if (
+        current is not None
+        and current["outcome"] is None
+        and _task(db, ticket)["state"] == "review"
+    ):
+        active = {
+            "id": current["id"],
+            "candidate_commit": current["candidate_commit"],
+            "pending": _pending_reviewers(db, reviewers, current["id"]),
+        }
+    history: dict[int, PublishedRound] = {}
+    positions = {reviewer: index for index, reviewer in enumerate(reviewers)}
+    rows = db.execute(
+        "SELECT r.id,r.candidate_commit,r.outcome,v.reviewer,v.decision,v.note "
+        "FROM board_review_rounds r JOIN board_review_votes v ON v.round_id=r.id "
+        "WHERE r.ticket=? AND r.outcome IS NOT NULL ORDER BY r.id DESC",
+        (ticket,),
+    )
+    for row in rows:
+        published = history.setdefault(
+            row["id"],
+            {
+                "id": row["id"],
+                "candidate_commit": row["candidate_commit"],
+                "outcome": row["outcome"],
+                "verdicts": [],
+            },
+        )
+        published["verdicts"].append(
+            {"reviewer": row["reviewer"], "decision": row["decision"], "note": row["note"]}
+        )
+    for published in history.values():
+        published["verdicts"].sort(key=lambda verdict: positions[verdict["reviewer"]])
+    return {"reviewers": list(reviewers), "current": active, "history": list(history.values())}
 
 
 def evidence(db: sqlite3.Connection, ticket: str) -> dict[str, object]:
@@ -647,7 +881,7 @@ def evidence(db: sqlite3.Connection, ticket: str) -> dict[str, object]:
             "FROM board_test_requests WHERE ticket=? ORDER BY id",
             (ticket,),
         ).fetchall()
-        return {
+        result: dict[str, object] = {
             "role": "implementation",
             **baseline,
             "owned_paths": list(policy.owned_paths),
@@ -659,6 +893,9 @@ def evidence(db: sqlite3.Connection, ticket: str) -> dict[str, object]:
             "requests": [dict(row) for row in requests],
             "green_report": dict(green) if green is not None else None,
         }
+        if policy.panel_reviewers:
+            result["review_panel"] = _panel_evidence(db, ticket, policy.panel_reviewers)
+        return result
     assert scope is not None
     report = _test_report(db, ticket)
     exception = None if report is None else _red_exception(db, ticket, report["commit_sha"])

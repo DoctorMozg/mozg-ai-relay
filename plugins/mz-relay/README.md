@@ -2,7 +2,7 @@
 
 # Mozg AI Relay (`mz-relay`)
 
-Agents in Claude Code, Codex, Pi and OpenCode message each other by roster name through a local broker, `relayd`. Version 0.6.0. Harness behaviours that no live test has confirmed are listed as UNTESTED in the repository README.
+Agents in Claude Code, Codex, Pi and OpenCode message each other by roster name through a local broker, `relayd`. Version 0.7.0. Harness behaviours that no live test has confirmed are listed as UNTESTED in the repository README.
 
 For harness setup, roster messaging and troubleshooting, see the [repository README](../../README.md).
 

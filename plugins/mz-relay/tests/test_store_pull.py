@@ -17,7 +17,7 @@ import pytest
 from conftest import SRC, TESTS
 from mz_relay.envelope import Kind, Status
 from mz_relay.managed.contracts import AttemptRef
-from mz_relay.store import StatusChange, Store, StoredMessage
+from mz_relay.store import RouteZones, StatusChange, Store, StoredMessage
 from relay_rig import PROC_WAIT_S, envelope, mid
 
 NOW = 200.0
@@ -215,6 +215,74 @@ class TestPullLease:
         assert ids(store.pull_for("bob", 10, NOW)) == [mid(2)]
         assert row(store, 3).status is Status.QUEUED
 
+    def test_acknowledged_requests_enqueue_each_overdue_stage_once(
+        self, store: Store, db: Path
+    ) -> None:
+        put(store, 1, Status.DELIVERED)
+        put(store, 2, Status.ACKED, kind=Kind.INFORM)
+        assert store.update(
+            "alice", mid(1), StatusChange(Status.ACKED), NOW, expected=Status.DELIVERED
+        )
+        request = row(store, 1)
+        zones = RouteZones("personal", "personal")
+        assert store.has_active_request_for_reminders(NOW)
+        assert not store.has_active_request_for_reminders(NOW + 0.1)
+        reminder_at = NOW + 900
+        first = envelope(mid(3), source="relay-request", to="bob", kind=Kind.INFORM, at=reminder_at)
+        assert store.due_request_reminders(reminder_at - 0.1) == []
+        assert not store.enqueue_request_reminder(
+            request, 1, first, reminder_at - 0.1, route_zones=zones
+        )
+        assert store.due_request_reminders(reminder_at) == [(request, 1)]
+        assert store.enqueue_request_reminder(request, 1, first, reminder_at, route_zones=zones)
+        assert ids(store.due(reminder_at, {"bob"})) == [first.id]
+
+        escalate_at = NOW + 1800
+        escalation = envelope(
+            mid(4), source="relay-request", to="alice", kind=Kind.INFORM, at=escalate_at
+        )
+        with closing(Store(db)) as reopened:
+            assert not reopened.enqueue_request_reminder(
+                request, 1, first, escalate_at, route_zones=zones
+            )
+            assert reopened.due_request_reminders(escalate_at - 0.1) == []
+            assert reopened.due_request_reminders(escalate_at) == [(request, 2)]
+            assert reopened.has_active_request_for_reminders(NOW)
+            assert reopened.enqueue_request_reminder(
+                request, 2, escalation, escalate_at, route_zones=zones
+            )
+            assert reopened.due_request_reminders(escalate_at + 1) == []
+            assert reopened.has_active_request_for_reminders(NOW)
+            [message] = reopened.pull_for("alice", 2, escalate_at)
+            assert message.envelope.kind is Kind.INFORM
+            assert not message.requires_finish
+
+    def test_finish_cancels_overdue_reminder_that_has_not_been_enqueued(self, store: Store) -> None:
+        put(store, 1, Status.ACKED)
+        late_now = NOW + 1800
+        request = row(store, 1)
+        assert store.due_request_reminders(late_now) == [(request, 1), (request, 2)]
+        assert store.finish_request("alice", request.envelope.id, late_now)
+        assert not store.has_active_request_for_reminders(request.updated_at)
+        env = envelope(mid(2), source="relay-request", to="bob", kind=Kind.INFORM, at=late_now)
+        assert not store.enqueue_request_reminder(
+            request, 1, env, late_now, route_zones=RouteZones("personal", "personal")
+        )
+        assert store.due_request_reminders(late_now) == []
+        assert store.get("relay-request", env.id) is None
+
+    def test_upgrade_schedules_a_tracked_request_acknowledged_before_reminders(
+        self, store: Store, db: Path
+    ) -> None:
+        put(store, 1, Status.ACKED)
+        with closing(sqlite3.connect(db)) as legacy:
+            legacy.execute("DROP INDEX messages_unfinished_ack")
+            legacy.execute("DROP TABLE request_reminders")
+            legacy.execute("UPDATE meta SET value='9' WHERE key='schema_version'")
+            legacy.commit()
+        with closing(Store(db)) as upgraded:
+            assert upgraded.due_request_reminders(901) == [(row(store, 1), 1)]
+
     def test_migration_queues_waiting_requests_without_reactivating_old_acks(
         self, store: Store, db: Path
     ) -> None:
@@ -223,6 +291,8 @@ class TestPullLease:
         put(store, 3, Status.FALLBACK)
         with closing(sqlite3.connect(db)) as legacy:
             legacy.execute("DROP INDEX messages_active_request")
+            legacy.execute("DROP INDEX messages_unfinished_ack")
+            legacy.execute("DROP TABLE request_reminders")
             legacy.execute("ALTER TABLE messages DROP COLUMN requires_finish")
             legacy.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
             legacy.commit()

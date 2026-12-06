@@ -9,16 +9,19 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Protocol, assert_never
 
-from mz_relay.clock import Clock
-from mz_relay.envelope import Envelope, Status, render_text
+from mz_relay.clock import Clock, iso_utc
+from mz_relay.envelope import Envelope, Kind, Status, render_text
 from mz_relay.errors import BindingError
+from mz_relay.ids import new_id
 from mz_relay.roster import (
     BOARD_SIGNAL_SOURCE,
     MANAGED_PREFIX,
+    REQUEST_REMINDER_SOURCE,
     USER_NAME,
     AgentSpec,
     Harness,
     Roster,
+    ToolMode,
     ZoneAction,
 )
 from mz_relay.store import (
@@ -47,6 +50,15 @@ def zone_route_rejection(
     env = row.envelope
     if env.source == BOARD_SIGNAL_SOURCE:
         return None  # Board signals have their own admission fence.
+    if env.source == REQUEST_REMINDER_SOURCE:
+        zones = row.route_zones
+        receiver = roster.agents.get(env.to)
+        if zones is not None and (
+            (env.to == USER_NAME and zones.recipient == USER_NAME)
+            or (receiver is not None and zones == RouteZones(receiver.zone, receiver.zone))
+        ):
+            return None
+        return "request reminder recipient zone changed before delivery"
     action = roster.zone_action(env.source, env.to)
     if action is ZoneAction.DENY:
         return "zone policy denies this route"
@@ -58,6 +70,61 @@ def zone_route_rejection(
     if action is ZoneAction.HOLD and not (approving or row.zone_approved):
         return "zone policy now requires approval"
     return None
+
+
+def _request_coordinator(roster: Roster, request: Envelope, handler: AgentSpec) -> str | None:
+    if request.source == USER_NAME:
+        return USER_NAME
+    original = roster.agents.get(request.source)
+    project = roster.projects.get(handler.name)
+    if project is None:
+        return original.name if original is not None and original.zone == handler.zone else None
+
+    # The effective roster gives a static principal a managed worker's route only for
+    # an authorized dispatch to that exact project, repository, and worker profile.
+    authorized = {
+        principal.name
+        for principal in roster.agents.values()
+        if not principal.name.startswith(MANAGED_PREFIX)
+        and principal.zone == handler.zone
+        and principal.tools is ToolMode.FULL
+        and handler.name in principal.may_send_to
+        and roster.allows_inbound(handler.name, principal.name)
+        and roster.zone_action(principal.name, handler.name) is ZoneAction.ALLOW
+    }
+    if request.source in authorized:
+        return request.source
+    planner = roster.planner
+    if planner is not None and planner.project == project and planner.principal in authorized:
+        return planner.principal
+    return next(iter(authorized)) if len(authorized) == 1 else None
+
+
+def _reminder_message(
+    roster: Roster, request: Envelope, handler: AgentSpec, recipient: str, now: float
+) -> Envelope:
+    notice_id = new_id()
+    body = (
+        f"Request {request.id} is still active 15 minutes after acknowledgment. "
+        f"If you completed it, call ack with id={request.id} and finished=true."
+        if recipient == handler.name
+        else f"Request {request.id} assigned to {handler.name} is still active "
+        "30 minutes after acknowledgment."
+    )
+    return Envelope(
+        id=notice_id,
+        source=REQUEST_REMINDER_SOURCE,
+        to=recipient,
+        kind=Kind.INFORM,
+        context_id=notice_id,
+        in_reply_to=None,
+        hop=0,
+        time=iso_utc(now),
+        ttl_s=roster.policy.default_ttl_s,
+        label=handler.label,
+        ack_required=False,
+        body=body,
+    )
 
 
 BACKOFF_S = (0.0, 2.0, 8.0)
@@ -236,7 +303,36 @@ class DeliveryEngine:
                         change.status,
                     )
                     swept += 1
-        return swept
+        return swept + self._remind_requests(now)
+
+    def _remind_requests(self, now: float) -> int:
+        store = self._deps.store
+        due = store.due_request_reminders(now)
+        if not due:
+            return 0
+        roster = self._deps.roster()
+        sent = 0
+        for row, stage in due:
+            request = row.envelope
+            handler = roster.agents.get(request.to)
+            if handler is None or (
+                row.route_zones is not None and row.route_zones.recipient != handler.zone
+            ):
+                continue
+            recipient = (
+                handler.name if stage == 1 else _request_coordinator(roster, request, handler)
+            )
+            if recipient is None:
+                continue
+            if recipient == request.source != USER_NAME and (
+                row.route_zones is not None and row.route_zones.source != handler.zone
+            ):
+                continue
+            notice = _reminder_message(roster, request, handler, recipient, now)
+            zones = RouteZones(handler.zone, USER_NAME if recipient == USER_NAME else handler.zone)
+            if store.enqueue_request_reminder(row, stage, notice, now, route_zones=zones):
+                sent += 1
+        return sent
 
     def next_wakeup(self, harness: Harness) -> float | None:
         """The earliest absolute time a QUEUED or HANDED_OFF row of the harness is due."""
@@ -336,7 +432,7 @@ class DeliveryEngine:
 
     def _deliver(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
         if (
-            row.envelope.source not in {USER_NAME, BOARD_SIGNAL_SOURCE}
+            row.envelope.source not in {USER_NAME, BOARD_SIGNAL_SOURCE, REQUEST_REMINDER_SOURCE}
             and row.envelope.source not in roster.agents
         ):
             self._drop_orphan(row)
@@ -409,6 +505,11 @@ class DeliveryEngine:
         return True
 
     def _confirm(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
+        if row.envelope.source == REQUEST_REMINDER_SOURCE:
+            rejection = zone_route_rejection(roster, row)
+            if rejection is not None:
+                change = StatusChange(Status.DENIED, reason=rejection)
+                return int(self._write(row, change, Status.HANDED_OFF, "zone policy"))
         attempt = self._bind(roster, adapter, row)
         if attempt is None:
             return 1

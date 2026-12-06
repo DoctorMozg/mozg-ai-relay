@@ -40,7 +40,7 @@ _POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 class Board:
     name = "board"
-    schema_version = 15
+    schema_version = 16
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -53,6 +53,9 @@ class Board:
             board_watchers.migrate(db)
         if from_version in (12, 13, 14):
             board_handoff.migrate(db)
+            return
+        if from_version == 15:
+            board_handoff.migrate_panels(db)
             return
         if from_version:
             raise RuntimeError("Board zone schema requires a new Board database")
@@ -274,13 +277,15 @@ class Board:
             ),
             ExtTool(
                 "review",
-                "Reviewers only: approve a task in review (done) or reject it back to its holder.",
+                "Submit an approval or rejection. A panel verdict requires the pinned candidate, "
+                "review round, and a note. Panel outcomes are published after every verdict.",
                 object_schema(
                     {
                         "id": _TASK_ID,
                         "decision": {"enum": ["approve", "reject"]},
                         "note": _STR,
                         "candidate_commit": board_handoff.COMMIT_SCHEMA,
+                        "review_round": _POSITIVE_INT,
                     },
                     ["id", "decision"],
                 ),
@@ -618,6 +623,7 @@ class Board:
                 data.add_event(db, task["id"], call.now, me.name, "note", note)
             if state == "review":
                 data.add_event(db, task["id"], call.now, me.name, "to_review")
+                board_handoff.open_panel_round(db, task["id"])
             elif state == "open":
                 data.add_event(db, task["id"], call.now, me.name, "released")
             return self._answer(
@@ -648,10 +654,13 @@ class Board:
             return self._answer(call, f"commented on {task_id}", id=task_id)
 
     def review(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"id", "decision", "note", "candidate_commit"})
+        args = board_args(call.args, {"id", "decision", "note", "candidate_commit", "review_round"})
         decision = args.choice("decision", ["approve", "reject"])
         note = args.optional_text("note")
         candidate = args.optional_text("candidate_commit")
+        review_round = (
+            args.integer("review_round", 0, 1, 2**63 - 1) if "review_round" in call.args else 0
+        )
         db, me = call.db, call.caller
         if call.managed is None and me.role != REVIEWER_ROLE:
             raise ExtensionError(
@@ -662,16 +671,43 @@ class Board:
         with data.transaction(db):
             self._tick(call, WorkerAction.REVIEW)
             task = data.task_for(call, args.text("id"), "write")
-            if task["state"] != "review":
+            if task["state"] != "review" and review_round == 0:
                 raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
             if not data.reviewer_is_independent(db, task, me.name):
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
-            if decision == "approve":
-                schedule_board.approve(db, task, me.name, call.now)
-                approval = board_handoff.ReviewApproval(me.name, candidate or "", note or "")
-                data.set_state(
-                    db, task["id"], "done", call.now, keep_assignee=True, approval=approval
+            approval = board_handoff.ReviewApproval(me.name, candidate or "", note or "")
+            progress = board_handoff.record_panel_vote(
+                call, task, board_handoff.PanelVote(approval, review_round, decision)
+            )
+            if progress is not None:
+                if progress.replay or progress.outcome is None:
+                    return self._answer(
+                        call,
+                        f"recorded panel verdict for {task['id']}; {progress.pending} pending",
+                        pending=progress.pending,
+                        outcome=progress.outcome,
+                    )
+                decision = progress.outcome
+                note = (
+                    "The review panel requested changes. Read the published reviews on this ticket."
+                    if decision == "reject"
+                    else "All panel reviewers approved the pinned candidate."
                 )
+            if task["state"] != "review":
+                raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
+            if decision == "approve":
+                try:
+                    schedule_board.approve(db, task, me.name, call.now)
+                    data.set_state(
+                        db, task["id"], "done", call.now, keep_assignee=True, approval=approval
+                    )
+                except ExtensionError as error:
+                    if progress is None or error.code != "conflict":
+                        raise
+                    raise ExtensionError(
+                        "conflict",
+                        f"{error.message}. Submit a rejection to return the ticket for rework.",
+                    ) from error
                 if candidate is not None:
                     data.add_event(
                         db, task["id"], call.now, me.name, "reviewed_candidate", candidate
@@ -690,10 +726,20 @@ class Board:
                 )
             else:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
+                if progress is not None and task["assignee"] is not None:
+                    data.add_notice(
+                        db,
+                        task["project"],
+                        str(task["assignee"]),
+                        f"{task['id']} came back from review: {note}",
+                    )
             if decision == "reject":
                 schedule_board.reject(db, task["id"])
             data.add_event(db, task["id"], call.now, me.name, decision, note)
             log.info("%s %sd %s", me.name, decision, task["id"])
+            if progress is not None:
+                assert note is not None
+                return self._answer(call, note, pending=0, outcome=decision)
             return self._answer(call, f"{decision}d {task['id']}")
 
     def _tick(self, call: ToolCall, action: WorkerAction | None = None) -> None:

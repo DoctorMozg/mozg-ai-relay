@@ -6,6 +6,7 @@ import subprocess
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 import pytest
 from mz_relay.errors import RelayError
@@ -24,9 +25,17 @@ def git(repo: Path, *args: str) -> str:
 
 
 class HandoffRig:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, panel: bool = False) -> None:
+        panel_slots = ("judge", "panel-two", "panel-three") if panel else ()
         self.tools = ManagedTools(
-            root, extra_workers=(WorkerSpec("tests", Harness.CODEX, "primary", "tester", GRANTS),)
+            root,
+            extra_workers=(
+                WorkerSpec("tests", Harness.CODEX, "primary", "tester", GRANTS),
+                *(
+                    WorkerSpec(slot, Harness.CODEX, "primary", "reviewer", GRANTS)
+                    for slot in panel_slots[1:]
+                ),
+            ),
         )
         self.repo = root / "repo"
         self.repo.mkdir()
@@ -52,6 +61,7 @@ class HandoffRig:
                     test_writer=worker["tests"].attempt.worker_id,
                     reviewer=worker["judge"].attempt.worker_id,
                     red_ticket=self.red,
+                    panel_reviewers=tuple(worker[slot].attempt.worker_id for slot in panel_slots),
                 ),
             )
 
@@ -104,6 +114,31 @@ class HandoffRig:
             },
         )
 
+    def panel(self) -> board_handoff.ReviewPanelEvidence:
+        result = self.tools.ext.human("board", "task", {"id": self.work}, 21)
+        handoff = cast(dict[str, object], result["test_handoff"])
+        return cast(board_handoff.ReviewPanelEvidence, handoff["review_panel"])
+
+    def round(self) -> board_handoff.CurrentRound:
+        current = self.panel()["current"]
+        assert current is not None
+        return current
+
+    def vote(
+        self, slot: str, candidate: str, round_id: int, decision: str, note: str
+    ) -> dict[str, object]:
+        return self.tools.call(
+            "board_review",
+            {
+                "id": self.work,
+                "decision": decision,
+                "candidate_commit": candidate,
+                "review_round": round_id,
+                "note": note,
+            },
+            slot=slot,
+        )
+
 
 @pytest.fixture
 def handoff(tmp_path: Path) -> Iterator[HandoffRig]:
@@ -112,6 +147,91 @@ def handoff(tmp_path: Path) -> Iterator[HandoffRig]:
         yield rig
     finally:
         rig.tools.ext.close()
+
+
+@pytest.fixture
+def panel(tmp_path: Path) -> Iterator[HandoffRig]:
+    rig = HandoffRig(tmp_path, panel=True)
+    try:
+        rig.accept_red()
+        yield rig
+    finally:
+        rig.tools.ext.close()
+
+
+def test_panel_seals_notes_until_every_verdict_and_requires_fresh_votes(panel: HandoffRig) -> None:
+    candidate = panel.commit("src/feature.py", "needs work\n")
+    panel.submit(candidate)
+    initial = panel.round()
+    round_id = initial["id"]
+    assert len(initial["pending"]) == 3
+    panel.vote("judge", candidate, round_id, "reject", "Test error branch")
+    panel.vote("judge", candidate, round_id, "reject", "Test error branch")
+    early = panel.tools.call("board_get", {"id": panel.work})
+    assert "Test error branch" not in str(early)
+    with pytest.raises(RelayError, match="already"):
+        panel.vote("judge", candidate, round_id, "approve", "Changed verdict")
+    with pytest.raises(RelayError, match="selected"):
+        panel.vote("tests", candidate, round_id, "approve", "Unassigned test writer")
+    panel.vote("panel-two", candidate, round_id, "approve", "Reviewed dependencies")
+    assert len(panel.round()["pending"]) == 1
+    with pytest.raises(RelayError, match="review"):
+        panel.tools.ext.human("board", "approve", {"id": panel.work}, 21)
+    panel.vote("panel-three", candidate, round_id, "approve", "Reviewed edge cases")
+    feedback = panel.tools.call("board_get", {"id": panel.work})
+    assert "in_progress" in str(feedback["text"])
+    last = panel.panel()
+    assert last["current"] is None
+    [history] = last["history"]
+    assert history["outcome"] == "reject"
+    assert [vote["note"] for vote in history["verdicts"]] == [
+        "Test error branch",
+        "Reviewed dependencies",
+        "Reviewed edge cases",
+    ]
+
+    updated = panel.commit("src/feature.py", "fixed\n")
+    panel.submit(updated)
+    new_round = panel.round()
+    assert new_round["id"] != round_id
+    assert len(new_round["pending"]) == 3
+    with pytest.raises(RelayError, match="round"):
+        panel.vote("judge", updated, round_id, "approve", "Stale round")
+    with pytest.raises(RelayError, match="candidate"):
+        panel.vote("judge", candidate, new_round["id"], "approve", "Stale candidate")
+    for slot in ("judge", "panel-two", "panel-three"):
+        panel.vote(slot, updated, new_round["id"], "approve", "Pinned evidence verified")
+    repeat = panel.vote(
+        "panel-three", updated, new_round["id"], "approve", "Pinned evidence verified"
+    )
+    assert repeat["outcome"] == "approve"
+    assert panel.panel()["history"][0]["outcome"] == "approve"
+    result = panel.tools.ext.human("board", "task", {"id": panel.work}, 21)
+    assert cast(dict[str, object], result["task"])["state"] == "done"
+
+
+def test_out_of_scope_changes_cannot_open_a_panel_round(panel: HandoffRig) -> None:
+    candidate = panel.commit("unowned.py", "out of scope\n")
+    with pytest.raises(RelayError, match="owned paths"):
+        panel.submit(candidate)
+    assert panel.panel()["current"] is None
+
+
+def test_panel_can_return_candidate_when_evidence_changes_after_submission(
+    panel: HandoffRig,
+) -> None:
+    candidate = panel.commit("src/feature.py", "verified\n")
+    panel.submit(candidate)
+    review_round = panel.round()["id"]
+    panel.vote("judge", candidate, review_round, "approve", "Verified candidate")
+    panel.vote("panel-two", candidate, review_round, "approve", "Verified candidate")
+    panel.tools.ext.human("board", "move", {"id": panel.red, "state": "open"}, 20)
+    with pytest.raises(RelayError, match="Submit a rejection to return the ticket"):
+        panel.vote("panel-three", candidate, review_round, "approve", "Verified candidate")
+    assert len(panel.round()["pending"]) == 1
+    assert panel.panel()["history"] == []
+    panel.vote("panel-three", candidate, review_round, "reject", "RED evidence no longer accepted")
+    assert panel.panel()["history"][0]["outcome"] == "reject"
 
 
 def test_implementation_acceptance_requires_claimed_red_and_exact_reviewer(

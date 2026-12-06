@@ -75,6 +75,7 @@ from mz_relay.roster import (
     BOARD_SIGNAL_SOURCE,
     MANAGED_PREFIX,
     NAME_RE,
+    REQUEST_REMINDER_SOURCE,
     USER_NAME,
     AgentSpec,
     Harness,
@@ -164,7 +165,7 @@ def _project_peer_preview(spec: AgentSpec, zone: str | None) -> AgentSpec:
 
 
 def _project_message(env: Envelope) -> bool:
-    return env.source == BOARD_SIGNAL_SOURCE or (
+    return env.source in {BOARD_SIGNAL_SOURCE, REQUEST_REMINDER_SOURCE} or (
         env.to.startswith(MANAGED_PREFIX) and env.body.startswith("Ticket: ")
     )
 

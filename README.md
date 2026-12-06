@@ -3,7 +3,7 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.6.0-blue" alt="version 0.6.0">
+  <img src="https://img.shields.io/badge/version-0.7.0-blue" alt="version 0.7.0">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
   <img src="https://img.shields.io/badge/license-AGPL--3.0--only-green" alt="AGPL-3.0-only license">
@@ -384,6 +384,8 @@ A new message starts a context (its id). A reply joins its parent's context and 
 
 Relay delivers one request at a time to each agent. Call `ack(id)` on receipt, send the result as a linked reply, and call `ack(id, finished=true)` when done. Until then, newer requests wait while replies and informational messages can still arrive. `inbox` shows the current acknowledged request so an agent can resume it. Use `kind=done` to close a conversation context.
 
+An acknowledged request that stays unfinished for 15 minutes gets a Relay reminder to the agent. After 30 minutes, Relay escalates the unfinished request to its authorized coordinator. The reminder uses the same delivery and inbox paths as other informational messages.
+
 The recipient reads this (the body is indented so no body line can pose as a frame line):
 
 ```text
@@ -521,7 +523,7 @@ The UI acts as the user, so the speed-bump caveat above covers it too. Anyone wh
 
 ```console
 $ mz-relay status
-relayd pid 4242, protocol 1, version 0.6.0, 3 connection(s)
+relayd pid 4242, protocol 1, version 0.7.0, 3 connection(s)
 db: /home/u/.local/state/mz-relay/relay.db
 roster: /home/u/.config/mz-relay/roster.toml
 agents:
