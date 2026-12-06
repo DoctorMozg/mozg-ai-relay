@@ -1,0 +1,15 @@
+{
+  "name": "mz-relay",
+  "interface": {
+    "displayName": "Mozg Relay"
+  },
+  "plugins": [
+    {
+      "name": "mz-relay",
+      "source": {
+        "source": "local",
+        "path": "./plugins/mz-relay"
+      }
+    }
+  ]
+}

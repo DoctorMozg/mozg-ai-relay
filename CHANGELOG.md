@@ -4,6 +4,13 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+### Added
+
+- The GitHub marketplace ships Relay for Claude Code and Codex with MCP setup and five workflow skills. Use `setup` to connect the session, `crew` to plan a team, `task-crew` to guide Board work, `notes` to record decisions, and `crew-report` to check progress.
+- Crew templates can combine roles from bundled and user-installed guides. Orchestrators select locally configured models, preview the team, and can save approved setup preferences in project Notes.
+
 ## [0.3.0] - 2026-12-04
 
 ### Added

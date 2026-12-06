@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "mz-relay": {
+      "command": "bash",
+      "args": [
+        "./bin/mz-relay",
+        "mcp",
+        "--harness",
+        "codex"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "MZ_RELAY_NAME",
+        "MZ_RELAY_HOME",
+        "MZ_RELAY_PYTHON",
+        "MZ_RELAY_ORCHESTRATOR_AUTH_FILE",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR"
+      ]
+    }
+  }
+}

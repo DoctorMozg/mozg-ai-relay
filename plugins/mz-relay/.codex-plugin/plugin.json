@@ -1,0 +1,8 @@
+{
+  "name": "mz-relay",
+  "version": "0.4.0",
+  "description": "Set up Relay and coordinate managed crews from Codex.",
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "hooks": []
+}

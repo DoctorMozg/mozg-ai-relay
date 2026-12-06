@@ -3,13 +3,13 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="version 0.3.0">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="version 0.4.0">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
 </p>
 
-A Claude Code plugin marketplace with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
+A plugin marketplace for Claude Code and Codex with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
 
 ```mermaid
 flowchart LR
@@ -149,7 +149,14 @@ Runtime requirements: Linux, Python 3.12 or newer with the standard library only
 
 The [release page](https://github.com/DoctorMozg/mozg-ai-relay/releases/latest) provides a wheel for Python 3.12 or newer and a standalone `mz-relay` binary for x86-64 GNU/Linux. The standalone build is verified on glibc 2.39. See the [Managed Relay operator guide](plugins/mz-relay/docs/managed-relay.md) for team setup, Board routing, and recovery.
 
-Write the [roster](#roster) first, since it is the single source of identity. The examples below write `mz-relay` for the plugin's launcher, `plugins/mz-relay/bin/mz-relay`. Put it on `PATH` (a symlink to it works) or call it by path.
+Install the plugin, then invoke its `setup` skill to configure the [roster](#roster), check the runtime and verify the current session's Relay identity. Once authorized for a managed project, invoke the `crew` skill to preview a team and approve its launch. The CLI examples below use `mz-relay` for the installed executable or the plugin launcher, `plugins/mz-relay/bin/mz-relay`. Put it on `PATH` (a symlink to it works) or call it by path.
+
+The plugin includes four skills for ongoing work:
+
+- `crew` interviews the user about roles, models, permissions, reviews and reporting. With permission, it saves confirmed project defaults in Notes under `Relay crew preferences` for future crew sessions.
+- `task-crew` adds Board tickets, records user guidance and hands off authorized assignments.
+- `notes` finds earlier guidance and records project decisions.
+- `crew-report` reads the Board and worker state to summarize progress, blockers and decisions.
 
 ### Claude Code
 
@@ -161,9 +168,22 @@ CLAUDE_CONFIG_DIR=~/.claude              claude plugin install mz-relay@mz-relay
 CLAUDE_CONFIG_DIR=~/claude-corp/.claude  claude plugin install mz-relay@mz-relay --config relay_name=builder
 ```
 
+Open a new Claude Code session and invoke `/mz-relay:setup`. Once managed access is ready, use `/mz-relay:crew` to plan a team.
+
 The plugin adds the MCP server, the `SessionStart` and `Stop` wait hooks and the `PreToolUse` gate. When Claude Code passes `CLAUDE_CODE_MESSAGING_SOCKET` to hooks, the session has native delivery and the `SessionStart` waiter exits at once: Claude Code 2.1.325 sometimes fails to background that hook and blocks startup on it. The `Stop` waiter covers fallback delivery from the first turn's end. Both waiters carry `timeout: 86400`: Claude Code stops an `asyncRewake` hook at its timeout, 600 s when none is set, so a session idle for more than a day gets fallback messages only after its next turn. The `relay_name` option (`userConfig`) is the agent's roster name. Left empty, the session is matched by `claude_config_dir` and then by `cwd` in the roster. The environment variable `MZ_RELAY_NAME` also sets the name, and the plugin option wins when both are set. `claude plugin configure mz-relay` shows the option and whether it is unset.
 
 ### Codex
+
+```bash
+codex plugin marketplace add /path/to/mozg-ai-relay      # or: DoctorMozg/mozg-ai-relay
+codex plugin add mz-relay@mz-relay
+```
+
+Open a new Codex thread, select the `mz-relay:setup` skill, and use `mz-relay:crew` once managed access is ready. The plugin bundles the MCP entry and workflow skills. Its MCP process starts in the installed plugin directory, so set `MZ_RELAY_NAME` in the environment that owns the MCP process for the selected roster identity. For managed orchestration, also supply the existing `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` path through that environment when authorized. Use a single Relay MCP entry for the intended identity.
+
+#### Manual MCP setup
+
+For a Codex installation configured through `config.toml`, generate the entry directly:
 
 ```bash
 mz-relay snippet codex --name reviewer
@@ -476,7 +496,7 @@ The UI acts as the user, so the speed-bump caveat above covers it too. Anyone wh
 
 ```console
 $ mz-relay status
-relayd pid 4242, protocol 1, version 0.3.0, 3 connection(s)
+relayd pid 4242, protocol 1, version 0.4.0, 3 connection(s)
 db: /home/u/.local/state/mz-relay/relay.db
 roster: /home/u/.config/mz-relay/roster.toml
 agents:
@@ -769,7 +789,7 @@ The live targets drive the real harness and are excluded from `check`. Each read
 
 `make live-ui` needs Chrome or Chromium on `PATH`, or its path in `MZ_RELAY_LIVE_CHROME`. It runs `mz-relay ui` under a pty with a recording `BROWSER`, opens the recorded launch page in headless Chrome over `--remote-debugging-pipe`, and checks sign-in, a message on the live stream, and a second message after `relayd` is stopped and the server starts a new one (`tests/live/test_live_ui.py`).
 
-Layout: `.claude-plugin/marketplace.json` points at `plugins/mz-relay/`, which holds `bin/`, `src/mz_relay/`, `hooks/hooks.json`, `.mcp.json`, `adapters/{pi,opencode}/`, `data/` and `tests/`. Versions are bumped by hand in five places that `tests/test_versions.py` keeps equal. See [CHANGELOG.md](CHANGELOG.md).
+The Claude Code and Codex marketplace manifests point at `plugins/mz-relay/`. That directory holds the shared `skills/`, host-specific manifests and MCP entries, launcher, runtime, adapters and tests. `tests/test_versions.py` checks version agreement across the runtime, package and plugin manifests. See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
