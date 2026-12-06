@@ -374,16 +374,17 @@ print(json.dumps(relay_command("version")))
 
 def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> None:
     with ZipFile(installed_wheel.wheel) as wheel:
-        licenses = [
-            wheel.read(name)
-            for name in wheel.namelist()
-            if Path(name).name in {"LICENSE", "LICENSE.txt"}
-        ]
-        (ui_license,) = [
-            name for name in wheel.namelist() if name.endswith("/ui/THIRD_PARTY_LICENSES.txt")
-        ]
+        names = wheel.namelist()
+        (metadata_path,) = [name for name in names if name.endswith(".dist-info/METADATA")]
+        metadata = wheel.read(metadata_path).decode().splitlines()
+        assert "License-Expression: AGPL-3.0-only" in metadata
+        dist_info = Path(metadata_path).parent.as_posix()
+        for license_file in ("LICENSE", "LICENSE-MIT"):
+            assert f"License-File: {license_file}" in metadata
+            expected = (REPO / license_file).read_bytes()
+            assert wheel.read(f"{dist_info}/licenses/{license_file}") == expected
+        (ui_license,) = [name for name in names if name.endswith("/ui/THIRD_PARTY_LICENSES.txt")]
         assert wheel.read(ui_license) == (UI / "THIRD_PARTY_LICENSES.txt").read_bytes()
-    assert (REPO / "LICENSE").read_bytes() in licenses
 
 
 def test_wheel_loads_bundled_crew_templates(installed_wheel: InstalledWheel) -> None:

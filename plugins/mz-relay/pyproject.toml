@@ -8,7 +8,7 @@ name = "mz-relay"
 version = "0.4.1"
 description = "Local relay for agent messaging and managed teams"
 requires-python = ">=3.12"
-license = "MIT"
+license = "AGPL-3.0-only"
 dependencies = []
 
 [project.scripts]

@@ -1,0 +1,55 @@
+name: cla
+
+on:
+  issue_comment:
+    types: [created]
+  # The base repository token lets the bot comment and set statuses on fork PRs.
+  # This workflow never checks out or runs code from the PR.
+  pull_request_target:
+    types: [opened, closed, synchronize]
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  cla:
+    name: cla
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      (github.event.issue.pull_request &&
+        (contains(github.event.comment.body, 'recheck') ||
+         contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
+    env:
+      SIGNATURES_BRANCH: cla-signatures
+    steps:
+      - name: Ensure signatures branch exists
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          signatures_ref="repos/{owner}/{repo}/git/ref/heads/$SIGNATURES_BRANCH"
+          if gh api "$signatures_ref" --silent 2>/dev/null; then
+            exit 0
+          fi
+
+          base_sha=$(gh api "repos/{owner}/{repo}/git/ref/heads/$DEFAULT_BRANCH" --jq .object.sha)
+          if ! gh api 'repos/{owner}/{repo}/git/refs' --method POST --silent \
+            -f "ref=refs/heads/$SIGNATURES_BRANCH" -f "sha=$base_sha"; then
+            # Another PR or comment may have created the branch after our lookup.
+            gh api "$signatures_ref" --silent
+          fi
+
+      - uses: DataDog/contributor-assistant-github-action@627250dcdab9def82b7078665b588f5bfc6015b4 # v2.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-document: 'https://github.com/DoctorMozg/mozg-ai-relay/blob/main/CLA.md'
+          path-to-signatures: 'signatures/version1/cla.json'
+          branch: ${{ env.SIGNATURES_BRANCH }}
+          allowlist: 'DoctorMozg,dependabot[bot],github-actions[bot]'
