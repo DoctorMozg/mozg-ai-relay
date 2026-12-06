@@ -1,5 +1,5 @@
 ---
-name: notes
+name: relay-notes
 description: Use when the user asks to "save a Relay note", "record a project decision", or find earlier guidance for Relay agents.
 ---
 
@@ -15,7 +15,7 @@ Use the project's Notes log to retrieve and record guidance that agents can reus
 - Find the prior decision on a topic before reopening it.
 - Record a correction or replacement for an earlier decision.
 
-Use `task-crew` for guidance specific to one Board ticket.
+Use `relay-task` for guidance specific to one Board ticket.
 
 ## Core Process
 
@@ -26,7 +26,7 @@ Use `task-crew` for guidance specific to one Board ticket.
 
 ## Techniques
 
-- Use `Relay crew preferences` as the exact title for approved project crew defaults. Use the `crew` skill to interview for those defaults.
+- Use `Relay crew preferences` as the exact title for approved project crew defaults. Use the `relay-crew` skill to interview for those defaults.
 - Record standing guidance in Notes and execution state on the Board. Cite the note ID on tickets that depend on it.
 
 ## Common Rationalizations

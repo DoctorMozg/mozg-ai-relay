@@ -4,6 +4,12 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-06
+
+### Changed
+
+- The five plugin skills now use the names `relay-setup`, `relay-crew`, `relay-task`, `relay-notes`, and `relay-report`.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "mz-relay"
-version = "0.4.0"
+version = "0.4.1"
 description = "Local relay for agent messaging and managed teams"
 requires-python = ">=3.12"
 license = "MIT"

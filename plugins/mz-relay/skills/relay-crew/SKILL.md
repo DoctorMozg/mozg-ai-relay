@@ -1,5 +1,5 @@
 ---
-name: crew
+name: relay-crew
 description: Use when the user asks to "compose a Relay crew", "run a review panel", or assign work to a managed Relay team.
 ---
 
@@ -15,7 +15,7 @@ Build a crew with the Relay MCP tools, show the exact plan, and run the approved
 - Combine roles from bundled and locally installed templates.
 - Plan managed workers for a specific repository and candidate revision.
 
-For missing Relay connectivity or managed authority, use the companion `setup` skill.
+For missing Relay connectivity or managed authority, use the companion `relay-setup` skill.
 
 ## Core Process
 
@@ -34,7 +34,7 @@ For missing Relay connectivity or managed authority, use the companion `setup` s
 - For independent reviews, give each reviewer the same pinned commit and brief. Collect each report independently before sharing a synthesis.
 - If a selected role requires blind isolation, respect the preview's blocker. Separate worktrees alone cannot satisfy that requirement.
 - Preserve an operation ID when retrying an uncertain result with the exact same request. Use a fresh ID for a changed request.
-- Use `task-crew` for Board task work and `crew-report` for a read-only progress check.
+- Use `relay-task` for Board task work and `relay-report` for a read-only progress check.
 
 ## Common Rationalizations
 

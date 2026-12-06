@@ -1,5 +1,5 @@
 ---
-name: setup
+name: relay-setup
 description: Use when the user asks to "set up Relay", "connect this session to Relay", or "check my Relay identity".
 ---
 
@@ -15,7 +15,7 @@ Connect this host session to an existing Relay installation or guide its first l
 - Connect a new Claude Code or Codex session to a local roster.
 - Diagnose missing Relay tools, an unexpected identity, or missing managed authority.
 
-For planning and running a managed team, use the companion `crew` skill.
+For planning and running a managed team, use the companion `relay-crew` skill.
 
 ## Core Process
 

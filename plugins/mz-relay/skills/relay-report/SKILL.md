@@ -1,5 +1,5 @@
 ---
-name: crew-report
+name: relay-report
 description: Use when the user asks for a Relay crew progress report, a Board status summary, or what is blocking agents.
 ---
 
@@ -15,7 +15,7 @@ Read current Board and worker state, then explain what moved, what is blocked, a
 - Report crew readiness, assignments and recent evidence.
 - Identify blocked or unclaimed work and pending approvals.
 
-Use `task-crew` to change tickets or dispatch work.
+Use `relay-task` to change tickets or dispatch work.
 
 ## Core Process
 

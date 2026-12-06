@@ -1,5 +1,5 @@
 ---
-name: task-crew
+name: relay-task
 description: Use when the user asks to "add this to the Relay Board", "guide an agent on a ticket", or assign Board tasks to a Relay crew.
 ---
 
@@ -15,7 +15,7 @@ Turn the user's work into project-scoped tickets with verifiable acceptance crit
 - Revise the scope or add guidance to an existing Board ticket.
 - Assign a ready Board ticket to a specific worker when requested.
 
-Use `notes` for standing project decisions and `crew-report` for read-only status.
+Use `relay-notes` for standing project decisions and `relay-report` for read-only status.
 
 ## Core Process
 
