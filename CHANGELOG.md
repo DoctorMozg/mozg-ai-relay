@@ -4,6 +4,18 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-06
+
+### Added
+
+- Selected `relay-plan` implementation tickets can require unanimous approval from an independent review panel. The Board pins verdicts to a candidate and round, publishes notes together, and returns rejected work to the coder.
+- Relay reminds agents about unfinished requests 15 minutes after acknowledgment and escalates to an authorized coordinator at 30 minutes.
+
+### Changed
+
+- Relay delivers one request at a time per agent. Agents acknowledge receipt and explicitly finish the request to release the next one. Replies and informational messages can still arrive while work is active.
+- Plan previews reject handoffs that a read-only Codex profile cannot complete. Approved advisors and web researchers can take on-demand requests directly.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added

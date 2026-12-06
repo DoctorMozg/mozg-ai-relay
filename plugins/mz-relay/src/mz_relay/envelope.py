@@ -10,7 +10,15 @@ from enum import StrEnum
 
 from mz_relay.errors import EnvelopeError
 from mz_relay.ids import valid_id
-from mz_relay.roster import BOARD_SIGNAL_SOURCE, NAME_RE, USER_NAME, AgentSpec, Label, Roster
+from mz_relay.roster import (
+    BOARD_SIGNAL_SOURCE,
+    NAME_RE,
+    REQUEST_REMINDER_SOURCE,
+    USER_NAME,
+    AgentSpec,
+    Label,
+    Roster,
+)
 
 TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z")
 BODY_INDENT = "  "
@@ -251,6 +259,12 @@ def render_text(env: Envelope, roster: Roster) -> str:
     """The delivered text: the user's frame for the user, the peer frame for roster agents."""
     if env.source == USER_NAME:
         return render_from_user(env)
+    if env.source == REQUEST_REMINDER_SOURCE:
+        return (
+            f"{HEADER_PREFIX}{REQUEST_REMINDER_SOURCE} (Relay request monitor) to {env.to}.\n"
+            f"{header_nonce(env)}\n"
+            f"{env.body}"
+        )
     if env.source == BOARD_SIGNAL_SOURCE:
         if env.body.startswith("planner-notice:"):
             action = PLANNER_NOTICE_PROMPT

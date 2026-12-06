@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 from mz_relay.envelope import Kind, Status
 from mz_relay.errors import RelayError
+from mz_relay.ext import board_handoff
+from mz_relay.extensions import ExtensionError
 from mz_relay.roster import Harness
 from mz_relay.store import Store
 from relay_rig import running_daemon
@@ -89,6 +92,50 @@ def test_review_handoff_requires_current_planner_scope_and_eligible_reviewer(
         with pytest.raises(RelayError, match="inbound policy"):
             planner_tool(active, "review", **payload)
         assert active.rig.store.sent_by("bob") == []
+
+
+def test_panel_dispatch_queues_each_review_of_the_same_round_once(
+    relay_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reviewers = ("dave", "jordan", "taylor")
+    extra = "".join(
+        f'\n[agents.{name}]\nharness = "opencode"\nlabel = "personal"\n'
+        'zone = "personal"\nrole = "reviewer"\ndescription = "Independent reviewer."\n'
+        for name in (*reviewers[1:], "extra")
+    )
+    candidate = "a" * 40
+
+    def panel_target(db: sqlite3.Connection, ticket: str, reviewer: str) -> tuple[int, str]:
+        assert db.in_transaction
+        assert ticket == "web-1"
+        if reviewer not in reviewers:
+            raise ExtensionError("not_allowed", "reviewer is outside the panel")
+        return 7, candidate
+
+    monkeypatch.setattr(board_handoff, "panel_review_target", panel_target, raising=False)
+
+    with board(relay_home, PLANNER + REVIEWER + extra) as active:
+        active.human("create_project", name="web", zone="personal")
+        ticket = active.post()
+        active.tool("alice", "claim", id=ticket)
+        active.tool("alice", "update", id=ticket, state="review")
+        args = {"id": ticket, "expected_version": 3}
+
+        receipts = [planner_tool(active, "review", **args, worker=name) for name in reviewers]
+        assert len({receipt["id"] for receipt in receipts}) == len(reviewers)
+        assert (
+            planner_tool(active, "review", **args, worker=reviewers[0])["id"] == receipts[0]["id"]
+        )
+        with pytest.raises(RelayError, match="outside the panel"):
+            planner_tool(active, "review", **args, worker="extra")
+        sent = active.rig.store.sent_by("bob")
+        assert {message.envelope.to for message in sent} == set(reviewers)
+        for message in sent:
+            body = message.envelope.body
+            assert "Review round: 7" in body
+            assert candidate in body
+            assert "board_review" in body
+            assert "finished=true" in body
 
 
 def test_planner_routes_review_to_managed_worker_with_review_grant(

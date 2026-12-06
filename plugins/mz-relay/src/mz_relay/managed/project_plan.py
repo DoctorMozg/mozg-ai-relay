@@ -42,7 +42,7 @@ _TICKET_FIELDS = {
         ("key", "slot", "title", "body", "acceptance", "verify", "red_ticket", "reviewer_slot"),
         _TEXT,
     ),
-    **dict.fromkeys(("after", "owned_paths"), _TEXTS),
+    **dict.fromkeys(("after", "owned_paths", "reviewer_slots"), _TEXTS),
 }
 _TICKET_REQUIRED = ("key", "slot", "title", "body", "acceptance", "verify", "after")
 _PLAN_FIELDS = {
@@ -195,6 +195,11 @@ class PlanTicket:
     owned_paths: tuple[str, ...]
     red_ticket: str | None
     reviewer_slot: str | None
+    reviewer_slots: tuple[str, ...] = ()
+
+    @property
+    def reviewers(self) -> tuple[str, ...]:
+        return (self.reviewer_slot,) if self.reviewer_slot is not None else self.reviewer_slots
 
     @classmethod
     def parse(cls, value: object) -> PlanTicket:
@@ -202,6 +207,11 @@ class PlanTicket:
         if row.keys() - _TICKET_FIELDS.keys() or not set(_TICKET_REQUIRED) <= row.keys():
             raise RelayError("invalid_args", "invalid plan ticket fields")
         paths = _strings(row.get("owned_paths", []), "owned_paths")
+        panel = tuple(map(_name, _strings(row.get("reviewer_slots", []), "reviewer_slots")))
+        if "reviewer_slots" in row and (len(panel) < 2 or "reviewer_slot" in row):
+            raise RelayError(
+                "invalid_args", "a panel requires at least two distinct reviewer slots"
+            )
         if any(not _owns_path(path) for path in paths):
             raise RelayError(
                 "invalid_args", "owned paths must be canonical repository-relative paths"
@@ -217,6 +227,7 @@ class PlanTicket:
             paths,
             _name(row["red_ticket"]) if "red_ticket" in row else None,
             _name(row["reviewer_slot"]) if "reviewer_slot" in row else None,
+            panel,
         )
 
 
@@ -257,13 +268,13 @@ def _plan_tickets(value: object, roles: dict[str, tuple[object, object]]) -> dic
         upstream[key] = set(parents).union(*(upstream[parent] for parent in parents))
     red_tickets: set[str] = set()
     for ticket in tickets.values():
-        reviewer = ticket.reviewer_slot
-        if reviewer is not None and (reviewer not in roles or reviewer == ticket.slot):
-            raise RelayError("invalid_args", "reviewer must be a different selected crew slot")
+        if any(reviewer not in roles or reviewer == ticket.slot for reviewer in ticket.reviewers):
+            raise RelayError("invalid_args", "reviewers must be different selected crew slots")
         if roles[ticket.slot] != ("development-crew", "code-writer"):
-            if ticket.red_ticket is not None:
+            if ticket.red_ticket is not None or ticket.reviewer_slots:
                 raise RelayError(
-                    "invalid_args", "only development implementation can declare a RED prerequisite"
+                    "invalid_args",
+                    "only development implementation can declare RED or a review panel",
                 )
             continue
         red = tickets.get(ticket.red_ticket or "")
@@ -272,7 +283,12 @@ def _plan_tickets(value: object, roles: dict[str, tuple[object, object]]) -> dic
             or red.key not in ticket.after
             or red.key in red_tickets
             or roles[red.slot] != ("development-crew", "test-writer")
-            or roles.get(ticket.reviewer_slot or "") != ("development-crew", "reviewer")
+            or not ticket.reviewers
+            or any(
+                roles[reviewer] != ("development-crew", "reviewer")
+                and (not ticket.reviewer_slots or roles[reviewer][0] != "review-panel")
+                for reviewer in ticket.reviewers
+            )
             or not ticket.owned_paths
             or not red.owned_paths
         ):
@@ -318,8 +334,8 @@ def _grant_workers(
     actions: dict[str, set[WorkerAction]] = {slot: set() for slot in selected}
     for ticket in tickets.values():
         actions[ticket.slot].update((WorkerAction.CLAIM, WorkerAction.UPDATE))
-        if ticket.reviewer_slot is not None:
-            actions[ticket.reviewer_slot].add(WorkerAction.REVIEW)
+        for reviewer in ticket.reviewers:
+            actions[reviewer].add(WorkerAction.REVIEW)
     workers: list[WorkerSpec] = []
     for raw in specs:
         # The existing crew tool returns a wire document, including tuples before encoding.
@@ -373,6 +389,7 @@ class PlanContacts:
     interactions: tuple[PlanInteraction, ...]
     routes: dict[str, frozenset[str]]
     board_only: frozenset[str]
+    panel_reviewers: frozenset[str]
 
     def brief_workers(
         self, workers: tuple[WorkerSpec, ...], ids: Mapping[str, str]
@@ -410,6 +427,17 @@ class PlanContacts:
                     "Ask approved advisors and web researchers directly for on-demand help. "
                     "Route other unplanned requests, Board assignments and ownership changes "
                     "through the orchestrator. Delegate crew work through Relay."
+                )
+            if slot in self.panel_reviewers:
+                lines.extend(
+                    (
+                        "",
+                        "For panel reviews, inspect the candidate commit named in the request. "
+                        "Submit your independent verdict and complete notes on its Board ticket "
+                        "with board_review, candidate_commit, and review_round. Keep the verdict "
+                        "and findings in that submission until the panel closes. After submitting, "
+                        "finish the Relay request with ack(id, finished=true).",
+                    )
                 )
             exchanges = []
             for item in self.interactions:
@@ -469,6 +497,21 @@ def _post(
     return ticket_id
 
 
+def _review_vendor(profile: HarnessProfile) -> str:
+    if profile.harness is Harness.CLAUDE:
+        return "anthropic"
+    if profile.harness is Harness.CODEX:
+        return "openai"
+    vendor, separator, model = profile.model.partition("/")
+    if profile.harness is Harness.OPENCODE and vendor == "openrouter":
+        vendor, separator, model = model.partition("/")
+    if not separator or not vendor or not model:
+        raise RelayError(
+            "invalid_args", f"panel profile {profile.id} needs a vendor-qualified model"
+        )
+    return vendor.lower()
+
+
 class ProjectPlan:
     def __init__(
         self, crew: CrewPreview, decisions: DecisionQueue, supervisor: ManagedSupervisor
@@ -506,6 +549,18 @@ class ProjectPlan:
             worker.slot_key: self.crew.config.resolve_profile(worker, zone=project.spec.zone)
             for worker in workers
         }
+        panel_vendors: dict[str, str] = {}
+        for ticket in tickets.values():
+            if ticket.reviewer_slots:
+                vendors = {
+                    reviewer: _review_vendor(profiles[reviewer])
+                    for reviewer in ticket.reviewer_slots
+                }
+                if len(set(vendors.values())) != len(vendors):
+                    raise RelayError(
+                        "invalid_args", f"{ticket.key}: panel requires distinct model vendors"
+                    )
+                panel_vendors.update(vendors)
         board_only = frozenset(
             slot
             for slot, profile in profiles.items()
@@ -519,7 +574,9 @@ class ProjectPlan:
             if _ORCHESTRATOR in (item.from_slot, item.to_slot)
         }
         direct_reports = helpers | {
-            slot for slot, (template, _) in roles.items() if template == "review-panel"
+            slot
+            for slot, (template, _) in roles.items()
+            if template == "review-panel" and slot not in panel_vendors
         }
         unavailable = board_only & (orchestrated_slots | direct_reports)
         if unavailable:
@@ -530,8 +587,13 @@ class ProjectPlan:
                 "managed peer; choose a profile that can send",
             )
         for card in cards:
-            card["relay_send"] = card["slot_key"] not in board_only
-        contacts = PlanContacts(self.crew.scope.principal, interactions, routes, board_only)
+            slot = str(card["slot_key"])
+            card["relay_send"] = slot not in board_only
+            if slot in panel_vendors:
+                card["model_vendor"] = panel_vendors[slot]
+        contacts = PlanContacts(
+            self.crew.scope.principal, interactions, routes, board_only, frozenset(panel_vendors)
+        )
         preview_ids = {
             slot: existing[slot].worker_id if slot in existing else slot for slot in roles
         }
@@ -743,7 +805,7 @@ class ProjectPlan:
                 [(task_id, ticket_ids[dep]) for dep in ticket.after],
             )
             ticket_ids[ticket.key] = task_id
-            if ticket.red_ticket is not None and ticket.reviewer_slot is not None:
+            if ticket.red_ticket is not None:
                 from mz_relay.ext.board_handoff import AcceptancePolicy, install_policy
 
                 red = plan.tickets[ticket.red_ticket]
@@ -757,8 +819,9 @@ class ProjectPlan:
                         test_paths=red.owned_paths,
                         coder=workers[ticket.slot],
                         test_writer=workers[red.slot],
-                        reviewer=workers[ticket.reviewer_slot],
+                        reviewer=workers[ticket.reviewers[0]],
                         red_ticket=ticket_ids[red.key],
+                        panel_reviewers=tuple(workers[slot] for slot in ticket.reviewer_slots),
                     ),
                 )
         return ticket_ids

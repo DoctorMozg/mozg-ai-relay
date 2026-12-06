@@ -13,7 +13,7 @@ MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_MANIFEST = ROOT / "plugins" / "mz-relay" / ".claude-plugin" / "plugin.json"
 CODEX_MANIFEST = PLUGIN_MANIFEST.parent.parent / ".codex-plugin" / "plugin.json"
 WHEEL_PROJECT = ROOT / "plugins" / "mz-relay" / "pyproject.toml"
-EXPECTED = "0.6.0"
+EXPECTED = "0.7.0"
 
 
 def read_json(path: Path) -> dict[str, Any]:

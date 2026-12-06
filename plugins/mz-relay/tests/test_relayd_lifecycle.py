@@ -24,8 +24,18 @@ from mz_relay.envelope import Status
 from mz_relay.errors import DaemonUnavailable
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.paths import Paths
-from mz_relay.store import StatusChange, Store
-from relay_rig import PROC_WAIT_S, RawConn, envelope, mid, paths_in, pull_roster, stop_daemon
+from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.store import REQUEST_ESCALATION_S, StatusChange, Store
+from relay_rig import (
+    PROC_WAIT_S,
+    FakeClock,
+    RawConn,
+    envelope,
+    mid,
+    paths_in,
+    pull_roster,
+    stop_daemon,
+)
 
 
 @dataclass
@@ -109,6 +119,31 @@ def lock_is_free(lock: Path) -> bool:
             return False
         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
         return True
+
+
+def test_clientless_daemon_stays_up_until_the_request_reminder_window_has_passed(
+    home: Home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home.paths.ensure_dirs()
+    clock = FakeClock()
+    cfg = DaemonConfig(home.paths, clock)
+    daemon = RelayDaemon(cfg, {})
+    monkeypatch.setattr(daemon, "_managed", None, raising=False)
+    with closing(Store(home.paths.db)) as store:
+        monkeypatch.setattr(daemon, "_store", store, raising=False)
+        request = envelope(mid(77), at=clock.now())
+        store.insert_message(request, Status.DELIVERED, clock.now(), next_attempt_at=None)
+        assert store.update(
+            request.source,
+            request.id,
+            StatusChange(Status.ACKED),
+            clock.now(),
+            expected=Status.DELIVERED,
+        )
+        clock.advance(REQUEST_ESCALATION_S)
+        assert daemon._idle_for() == 0
+        clock.advance(2 * cfg.sweep_s + 1)
+        assert daemon._idle_for() > cfg.idle_exit_s
 
 
 def run_cli(home: Home, *args: str) -> subprocess.CompletedProcess[str]:

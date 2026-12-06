@@ -19,7 +19,7 @@ from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.config import load_managed_config
-from mz_relay.managed.contracts import AttemptRef
+from mz_relay.managed.contracts import AttemptRef, WorkerAction
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.workspace import WorkspaceRequest, prepare_workspace
@@ -262,11 +262,14 @@ def test_scoped_tools_retry_and_page_over_stdio(
             assert "project_create" in catalog(mcp)
 
 
+@pytest.mark.parametrize("panel", [False, True], ids=["single", "panel"])
 def test_plan_approval_binds_exact_preview_and_applies_once(
-    managed_files: ManagedFiles, relay_env: dict[str, str]
+    managed_files: ManagedFiles, relay_env: dict[str, str], panel: bool
 ) -> None:
     files = managed_files
     files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
+    if panel:
+        files.edit_config('model = "fixture-pi"', 'model = "google/fixture"')
     with (
         running_daemon(files.paths, roster_text=files.roster),
         files.mcp(files.orchestrator(relay_env)) as mcp,
@@ -275,11 +278,18 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
         assert "project_plan_preview" in catalog(mcp)
         create(mcp)
         dev = call(mcp, "crew_template_get", template_id="development-crew")
-        slots = (
+        slots: tuple[tuple[str, str, str], ...] = (
             ("researcher", "research", "claude"),
             ("test-writer", "tests", "claude"),
             ("code-writer", "coder", "claude"),
             ("reviewer", "review", "codex"),
+        )
+        if panel:
+            slots += (("reviewer", "claude-review", "claude"), ("reviewer", "pi-review", "pi"))
+        review = (
+            {"reviewer_slots": ["review", "claude-review", "pi-review"]}
+            if panel
+            else {"reviewer_slot": "review"}
         )
         args: dict[str, object] = {
             "crew": {
@@ -304,7 +314,7 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
                     "verify": "pytest",
                     "after": ["red"],
                     "red_ticket": "red",
-                    "reviewer_slot": "review",
+                    **review,
                     "owned_paths": ["src"],
                 },
                 {
@@ -341,6 +351,20 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
         assert cards["tests"]["send_to_slots"] == ["coder"]
         assert cards["review"]["send_to_slots"] == []
         assert cards["review"]["relay_send"] is False
+        if panel:
+            assert {
+                cards[key]["model_vendor"] for key in ("review", "claude-review", "pi-review")
+            } == {"openai", "anthropic", "google"}
+            crew = wire_object(args["crew"])
+            duplicate_vendor = [
+                {**row, "profile_id": "claude"} if row["slot_key"] == "pi-review" else row
+                for row in rows(crew, "slots")
+            ]
+            refusal = mcp.tool_result(
+                "project_plan_preview", **{**args, "crew": {**crew, "slots": duplicate_vendor}}
+            )
+            assert refusal["isError"]
+            assert "distinct model vendors" in str(refusal["content"])
         interaction = rows(args, "interactions")[0]
         for invalid_slot in ("outsider", "coder"):
             invalid = {**args, "interactions": [{**interaction, "to_slot": invalid_slot}]}
@@ -385,7 +409,7 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
             "red": "team-2",
             "implement": "team-3",
         }
-        assert len(wire_items(receipt["jobs"])) == 4
+        assert len(wire_items(receipt["jobs"])) == len(slots)
         assert call(mcp, "project_plan_apply", **apply_args) == receipt
         team = ManagedRecords(files.paths.state_dir / "ext" / "board.db").team("team")
         prompts = {}
@@ -408,6 +432,12 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
         assert "Send ticket reports" not in prompts["review"]
         assert "through the orchestrator" in prompts["review"]
         assert "board_request_test" in prompts["coder"]
+        if panel:
+            for key in ("review", "claude-review", "pi-review"):
+                assert "review_round" in prompts[key]
+                member = next(member for member in team if member.slot_key == key)
+                assert member.spec is not None
+                assert member.spec.grants.actions == {WorkerAction.REVIEW}
         with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
             assert db.execute(
                 "SELECT task, depends_on FROM task_deps ORDER BY task"
@@ -418,6 +448,15 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
             coder, tester = db.execute(
                 "SELECT coder, test_writer FROM board_acceptance_policy WHERE ticket='team-3'"
             ).fetchone()
+            if panel:
+                (reviewers,) = db.execute(
+                    "SELECT panel_reviewers FROM board_acceptance_policy WHERE ticket='team-3'"
+                ).fetchone()
+                assert json.loads(reviewers) == [
+                    ids["review"],
+                    ids["claude-review"],
+                    ids["pi-review"],
+                ]
             db.execute(
                 "INSERT INTO board_test_requests(ticket,actor,candidate_commit,expected_behavior) "
                 "VALUES(?,?,?,?)",
