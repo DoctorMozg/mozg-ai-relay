@@ -14,7 +14,7 @@ from functools import partial
 
 import pytest
 from mz_relay.delivery import DeliveryJob, DeliveryResult, Outcome
-from mz_relay.envelope import Envelope, Status
+from mz_relay.envelope import Envelope, Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
 from mz_relay.ids import new_id
@@ -222,12 +222,12 @@ may_send_to = ["bob"]
         args.update(extra)
         return client.call("register", args)["token"]
 
-    def send(self) -> str:
+    def send(self, *, kind: Kind = Kind.REQUEST) -> str:
         msg_id = new_id()
         with self.client("cli") as client:
             client.call(
                 "send_as_user",
-                {"to": "bob", "id": msg_id, "kind": "request", "body": "work from inbox"},
+                {"to": "bob", "id": msg_id, "kind": kind.value, "body": "work from inbox"},
             )
         return msg_id
 
@@ -1236,7 +1236,7 @@ def test_superseded_planner_notice_is_rechecked_at_spawn(
 def test_offline_wake_deduplicates_and_survives_relay_restart(rig: Rig) -> None:
     rig.enroll()
     with rig.daemon() as operator:
-        first, second = InThread(rig.send), InThread(rig.send)
+        first, second = InThread(rig.send), InThread(partial(rig.send, kind=Kind.INFORM))
         ids = {first.result(), second.result()}
         assert wait_until(lambda: rig.wake_state(operator) == "started", 3)
         assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
@@ -1329,7 +1329,7 @@ def test_new_work_gets_budget_after_the_attempted_batch_retires(
     rig.launcher.error = FileNotFoundError()
     orig = rig.clock.now()
     with rig.daemon() as operator:
-        first, second = rig.send(), rig.send()
+        first, second = rig.send(kind=Kind.INFORM), rig.send(kind=Kind.INFORM)
         assert wait_until(lambda: rig.parked(first) and rig.parked(second), 3)
         rig.enroll()
         assert wait_until(lambda: rig.wake_state(operator) == "failed", 3)
@@ -1386,13 +1386,13 @@ def test_only_newer_messages_open_a_new_bounded_budget(rig: Rig) -> None:
     now = rig.clock.now()
     with closing(Store(rig.paths.db)) as store:
         store.insert_message(
-            envelope(old_held, source="user", at=now),
+            envelope(old_held, source="user", at=now, kind=Kind.INFORM),
             Status.HELD,
             now,
             next_attempt_at=None,
         )
     with rig.daemon() as operator:
-        attempted = rig.send()
+        attempted = rig.send(kind=Kind.INFORM)
         exhaust_wake(rig, operator)
 
     with closing(Store(rig.paths.db)) as store:
@@ -1435,7 +1435,7 @@ def test_outstanding_batch_holds_its_budget_across_daemon_restart(
     rig.enroll()
     rig.launcher.error = FileNotFoundError()
     with rig.daemon() as operator:
-        old = rig.send()
+        old = rig.send(kind=Kind.INFORM)
         exhaust_wake(rig, operator)
     rig.enroll(stopped=True)
     rig.launcher.error = None

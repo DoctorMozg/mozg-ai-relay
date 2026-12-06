@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 from conftest import SRC, TESTS
 from mz_relay.envelope import Kind, Status
-from mz_relay.store import Store, StoredMessage
+from mz_relay.managed.contracts import AttemptRef
+from mz_relay.store import StatusChange, Store, StoredMessage
 from relay_rig import PROC_WAIT_S, envelope, mid
 
 NOW = 200.0
@@ -62,7 +63,7 @@ class TestPullLease:
         self, store: Store
     ) -> None:
         put(store, 1, Status.FALLBACK)
-        put(store, 2, Status.QUEUED)
+        put(store, 2, Status.QUEUED, kind=Kind.INFORM)
 
         pulled = store.pull_for("bob", 10, NOW)
 
@@ -104,7 +105,7 @@ class TestPullLease:
         self, store: Store
     ) -> None:
         for n in (1, 2, 3):
-            put(store, n, Status.QUEUED)
+            put(store, n, Status.QUEUED, kind=Kind.INFORM)
 
         first = store.pull_for("bob", 2, NOW)
         second = store.pull_for("bob", 2, NOW)
@@ -123,7 +124,7 @@ class TestPullLease:
         self, store: Store, db: Path, connections: str
     ) -> None:
         for n in range(1, 11):
-            put(store, n, Status.QUEUED)
+            put(store, n, Status.QUEUED, kind=Kind.INFORM)
         other = store if connections == "shared" else Store(db)
         barrier = threading.Barrier(2, timeout=PROC_WAIT_S)
 
@@ -180,6 +181,91 @@ class TestPullLease:
 
             assert (leased, pulled) in ((True, False), (False, True))
             assert row(store, n).status is (Status.LEASED if leased else Status.DELIVERED)
+            assert store.update(
+                "alice", mid(n), StatusChange(Status.ACKED), NOW, expected=row(store, n).status
+            )
+            assert store.finish_request("alice", mid(n), NOW)
+
+    def test_request_waits_for_finish_across_delivery_methods(self, store: Store, db: Path) -> None:
+        put(store, 1, Status.QUEUED)
+        put(store, 2, Status.FALLBACK)
+        put(store, 3, Status.QUEUED)
+        put(store, 4, Status.QUEUED, kind=Kind.REPLY)
+        put(store, 5, Status.QUEUED, to="carol")
+
+        assert ids(store.pull_for("bob", 10, NOW)) == [mid(1), mid(4)]
+        assert not store.finish_request("alice", mid(1), NOW)
+        assert store.lease_fallback("bob", NOW, 30.0) is None
+        assert ids(store.due(NOW, {"bob", "carol"})) == [mid(5)]
+        assert store.earliest_due(frozenset({Status.QUEUED}), {"bob"}) is None
+        assert not store.update(
+            "alice", mid(3), StatusChange(Status.DELIVERING), NOW, expected=Status.QUEUED
+        )
+        assert store.update(
+            "alice", mid(1), StatusChange(Status.ACKED), NOW, expected=Status.DELIVERED
+        )
+        with closing(Store(db)) as reopened:
+            assert reopened.active_request("bob") == row(store, 1)
+            assert reopened.pull_for("bob", 10, NOW) == []
+            assert reopened.finish_request("alice", mid(1), NOW + 1)
+        assert store.finish_request("alice", mid(1), NOW + 2)
+        assert row(store, 1).status is Status.FINISHED
+        assert row(store, 1).updated_at == NOW + 1
+        assert store.active_request("bob") is None
+        assert ids(store.pull_for("bob", 10, NOW)) == [mid(2)]
+        assert row(store, 3).status is Status.QUEUED
+
+    def test_migration_queues_waiting_requests_without_reactivating_old_acks(
+        self, store: Store, db: Path
+    ) -> None:
+        put(store, 1, Status.ACKED)
+        put(store, 2, Status.QUEUED)
+        put(store, 3, Status.FALLBACK)
+        with closing(sqlite3.connect(db)) as legacy:
+            legacy.execute("DROP INDEX messages_active_request")
+            legacy.execute("ALTER TABLE messages DROP COLUMN requires_finish")
+            legacy.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+            legacy.commit()
+        with closing(Store(db)) as upgraded:
+            assert upgraded.active_request("bob") is None
+            assert ids(upgraded.pull_for("bob", 10, NOW)) == [mid(2)]
+            assert upgraded.lease_fallback("bob", NOW, 30.0) is None
+            assert upgraded.finish_request("alice", mid(1), NOW)
+
+    def test_native_push_and_fallback_lease_cannot_start_distinct_requests(
+        self, store: Store, db: Path
+    ) -> None:
+        put(store, 1, Status.QUEUED)
+        put(store, 2, Status.FALLBACK)
+        barrier = threading.Barrier(2, timeout=PROC_WAIT_S)
+
+        def push() -> bool:
+            barrier.wait()
+            return store.update(
+                "alice", mid(1), StatusChange(Status.DELIVERING), NOW, expected=Status.QUEUED
+            )
+
+        def lease() -> bool:
+            with closing(Store(db)) as other:
+                barrier.wait()
+                return other.lease_fallback("bob", NOW, 30.0) is not None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pushed, leased = pool.submit(push), pool.submit(lease)
+            assert pushed.result() != leased.result()
+
+    def test_managed_worker_stays_active_until_it_finishes(self, store: Store) -> None:
+        ref = AttemptRef.fresh("mzr-worker")
+        put(store, 1, Status.QUEUED, to=ref.worker_id)
+        assert ids(store.pull_for(ref.worker_id, 1, NOW)) == [mid(1)]
+        assert store.managed_work_pending(ref, NOW)
+        assert store.update(
+            "alice", mid(1), StatusChange(Status.ACKED), NOW, expected=Status.DELIVERED
+        )
+        after_ttl = NOW + 3600
+        assert not store.reserve_managed_close(ref, after_ttl, generation=1)
+        assert store.finish_request("alice", mid(1), after_ttl)
+        assert store.reserve_managed_close(ref, after_ttl, generation=1)
 
     def test_awaiting_ack_lists_delivered_requests_not_yet_acked(self, store: Store) -> None:
         put(store, 1, Status.DELIVERED)

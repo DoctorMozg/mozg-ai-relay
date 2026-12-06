@@ -451,9 +451,10 @@ class ProjectControl:
             Status.FALLBACK,
             Status.LEASED,
             Status.ACKED,
+            Status.FINISHED,
         }:
             return False
-        received = {Status.DELIVERED, Status.LEASED, Status.ACKED}
+        received = {Status.DELIVERED, Status.LEASED, Status.ACKED, Status.FINISHED}
         if stored.via is not None or stored.status in received:
             return True
         try:
@@ -484,7 +485,7 @@ class ProjectControl:
             "reason": row["reason"],
             "delivery_status": status,
             "delivered": bool(stored and (status is Status.DELIVERED or stored.via is not None)),
-            "acknowledged": status is Status.ACKED,
+            "acknowledged": status in {Status.ACKED, Status.FINISHED},
         }
         if operator:
             via = None if stored is None else stored.via

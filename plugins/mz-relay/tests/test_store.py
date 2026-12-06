@@ -237,7 +237,7 @@ class TestMessages:
 
         assert [m.envelope.id for m in store.confirm_due(100.0, {"bob"})] == [mid(1)]
 
-    def test_open_count_counts_undelivered_and_unacked_requests(self, store: Store) -> None:
+    def test_open_count_counts_undelivered_and_unfinished_requests(self, store: Store) -> None:
         open_statuses = [
             Status.QUEUED,
             Status.DELIVERING,
@@ -245,10 +245,11 @@ class TestMessages:
             Status.FALLBACK,
             Status.LEASED,
             Status.DELIVERED,
+            Status.ACKED,
         ]
         closed_statuses = [
             Status.HELD,
-            Status.ACKED,
+            Status.FINISHED,
             Status.DENIED,
             Status.UNDELIVERABLE,
             Status.EXPIRED,

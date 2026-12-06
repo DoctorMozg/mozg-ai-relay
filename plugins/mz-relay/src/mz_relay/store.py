@@ -32,7 +32,7 @@ from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, USER_NAME, Harn
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 BUSY_TIMEOUT_MS = 5000
 TTL_REASON = "ttl"
 
@@ -58,9 +58,20 @@ CREATE TABLE IF NOT EXISTS static_session_usage(
 MANAGED_CLOSE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_closures(
     attempt_id TEXT PRIMARY KEY, generation INTEGER
 )"""
+_ACTIVE_REQUEST_STATUSES = "('delivering','handed_off','delivered','leased','acked')"
+REQUEST_ACTIVE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS messages_active_request ON messages(recipient) "
+    f"WHERE requires_finish=1 AND status IN {_ACTIVE_REQUEST_STATUSES}"
+)
+_REQUEST_AVAILABLE = (
+    "(messages.requires_finish=0 OR NOT EXISTS (SELECT 1 FROM messages AS active "
+    "WHERE active.recipient=messages.recipient AND active.requires_finish=1 "
+    f"AND active.status IN {_ACTIVE_REQUEST_STATUSES}))"
+)
 _MANAGED_PENDING = (
     "SELECT 1 FROM messages WHERE recipient=? AND "
     "(status IN ('delivering','handed_off','leased') OR "
+    "(requires_finish=1 AND status IN ('delivered','acked')) OR "
     "(status IN ('queued','fallback') AND created_at + ttl_s >= ?)) LIMIT 1"
 )
 
@@ -70,10 +81,12 @@ CREATE TABLE messages(source TEXT NOT NULL, id TEXT NOT NULL, recipient TEXT NOT
   created_at REAL NOT NULL, ttl_s INTEGER NOT NULL, label TEXT NOT NULL,
   ack_required INTEGER NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, via TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL, handed_off_at REAL, lease_until REAL,
-  updated_at REAL NOT NULL, notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source, id));
+  updated_at REAL NOT NULL, notified INTEGER NOT NULL DEFAULT 0,
+  requires_finish INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source, id));
 CREATE INDEX messages_id ON messages(id);
 CREATE INDEX messages_recipient_status ON messages(recipient, status);
 CREATE INDEX messages_due ON messages(status, next_attempt_at);
+{REQUEST_ACTIVE_INDEX};
 {CONTEXT_INDEX};
 CREATE TABLE contexts(context_id TEXT PRIMARY KEY, turns INTEGER NOT NULL, turn_cap INTEGER,
   closed_at REAL, closed_by TEXT);
@@ -85,7 +98,8 @@ CREATE TABLE registrations(token TEXT PRIMARY KEY, name TEXT NOT NULL, harness T
 MESSAGE_COLUMNS = (
     "source, id, recipient, kind, context_id, in_reply_to, hop, created_at, ttl_s, label, "
     "ack_required, body, status, reason, via, attempts, next_attempt_at, handed_off_at, "
-    "lease_until, updated_at, delivery_attempt_id, source_zone, recipient_zone, zone_approved"
+    "lease_until, updated_at, delivery_attempt_id, source_zone, recipient_zone, zone_approved, "
+    "requires_finish"
 )
 EVENTS_KEPT = 10_000
 EVENT_COLUMNS = "seq, at, kind, source, id, recipient, status, agent, online"
@@ -171,6 +185,7 @@ class StoredMessage:
     delivery_attempt_id: str | None = None
     route_zones: RouteZones | None = None
     zone_approved: bool = False
+    requires_finish: bool = False
 
 
 DeliveryGuard = Callable[[StoredMessage], str | None]
@@ -331,6 +346,7 @@ def _message(row: sqlite3.Row) -> StoredMessage:
             else None
         ),
         zone_approved=bool(row["zone_approved"]),
+        requires_finish=bool(row["requires_finish"]),
     )
 
 
@@ -472,6 +488,24 @@ class Store:
                 ).fetchone()
             ):
                 conn.execute("ALTER TABLE work_reports ADD COLUMN zone TEXT")
+            # Already-started legacy work may run concurrently. Apply the new rule only
+            # to work still waiting for delivery, leaving historical acknowledgments alone.
+            if (
+                version < 9
+                and not conn.execute(
+                    "SELECT 1 FROM pragma_table_info('messages') WHERE name='requires_finish'"
+                ).fetchone()
+            ):
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN requires_finish INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE messages SET requires_finish=1 "
+                    "WHERE kind='request' AND recipient!=? AND source!=? "
+                    "AND status IN ('queued','held','fallback')",
+                    (USER_NAME, BOARD_SIGNAL_SOURCE),
+                )
+            conn.execute(REQUEST_ACTIVE_INDEX)
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
             initialize_history(conn)
@@ -612,12 +646,15 @@ class Store:
             raise ValueError(f"env must be an Envelope, got {type(env).__name__}")
         if not isinstance(status, Status):
             raise ValueError(f"status must be a Status, got {status!r}")
+        requires_finish = (
+            env.kind is Kind.REQUEST and env.to != USER_NAME and env.source != BOARD_SIGNAL_SOURCE
+        )
         with self._transaction() as conn:
             inserted = conn.execute(
                 "INSERT INTO messages(source, id, recipient, kind, context_id, in_reply_to, "
                 "hop, created_at, ttl_s, label, ack_required, body, status, next_attempt_at, "
-                "updated_at, source_zone, recipient_zone, zone_approved) "
-                f"VALUES({_placeholders(18)}) ON CONFLICT(source, id) DO NOTHING",
+                "updated_at, source_zone, recipient_zone, zone_approved, requires_finish) "
+                f"VALUES({_placeholders(19)}) ON CONFLICT(source, id) DO NOTHING",
                 (
                     env.source,
                     env.id,
@@ -637,6 +674,7 @@ class Store:
                     None if route_zones is None else route_zones.source,
                     None if route_zones is None else route_zones.recipient,
                     int(zone_approved),
+                    int(requires_finish),
                 ),
             )
             if inserted.rowcount == 0:
@@ -710,19 +748,35 @@ class Store:
     def record_acked_delivery(
         self, source: str, msg_id: str, via: str, now: float, *, attempt_id: str
     ) -> None:
-        """Keep late native delivery evidence without changing an ACK or its notification."""
+        """Keep late native delivery evidence without changing progress or its notification."""
         with self._transaction() as conn:
             row = conn.execute(
-                "UPDATE messages SET via=? WHERE source=? AND id=? AND status=? "
-                "AND delivery_attempt_id=? AND via IS NULL RETURNING recipient",
-                (via, source, msg_id, Status.ACKED.value, attempt_id),
+                "UPDATE messages SET via=? WHERE source=? AND id=? AND status IN (?,?) "
+                "AND delivery_attempt_id=? AND via IS NULL RETURNING recipient,status",
+                (via, source, msg_id, Status.ACKED.value, Status.FINISHED.value, attempt_id),
             ).fetchone()
             if row is not None:
                 conn.execute(
                     "INSERT INTO events(at,kind,source,id,recipient,status) "
                     "VALUES(?,'message',?,?,?,?)",
-                    (now, source, msg_id, row["recipient"], Status.ACKED.value),
+                    (now, source, msg_id, row["recipient"], row["status"]),
                 )
+
+    def finish_request(self, source: str, msg_id: str, now: float) -> bool:
+        """Mark an acknowledged request complete, with idempotent retries."""
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM messages WHERE source=? AND id=? "
+                "AND kind='request' AND recipient!=? AND source!=?",
+                (source, msg_id, USER_NAME, BOARD_SIGNAL_SOURCE),
+            ).fetchone()
+            if row is None:
+                return False
+            if row["status"] == Status.FINISHED:
+                return True
+            return self._apply(
+                source, msg_id, StatusChange(Status.FINISHED), now, (Status.ACKED.value,)
+            )
 
     def update_closing_context(
         self,
@@ -777,6 +831,9 @@ class Store:
                 params.append(value)
         where = f"source = ? AND id = ? AND status IN ({_placeholders(len(allowed))})"
         params.extend((source, msg_id, *allowed))
+        if change.status in {Status.DELIVERING, Status.HANDED_OFF, Status.DELIVERED, Status.LEASED}:
+            # The same transaction protects native deliveries, inbox pulls, and waiter leases.
+            where += f" AND (status NOT IN ('queued','fallback') OR {_REQUEST_AVAILABLE})"
         if expected_attempt is not None:
             where += " AND delivery_attempt_id = ?"
             params.append(expected_attempt)
@@ -801,6 +858,8 @@ class Store:
         where = (
             f"status = ? AND next_attempt_at <= ? AND recipient IN ({_placeholders(len(names))})"
         )
+        if status is Status.QUEUED:
+            where += f" AND {_REQUEST_AVAILABLE}"
         params: tuple[object, ...] = (status.value, now, *names)
         # rowid breaks created_at ties in insert order; ULIDs minted in one ms sort randomly.
         tail = "ORDER BY created_at, rowid"
@@ -832,13 +891,14 @@ class Store:
             row = self._conn.execute(
                 "SELECT min(next_attempt_at) FROM messages "
                 f"WHERE status IN ({_placeholders(len(allowed))}) "
-                f"AND recipient IN ({_placeholders(len(names))})",
+                f"AND recipient IN ({_placeholders(len(names))}) "
+                f"AND (status != 'queued' OR {_REQUEST_AVAILABLE})",
                 (*allowed, *names),
             ).fetchone()
         return None if row[0] is None else float(row[0])
 
     def open_count(self, recipient: str) -> int:
-        """Messages the recipient has not received yet, plus delivered requests still unacked."""
+        """Messages awaiting delivery or acknowledgment, plus requests still in progress."""
         _check_name(recipient, "recipient")
         open_values = tuple(status.value for status in OPEN_STATUSES)
         with self._lock:
@@ -846,7 +906,8 @@ class Store:
                 "SELECT count(*) FROM messages WHERE recipient = ? AND "
                 f"source != '{BOARD_SIGNAL_SOURCE}' AND "
                 f"(status IN ({_placeholders(len(open_values))}) "
-                "OR (status = ? AND ack_required = 1))",
+                "OR (status = ? AND ack_required = 1) "
+                "OR (status = 'acked' AND requires_finish = 1))",
                 (recipient, *open_values, Status.DELIVERED.value),
             ).fetchone()
         return int(row[0])
@@ -961,8 +1022,9 @@ class Store:
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
                 f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "AND created_at + ttl_s >= ? "
-                "ORDER BY created_at, rowid LIMIT ?",
-                (recipient, *pullable, now, limit if guard is None else -1),
+                f"AND {_REQUEST_AVAILABLE} "
+                "ORDER BY created_at, rowid",
+                (recipient, *pullable, now),
             ).fetchall()
             pulled = []
             for raw in rows:
@@ -999,6 +1061,7 @@ class Store:
             rows = conn.execute(
                 f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE recipient = ? AND status = ? "
                 f"AND source != '{BOARD_SIGNAL_SOURCE}' "
+                f"AND {_REQUEST_AVAILABLE} "
                 "ORDER BY created_at, rowid LIMIT ?",
                 (recipient, Status.FALLBACK.value, 1 if guard is None else -1),
             ).fetchall()
@@ -1041,6 +1104,16 @@ class Store:
             (recipient, *awaiting),
             "ORDER BY created_at, rowid",
         )
+
+    def active_request(self, recipient: str) -> StoredMessage | None:
+        """An acknowledged request this agent still owes a finish for."""
+        _check_name(recipient, "recipient")
+        rows = self._select(
+            "recipient = ? AND requires_finish = 1 AND status = ?",
+            (recipient, Status.ACKED.value),
+            "ORDER BY created_at, rowid LIMIT 1",
+        )
+        return rows[0] if rows else None
 
     def pullable_board_signals(
         self,

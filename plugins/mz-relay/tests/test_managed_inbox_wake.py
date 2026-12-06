@@ -128,7 +128,7 @@ def test_admitted_messages_wake_once_and_remain_queued_until_inbox(
     service = scenario.service
     rig = service.rig
     worker = cold_worker
-    messages = {send(scenario), send(scenario)}
+    first, second = send(scenario), send(scenario)
     service.runtime.reconcile(rig.service)
     assert started(fake_keepers) == {}
 
@@ -141,7 +141,7 @@ def test_admitted_messages_wake_once_and_remain_queued_until_inbox(
     assert ref.worker_id == worker
     assert keeper.starts == 1
     assert keeper.read_launch(keeper.directory).initial_prompt == ""
-    for message in messages:
+    for message in (first, second):
         row = rig.store.get("user", message)
         assert row is not None
         assert row.status is Status.QUEUED
@@ -155,7 +155,16 @@ def test_admitted_messages_wake_once_and_remain_queued_until_inbox(
         managed_credential=keeper.read_auth(keeper.directory).credential,
     )["token"]
     inbox = rig.call(conn, "inbox", token=token)
-    assert {item["envelope"]["id"] for item in inbox["messages"]} == messages
+    assert [item["envelope"]["id"] for item in inbox["messages"]] == [first]
+    assert rig.call(conn, "ack", token=token, id=first)["status"] == Status.ACKED
+    waiting = rig.call(conn, "inbox", token=token)
+    assert waiting["messages"] == []
+    assert waiting["active_request"]["envelope"]["id"] == first
+    assert rig.call(conn, "ack", token=token, id=first, finished=True)["status"] == Status.FINISHED
+    inbox = rig.call(conn, "inbox", token=token)
+    assert [item["envelope"]["id"] for item in inbox["messages"]] == [second]
+    assert rig.call(conn, "ack", token=token, id=second)["status"] == Status.ACKED
+    assert rig.call(conn, "ack", token=token, id=second, finished=True)["status"] == Status.FINISHED
 
     keeper.state = replace(keeper.state, phase=KeeperPhase.RELEASED)
     service.runtime.reconcile(rig.service)
@@ -538,6 +547,12 @@ def test_known_pre_spawn_failures_are_bounded_and_a_new_batch_can_wake(
     service.runtime.reconcile(rig.service)
     assert started(fake_keepers) == {}
     rig.clock.advance(6)
+    delivery = DeliveryEngine(
+        EngineDeps(
+            rig.store, rig.service.effective_roster, {Harness.OPENCODE: rig.adapter}, rig.clock
+        )
+    )
+    assert delivery.sweep() == 1
     service.runtime.reconcile(rig.service)
     service.runtime.reconcile(rig.service)
     assert len(started(fake_keepers)) == 1
@@ -682,7 +697,9 @@ def test_managed_inbox_wake_over_daemon_socket(
                 ),
                 PROC_WAIT_S,
             )
-            client.call("ack", {"token": reg["token"], "source": "user", "id": msg})
+            receipt = {"token": reg["token"], "id": msg}
+            assert client.call("ack", receipt)["status"] == Status.ACKED
+            assert client.call("ack", {**receipt, "finished": True})["status"] == Status.FINISHED
         assert keeper.starts == 1
 
 

@@ -135,10 +135,13 @@ class RelayToolBackend:
             )
         return self._call("inbox", {"limit": limit})
 
-    def ack(self, msg_id: str) -> str:
+    def ack(self, msg_id: str, *, finished: bool = False) -> str:
         if not isinstance(msg_id, str) or not msg_id:
             raise EnvelopeError(f"ack needs a message id, got {msg_id!r}")
-        return self._call("ack", {"id": msg_id})
+        wire: dict[str, object] = {"id": msg_id}
+        if finished:
+            wire["finished"] = True
+        return self._call("ack", wire)
 
     def peers(self, after: str | None = None) -> str:
         text = self._call("peers", {} if after is None else {"after": after})
@@ -299,8 +302,8 @@ class LateRegistrationBackend:
     def inbox(self, limit: int) -> str:
         return self._call(lambda backend: backend.inbox(limit))
 
-    def ack(self, msg_id: str) -> str:
-        return self._call(lambda backend: backend.ack(msg_id))
+    def ack(self, msg_id: str, *, finished: bool = False) -> str:
+        return self._call(lambda backend: backend.ack(msg_id, finished=finished))
 
     def peers(self, after: str | None = None) -> str:
         return self._call(lambda backend: backend.peers(after))

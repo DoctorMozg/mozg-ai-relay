@@ -425,11 +425,7 @@ class CrewPreview:
             f"Send your report directly to {self.scope.principal} through Relay."
         )
         if plan:
-            prompt = (
-                f"Wait for a Board assignment from {self.scope.principal} "
-                f"before starting a ticket. Send your ticket report to "
-                f"{self.scope.principal} through Relay."
-            )
+            prompt = f"Wait for {self.scope.principal} to assign you a Board ticket."
         if plan and (entry.template.id, entry.slot.slot_key) in (TASK_ADVISOR, TASK_WEB_RESEARCHER):
             prompt = (
                 "Wait for a request from an authorized crew peer or the orchestrator. "

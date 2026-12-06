@@ -21,7 +21,7 @@ import {
 } from "./view.js";
 import { watchWorkReports } from "./work.js";
 
-const STATUSES = ["queued", "held", "delivering", "handed_off", "delivered", "fallback", "leased", "acked", "denied", "undeliverable", "expired"];
+const STATUSES = ["queued", "held", "delivering", "handed_off", "delivered", "fallback", "leased", "acked", "finished", "denied", "undeliverable", "expired"];
 const KINDS = ["request", "inform", "reply", "done"];
 const STREAM_EVENTS = ["message", "presence", "ext"];
 const REFRESH_MS = 250;

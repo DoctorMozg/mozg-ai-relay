@@ -35,12 +35,15 @@ class Status(StrEnum):
     FALLBACK = "fallback"
     LEASED = "leased"
     ACKED = "acked"
+    FINISHED = "finished"
     DENIED = "denied"
     UNDELIVERABLE = "undeliverable"
     EXPIRED = "expired"
 
 
-TERMINAL = frozenset({Status.ACKED, Status.DENIED, Status.UNDELIVERABLE, Status.EXPIRED})
+TERMINAL = frozenset(
+    {Status.ACKED, Status.FINISHED, Status.DENIED, Status.UNDELIVERABLE, Status.EXPIRED}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +181,8 @@ def _next_step(env: Envelope) -> str:
         case Kind.REQUEST:
             return (
                 f'Reply with the mz-relay send tool: to="{env.source}", in_reply_to="{env.id}". '
-                "Call ack with this id once handled."
+                "Call ack with this id to accept the request. When the work is done, "
+                "call ack again with this id and finished=true."
             )
         case Kind.INFORM:
             return "No reply is expected. Call ack only if asked."

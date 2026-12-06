@@ -23,7 +23,7 @@ from mz_relay.managed.contracts import ControlAction, WorkerAction, WorkerSpec
 from mz_relay.managed.crew_preview import TASK_ADVISOR, TASK_WEB_RESEARCHER, CrewPreview
 from mz_relay.managed.records import ManagedProject, project_record
 from mz_relay.managed.team_data import reserve_team_slots, team_records
-from mz_relay.roster import NAME_RE
+from mz_relay.roster import NAME_RE, Harness, ToolMode
 
 if TYPE_CHECKING:
     from mz_relay.managed.supervisor import ManagedSupervisor
@@ -309,7 +309,7 @@ def _answers(value: object) -> list[dict[str, str]]:
 def _grant_workers(
     crew: dict[str, object],
     tickets: dict[str, PlanTicket],
-    contacts: PlanContacts,
+    routes: Mapping[str, frozenset[str]],
     web_slots: frozenset[str],
 ) -> tuple[tuple[WorkerSpec, ...], list[dict[str, object]]]:
     specs = cast(list[dict[str, object]], crew["workers"])
@@ -331,7 +331,7 @@ def _grant_workers(
             card = selected[spec.slot_key]
             card["role"] = spec.role
             card["grants"] = worker_definition(spec)["grants"]
-            card["send_to_slots"] = sorted(contacts.routes[spec.slot_key])
+            card["send_to_slots"] = sorted(routes[spec.slot_key])
             card["web_research"] = spec.slot_key in web_slots
         workers.append(spec)
     return tuple(workers), cards
@@ -372,6 +372,7 @@ class PlanContacts:
     orchestrator: str
     interactions: tuple[PlanInteraction, ...]
     routes: dict[str, frozenset[str]]
+    board_only: frozenset[str]
 
     def brief_workers(
         self, workers: tuple[WorkerSpec, ...], ids: Mapping[str, str]
@@ -395,15 +396,21 @@ class PlanContacts:
                 elif key in allowed:
                     route = "direct Relay"
                 lines.append(f"- {entries[key]}: {peer.role}, {route}.")
-            lines.extend(
-                (
-                    "",
-                    "Use the Relay ID in parentheses for direct requests. Include the relevant "
-                    "ticket and artifact or commit when available. Route unplanned requests, "
-                    "Board assignments and ownership changes through the orchestrator. Delegate "
-                    "crew work through Relay. Keep required Board evidence on the ticket.",
+            lines.append("")
+            if slot in self.board_only:
+                lines.append(
+                    "Report your results or blockers through the Relay Board tools available "
+                    "for your role."
                 )
-            )
+            else:
+                lines.append(
+                    "Send ticket reports to the orchestrator through Relay and keep required "
+                    "Board evidence on the ticket. Use the Relay ID in parentheses for direct "
+                    "requests. Include the relevant ticket and artifact or commit when available. "
+                    "Ask approved advisors and web researchers directly for on-demand help. "
+                    "Route other unplanned requests, Board assignments and ownership changes "
+                    "through the orchestrator. Delegate crew work through Relay."
+                )
             exchanges = []
             for item in self.interactions:
                 if item.from_slot == slot:
@@ -489,27 +496,52 @@ class ProjectPlan:
             if interaction.from_slot != _ORCHESTRATOR and interaction.to_slot != _ORCHESTRATOR:
                 peers[interaction.from_slot].add(interaction.to_slot)
                 peers[interaction.to_slot].add(interaction.from_slot)
-        contacts = PlanContacts(
-            self.crew.scope.principal,
-            interactions,
-            {slot: frozenset(targets) for slot, targets in peers.items()},
-        )
+        routes = {slot: frozenset(targets) for slot, targets in peers.items()}
         with self.crew.records.connect() as db:
             existing = {worker.slot_key: worker for worker in team_records(db, project.spec.slug)}
-        workers, cards = _grant_workers(selected, tickets, contacts, web_slots)
+        workers, cards = _grant_workers(selected, tickets, routes, web_slots)
         if {worker.slot_key for worker in workers} != roles.keys():
             raise RelayError("conflict", "include every existing worker when previewing the launch")
+        profiles = {
+            worker.slot_key: self.crew.config.resolve_profile(worker, zone=project.spec.zone)
+            for worker in workers
+        }
+        board_only = frozenset(
+            slot
+            for slot, profile in profiles.items()
+            if profile.harness is Harness.CODEX
+            and profile.tools is ToolMode.READ_ONLY
+            and not routes[slot]
+        )
+        orchestrated_slots = {
+            item.to_slot if item.from_slot == _ORCHESTRATOR else item.from_slot
+            for item in interactions
+            if _ORCHESTRATOR in (item.from_slot, item.to_slot)
+        }
+        direct_reports = helpers | {
+            slot for slot, (template, _) in roles.items() if template == "review-panel"
+        }
+        unavailable = board_only & (orchestrated_slots | direct_reports)
+        if unavailable:
+            slots = ", ".join(sorted(unavailable))
+            raise RelayError(
+                "invalid_args",
+                f"read-only Codex cannot send Relay messages for {slots} without an approved "
+                "managed peer; choose a profile that can send",
+            )
+        for card in cards:
+            card["relay_send"] = card["slot_key"] not in board_only
+        contacts = PlanContacts(self.crew.scope.principal, interactions, routes, board_only)
         preview_ids = {
             slot: existing[slot].worker_id if slot in existing else slot for slot in roles
         }
         kept = {card["slot_key"] for card in cards if card["change"] == "keep"}
-        for worker in contacts.brief_workers(workers, preview_ids):
+        briefed_workers = contacts.brief_workers(workers, preview_ids)
+        for worker in briefed_workers:
             if worker.slot_key in kept and existing[worker.slot_key].spec != worker:
                 raise RelayError(
                     "conflict", f"keeping {worker.slot_key} would change its brief or grants"
                 )
-        for worker in workers:
-            self.crew.config.resolve_profile(worker, zone=project.spec.zone)
         self._require(project, frozenset(worker.profile_id for worker in workers))
         repo = self.crew.config.resolve_repository(project.spec)
         view: dict[str, object] = {
@@ -525,10 +557,8 @@ class ProjectPlan:
         if len(json.dumps(view, indent=2, ensure_ascii=False).encode()) > _MAX_PREVIEW_BYTES:
             raise RelayError("invalid_args", "plan exceeds the operator preview size limit")
         launches = {
-            worker.slot_key: launch_fingerprint(
-                repo, self.crew.config.profiles[worker.profile_id], worker
-            )
-            for worker in workers
+            worker.slot_key: launch_fingerprint(repo, profiles[worker.slot_key], worker)
+            for worker in briefed_workers
         }
         return PlanPreview(
             project, repo, workers, tickets, view, _digest((view, launches)), contacts, web_slots

@@ -780,7 +780,7 @@ class RelayTools {
       this.tool(
         "mz_relay_inbox",
         "mz-relay inbox",
-        "Read new peer messages, the ones still awaiting your ack, and the status of messages you sent.",
+        "Read new peer messages, messages awaiting acknowledgment, your active request, and sent message status.",
         objectSchema({
           limit: {
             type: "integer",
@@ -798,10 +798,18 @@ class RelayTools {
       this.tool(
         "mz_relay_ack",
         "mz-relay ack",
-        "Mark a peer message as handled.",
-        objectSchema({ id: { type: "string", description: "Id of the message to ack." } }, ["id"]),
+        "Acknowledge receipt of a peer message. Call again with finished=true when the request is complete.",
+        objectSchema(
+          {
+            id: { type: "string", description: "Id of the message." },
+            finished: { type: "boolean", description: "Set true after completing an acknowledged request." },
+          },
+          ["id"],
+        ),
         "ack",
-        (params) => ({ id: params.id }),
+        (params) => (params.finished === undefined
+          ? { id: params.id }
+          : { id: params.id, finished: params.finished }),
       ),
     );
     pi.registerTool(

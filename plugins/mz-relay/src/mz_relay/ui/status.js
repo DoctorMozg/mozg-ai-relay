@@ -18,7 +18,7 @@ const paths = {
 
 const deliveryIcons = new Map([
   ["queued", "clock"], ["delivering", "move"], ["held", "pause"],
-  ["handed_off", "move"], ["delivered", "check"], ["acked", "acknowledged"],
+  ["handed_off", "move"], ["delivered", "check"], ["acked", "acknowledged"], ["finished", "check"],
   ["leased", "clock"], ["fallback", "warning"], ["denied", "cross"],
   ["undeliverable", "cross"], ["expired", "clock"],
 ]);
@@ -37,7 +37,7 @@ const ticketStates = new Map([
 
 export function StatusValue({ status, kind = "delivery", text }) {
   const [icon, tone] = kind === "delivery"
-    ? [deliveryIcons.get(status), status === "acked" ? "ok" : statusTone(status)]
+    ? [deliveryIcons.get(status), statusTone(status)]
     : (kind === "ticket" ? ticketStates : workerStates).get(status) ?? [null, "wait"];
   return html`
     <span class="status status-value tone-${tone}" data-ticket-state=${kind === "ticket" ? status : null}>

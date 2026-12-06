@@ -36,9 +36,13 @@ def inbox_text(
     awaiting: Sequence[Mapping[str, object]],
     sent: Sequence[Mapping[str, object]],
     notices: Sequence[Mapping[str, object]] = (),
+    *,
+    active: str | None = None,
 ) -> str:
     """Rendered messages first, then the awaiting-ack, sent and notices blocks that have lines."""
     blocks = list(messages) or [NO_MESSAGES]
+    if active is not None:
+        blocks.append(f"Active request (acknowledged):\n{active}")
     if awaiting:
         lines = [f"- {r['id']} from {r['source']} ({r['kind']}, {r['time']})" for r in awaiting]
         blocks.append("\n".join(["awaiting ack:", *lines]))
@@ -49,8 +53,8 @@ def inbox_text(
     return "\n\n".join(blocks)
 
 
-def ack_text(msg_id: str) -> str:
-    return f"acked {msg_id}"
+def ack_text(msg_id: str, *, finished: bool = False) -> str:
+    return f"{'finished' if finished else 'acked'} {msg_id}"
 
 
 def peers_text(me: str, agents: Sequence[Mapping[str, object]]) -> str:

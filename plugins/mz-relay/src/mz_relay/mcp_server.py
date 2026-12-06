@@ -48,7 +48,7 @@ class ToolBackend(Protocol):
     def instructions(self) -> str: ...
     def send(self, args: SendArgs) -> str: ...
     def inbox(self, limit: int) -> str: ...
-    def ack(self, msg_id: str) -> str: ...
+    def ack(self, msg_id: str, *, finished: bool = False) -> str: ...
     def peers(self, after: str | None = None) -> str: ...
     def work(self, op: WorkOp, arguments: Mapping[str, object]) -> str: ...
     def extension_tools(self) -> list[dict[str, object]]: ...
@@ -105,8 +105,8 @@ TOOLS: list[dict[str, object]] = [
     {
         "name": "inbox",
         "description": (
-            "Read new peer messages, the ones still awaiting your ack, and the status of "
-            "messages you sent."
+            "Read new peer messages, messages awaiting acknowledgment, your active request, "
+            "and the status of messages you sent."
         ),
         "inputSchema": _schema(
             {
@@ -122,9 +122,16 @@ TOOLS: list[dict[str, object]] = [
     },
     {
         "name": "ack",
-        "description": "Mark a peer message as handled.",
+        "description": (
+            "Acknowledge receipt of a message. After completing an acknowledged request, "
+            "call again with finished=true to release the next queued request."
+        ),
         "inputSchema": _schema(
-            {"id": {"type": "string", "description": "Id of the message to ack."}}, ["id"]
+            {
+                "id": {"type": "string", "description": "Id of the message."},
+                "finished": {"type": "boolean", "default": False},
+            },
+            ["id"],
         ),
     },
     {
@@ -380,7 +387,11 @@ class McpServer:
         return self._active_backend.inbox(limit)
 
     def _ack(self, arguments: Mapping[str, object]) -> str:
-        return self._active_backend.ack(_Arguments("ack", arguments, {"id"}).required_string("id"))
+        args = _Arguments("ack", arguments, {"id", "finished"})
+        finished = arguments.get("finished", False)
+        if not isinstance(finished, bool):
+            raise _RpcError(INVALID_PARAMS, "ack: finished must be a boolean")
+        return self._active_backend.ack(args.required_string("id"), finished=finished)
 
     def _peers(self, arguments: Mapping[str, object]) -> str:
         after = _Arguments("peers", arguments, {"after"}).optional_string("after")

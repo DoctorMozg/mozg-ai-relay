@@ -655,6 +655,8 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             assert rig.store.update(
                 message.source, message.id, StatusChange(Status.ACKED), now, expected=Status.QUEUED
             )
+            if message.ack_required:
+                assert rig.store.finish_request(message.source, message.id, now)
         with pytest.raises(RelayError, match="draining"):
             rig.call(
                 alice,
@@ -734,6 +736,13 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             )
             db.execute(
                 "UPDATE tasks SET state='done', lease_until=NULL WHERE id IN ('first-1','first-3')"
+            )
+        if dispatch_gate != "held":
+            runtime._reconcile_close(close, offered)
+            assert close.releases == []
+            assert (
+                rig.call(conn, "ack", token=pooled_token, id=dispatch_id, finished=True)["status"]
+                == Status.FINISHED
             )
         runtime._reconcile_close(close, offered)
         assert close.releases == [3]
@@ -885,15 +894,21 @@ def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
 
         original_op, rejected_op = new_id(), new_id()
         original = dispatch("first-1", original_op)
+        original_id = str(original["message_id"])
+        delivery_status = Status.ACKED
         with runtime.project_lock:
             assert runtime.control.drain(rig.service.dispatch_to_worker)
             assert rig.store.update(
                 "alice",
-                str(original["message_id"]),
+                original_id,
                 StatusChange(Status.ACKED),
                 now,
                 expected=Status.QUEUED,
             )
+            if generation is not None:
+                assert not rig.store.reserve_managed_close(ref, now, generation=generation)
+                assert rig.store.finish_request("alice", original_id, now)
+                delivery_status = Status.FINISHED
             assert rig.store.reserve_managed_close(ref, now, generation=generation)
 
         def board_effects() -> list[tuple[object, ...]]:
@@ -919,8 +934,8 @@ def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
         with pytest.raises(RelayError, match="not authorized"):
             dispatch("first-1", original_op, proof="wrong-proof")
         replay = dispatch("first-1", original_op)
-        assert replay["message_id"] == original["message_id"]
-        assert replay["delivery_status"] == Status.ACKED
+        assert replay["message_id"] == original_id
+        assert replay["delivery_status"] == delivery_status
         assert board_effects() == snapshot
         replacement = launch(runtime.identity, worker, rig.home)
         assert dispatch("first-2", rejected_op)["attempt_id"] == replacement.attempt_id
