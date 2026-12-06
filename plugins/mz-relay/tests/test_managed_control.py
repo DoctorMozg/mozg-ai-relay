@@ -20,6 +20,7 @@ from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
 from mz_relay.managed.config import load_managed_config
 from mz_relay.managed.contracts import AttemptRef, WorkerAction
+from mz_relay.managed.crew_templates import load_catalog
 from mz_relay.managed.driver import wire_items, wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.workspace import WorkspaceRequest, prepare_workspace
@@ -420,6 +421,10 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
             prompts[member.slot_key] = member.spec.initial_prompt
             peers[member.slot_key] = member.spec.grants.send_peers
             assert all(peer.worker_id in prompts[member.slot_key] for peer in team)
+        development = load_catalog(()).templates["development-crew"]
+        briefs = {slot.slot_key: slot.brief.strip() for slot in development.slots}
+        for source, slot_key, _profile in slots:
+            assert briefs[source] in prompts[slot_key]
         assert f"Ask tests ({ids['tests']})" in prompts["coder"]
         assert f"When coder ({ids['coder']})" in prompts["tests"]
         assert ids["tests"] in peers["coder"]
