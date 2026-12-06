@@ -1,4 +1,4 @@
-"""Managed Notes use the current board grants and the operator decision log."""
+"""Managed Notes use the current Board zone and the operator's decision log."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ __all__ = ["managed_tools_fixture"]
 NOTE = {"title": "Decision", "body": "Keep this"}
 
 
-def test_notes_are_scoped_and_recheck_owner_revocation(managed_tools: ManagedTools) -> None:
+def test_notes_require_the_project_zone_and_note_action(managed_tools: ManagedTools) -> None:
     rig = managed_tools
     rig.ext.human("notes", "add", {"project": "other", "title": "Unrelated", "body": "Other"}, 1)
     rig.ext.human("notes", "add", {"project": "team", **NOTE}, 2)
@@ -33,30 +33,24 @@ def test_notes_are_scoped_and_recheck_owner_revocation(managed_tools: ManagedToo
 
     managed = rig.contexts["build"]
     caller = agent(managed.attempt.worker_id)
-    no_action = replace(managed, grants=GrantSet(True, True))
-    assert "notes_add" not in {
-        entry["name"] for entry in rig.ext.tools_for(caller, managed=no_action)
-    }
+    no_action = replace(managed, grants=GrantSet())
+    tools = {entry["name"] for entry in rig.ext.tools_for(caller, managed=no_action)}
+    assert {"notes_add", "notes_add_links"}.isdisjoint(tools)
     with pytest.raises(RelayError, match="not allowed"):
         rig.ext.call(caller, "notes_add", {"project": "team", **NOTE}, 10, managed=no_action)
 
-    rig.ext.human(
-        "board", "set_access", {"project": "team", "agent": caller.name, "access": "read"}, 11
-    )
-    assert "Decision" in str(rig.call("notes_search", {}, now=12)["text"])
+    search = rig.ext.call(caller, "notes_search", {}, 12, managed=no_action)
+    assert "Decision" in str(search["text"])
     with pytest.raises(RelayError) as denied:
-        rig.call("notes_add", {"project": "team", **NOTE}, now=12)
-    assert denied.value.code == "not_allowed"
-    rig.ext.human(
-        "board", "set_access", {"project": "team", "agent": caller.name, "access": "none"}, 13
-    )
-    with pytest.raises(RelayError) as denied:
-        rig.call("notes_search", {}, now=14)
+        rig.ext.call(replace(caller, zone="company-a"), "notes_search", {}, 14, managed=managed)
     assert denied.value.code == "not_found"
 
 
-def test_notes_add_rechecks_actions_from_the_current_team(managed_tools: ManagedTools) -> None:
+def test_note_writes_recheck_actions_from_the_current_team(managed_tools: ManagedTools) -> None:
     rig = managed_tools
+    note_id = rig.call("notes_add", {"project": "team", **NOTE})["id"]
+    link = {"kind": "file", "path": "README.md"}
+    assert rig.call("notes_add_links", {"id": note_id, "links": [link]})["links"] == [link]
     project = rig.records.project("team")
     assert project is not None
     workers = [
@@ -77,4 +71,8 @@ def test_notes_add_rechecks_actions_from_the_current_team(managed_tools: Managed
     )
     with pytest.raises(RelayError, match="action grant was revoked"):
         rig.call("notes_add", {"project": "team", **NOTE})
-    assert rig.call("notes_search", {})["text"] == "no notes in team"
+    with pytest.raises(RelayError, match="action grant was revoked"):
+        rig.call("notes_add_links", {"id": note_id, "links": [{"kind": "file", "path": "new.md"}]})
+    assert rig.call("notes_search", {"id": note_id})["notes"] == [
+        {"id": note_id, "title": NOTE["title"], "links": [link]}
+    ]

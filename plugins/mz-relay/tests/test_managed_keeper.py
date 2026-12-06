@@ -94,6 +94,7 @@ def request_for(client: KeeperClient, workspace: Path, *, account: str = "ok") -
             frozenset({MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE}),
             ToolMode.FULL,
             ProfileScope.WORKSPACE,
+            zone="personal",
         ),
         workspace=PreparedWorkspace(workspace, workspace / ".git", "a" * 40, None),
         resources=ResolvedResources(),
@@ -326,7 +327,7 @@ def test_detached_start_attach_deliver_and_refresh_real_stdio(
             "VALUES (?, ?, 0, 'running', ?)",
             (keeper.attempt.attempt_id, worker, str(rig.home)),
         )
-    identity.set_credential(keeper.attempt, auth.credential)
+    identity.set_credential(keeper.attempt, auth.credential, zone=request.profile.zone)
 
     def ready() -> bool:
         return worker in rig.store.ready_names({worker: keeper.attempt.attempt_id})

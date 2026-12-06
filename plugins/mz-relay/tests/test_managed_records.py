@@ -16,9 +16,7 @@ from unittest.mock import Mock
 import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
-from mz_relay.ext.board_admin import BoardAdmin
-from mz_relay.ext.board_data import access, may_claim
-from mz_relay.extensions import HumanCall
+from mz_relay.ext.board_data import may_claim
 from mz_relay.managed.attempts import AttemptRecords
 from mz_relay.managed.compose import ManagedRuntime
 from mz_relay.managed.config import ControlSelection
@@ -49,13 +47,13 @@ from mz_relay.roster import NAME_RE, Harness
 from mz_relay.service import _Args
 from mz_relay.store import Store
 
-PROJECT = ProjectSpec("managed", "Managed project", "main")
+PROJECT = ProjectSpec("managed", "Managed project", "main", "personal")
 WORKER = WorkerSpec(
     "build",
     Harness.CODEX,
     "primary",
     "implement",
-    GrantSet(True, True, frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE})),
+    GrantSet(frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE})),
     initial_prompt="Build the feature",
     guides=("development",),
     skills=(SkillRef("build"),),
@@ -75,8 +73,8 @@ def board_db(tmp_path: Path) -> Path:
     path = tmp_path / "board.db"
     with connect(path) as db:
         Board().migrate(db, 0)
-        db.execute("PRAGMA user_version=1")
-        db.execute("INSERT INTO projects VALUES ('legacy', 'Old project', 'write', 0, 0)")
+        db.execute(f"PRAGMA user_version={Board.schema_version}")
+        db.execute("INSERT INTO projects VALUES ('standalone', 'Board project', 'company-a', 0, 0)")
     return path
 
 
@@ -517,20 +515,23 @@ def test_usage_snapshot_rejects_invalid_counts(invalid: object) -> None:
         UsageSnapshot(context_capacity=cast("int", invalid))
 
 
-def test_migration_preserves_legacy_and_managed_uses_board_identity(
+def test_migration_preserves_zones_and_managed_uses_board_identity(
     board_db: Path, records: ManagedRecords, scope: MutationScope
 ) -> None:
     assert records.create_project(PROJECT, scope=scope, operation_id="create-1") == 0
     with connect(board_db) as db:
         migrate_managed(db)
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
-        projects = db.execute("SELECT name, default_access FROM projects ORDER BY name")
-        assert [tuple(row) for row in projects] == [("legacy", "write"), ("managed", "none")]
+        assert db.execute("PRAGMA user_version").fetchone()[0] == Board.schema_version
+        projects = db.execute("SELECT name, zone FROM projects ORDER BY name")
+        assert [tuple(row) for row in projects] == [
+            ("managed", "personal"),
+            ("standalone", "company-a"),
+        ]
     project = records.project(PROJECT.slug)
     assert project is not None
     assert project.spec == PROJECT
     assert project.revision == 0
-    assert records.project("legacy") is None
+    assert records.project("standalone") is None
 
 
 def test_creation_rolls_back_board_and_receipt(
@@ -591,37 +592,18 @@ def test_malformed_empty_team_cannot_revoke_workers(
     assert records.worker_specs(PROJECT.slug) == (WORKER,)
 
 
-def test_board_write_normalizes_read_access(records: ManagedRecords, scope: MutationScope) -> None:
-    writer = replace(WORKER, grants=replace(WORKER.grants, board_read=False))
-    records.create_project(PROJECT, workers=(writer,), scope=scope, operation_id="create-1")
-
-    assert records.worker_specs(PROJECT.slug) == (WORKER,)
-    assert (
-        records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
-        == 0
-    )
-
-
-def test_human_grant_change_fences_stale_team_save(
+def test_managed_project_zone_is_immutable(
     board_db: Path, records: ManagedRecords, scope: MutationScope
 ) -> None:
     records.create_project(PROJECT, workers=(WORKER,), scope=scope, operation_id="create-1")
-    (worker,) = records.team(PROJECT.slug)
-    with connect(board_db) as db:
-        change = HumanCall(
-            {"project": PROJECT.slug, "agent": worker.worker_id, "access": "none"}, 1.0, db
-        )
-        BoardAdmin().set_access(change)
-
-    with pytest.raises(RelayError, match="revision"):
-        records.save_team(
-            PROJECT.slug, (WORKER,), expected_revision=0, scope=scope, operation_id="save-001"
-        )
-    with connect(board_db) as db:
-        assert access(db, PROJECT.slug, worker.worker_id) == "none"
+    with connect(board_db) as db, pytest.raises(sqlite3.IntegrityError, match="zone is immutable"):
+        db.execute("UPDATE projects SET zone = 'company-a' WHERE name = ?", (PROJECT.slug,))
+    project = records.project(PROJECT.slug)
+    assert project is not None
+    assert project.spec.zone == "personal"
 
 
-def test_team_uses_board_grants_and_preserves_revoked_identity(
+def test_team_preserves_retired_identity_and_revokes_claims(
     board_db: Path, records: ManagedRecords, scope: MutationScope
 ) -> None:
     slug = PROJECT.slug
@@ -638,41 +620,33 @@ def test_team_uses_board_grants_and_preserves_revoked_identity(
     assert other_worker.worker_id != worker.worker_id
 
     with connect(board_db) as db:
-        assert access(db, slug, worker.worker_id) == "write"
-        db.execute("UPDATE projects SET default_access = 'write' WHERE name = ?", (slug,))
+        assert may_claim(db, slug, worker.worker_id)
         assert (
             records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
             == 1
         )
-        assert access(db, slug, worker.worker_id) == "none"
-        assert access(db, other.slug, other_worker.worker_id) == "write"
+        assert not may_claim(db, slug, worker.worker_id)
+        assert may_claim(db, other.slug, other_worker.worker_id)
     assert records.team(slug) == ()
     assert records.worker(worker.worker_id) == replace(worker, spec=None)
     records.save_team(slug, (WORKER,), expected_revision=1, scope=scope, operation_id="save-002")
     assert records.team(slug) == (worker,)
 
 
-def test_team_patch_preserves_untouched_board_grants(
+def test_team_patch_preserves_untouched_claims(
     board_db: Path, records: ManagedRecords, scope: MutationScope
 ) -> None:
     slug = PROJECT.slug
-    inherited = replace(WORKER, slot_key="inherited")
-    explicit = replace(WORKER, slot_key="explicit")
+    unaffected = replace(WORKER, slot_key="unaffected")
     records.create_project(
-        PROJECT, workers=(WORKER, inherited, explicit), scope=scope, operation_id="create-1"
+        PROJECT, workers=(WORKER, unaffected), scope=scope, operation_id="create-1"
     )
     ids = {worker.slot_key: worker.worker_id for worker in records.team(slug)}
-    admin = BoardAdmin()
     with connect(board_db) as db:
-        admin.set_access(HumanCall({"project": slug, "access": "write"}, 1.0, db))
-        admin.set_access(
-            HumanCall({"project": slug, "agent": ids["inherited"], "access": "inherit"}, 2.0, db)
-        )
-        assert access(db, slug, ids["inherited"]) == access(db, slug, ids["explicit"]) == "write"
         db.executemany(
             "INSERT INTO managed_attempts(attempt_id, worker_id, revision, process_state)"
-            " VALUES (?, ?, 2, 'running')",
-            [("inherited-attempt", ids["inherited"]), ("explicit-attempt", ids["explicit"])],
+            " VALUES (?, ?, 0, 'running')",
+            [(f"{slot}-attempt", worker_id) for slot, worker_id in ids.items()],
         )
         db.executemany(
             "INSERT INTO tasks(id, project, n, title, body, acceptance, state, creator, assignee,"
@@ -691,36 +665,32 @@ def test_team_patch_preserves_untouched_board_grants(
                 )
                 for n, (slot, claimed) in enumerate(
                     [
-                        ("inherited", True),
-                        ("inherited", False),
-                        ("explicit", True),
-                        ("explicit", False),
+                        ("build", True),
+                        ("build", False),
+                        ("unaffected", True),
+                        ("unaffected", False),
                     ],
                     start=1,
                 )
             ],
         )
 
-    changed = replace(WORKER, grants=replace(WORKER.grants, board_write=False))
+    changed = replace(WORKER, grants=replace(WORKER.grants, actions=frozenset()))
     assert (
         records.save_team(
             slug,
             (changed,),
-            expected_revision=2,
+            expected_revision=0,
             scope=scope,
             operation_id="patch-001",
             removed_slots=(),
         )
-        == 3
+        == 1
     )
 
     with connect(board_db) as db:
-        admin.set_access(HumanCall({"project": slug, "access": "none"}, 3.0, db))
-        assert access(db, slug, ids["inherited"]) == "none"
-        assert access(db, slug, ids["explicit"]) == "write"
-        assert access(db, slug, ids[WORKER.slot_key]) == "read"
-        assert not may_claim(db, slug, ids["inherited"])
-        assert may_claim(db, slug, ids["explicit"])
+        assert not may_claim(db, slug, ids["build"])
+        assert may_claim(db, slug, ids["unaffected"])
         assert [
             tuple(row)
             for row in db.execute(
@@ -731,15 +701,11 @@ def test_team_patch_preserves_untouched_board_grants(
         ] == [
             ("open", None, None, None, None),
             ("open", None, None, None, None),
-            ("in_progress", ids["explicit"], "explicit-attempt", ids["explicit"], 60),
-            ("open", None, None, ids["explicit"], None),
+            ("in_progress", ids["unaffected"], "unaffected-attempt", ids["unaffected"], 60),
+            ("open", None, None, ids["unaffected"], None),
         ]
-        assert [
-            tuple(row)
-            for row in db.execute(
-                "SELECT task, actor, at FROM task_events WHERE kind='claim_revoked'"
-            )
-        ] == [(f"{slug}-1", "user", 3.0)]
+        task = db.execute("SELECT task FROM task_events WHERE kind='claim_revoked'").fetchone()[0]
+        assert task == f"{slug}-1"
 
 
 def test_team_save_rolls_back_grant_spec_and_revision(
@@ -756,7 +722,7 @@ def test_team_save_rolls_back_grant_spec_and_revision(
         with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
             records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001")
         assert records.team(slug) == (worker,)
-        assert access(db, slug, worker.worker_id) == "write"
+        assert may_claim(db, slug, worker.worker_id)
         db.execute("DROP TRIGGER reject_revision")
     assert (
         records.save_team(slug, (), expected_revision=0, scope=scope, operation_id="save-001") == 1
@@ -854,7 +820,7 @@ def test_active_attempt_fences_launch_changes_and_keeps_public_metadata(
             )
             == 1
         )
-        assert access(db, slug, worker.worker_id) == "none"
+        assert not may_claim(db, slug, worker.worker_id)
         db.execute(
             "UPDATE managed_attempts SET process_state='exited' WHERE attempt_id=?",
             (ref.attempt_id,),

@@ -6,7 +6,7 @@ import json
 import logging
 import sqlite3
 import threading
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -28,11 +28,11 @@ from mz_relay.managed.contracts import AttemptRef
 from mz_relay.message_wake import BATCH_SCHEMA as WAKE_BATCH_SCHEMA
 from mz_relay.message_wake import BOARD_WAKE_SCHEMA, WakeRecords
 from mz_relay.message_wake import SCHEMA as WAKE_SCHEMA
-from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, Harness, Label
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, MANAGED_PREFIX, USER_NAME, Harness, Label
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 BUSY_TIMEOUT_MS = 5000
 TTL_REASON = "ttl"
 
@@ -46,7 +46,7 @@ CODEX_CUTOVER_SCHEMA = (
 WORK_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS work_reports("
     "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
-    "attempt_id TEXT, updated_at REAL NOT NULL)"
+    "attempt_id TEXT, updated_at REAL NOT NULL, zone TEXT)"
 )
 STATIC_USAGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS static_session_usage(
@@ -85,7 +85,7 @@ CREATE TABLE registrations(token TEXT PRIMARY KEY, name TEXT NOT NULL, harness T
 MESSAGE_COLUMNS = (
     "source, id, recipient, kind, context_id, in_reply_to, hop, created_at, ttl_s, label, "
     "ack_required, body, status, reason, via, attempts, next_attempt_at, handed_off_at, "
-    "lease_until, updated_at, delivery_attempt_id"
+    "lease_until, updated_at, delivery_attempt_id, source_zone, recipient_zone, zone_approved"
 )
 EVENTS_KEPT = 10_000
 EVENT_COLUMNS = "seq, at, kind, source, id, recipient, status, agent, online"
@@ -115,7 +115,7 @@ EVENT_STATEMENTS = (
 )
 REGISTRATION_COLUMNS = (
     "token, name, harness, client, delivery_mode, binding, pid, created_at, last_seen, online, "
-    "attempt_id"
+    "attempt_id, zone"
 )
 OPEN_STATUSES = (
     Status.QUEUED,
@@ -141,12 +141,19 @@ class WorkReport:
     reference: str | None
     attempt_id: str | None
     updated_at: float
+    zone: str | None = None
 
 
 @dataclass(frozen=True)
 class ManagedClose:
     # No generation means the operator requested a stop regardless of activity.
     generation: int | None
+
+
+@dataclass(frozen=True)
+class RouteZones:
+    source: str
+    recipient: str
 
 
 @dataclass(frozen=True)
@@ -162,6 +169,11 @@ class StoredMessage:
     created_at: float
     updated_at: float
     delivery_attempt_id: str | None = None
+    route_zones: RouteZones | None = None
+    zone_approved: bool = False
+
+
+DeliveryGuard = Callable[[StoredMessage], str | None]
 
 
 @dataclass(frozen=True)
@@ -176,6 +188,7 @@ class StatusChange:
     handed_off_at: float | None = None
     lease_until: float | None = None
     delivery_attempt_id: str | None = None
+    zone_approved: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +211,7 @@ class Registration:
     last_seen: float
     online: bool
     attempt_id: str | None = None
+    zone: str | None = None
 
 
 @dataclass(frozen=True)
@@ -298,6 +312,7 @@ def _message(row: sqlite3.Row) -> StoredMessage:
         ack_required=bool(row["ack_required"]),
         body=row["body"],
     )
+    source_zone, recipient_zone = row["source_zone"], row["recipient_zone"]
     return StoredMessage(
         envelope=env,
         status=Status(row["status"]),
@@ -310,6 +325,12 @@ def _message(row: sqlite3.Row) -> StoredMessage:
         created_at=created_at,
         updated_at=float(row["updated_at"]),
         delivery_attempt_id=row["delivery_attempt_id"],
+        route_zones=(
+            RouteZones(source_zone, recipient_zone)
+            if source_zone is not None and recipient_zone is not None
+            else None
+        ),
+        zone_approved=bool(row["zone_approved"]),
     )
 
 
@@ -346,6 +367,7 @@ def _registration(row: sqlite3.Row) -> Registration:
         last_seen=float(row["last_seen"]),
         online=bool(row["online"]),
         attempt_id=row["attempt_id"],
+        zone=row["zone"],
     )
 
 
@@ -414,6 +436,7 @@ class Store:
                     if statement.strip():
                         conn.execute(statement)
                 self._migrate_managed_columns(conn)
+                self._add_route_zones(conn)
                 conn.execute(WORK_SCHEMA)
                 for statement in EVENT_STATEMENTS:
                     conn.execute(statement)
@@ -439,7 +462,16 @@ class Store:
             if version < 2:
                 conn.execute(CONTEXT_INDEX)
             self._migrate_managed_columns(conn)
+            if version < 7:
+                self._add_route_zones(conn)
             conn.execute(WORK_SCHEMA)
+            if (
+                version < 8
+                and not conn.execute(
+                    "SELECT 1 FROM pragma_table_info('work_reports') WHERE name='zone'"
+                ).fetchone()
+            ):
+                conn.execute("ALTER TABLE work_reports ADD COLUMN zone TEXT")
             for statement in EVENT_STATEMENTS:
                 conn.execute(statement)
             initialize_history(conn)
@@ -455,6 +487,31 @@ class Store:
                     (str(SCHEMA_VERSION),),
                 )
                 log.info("migrated store schema %d to %d in %s", version, SCHEMA_VERSION, self.path)
+
+    @staticmethod
+    def _add_route_zones(db: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
+        if "source_zone" not in columns:
+            db.execute("ALTER TABLE messages ADD COLUMN source_zone TEXT")
+            db.execute("ALTER TABLE messages ADD COLUMN recipient_zone TEXT")
+            db.execute("ALTER TABLE messages ADD COLUMN zone_approved INTEGER NOT NULL DEFAULT 0")
+            # Pending peer data has no verifiable source or destination zone on upgrade.
+            db.execute(
+                "UPDATE messages SET status=?, reason=?, notified=0, next_attempt_at=NULL, "
+                "lease_until=NULL, updated_at=CAST(strftime('%s', 'now') AS REAL) "
+                "WHERE source NOT IN (?, ?) AND recipient != ? "
+                "AND status IN ('queued','held','fallback','leased','delivering','handed_off')",
+                (
+                    Status.DENIED.value,
+                    "pending message predates zone assignment",
+                    USER_NAME,
+                    BOARD_SIGNAL_SOURCE,
+                    USER_NAME,
+                ),
+            )
+        registrations = {row["name"] for row in db.execute("PRAGMA table_info(registrations)")}
+        if "zone" not in registrations:
+            db.execute("ALTER TABLE registrations ADD COLUMN zone TEXT")
 
     @staticmethod
     def _migrate_managed_columns(db: sqlite3.Connection) -> None:
@@ -547,6 +604,8 @@ class Store:
         *,
         next_attempt_at: float | None,
         close_by: str | None = None,
+        route_zones: RouteZones | None = None,
+        zone_approved: bool = False,
     ) -> None:
         """Inserts the row and counts a turn; close_by also closes the context, as a done does."""
         if not isinstance(env, Envelope):
@@ -557,8 +616,8 @@ class Store:
             inserted = conn.execute(
                 "INSERT INTO messages(source, id, recipient, kind, context_id, in_reply_to, "
                 "hop, created_at, ttl_s, label, ack_required, body, status, next_attempt_at, "
-                "updated_at) "
-                f"VALUES({_placeholders(15)}) ON CONFLICT(source, id) DO NOTHING",
+                "updated_at, source_zone, recipient_zone, zone_approved) "
+                f"VALUES({_placeholders(18)}) ON CONFLICT(source, id) DO NOTHING",
                 (
                     env.source,
                     env.id,
@@ -575,6 +634,9 @@ class Store:
                     status.value,
                     next_attempt_at,
                     now,
+                    None if route_zones is None else route_zones.source,
+                    None if route_zones is None else route_zones.recipient,
+                    int(zone_approved),
                 ),
             )
             if inserted.rowcount == 0:
@@ -708,7 +770,7 @@ class Store:
             change.lease_until,
             now,
         ]
-        for column in ("via", "attempts", "handed_off_at", "delivery_attempt_id"):
+        for column in ("via", "attempts", "handed_off_at", "delivery_attempt_id", "zone_approved"):
             value = getattr(change, column)
             if value is not None:
                 sets.append(f"{column} = ?")
@@ -873,7 +935,13 @@ class Store:
         return {str(row[0]): int(row[1]) for row in rows}
 
     def pull_for(
-        self, recipient: str, limit: int, now: float, *, attempt_id: str | None = None
+        self,
+        recipient: str,
+        limit: int,
+        now: float,
+        *,
+        attempt_id: str | None = None,
+        guard: DeliveryGuard | None = None,
     ) -> list[StoredMessage]:
         """Delivers the oldest QUEUED and FALLBACK rows via inbox, in one transaction."""
         _check_name(recipient, "recipient")
@@ -888,30 +956,38 @@ class Store:
                 ).fetchone()
             ):
                 return []
-            keys = conn.execute(
-                "SELECT source, id FROM messages "
+            rows = conn.execute(
+                f"SELECT {MESSAGE_COLUMNS} FROM messages "
                 f"WHERE recipient = ? AND status IN ({_placeholders(len(pullable))}) "
                 f"AND source != '{BOARD_SIGNAL_SOURCE}' "
                 "AND created_at + ttl_s >= ? "
                 "ORDER BY created_at, rowid LIMIT ?",
-                (recipient, *pullable, now, limit),
+                (recipient, *pullable, now, limit if guard is None else -1),
             ).fetchall()
             pulled = []
-            for source, msg_id in keys:
-                if self._apply(source, msg_id, change, now, pullable):
-                    pulled.extend(self._select("source = ? AND id = ?", (source, msg_id)))
+            for raw in rows:
+                claimed = self._claim_for_read(_message(raw), change, now, guard)
+                if claimed is not None:
+                    pulled.append(claimed)
+                    if len(pulled) == limit:
+                        break
         if pulled:
             log.info("inbox pulled %d messages for %s", len(pulled), recipient)
         return pulled
 
     def lease_fallback(
-        self, recipient: str, now: float, lease_s: float, *, attempt_id: str | None = None
+        self,
+        recipient: str,
+        now: float,
+        lease_s: float,
+        *,
+        attempt_id: str | None = None,
+        guard: DeliveryGuard | None = None,
     ) -> StoredMessage | None:
         """Leases the oldest FALLBACK row to the rewake waiter, in one transaction."""
         _check_name(recipient, "recipient")
         if not lease_s > 0:
             raise ValueError(f"lease_s must be positive, got {lease_s!r}")
-        fallback = (Status.FALLBACK.value,)
         with self._transaction() as conn:
             if (
                 attempt_id is not None
@@ -920,23 +996,42 @@ class Store:
                 ).fetchone()
             ):
                 return None
-            key = conn.execute(
-                "SELECT source, id FROM messages WHERE recipient = ? AND status = ? "
+            rows = conn.execute(
+                f"SELECT {MESSAGE_COLUMNS} FROM messages WHERE recipient = ? AND status = ? "
                 f"AND source != '{BOARD_SIGNAL_SOURCE}' "
-                "ORDER BY created_at, rowid LIMIT 1",
-                (recipient, Status.FALLBACK.value),
-            ).fetchone()
-            if key is None:
-                return None
-            source, msg_id = key
+                "ORDER BY created_at, rowid LIMIT ?",
+                (recipient, Status.FALLBACK.value, 1 if guard is None else -1),
+            ).fetchall()
             change = StatusChange(
                 Status.LEASED, lease_until=now + lease_s, delivery_attempt_id=attempt_id
             )
-            if not self._apply(source, msg_id, change, now, fallback):
-                return None
-            [leased] = self._select("source = ? AND id = ?", (source, msg_id))
-        log.info("leased %s to the waiter of %s until %.3f", msg_id, recipient, now + lease_s)
-        return leased
+            for raw in rows:
+                leased = self._claim_for_read(_message(raw), change, now, guard)
+                if leased is not None:
+                    log.info(
+                        "leased %s to the waiter of %s until %.3f",
+                        leased.envelope.id,
+                        recipient,
+                        now + lease_s,
+                    )
+                    return leased
+        return None
+
+    def _claim_for_read(
+        self, row: StoredMessage, change: StatusChange, now: float, guard: DeliveryGuard | None
+    ) -> StoredMessage | None:
+        env = row.envelope
+        expected = (row.status.value,)
+        reason = guard(row) if guard is not None else None
+        if reason is not None:
+            rejected = StatusChange(Status.DENIED, reason=reason)
+            self._apply(env.source, env.id, rejected, now, expected)
+            log.info("inbox refused %s to %s: %s", env.id, env.to, reason)
+            return None
+        if self._apply(env.source, env.id, change, now, expected):
+            [claimed] = self._select("source = ? AND id = ?", (env.source, env.id))
+            return claimed
+        return None
 
     def awaiting_ack(self, recipient: str) -> list[StoredMessage]:
         _check_name(recipient, "recipient")
@@ -1043,13 +1138,14 @@ class Store:
         binding = None if reg.binding is None else json.dumps(reg.binding, sort_keys=True)
         with self._transaction() as conn:
             conn.execute(
-                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(11)}) "
+                f"INSERT INTO registrations({REGISTRATION_COLUMNS}) VALUES({_placeholders(12)}) "
                 "ON CONFLICT(token) DO UPDATE SET name = excluded.name, "
                 "harness = excluded.harness, "
                 "client = excluded.client, delivery_mode = excluded.delivery_mode, "
                 "binding = excluded.binding, pid = excluded.pid, created_at = excluded.created_at, "
                 "last_seen = excluded.last_seen, online = excluded.online, "
-                "attempt_id = excluded.attempt_id, mcp_probe = 0, mcp_ready = 0",
+                "attempt_id = excluded.attempt_id, zone = excluded.zone, "
+                "mcp_probe = 0, mcp_ready = 0",
                 (
                     reg.token,
                     reg.name,
@@ -1062,6 +1158,7 @@ class Store:
                     reg.last_seen,
                     int(reg.online),
                     reg.attempt_id,
+                    reg.zone,
                 ),
             )
         log.info(
@@ -1185,10 +1282,12 @@ class Store:
         """Replace the identity's report and publish an anonymous invalidation atomically."""
         with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO work_reports VALUES (?, ?, ?, ?, ?, ?) "
+                "INSERT INTO work_reports(agent, summary, project, reference, attempt_id, "
+                "updated_at, zone) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(agent) DO UPDATE SET summary=excluded.summary, "
                 "project=excluded.project, reference=excluded.reference, "
-                "attempt_id=excluded.attempt_id, updated_at=excluded.updated_at",
+                "attempt_id=excluded.attempt_id, updated_at=excluded.updated_at, "
+                "zone=excluded.zone",
                 (
                     report.agent,
                     report.summary,
@@ -1196,6 +1295,7 @@ class Store:
                     report.reference,
                     report.attempt_id,
                     report.updated_at,
+                    report.zone,
                 ),
             )
             conn.execute(
@@ -1246,7 +1346,7 @@ class Store:
             return {}
         with self._lock:
             rows = self._conn.execute(
-                "SELECT agent, summary, project, reference, attempt_id, updated_at "
+                "SELECT agent, summary, project, reference, attempt_id, updated_at, zone "
                 f"FROM work_reports WHERE agent IN ({_placeholders(len(agents))})",
                 tuple(agents),
             ).fetchall()
@@ -1258,6 +1358,7 @@ class Store:
                 row["reference"],
                 row["attempt_id"],
                 row["updated_at"],
+                row["zone"],
             )
             for row in rows
         }

@@ -13,7 +13,7 @@ from mz_relay.ext import board_data as data
 from mz_relay.ext import board_observation
 from mz_relay.ext.board_admin import commit_static_reservation
 from mz_relay.extensions import ExtensionError, ToolCall
-from mz_relay.roster import NAME_RE, PlannerScope
+from mz_relay.roster import NAME_RE, AgentSpec, PlannerScope
 
 log = logging.getLogger(__name__)
 
@@ -78,16 +78,8 @@ def migrate_origin(db: sqlite3.Connection) -> None:
     db.execute(
         """CREATE TABLE board_handoff_origins(
            operation_id TEXT PRIMARY KEY REFERENCES static_reservations(operation_id),
-           principal TEXT NOT NULL, version INTEGER, generation INTEGER,
-           capability_digest BLOB, decision_id INTEGER)"""
-    )
-    # The old audit trail identifies planner reservations, but cannot establish their proof.
-    db.execute(
-        """INSERT INTO board_handoff_origins(operation_id,principal)
-           SELECT r.operation_id,e.actor FROM static_reservations r JOIN task_events e ON e.id=(
-               SELECT ev.id FROM task_events ev WHERE ev.task=r.ticket_id AND ev.kind='reserved'
-               ORDER BY ev.id DESC LIMIT 1
-           ) WHERE r.active=1 AND e.actor!='user'"""
+           principal TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL,
+           capability_digest BLOB NOT NULL, decision_id INTEGER)"""
     )
 
 
@@ -96,6 +88,7 @@ def admits_origin(
     operation: str,
     permits: Callable[[HandoffOrigin], bool] | None,
     *,
+    static_agents: Mapping[str, AgentSpec] | None = None,
     required: bool = False,
 ) -> bool:
     row = db.execute(
@@ -110,14 +103,13 @@ def admits_origin(
         return not required
     if (
         permits is None
-        or row["version"] is None
-        or row["capability_digest"] is None
         or row["current_version"] != row["version"] + 1
         or row["ready_generation"] != row["generation"]
     ):
         return False
     scope = PlannerScope(row["principal"], row["project"])
-    if not board_observation.allows_feed(db, scope, scope.principal, write=True):
+    caller = None if static_agents is None else static_agents.get(scope.principal)
+    if caller is None or not board_observation.allows_feed(db, scope, caller, write=True):
         return False
     request = Handoff(row["ticket"], row["version"], row["generation"], row["worker"], None)
     authority = HandoffAuthority(row["capability_digest"], row["decision_id"])
@@ -132,11 +124,9 @@ def _identity(*fields: str | int) -> str:
 
 def _scope(call: ToolCall) -> PlannerScope:
     scope = call.planner
-    if scope is None or not board_observation.allows_feed(
-        call.db, scope, call.caller.name, write=True
-    ):
+    if scope is None or not board_observation.allows_feed(call.db, scope, call.caller, write=True):
         raise ExtensionError(
-            "not_allowed", "planner writes require current Board write access to a static project"
+            "not_allowed", "planner writes require a writable static project in the caller zone"
         )
     return scope
 
@@ -153,10 +143,12 @@ def _require_revision(task: sqlite3.Row, expected: int) -> None:
         raise ExtensionError("conflict", "stale ticket revision")
 
 
-def _consume_change(db: sqlite3.Connection, scope: PlannerScope, ticket: str) -> None:
+def _consume_change(db: sqlite3.Connection, scope: PlannerScope, ticket: str, *, zone: str) -> None:
     board_observation.flush(db)
-    notice = board_observation.current_notice(db, scope, ticket)
-    if notice is None or not board_observation.acknowledge(db, scope, ticket, notice["id"]):
+    notice = board_observation.current_notice(db, scope, ticket, zone=zone)
+    if notice is None or not board_observation.acknowledge(
+        db, scope, ticket, notice["id"], zone=zone
+    ):
         raise ExtensionError("conflict", "could not record the planner's Board change")
 
 
@@ -205,9 +197,9 @@ def edit(call: ToolCall) -> dict[str, object]:
         if changed:
             _write_edit(call, ticket, changes, dependencies)
             data.add_event(db, ticket, call.now, call.caller.name, "planner_edited", reason)
-            _consume_change(db, scope, ticket)
+            _consume_change(db, scope, ticket, zone=call.caller.zone)
             log.info("planner %s edited Board ticket %s", scope.principal, ticket)
-        notice = board_observation.current_notice(db, scope, ticket)
+        notice = board_observation.current_notice(db, scope, ticket, zone=call.caller.zone)
         return _reply({"changed": changed, "observation": notice})
 
 
@@ -279,7 +271,7 @@ def handoff(call: ToolCall) -> dict[str, object]:
                 raise ExtensionError("conflict", "ready generation has already been routed")
             return _reply({"reservation": reservation, "replayed": True})
         _require_revision(task, request.version)
-        notice = board_observation.current_notice(db, scope, request.ticket)
+        notice = board_observation.current_notice(db, scope, request.ticket, zone=call.caller.zone)
         if (
             notice is None
             or not notice["ready"]
@@ -291,7 +283,7 @@ def handoff(call: ToolCall) -> dict[str, object]:
             "INSERT INTO board_handoff_origins VALUES(?,?,?,?,?,?)",
             (request.operation_id, *origin),
         )
-        _consume_change(db, scope, request.ticket)
+        _consume_change(db, scope, request.ticket, zone=call.caller.zone)
         log.info("planner %s reserved Board ticket %s", scope.principal, request.ticket)
         return _reply({"reservation": reservation, "replayed": False})
 

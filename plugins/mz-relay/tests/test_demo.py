@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 from mz_relay.ids import new_id
-from mz_relay.roster import Harness, Label, load_roster
+from mz_relay.roster import Harness, Label, ZoneAction, load_roster
 from relay_rig import PLUGIN, FakeClock
 
 # The script lives outside every package, like bin/_mz_relay_run.py.
@@ -581,7 +581,8 @@ class TestDemoRosterFile:
             ("builder", "reviewer"),
             ("reviewer", "builder"),
         } <= allowed
-        assert roster.policy.hold_corporate_to_personal is True
+        assert roster.zone_action("builder", "architect") is ZoneAction.HOLD
+        assert roster.zone_action("architect", "builder") is ZoneAction.HOLD
 
 
 class TestArguments:
@@ -663,7 +664,9 @@ class TestWrittenRoster:
         run_demo(hold=hold)
 
         roster = load_roster(relay_home / "roster.toml", pw_home=relay_home)
-        assert roster.policy.hold_corporate_to_personal is hold
+        expected = ZoneAction.HOLD if hold else ZoneAction.ALLOW
+        assert roster.zone_action("builder", "architect") is expected
+        assert roster.zone_action("architect", "builder") is expected
 
     def test_agents_point_at_the_given_config_dirs_and_codex_home(
         self, run_demo: RunDemo, relay_home: Path, dirs: Dirs

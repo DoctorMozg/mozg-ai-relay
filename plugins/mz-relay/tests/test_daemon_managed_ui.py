@@ -29,11 +29,11 @@ from mz_relay.errors import DaemonUnavailable, RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
 from mz_relay.managed.contracts import AttemptRef
-from mz_relay.managed.driver import wire_object
+from mz_relay.managed.driver import wire_items, wire_object
 from mz_relay.managed.records import ManagedRecords
 from mz_relay.protocol import MAX_LINE_BYTES
 from mz_relay.roster import USER_NAME, Harness, Label
-from mz_relay.store import StatusChange, Store
+from mz_relay.store import RouteZones, StatusChange, Store
 from mz_relay.ui_server import MAX_BODY_BYTES
 from relay_rig import BIN, PROC_WAIT_S, envelope, reap, running_daemon, wait_until
 from test_managed_archive import destination as destination
@@ -45,7 +45,13 @@ from test_managed_daemon import OfflineRuntime
 from test_relayd_lifecycle import Home, lock_is_free, run_cli
 
 MANAGED = "/api/managed"
-CREATE = {"slug": "team", "title": "UI fixture", "repo_alias": "local", "operation_id": "op-create"}
+CREATE = {
+    "slug": "team",
+    "title": "UI fixture",
+    "repo_alias": "local",
+    "zone": "personal",
+    "operation_id": "op-create",
+}
 NOTE = {"project": "team", "title": "Decision", "body": "Keep the relay local"}
 URL_PATTERN = re.compile(r"http://127\.0\.0\.1:[0-9]+/")
 FORGED_OPERATOR_PROOF = "browser-proof"
@@ -544,6 +550,80 @@ def test_managed_routes_use_the_existing_browser_sign_in_and_origin(signed_in_ui
     browser.expect(404, f"{MANAGED}/unlisted", {})
 
 
+def test_agent_directory_and_exact_permission_edit(signed_in_ui: DaemonUi) -> None:
+    browser = signed_in_ui.browser
+    directory = "/api/agents"
+    permissions = f"{directory}/permissions"
+    browser.expect(401, directory, headers={"Cookie": ""})
+    browser.expect(400, f"{directory}?id=alice&id=bob")
+    browser.expect(404, f"{directory}?id=unknown")
+    standalone = browser.ok(f"{directory}?id=alice")
+    assert wire_object(standalone["agent"])["project"] is None
+    assert wire_object(standalone["permissions"])["editable"] is False
+    assert standalone["revision"] is None
+
+    browser.ok(f"{MANAGED}/create", CREATE)
+    (template,) = worker_specs((Harness.OPENCODE,))
+    first = {**template, "slot_key": "test-writer"}
+    second = {**template, "slot_key": "writer-2"}
+    save = {"project": "team", "expected_revision": 0, "operation_id": "save-agent-team"}
+    browser.ok(f"{MANAGED}/team_save", {**save, "workers": [first, second]})
+    team = {
+        row["slot_key"]: row
+        for row in rows(browser.ok(directory), "agents")
+        if row["project"] == "team"
+    }
+    assert team["test-writer"]["display_name"] == "writer#1"
+    assert team["writer-2"]["display_name"] == "writer#2"
+    assert team["writer-2"]["team"] == CREATE["title"]
+    target = team["writer-2"]["id"]
+    change = {
+        "id": target,
+        "expected_revision": 1,
+        "operation_id": "change-agent-grants",
+        "actions": ["note"],
+        "send_peers": ["bob"],
+    }
+    browser.expect(403, permissions, change, headers={"Origin": "http://other.example"})
+    browser.expect(403, permissions, {**change, "id": "alice"})
+    browser.expect(400, permissions, {**change, "actions": ["unknown"]})
+    receipt = browser.ok(permissions, change)
+    assert receipt == {"project_id": "team", "revision": 2}
+    assert browser.ok(permissions, change) == receipt
+    browser.expect(409, permissions, {**change, "operation_id": "stale-agent-grants"})
+    saved = browser.ok(f"{directory}?id={target}")
+    assert saved["permissions"] == {"actions": ["note"], "send_peers": ["bob"], "editable": True}
+    assert saved["revision"] == 2
+    peers = browser.ok(f"{directory}?id={team['test-writer']['id']}")
+    assert "claim" in wire_items(wire_object(peers["permissions"])["actions"])
+
+    browser.ok(
+        f"{MANAGED}/team_save",
+        {
+            "project": "team",
+            "expected_revision": 2,
+            "operation_id": "reserve-agent-labels",
+            "workers": [second, {**template, "slot_key": "aaa-writer"}],
+        },
+    )
+    remaining = {
+        row["slot_key"]: row["display_name"]
+        for row in rows(browser.ok(directory), "agents")
+        if row["project"] == "team"
+    }
+    assert remaining == {"writer-2": "writer#2", "aaa-writer": "writer#3"}
+    assert browser.ok(permissions, change) == receipt
+    export = browser.ok(f"{MANAGED}/export", {"project": "team", "operation_id": "export-labels"})
+    archive = browser.ok(f"{MANAGED}/download", {"export_id": export["export_id"]})["archive"]
+    assert isinstance(archive, str)
+    portable = wire_object(json.loads(base64.b64decode(archive)))
+    assert [row["slot_key"] for row in rows(portable, "workers")] == [
+        "test-writer",
+        "writer-2",
+        "aaa-writer",
+    ]
+
+
 @pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])
 def test_signed_in_schedule_actions(
     managed_home: Home,
@@ -640,13 +720,13 @@ def test_dashboard_board_catalog_contains_only_project_summaries(signed_in_ui: D
     route = "/api/ext/board/projects"
     browser.ok(
         "/api/ext/board/create_project",
-        {"name": "atlas", "title": "Atlas", "default_access": "none"},
+        {"name": "atlas", "title": "Atlas", "zone": "company-a"},
     )
     browser.expect(401, route, {}, headers={"Cookie": ""})
     result = browser.ok(route, {})
     assert result == {
         "text": "1 projects",
-        "projects": [{"name": "atlas", "title": "Atlas", "archived": False}],
+        "projects": [{"name": "atlas", "title": "Atlas", "zone": "company-a", "archived": False}],
         "next_cursor": None,
     }
     assert browser.ok(route, {"after": "atlas"}) == {
@@ -737,12 +817,19 @@ def test_bound_operator_browser_routes(
         with closing(Store(managed_home.paths.db)) as store:
             for msg_id, recipient in ((approved, "bob"), (still_held, "bob"), (ordinary, "alice")):
                 store.insert_message(
-                    envelope(msg_id, to=recipient, at=now), Status.HELD, now, next_attempt_at=None
+                    envelope(msg_id, to=recipient, at=now),
+                    Status.HELD,
+                    now,
+                    next_attempt_at=None,
+                    route_zones=RouteZones("personal", "personal"),
                 )
             approve = {"source": "alice", "id": approved, "decision": "approve"}
             browser.expect(401, "/api/send", send)
             browser.expect(401, "/api/decide", approve)
             ui.sign_in()
+            bob = wire_object(browser.ok("/api/agents?id=bob")["permissions"])
+            assert bob["inbound"] == ["alice"]
+            assert "inbound" not in wire_object(browser.ok("/api/agents?id=alice")["permissions"])
             foreign = {"Origin": "http://other.example"}
             browser.expect(403, "/api/send", send, headers=foreign)
             browser.expect(403, "/api/decide", approve, headers=foreign)
@@ -790,7 +877,7 @@ def test_bound_operator_browser_routes(
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["daemon-ui", "standalone-ui"])
-def test_static_ui_keeps_relay_and_board_available(
+def test_static_ui_keeps_relay_available_without_operator_capability(
     managed_home: Home, managed_files: ManagedFiles, operator_tty: int, standalone: bool
 ) -> None:
     managed_files.config.unlink()
@@ -832,6 +919,7 @@ def test_static_ui_keeps_relay_and_board_available(
 [agents.telemetry]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "test"
 description = "Static Codex telemetry fixture"
 codex_home = "{codex_home}"
@@ -873,9 +961,10 @@ codex_thread = "fixture"
         state = browser.ok("/api/state")
         assert "alice" in {agent["name"] for agent in rows(wire_object(state["peers"]), "agents")}
         assert rows(wire_object(state["log"]), "messages") == []
-        browser.ok("/api/ext/board/create_project", {"name": "static-board"})
-        projects = rows(browser.ok("/api/ext/board/overview", {}), "projects")
-        assert [project["name"] for project in projects] == ["static-board"]
+        browser.expect(
+            403, "/api/ext/board/create_project", {"name": "static-board", "zone": "personal"}
+        )
+        browser.expect(403, "/api/ext/board/overview", {})
 
 
 def test_dashboard_keeps_dispatch_sender_and_inbox_receipt_after_ack(
@@ -1132,11 +1221,22 @@ def test_managed_notes_use_operator_routes_and_legacy_inbox_still_works(
 ) -> None:
     browser = signed_in_ui.browser
     browser.ok(f"{MANAGED}/create", CREATE)
-    browser.expect(403, "/api/ext/notes/add", NOTE)
+    browser.expect(403, "/api/ext/notes/add", NOTE, headers={"Origin": "http://other.example"})
     assert browser.ok(f"{MANAGED}/notes_list", {"project": "team"})["notes"] == []
     added = browser.ok(f"{MANAGED}/notes_add", NOTE)
-    (note,) = rows(browser.ok(f"{MANAGED}/notes_list", {"project": "team"}), "notes")
+    file_link = {"kind": "file", "path": "README.md", "line": 1}
+    link_request = {"id": added["id"], "links": [file_link]}
+    browser.expect(
+        403, f"{MANAGED}/notes_add_links", link_request, headers={"Origin": "http://other.example"}
+    )
+    assert browser.ok(f"{MANAGED}/notes_add_links", link_request)["links"] == [file_link]
+    (operator_note,) = rows(browser.ok("/api/ext/notes/list", {"project": "team"}), "notes")
+    assert operator_note["id"] == added["id"]
+    (note,) = rows(
+        browser.ok(f"{MANAGED}/notes_list", {"project": "team", "id": added["id"]}), "notes"
+    )
     assert (note["id"], note["title"], note["body"]) == (added["id"], NOTE["title"], NOTE["body"])
+    assert note["links"] == [file_link]
     browser.ok(f"{MANAGED}/notes_delete", {"id": added["id"]})
     assert browser.ok(f"{MANAGED}/notes_list", {"project": "team"})["notes"] == []
     with managed_files.client("mcp") as agent:
@@ -1218,7 +1318,7 @@ def test_operator_can_resave_a_large_restored_team(
     archive = source.ok(f"{MANAGED}/download", {"export_id": exported["export_id"]})["archive"]
     assert isinstance(archive, str)
     portable = wire_object(json.loads(base64.b64decode(archive)))
-    prompt = "é" + "x" * 7990
+    prompt = "é" + "x" * 7998
     portable["workers"] = [
         {
             "worker_id": f"mzr-slot-{index:02d}",

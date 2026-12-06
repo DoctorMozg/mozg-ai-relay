@@ -6,14 +6,14 @@ import logging
 import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path
 
+from mz_relay.agent_directory import save_agent_permissions
 from mz_relay.clock import Clock
 from mz_relay.envelope import Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ext import board_data
-from mz_relay.ext.board_admin import GRANT_LEVELS, BoardGrant, designate_worker
-from mz_relay.extensions import ExtArgs, Extensions, object_schema
+from mz_relay.ext.board_admin import designate_worker
+from mz_relay.extensions import Extensions, object_schema
 from mz_relay.human_decisions import DispatchApproval
 from mz_relay.ids import new_id
 from mz_relay.managed.archive import ProjectArchive
@@ -24,8 +24,10 @@ from mz_relay.managed.config import ControlSelection, ManagedConfig, ManagedConf
 from mz_relay.managed.contracts import (
     AttemptRef,
     ControlAction,
+    GrantSet,
     ProcessState,
     ProjectSpec,
+    WorkerAction,
     WorkerSpec,
 )
 from mz_relay.managed.driver import DriverEvent, wire_items, wire_text
@@ -43,14 +45,13 @@ from mz_relay.managed.team_data import (
     EFFECTIVE_WORKER_SELECT,
     _worker,
     current_attempt,
-    team_records,
     worker_record,
 )
 from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT, UsageCard
 from mz_relay.protocol import MAX_LINE_BYTES, Response, encode
-from mz_relay.roster import MANAGED_PREFIX, NAME_RE, RosterCache
+from mz_relay.roster import MANAGED_PREFIX, NAME_RE, RosterCache, ZoneAction
 from mz_relay.service import ManagedControlCall, ProjectDispatch, _Args
-from mz_relay.store import Store, StoredMessage
+from mz_relay.store import RouteZones, Store, StoredMessage
 
 log = logging.getLogger(__name__)
 _MAX_REVISION = 2**63 - 1
@@ -64,7 +65,13 @@ _PROJECT = {"project": _STRING}
 _WRITE = {"operation_id": _STRING}
 _REVISION = {"expected_revision": {"type": "integer", "minimum": 0}}
 _FIELDS: dict[ControlAction, dict[str, object]] = {
-    ControlAction.CREATE: {"slug": _STRING, "title": _STRING, "repo_alias": _STRING, **_WRITE},
+    ControlAction.CREATE: {
+        "slug": _STRING,
+        "title": _STRING,
+        "repo_alias": _STRING,
+        "zone": _STRING,
+        **_WRITE,
+    },
     ControlAction.TEAM_SAVE: {
         **_PROJECT,
         **_REVISION,
@@ -88,17 +95,10 @@ _FIELDS: dict[ControlAction, dict[str, object]] = {
     },
     ControlAction.SAVE: {**_PROJECT, **_WRITE},
     ControlAction.EXPORT: {**_PROJECT, **_WRITE},
-    ControlAction.SET_ACCESS: {
-        **_PROJECT,
-        **_WRITE,
-        "agent": _STRING,
-        "access": {"enum": list(GRANT_LEVELS)},
-    },
 }
 _REQUIRED = {
     ControlAction.STATUS: ("project",),
     ControlAction.DISPATCH: ("project", "operation_id", "worker_id", "ticket_id"),
-    ControlAction.SET_ACCESS: ("project", "operation_id", "access"),
 }
 _DESCRIPTIONS = {
     ControlAction.CREATE: "Create a managed project using an authorized local repository alias.",
@@ -109,10 +109,6 @@ _DESCRIPTIONS = {
     ControlAction.DISPATCH: "Designate an eligible worker and queue a durable ticket handoff.",
     ControlAction.SAVE: "Save a durable checkpoint of an authorized project.",
     ControlAction.EXPORT: "Create a portable export and return its opaque artifact ID.",
-    ControlAction.SET_ACCESS: (
-        "Set Board access for an agent or, if agent is omitted, the project default. "
-        "Use inherit to clear an agent override."
-    ),
 }
 
 
@@ -133,6 +129,17 @@ def _workers(args: Mapping[str, object]) -> tuple[WorkerSpec, ...]:
         return tuple(map(decode_worker, wire_items(args.get("workers"))))
     except (ValueError, KeyError) as exc:
         raise RelayError("invalid_args", "invalid managed worker specification") from exc
+
+
+def _dispatch_approval(row: sqlite3.Row) -> DispatchApproval:
+    return DispatchApproval(
+        row["principal"],
+        row["project"],
+        row["ticket_id"],
+        row["operation_id"],
+        row["worker_id"],
+        row["attempt_id"],
+    )
 
 
 @dataclass(frozen=True)
@@ -195,16 +202,18 @@ class ProjectControl:
         fields = _FIELDS.get(action)
         if fields is None or arguments.keys() - fields.keys():
             raise RelayError("invalid_args", "unsupported managed action or arguments")
-        if action is ControlAction.SET_ACCESS:
-            with self.records.connect() as db:
-                return self._grant_selection(db, self._grant(arguments))
         args = _Args(action, arguments)
         if action is ControlAction.CREATE:
             try:
-                spec = ProjectSpec(args.text("slug"), args.text("title"), args.text("repo_alias"))
+                spec = ProjectSpec(
+                    args.text("slug"),
+                    args.text("title"),
+                    args.text("repo_alias"),
+                    args.text("zone"),
+                )
             except ValueError as exc:
                 raise RelayError("invalid_args", str(exc)) from exc
-            return ControlSelection(action, spec.slug, spec.repo_alias)
+            return ControlSelection(action, spec.slug, spec.repo_alias, zone=spec.zone)
         slug = args.text("project")
         if action is ControlAction.POOL_SCALE:
             return self.pools.selection(PoolKey(slug, args.text("pool")))
@@ -219,7 +228,9 @@ class ProjectControl:
                         (slug,),
                     )
                 )
-            return ControlSelection(action, slug, project.spec.repo_alias, profiles)
+            return ControlSelection(
+                action, slug, project.spec.repo_alias, profiles, zone=project.spec.zone
+            )
         specs: tuple[WorkerSpec, ...]
         if action is ControlAction.DISPATCH:
             member = self.records.worker(args.text("worker_id"))
@@ -231,13 +242,17 @@ class ProjectControl:
             if action is ControlAction.TEAM_SAVE:
                 specs += _workers(arguments)
         return ControlSelection(
-            action, slug, project.spec.repo_alias, frozenset(spec.profile_id for spec in specs)
+            action,
+            slug,
+            project.spec.repo_alias,
+            frozenset(spec.profile_id for spec in specs),
+            zone=project.spec.zone,
         )
 
     def dispatch(
         self, call: ManagedControlCall, *, removed_slots: tuple[str, ...] | None = None
     ) -> dict[str, object]:
-        action, slug = call.selection.action, call.selection.project
+        action, slug, zone = call.selection.action, call.selection.project, call.selection.zone
         args = _Args(action, call.arguments)
         config = self.deps.config()
         if action is ControlAction.STATUS:
@@ -245,10 +260,13 @@ class ProjectControl:
         operation = args.message_id("operation_id")
         if action in {ControlAction.SAVE, ControlAction.EXPORT}:
             return self.deps.archive.save(call, operation)
-        if action is ControlAction.SET_ACCESS:
-            return self._set_access(call, operation)
         if action is ControlAction.POOL_SCALE:
             key = PoolKey(slug, args.text("pool"))
+            if any(
+                (profile := config.profiles.get(profile_id)) is None or profile.zone != zone
+                for profile_id in call.selection.profile_ids
+            ):
+                raise ManagedConfigError("pool profile must match the project zone")
             count = args.integer("count", 1, MAX_POOL_SLOTS)
             jobs = self.deps.supervisor.scale_pool(
                 key, operation_id=operation, scope=call.scope, count=count
@@ -260,14 +278,13 @@ class ProjectControl:
                 "revision": self._project(slug).revision,
             }
         if action is ControlAction.CREATE:
-            assert call.selection.repo_alias is not None
-            spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias)
+            spec = ProjectSpec(slug, args.text("title"), call.selection.repo_alias, zone)
             config.resolve_repository(spec)
             revision = self.records.create_project(spec, scope=call.scope, operation_id=operation)
         elif action is ControlAction.TEAM_SAVE:
             workers = _workers(call.arguments)
             for worker in workers:
-                config.resolve_profile(worker)
+                config.resolve_profile(worker, zone=zone)
             revision = self.records.save_team(
                 slug,
                 workers,
@@ -279,7 +296,7 @@ class ProjectControl:
         elif action is ControlAction.START:
             config.resolve_repository(self._project(slug).spec)
             for worker in self.records.worker_specs(slug):
-                config.resolve_profile(worker)
+                config.resolve_profile(worker, zone=zone)
             revision = args.integer("expected_revision", 0, _MAX_REVISION)
             jobs = self.deps.supervisor.start_team(
                 slug, revision, scope=call.scope, operation_id=operation
@@ -288,65 +305,6 @@ class ProjectControl:
         else:
             return self._enqueue_dispatch(call, args, operation)
         return {"project_id": slug, "revision": revision}
-
-    @staticmethod
-    def _grant(arguments: Mapping[str, object]) -> BoardGrant:
-        grant = BoardGrant.parse(
-            {key: value for key, value in arguments.items() if key != "operation_id"}
-        )
-        if not NAME_RE.fullmatch(grant.project) or (
-            grant.agent is not None and not NAME_RE.fullmatch(grant.agent)
-        ):
-            raise RelayError("invalid_args", "invalid project or agent name")
-        return grant
-
-    def _grant_selection(self, db: sqlite3.Connection, grant: BoardGrant) -> ControlSelection:
-        project = project_record(db, grant.project)
-        if (
-            project is None
-            and not db.execute("SELECT 1 FROM projects WHERE name=?", (grant.project,)).fetchone()
-        ):
-            raise board_data.not_found(f"project {grant.project}")
-        agent = grant.agent
-        profiles: frozenset[str] = frozenset()
-        if agent is None:
-            profiles = frozenset(
-                worker.spec.profile_id
-                for worker in team_records(db, grant.project)
-                if worker.spec is not None
-            )
-        elif agent.startswith(MANAGED_PREFIX):
-            worker = worker_record(db, agent)
-            if worker is None or worker.project != grant.project or worker.spec is None:
-                raise RelayError("not_found", "no desired worker in project")
-            profiles = frozenset({worker.spec.profile_id})
-        elif agent not in self.deps.roster.current().agents:
-            raise RelayError("not_found", "no static agent")
-        return ControlSelection(
-            ControlAction.SET_ACCESS,
-            grant.project,
-            None if project is None else project.spec.repo_alias,
-            profiles,
-        )
-
-    def _set_access(self, call: ManagedControlCall, operation: str) -> dict[str, object]:
-        grant = self._grant(call.arguments)
-        payload = (ControlAction.SET_ACCESS, grant.project, grant.agent, grant.access)
-        mutation = _Mutation.from_input(call.scope, operation, payload)
-        with self.records.connect() as db, board_data.transaction(db):
-            selection = self._grant_selection(db, grant)
-            call.scope.require(selection)
-            board_only = selection.repo_alias is None
-            revision = None if board_only else mutation.replay(db)
-            replayed = mutation.replay_board_grant(db) if board_only else revision is not None
-            if not replayed:
-                revision = grant.apply(db, actor=call.scope.principal, now=self.deps.clock.now())
-                if revision is None:
-                    mutation.record_board_grant(db, grant.project)
-                else:
-                    mutation.record(db, selection, revision)
-                log.info("updated Board access on %s for %s", grant.project, call.scope.principal)
-        return {"project_id": grant.project, "revision": revision}
 
     def _enqueue_dispatch(
         self, call: ManagedControlCall, args: _Args, operation: str
@@ -360,7 +318,18 @@ class ProjectControl:
             call.scope, operation, (selection.action, slug, ticket, worker)
         )
         with self.records.connect() as db, board_data.transaction(db):
-            self.deps.roster.current().require_inbound(worker, principal)
+            roster = self.deps.roster.current()
+            roster.require_inbound(worker, principal)
+            config = self.deps.config()
+            member = worker_record(db, worker)
+            if member is None or member.project != slug or member.spec is None:
+                raise RelayError("not_found", "no desired worker in project")
+            profile = config.resolve_profile(member.spec, zone=selection.zone)
+            if selection.profile_ids != {profile.id}:
+                raise RelayError("conflict", "dispatch target profile changed")
+            zone_action = roster.zone_action_to_zone(principal, profile.zone)
+            if zone_action is ZoneAction.DENY:
+                raise RelayError("not_allowed", "zone policy denies this dispatch")
             row = db.execute(
                 "SELECT * FROM managed_dispatch_outbox WHERE principal=? AND operation_id=?",
                 (principal, operation),
@@ -381,9 +350,12 @@ class ProjectControl:
             else:
                 attempt = None
             approval = DispatchApproval(principal, slug, ticket, operation, worker, attempt)
-            if (
-                decision_id is not None or self.deps.config().requires_dispatch_approval(principal)
-            ) and not self.deps.store.decisions.approves_dispatch(
+            needs_approval = (
+                zone_action is ZoneAction.HOLD
+                or decision_id is not None
+                or config.requires_dispatch_approval(principal)
+            )
+            if needs_approval and not self.deps.store.decisions.approves_dispatch(
                 approval, decision_id=decision_id
             ):
                 raise RelayError("not_allowed", "dispatch requires a matching approved decision")
@@ -456,7 +428,7 @@ class ProjectControl:
     def dispatch_is_admitted(self, row: sqlite3.Row) -> bool:
         # Processing the outbox also succeeds for a message still awaiting human approval.
         stored = self._committed_dispatch(row)
-        return stored is not None and stored.status in {
+        if stored is None or stored.status not in {
             Status.QUEUED,
             Status.DELIVERING,
             Status.HANDED_OFF,
@@ -464,7 +436,24 @@ class ProjectControl:
             Status.FALLBACK,
             Status.LEASED,
             Status.ACKED,
-        }
+        }:
+            return False
+        received = {Status.DELIVERED, Status.LEASED, Status.ACKED}
+        if stored.via is not None or stored.status in received:
+            return True
+        try:
+            profile = self.deps.config().profiles.get(row["profile_id"])
+        except ManagedConfigError:
+            return False
+        roster = self.deps.roster.current()
+        sender = roster.agents.get(stored.envelope.source)
+        if profile is None or sender is None:
+            return False
+        current_zones = RouteZones(sender.zone, profile.zone)
+        if stored.route_zones is not None and stored.route_zones != current_zones:
+            return False
+        action = roster.policy.zone_action(sender.zone, profile.zone)
+        return action is ZoneAction.ALLOW or (action is ZoneAction.HOLD and stored.zone_approved)
 
     def _dispatch_card(self, row: sqlite3.Row, *, operator: bool = False) -> dict[str, object]:
         stored = self._committed_dispatch(row)
@@ -490,32 +479,29 @@ class ProjectControl:
 
     def _dispatch_refusal(self, db: sqlite3.Connection, row: sqlite3.Row) -> str | None:
         project, worker = row["project"], row["worker_id"]
+        desired = project_record(db, project)
+        if desired is None or desired.spec.repo_alias != row["repo_alias"]:
+            return "dispatch_project_changed"
         selection = ControlSelection(
-            ControlAction.DISPATCH, project, row["repo_alias"], frozenset({row["profile_id"]})
+            ControlAction.DISPATCH,
+            project,
+            desired.spec.repo_alias,
+            frozenset({row["profile_id"]}),
+            zone=desired.spec.zone,
         )
         try:
             config = self.deps.config()
         except ManagedConfigError:
             return "dispatch_authority_unavailable"
         principal: str = row["principal"]
-        if principal not in self.deps.roster.current().agents or not config.allows_orchestrator(
-            principal, selection
+        roster = self.deps.roster.current()
+        sender = roster.agents.get(principal)
+        if (
+            sender is None
+            or sender.zone != desired.spec.zone
+            or not config.allows_orchestrator(principal, selection)
         ):
             return "dispatch_authority_revoked"
-        if config.requires_dispatch_approval(principal):
-            approval = DispatchApproval(
-                principal,
-                project,
-                row["ticket_id"],
-                row["operation_id"],
-                worker,
-                row["attempt_id"],
-            )
-            if not self.deps.store.decisions.approves_dispatch(approval):
-                return "dispatch_approval_required"
-        desired = project_record(db, project)
-        if desired is None or desired.spec.repo_alias != selection.repo_alias:
-            return "dispatch_project_changed"
         member = worker_record(db, worker)
         active = current_attempt(db, worker)
         if (
@@ -529,9 +515,16 @@ class ProjectControl:
         ):
             return "dispatch_recipient_ineligible"
         try:
-            config.resolve_profile(member.spec)
+            profile = config.resolve_profile(member.spec, zone=desired.spec.zone)
         except ManagedConfigError:
             return "dispatch_recipient_ineligible"
+        zone_action = roster.zone_action_to_zone(principal, profile.zone)
+        if zone_action is ZoneAction.DENY:
+            return "dispatch_zone_denied"
+        if (
+            zone_action is ZoneAction.HOLD or config.requires_dispatch_approval(principal)
+        ) and not self.deps.store.decisions.approves_dispatch(_dispatch_approval(row)):
+            return "dispatch_approval_required"
         task = db.execute(
             "SELECT 1 FROM tasks WHERE project=? AND id=? AND state='open' "
             "AND designated_worker=? AND version=?",
@@ -571,6 +564,7 @@ class ProjectControl:
                         message_id,
                         row["body"],
                         attempt_id=row["attempt_id"],
+                        approval=_dispatch_approval(row),
                     )
                 )
             except (OSError, sqlite3.OperationalError) as exc:
@@ -747,6 +741,9 @@ class ProjectControl:
             "activity": [asdict(event) for event in self.deps.activity(row)],
         }
 
+    def agent_attempt(self, project: str, revision: int, ref: AttemptRef) -> dict[str, object]:
+        return self._attempt_card(self.deps.supervisor.worker_status(project, revision, ref))
+
     def operator(
         self,
         action: str,
@@ -755,6 +752,33 @@ class ProjectControl:
         restart: Callable[[RestartApproval], str],
     ) -> dict[str, object]:
         args = _Args(action, arguments)
+        if action == "agent_permissions":
+            if arguments.keys() != {
+                "id",
+                "expected_revision",
+                "operation_id",
+                "actions",
+                "send_peers",
+            }:
+                raise RelayError(
+                    "invalid_args", "agent permissions require an exact worker and grants"
+                )
+            try:
+                grants = GrantSet(
+                    frozenset(
+                        WorkerAction(wire_text(item)) for item in wire_items(arguments["actions"])
+                    ),
+                    frozenset(map(wire_text, wire_items(arguments["send_peers"]))),
+                )
+            except ValueError as exc:
+                raise RelayError("invalid_args", "invalid managed agent permissions") from exc
+            return save_agent_permissions(
+                self.records,
+                args.text("id"),
+                grants,
+                expected_revision=args.integer("expected_revision", 0, _MAX_REVISION),
+                operation_id=args.message_id("operation_id"),
+            )
         if action == "usage":
             if arguments.keys() != {"worker_ids"}:
                 raise RelayError("invalid_args", "usage requires worker IDs")
@@ -835,7 +859,7 @@ class ProjectControl:
             with self.records.connect() as db:
                 rows = db.execute(
                     "SELECT p.name AS project_id,substr(p.title,1,?) AS title,"
-                    "p.archived,m.repo_alias,m.revision "
+                    "p.archived,p.zone,m.repo_alias,m.revision "
                     "FROM managed_projects m JOIN projects p ON p.name=m.project "
                     "WHERE p.name>? ORDER BY p.name LIMIT ?",
                     (_STATUS_PREVIEW_CHARS, after, limit + 1),
@@ -852,9 +876,14 @@ class ProjectControl:
                         "id": profile.id,
                         "harness": profile.harness,
                         "model": profile.model,
+                        "executable": str(profile.executable),
+                        "account": profile.account,
                         "label": profile.label,
+                        "zone": profile.zone,
+                        "local": profile.local,
                         "scope": profile.scope,
                         "tools": profile.tools,
+                        "keep_alive_s": profile.keep_alive_s,
                     }
                     for profile in config.profiles.values()
                 ]
@@ -866,7 +895,7 @@ class ProjectControl:
                     for alias, path in config.repositories.items()
                 ]
             }
-        if action in {"notes_add", "notes_list", "notes_delete"}:
+        if action in {"notes_add", "notes_add_links", "notes_list", "notes_delete"}:
             return self.deps.extensions.human(
                 "notes", action.removeprefix("notes_"), arguments, self.deps.clock.now()
             )
@@ -895,7 +924,7 @@ class ProjectControl:
             control = ControlAction(action)
         except ValueError as exc:
             raise RelayError("invalid_args", "unknown managed operator action") from exc
-        if control not in _FIELDS or control in {ControlAction.DISPATCH, ControlAction.SET_ACCESS}:
+        if control not in _FIELDS or control is ControlAction.DISPATCH:
             raise RelayError("invalid_args", "unknown managed operator action")
         if control is ControlAction.STATUS and "definitions" in arguments:
             if arguments["definitions"] is not True:
@@ -911,15 +940,18 @@ class ProjectControl:
             except ValueError as exc:
                 raise RelayError("invalid_args", "invalid removed worker slots") from exc
             slug = args.text("project")
-            repo = self._project(slug).spec.repo_alias
-            selection = ControlSelection(control, slug, repo)
+            project_spec = self._project(slug).spec
+            selection = ControlSelection(
+                control, slug, project_spec.repo_alias, zone=project_spec.zone
+            )
             # Operators are authorized for the project even if a replay removed a profile.
             scope = MutationScope(
                 "user",
                 lambda selected: (
                     selected.action is control
                     and selected.project == slug
-                    and selected.repo_alias == repo
+                    and selected.repo_alias == project_spec.repo_alias
+                    and selected.zone == project_spec.zone
                 ),
             )
             return self.dispatch(
@@ -941,40 +973,3 @@ def _worker_page_after(cursor: str | None, revision: int) -> str | None:
     if cursor_revision != str(revision):
         raise RelayError("conflict", "project revision changed; restart pagination")
     return worker
-
-
-def legacy_managed_target(
-    ext: str, action: str, arguments: Mapping[str, object], state_dir: Path
-) -> bool:
-    """Resolve project names from the same records the legacy mutation will address."""
-    board = state_dir / "ext" / "board.db"
-    if ext not in {"board", "notes"} or not board.is_file():
-        return False
-    args = ExtArgs(arguments, set(arguments))
-    project: str | None = None
-    records = ManagedRecords(board)
-    with records.connect() as db:
-        if not board_data.managed_schema(db):
-            return False
-        if ext == "board" and action in {"create_project", "archive_project"}:
-            project = args.optional_text("name")
-        elif ext == "board" and action != "set_access":
-            ticket = args.optional_text("id")
-            if ticket is None:
-                return False
-            found = db.execute("SELECT project FROM tasks WHERE id=?", (ticket,)).fetchone()
-            project = None if found is None else found["project"]
-        elif ext == "notes" and action == "delete":
-            note_id = arguments.get("id")
-            if type(note_id) is not int:
-                return False
-            path = state_dir / "ext" / "notes.db"
-            notes = ManagedRecords(path)
-            with notes.connect() as connection:
-                found = connection.execute(
-                    "SELECT project FROM notes WHERE id=?", (note_id,)
-                ).fetchone()
-                project = None if found is None else found["project"]
-        else:
-            project = args.optional_text("project")
-        return project is not None and board_data.managed_project(db, project)

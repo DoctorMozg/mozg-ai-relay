@@ -1,12 +1,13 @@
 // The mz-relay UI: agents, live traffic, the held queue, a composer and the user's inbox.
+import { AgentGroups, AgentPage } from "./agents.js";
 import { Board } from "./board.js";
 import { DashboardStats } from "./dashboard.js";
 import { DecisionRequests, useDecisionInbox } from "./decisions.js";
 import { createManagedDashboard, ManagedView } from "./managed.js";
+import { AppNavigation } from "./navigation.js";
 import { Notes } from "./notes.js";
 import { html, render, useCallback, useEffect, useRef, useState } from "./preact-htm.module.js";
 import { StatusValue } from "./status.js";
-import { useWorkerUsage, WorkerUsage } from "./usage.js";
 import {
   USER,
   clockTime,
@@ -18,7 +19,7 @@ import {
   mergeInbox,
   viewTabs,
 } from "./view.js";
-import { WorkReport, watchWorkReports } from "./work.js";
+import { watchWorkReports } from "./work.js";
 
 const STATUSES = ["queued", "held", "delivering", "handed_off", "delivered", "fallback", "leased", "acked", "denied", "undeliverable", "expired"];
 const KINDS = ["request", "inform", "reply", "done"];
@@ -41,12 +42,12 @@ async function api(path, body, signal) {
 
 const messageUrl = (m) => `/api/message?source=${encodeURIComponent(m.source)}&id=${encodeURIComponent(m.id)}`;
 
-function Route({ m }) {
-  const name = (who) => (who === USER ? html`<b class="user">you</b>` : who);
+function Route({ m, label }) {
+  const name = (who) => (who === USER ? html`<b class="user">you</b>` : label(who));
   return html`<span class="route">${name(m.source)} → ${name(m.to)}</span>`;
 }
 
-function Body({ m, history = false }) {
+function Body({ m, label, history = false }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
   useEffect(() => {
@@ -58,7 +59,7 @@ function Body({ m, history = false }) {
   return html`
     <div class="detail">
       <dl>
-        ${history && html`<dt>Route</dt><dd><${Route} m=${env} /></dd>
+        ${history && html`<dt>Route</dt><dd><${Route} m=${env} label=${label} /></dd>
           <dt>Status</dt><dd><${StatusValue} status=${detail.status} /></dd>`}
         <dt>kind</dt><dd>${env.kind}</dd>
         <dt>context</dt><dd><code>${env.context_id}</code></dd>
@@ -69,44 +70,7 @@ function Body({ m, history = false }) {
     </div>`;
 }
 
-function Agents({ agents, work, active = true, paused, selected, sectionId }) {
-  const usage = useWorkerUsage(api, agents.map(({ name, usageEpoch }) => ({
-    worker_id: name, usageEpoch,
-  })), active, paused);
-  return html`
-    <section class="panel" id=${sectionId} tabindex=${sectionId ? -1 : null}>
-      <h2>Agents <span class="agent-online-count count">${agents.filter((a) => a.online).length}/${agents.length} online</span></h2>
-      ${selected && !agents.some(({ name }) => name === selected) && html`
-        <p class="muted">Historical agent <code>${selected}</code> is absent from the current roster.</p>`}
-      ${!agents.length && html`<p class="muted">No agents in the current roster.</p>`}
-      <ul class="agents">
-        ${agents.map((agent) => {
-          const { name, online, harness, role, label } = agent;
-          const report = work.reports.get(name);
-          return html`
-            <li key=${name} data-agent=${name} data-online=${online} tabindex="-1">
-              <div class="agent-header">
-                <span class="agent-mark" aria-hidden="true">${name.slice(0, 1).toUpperCase()}</span>
-                <div class="agent-identity">
-                  <div class="row">
-                    <strong class="name">${name}</strong>
-                    <${StatusValue} kind="worker" status=${online ? "online" : "offline"} />
-                  </div>
-                  <div class="agent-meta muted">
-                    <span>${[role, harness].filter(Boolean).join(" · ")}</span>
-                    ${label && html`<span class="tag label-${label}">${label}</span>`}
-                  </div>
-                </div>
-              </div>
-              <${WorkReport} report=${report} online=${online} now=${work.now} />
-              <${WorkerUsage} usage=${usage.get(name)} online=${online} />
-            </li>`;
-        })}
-      </ul>
-    </section>`;
-}
-
-function HeldItem({ m, onDone }) {
+function HeldItem({ m, onDone, label }) {
   const [open, setOpen] = useState(false);
   const [denying, setDenying] = useState(false);
   const [reason, setReason] = useState("");
@@ -125,8 +89,8 @@ function HeldItem({ m, onDone }) {
   return html`
     <li class="held">
       <div class="row">
-        <span>${m.source} <span class="tag label-${m.source_label}">${m.source_label}</span>
-          → ${m.to} <span class="tag label-${m.to_label}">${m.to_label ?? "not in roster"}</span></span>
+        <span>${label(m.source)} <span class="tag label-${m.source_label}">${m.source_label}</span>
+          → ${label(m.to)} <span class="tag label-${m.to_label}">${m.to_label ?? "not in roster"}</span></span>
         <span class="muted">${clockTime(m.time)}</span>
       </div>
       ${!open && html`<p class="preview">${m.preview}</p>`}
@@ -146,20 +110,20 @@ function HeldItem({ m, onDone }) {
     </li>`;
 }
 
-function Held({ held, decisions, onChange, onOpenBoard }) {
+function Held({ held, decisions, onChange, onOpenBoard, label }) {
   const count = held.length + decisions.rows.length;
   return html`
     <section class="panel held-panel" id="held-for-you" tabindex="-1" aria-labelledby="held-heading">
       <h2 id="held-heading">Held for you <span class="count" aria-live="polite">${count}</span></h2>
       ${!count && !decisions.readState.loading && !decisions.readState.error
         && html`<p class="muted">Nothing is waiting for an answer.</p>`}
-      <${DecisionRequests} inbox=${decisions} api=${api} onOpenBoard=${onOpenBoard} />
+      <${DecisionRequests} inbox=${decisions} api=${api} onOpenBoard=${onOpenBoard} label=${label} />
       ${held.length > 0 && html`
-        <ul>${held.map((m) => html`<${HeldItem} key=${`${m.source}/${m.id}`} m=${m} onDone=${onChange} />`)}</ul>`}
+        <ul>${held.map((m) => html`<${HeldItem} key=${`${m.source}/${m.id}`} m=${m} onDone=${onChange} label=${label} />`)}</ul>`}
     </section>`;
 }
 
-function Timeline({ log, agents, history, headingId, openRelay }) {
+function Timeline({ log, agents, history, headingId, openRelay, label }) {
   const [filter, setFilter] = useState({ agent: "", status: "", text: "" });
   const [openKey, setOpenKey] = useState(null);
   const [requestedPage, setPage] = useState(0);
@@ -188,13 +152,13 @@ function Timeline({ log, agents, history, headingId, openRelay }) {
       ${history?.id && html`
         <section id="relay-history-message" class="trace-surface" tabindex="-1" aria-label="Selected historical message">
           <h3>Selected message</h3>
-          <${Body} key=${`${history.source}/${history.id}`} m=${history} history />
+          <${Body} key=${`${history.source}/${history.id}`} m=${history} label=${label} history />
         </section>`}
       ${!openRelay && html`<div class="filters">
         <select aria-label="Agent" value=${filter.agent} onChange=${set("agent")}>
           <option value="">all agents</option>
           <option value=${USER}>you</option>
-          ${agents.map((a) => html`<option value=${a.name}>${a.name}</option>`)}
+          ${agents.map((id) => html`<option value=${id}>${label(id)}</option>`)}
         </select>
         <select aria-label="Status" value=${filter.status} onChange=${set("status")}>
           <option value="">any status</option>
@@ -211,15 +175,15 @@ function Timeline({ log, agents, history, headingId, openRelay }) {
             <li key=${key} class=${open ? "open" : ""}>
               <button class="row plain" aria-expanded=${open} onClick=${() => setOpenKey(open ? null : key)}>
                 <span class="muted time">${clockTime(m.time)}</span>
-                <${Route} m=${m} />
+                <${Route} m=${m} label=${label} />
                 <span class="kind">${m.kind}</span>
                 ${openRelay && html`<span class="preview">${m.preview}</span>`}
                 <${StatusValue} status=${m.status} />
               </button>
               ${open ? html`<div class="trace-surface message-trace">
                 <dl class="trace-stops">
-                  <div><dt>From</dt><dd>${m.source === USER ? "You" : m.source}</dd></div>
-                  <div><dt>To</dt><dd>${m.to === USER ? "You" : m.to}</dd></div>
+                  <div><dt>From</dt><dd>${label(m.source)}</dd></div>
+                  <div><dt>To</dt><dd>${label(m.to)}</dd></div>
                   <div><dt>Message status</dt><dd><${StatusValue} status=${m.status} /></dd></div>
                 </dl>
                 ${m.status === "handed_off" && html`<p class="trace-receipt">Delivery to the agent is still unconfirmed.</p>`}
@@ -238,40 +202,46 @@ function Timeline({ log, agents, history, headingId, openRelay }) {
     </section>`;
 }
 
-function Composer({ agents, replyTo, onClearReply }) {
+function Composer({ agents, replyTo, onClearReply, fixedTo, label }) {
   const [to, setTo] = useState("");
   const [kind, setKind] = useState("request");
   const [body, setBody] = useState("");
   const [note, setNote] = useState(null);
+  const [sending, setSending] = useState(false);
   useEffect(() => {
     if (replyTo) {
       setTo(replyTo.source);
       setKind("reply");
     }
   }, [replyTo]);
-  const target = to || agents[0]?.name || "";
+  const target = fixedTo ?? (to || agents?.[0] || "");
   const send = async (e) => {
     e.preventDefault();
+    if (sending) return;
+    setSending(true);
     const args = { to: target, kind, body };
     if (replyTo) args.in_reply_to = replyTo.id;
     try {
       const sent = await api("/api/send", args);
       setBody("");
-      setNote({ ok: true, text: `sent ${sent.id} to ${target} (${sent.status})` });
-      onClearReply();
+      setNote({ ok: true, text: `Sent to ${label(target)} (${sent.status}).` });
+      onClearReply?.();
     } catch (err) {
       setNote({ ok: false, text: err.message });
+    } finally {
+      setSending(false);
     }
   };
   return html`
     <section class="panel">
-      <h2>Message an agent</h2>
+      <h2>${fixedTo ? `Message ${label(fixedTo)}` : "Message an agent"}</h2>
       <form class="composer" onSubmit=${send}>
         <div class="row">
-          <select aria-label="To" value=${target} onChange=${(e) => setTo(e.target.value)}>
+          ${!fixedTo && html`<select aria-label="To" value=${target} onChange=${(e) => setTo(e.target.value)}>
             ${!target && html`<option value="">No agents available</option>`}
-            ${agents.map((a) => html`<option value=${a.name}>${a.name}</option>`)}
-          </select>
+            ${target && !agents.includes(target) && html`<option value=${target}>${label(target)}</option>`}
+            ${agents.map((id) => html`<option value=${id}>${label(id)}</option>`)}
+          </select>`}
           <select aria-label="Kind" value=${kind} onChange=${(e) => setKind(e.target.value)}>
             ${KINDS.map((k) => html`<option value=${k}>${k}</option>`)}
           </select>
@@ -281,13 +251,13 @@ function Composer({ agents, replyTo, onClearReply }) {
             <button type="button" class="link" onClick=${onClearReply}>clear</button></p>`}
         <textarea aria-label="Message" rows="5" placeholder="Write as yourself; the agent sees it comes from you."
           value=${body} onInput=${(e) => setBody(e.target.value)}></textarea>
-        <button type="submit" disabled=${!target || (!body.trim() && kind !== "done")}>Send</button>
+        <button type="submit" disabled=${sending || !target || (!body.trim() && kind !== "done")}>Send</button>
         ${note && html`<p class=${note.ok ? "muted" : "error"} role="status">${note.text}</p>`}
       </form>
     </section>`;
 }
 
-function Inbox({ inbox, onAck, onReply }) {
+function Inbox({ inbox, onAck, onReply, label }) {
   return html`
     <section class="panel">
       <h2>Your inbox <span class="count" aria-live="polite">${inbox.length}</span></h2>
@@ -295,7 +265,7 @@ function Inbox({ inbox, onAck, onReply }) {
       <ul>
         ${inbox.map((m) => html`
           <li key=${m.id} class="inbox">
-            <div class="row"><span>from <b>${m.source}</b> · ${m.kind}</span><span class="muted">${clockTime(m.time)}</span></div>
+            <div class="row"><span>from <b>${label(m.source)}</b> · ${m.kind}</span><span class="muted">${clockTime(m.time)}</span></div>
             <pre class="body">${m.body}</pre>
             <div class="actions">
               <button onClick=${() => onReply(m)}>Reply</button>
@@ -342,9 +312,10 @@ function DashboardBoard({ tick, onOpenBoard }) {
       ${error && html`<p class="error" role="alert">${error} <button onClick=${() => setRetry((n) => n + 1)}>Retry Board</button></p>`}
       ${projects?.length === 0 && html`<p class="muted">No Board projects yet.</p>`}
       ${projects?.length > 0 && html`<ul class="dashboard-projects">
-        ${projects.map(({ name, title, archived }) => html`
+        ${projects.map(({ name, title, zone, archived }) => html`
           <li key=${name}>
             <button class="link" onClick=${() => onOpenBoard(name)}>${title} (${name})</button>
+            <span class="muted"> · ${zone}</span>
             ${archived && html`<span class="muted"> · archived</span>`}
           </li>`)}
       </ul>`}
@@ -353,6 +324,8 @@ function DashboardBoard({ tick, onOpenBoard }) {
 
 function App() {
   const [model, setModel] = useState(emptyModel);
+  const [directory, setDirectory] = useState([]);
+  const [directoryTick, refreshDirectory] = useState(0);
   const [relayRead, setRelayRead] = useState("loading");
   const [inbox, setInbox] = useState([]);
   const [reports, setReports] = useState(() => new Map());
@@ -366,8 +339,18 @@ function App() {
   const [stateFailure, setStateFailure] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
   const [tab, setTab] = useState("dashboard");
+  const [agentTarget, setAgentTarget] = useState(null);
+  const returningAgent = useRef(null);
   const [statsFilters, setStatsFilters] = useState({ hours: 168, project: "" });
   const [relayTarget, setRelayTarget] = useState(null);
+  useEffect(() => {
+    if (agentTarget || returningAgent.current === null) return;
+    const id = returningAgent.current;
+    returningAgent.current = null;
+    const row = [...document.querySelectorAll("main:not([hidden]) [data-agent]")]
+      .find(({ dataset }) => dataset.agent === id);
+    row?.querySelector(".agent-link")?.focus();
+  }, [agentTarget]);
   useEffect(() => {
     if (tab !== "relay" || !relayTarget) return;
     if (relayTarget.view === "agent") {
@@ -384,6 +367,7 @@ function App() {
   }, [heldJump]);
   const [dashboard] = useState(() => createManagedDashboard({ api }));
   const [boardTarget, setBoardTarget] = useState(null);
+  const [noteTarget, setNoteTarget] = useState(null);
   const [extTick, setExtTick] = useState(0);
   const [boardCommentTick, setBoardCommentTick] = useState(0);
   const [decisionTick, setDecisionTick] = useState(0);
@@ -393,6 +377,16 @@ function App() {
   const timer = useRef(null);
   // The stream handler outlives renders, so it reads the newest model through a ref.
   const latest = useRef(model);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api("/api/agents", undefined, controller.signal).then(({ agents }) => {
+      if (!controller.signal.aborted && Array.isArray(agents)) setDirectory(agents);
+    }, (failure) => {
+      if (!controller.signal.aborted && [401, 403, 404].includes(failure.status)) setDirectory([]);
+    });
+    return () => controller.abort();
+  }, [directoryTick]);
 
   const [stateReader] = useState(() => createRelayStateReader(
     (signal) => api("/api/state", undefined, signal),
@@ -460,7 +454,10 @@ function App() {
         workReports.refresh();
         return;
       }
-      if (result.ext === "managed") workReports.refresh();
+      if (result.ext === "managed") {
+        workReports.refresh();
+        refreshDirectory((value) => value + 1);
+      }
       const unknownAgent = entry.kind === "presence"
         && !result.model.agents.some((agent) => agent.name === entry.agent);
       if (result.refresh || unknownAgent) reloadSoon();
@@ -479,6 +476,7 @@ function App() {
       workReports.refresh();
       refreshDecisions();
       bumpExt();
+      refreshDirectory((value) => value + 1);
       dashboard.handleStreamEvent(event);
     });
     source.addEventListener("relay-error", (e) => setError(JSON.parse(e.data).error.message));
@@ -496,6 +494,7 @@ function App() {
       reload();
       workReports.refresh();
       refreshDecisions();
+      refreshDirectory((value) => value + 1);
       dashboard.handleStreamEvent(event);
     });
     source.onerror = (event) => {
@@ -523,87 +522,115 @@ function App() {
 
   const [relayTab, ...extensionTabs] = viewTabs(model.extensions);
   const tabs = ["dashboard", relayTab, ...extensionTabs];
+  const byId = new Map(directory.map((agent) => [agent.id, agent]));
+  for (const peer of model.agents) {
+    byId.set(peer.name, { id: peer.name, display_name: peer.name, ...peer, ...byId.get(peer.name),
+      online: peer.online ?? byId.get(peer.name)?.online });
+  }
+  const agents = [...byId.values()];
+  const names = new Map();
+  for (const agent of agents) names.set(agent.display_name, (names.get(agent.display_name) ?? 0) + 1);
+  const label = (id) => {
+    if (id === USER) return "You";
+    const agent = byId.get(id);
+    if (!agent) return id;
+    return names.get(agent.display_name) > 1
+      ? `${agent.display_name} · ${agent.team ?? agent.zone}` : agent.display_name;
+  };
+  const openAgent = (id) => setAgentTarget(id);
+  const backFromAgent = () => {
+    returningAgent.current = agentTarget;
+    setAgentTarget(null);
+  };
   const heldCount = model.held.length + decisions.rows.length;
   const openBoard = (projectId, ticketId = null) => {
+    setAgentTarget(null);
     setBoardTarget({ projectId, ticketId });
     setTab("board");
   };
+  const openNote = (projectId, noteId) => {
+    setAgentTarget(null);
+    setNoteTarget({ projectId, noteId });
+    setTab("notes");
+  };
   const showTab = (name) => {
     if (name === "board" && tab !== "board") setBoardTarget(null);
+    if (name === "notes" && tab !== "notes") setNoteTarget(null);
+    setAgentTarget(null);
     setRelayTarget(null);
     setTab(name);
   };
   const openBoardIfEnabled = extensionTabs.includes("board") ? openBoard : null;
+  const openNoteIfEnabled = extensionTabs.includes("notes") ? openNote : null;
   function openStatisticsTarget(target) {
     if (target.view === "board") {
       openBoardIfEnabled?.(target.project, target.ticket);
       return;
     }
+    if (target.view === "agent" && directory.some(({ id }) => id === target.agent)) {
+      openAgent(target.agent);
+      return;
+    }
+    setAgentTarget(null);
     setTab("relay");
     setRelayTarget(target.view === "held" ? null : target);
     if (target.view === "held") setHeldJump((n) => n + 1);
   }
   return html`
-    <header class="app-header">
-      <button class="app-brand plain" onClick=${() => showTab("dashboard")}>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-          <path d="M3 18h5l3-12 3 12h7" stroke-linecap="round" stroke-linejoin="round"></path>
-        </svg>
-        mz-relay
-      </button>
-      <nav class="tabs" aria-label="Views">
-        ${tabs.map((name) => html`
-          <button class=${tab === name ? "active" : ""} aria-pressed=${tab === name} onClick=${() => showTab(name)}>${name}</button>`)}
-      </nav>
-      <div class="header-actions">
-        <span class="stream ${stream}" role="status"
-          title=${model.relay ? `relayd ${model.relay.version} · pid ${model.relay.pid}` : undefined}>${stream}</span>
-        <button class="held-link" onClick=${() => openStatisticsTarget({ view: "held" })}>
-          Held for you <span class="count">${heldCount}</span>
-        </button>
-      </div>
-    </header>
+    <div class="app-shell">
+    <${AppNavigation} tabs=${tabs} tab=${tab} onSelect=${showTab} stream=${stream} relay=${model.relay}
+      onHeld=${() => openStatisticsTarget({ view: "held" })} heldCount=${heldCount} />
+    <div class="app-content">
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${stateFailure && html`<p class="banner error" role="alert">${stateFailure}
       <button type="button" onClick=${() => { setStateFailure(null); reload(); }}>Retry</button>
     </p>`}
-    ${tab === "dashboard" && html`
+    ${agentTarget && html`<${AgentPage} key=${agentTarget} api=${api} id=${agentTarget}
+      seed=${byId.get(agentTarget)} agents=${agents} label=${label} work=${work} liveTick=${directoryTick}
+      backLabel=${tab === "dashboard" ? "Team Status" : "Relay"} onBack=${backFromAgent}
+      messages=${model.log.filter((message) => [message.source, message.to].includes(agentTarget)).slice(-8).reverse()}
+      renderComposer=${(agent) => html`<${Composer} fixedTo=${agent.id} label=${label} />`} />`}
+    ${tab === "dashboard" && !agentTarget && html`
       <main class="wide view-dashboard" aria-labelledby="dashboard-heading">
         <h1 class="view-title" id="dashboard-heading">Dashboard</h1>
-        <${DashboardStats} api=${api} filters=${statsFilters} onChange=${setStatsFilters} open=${openStatisticsTarget} />
-        <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardIfEnabled} relayOverview=${relayRead !== "ready" ? html`
+        <${ManagedView} controller=${dashboard} work=${work} onOpenBoard=${openBoardIfEnabled}
+          onOpenAgent=${openAgent} agentDirectory=${byId} agentLabel=${label} relayOverview=${relayRead !== "ready" ? html`
           <p role="status" class="panel muted">${relayRead === "loading" ? "Loading relay activity…" : "Relay activity is unavailable."}</p>
         ` : html`
           <div class="managed-grid">
-            <${Timeline} log=${model.log} openRelay=${() => showTab("relay")} />
+            <${Timeline} log=${model.log} label=${label} openRelay=${() => showTab("relay")} />
             <div class="managed-context">
-              <${Agents} agents=${model.agents} work=${work} paused=${stream !== "live"} />
+              <${AgentGroups} api=${api} agents=${agents} work=${work} paused=${stream !== "live"} onOpen=${openAgent} />
               ${openBoardIfEnabled && html`<${DashboardBoard} tick=${extTick} onOpenBoard=${openBoardIfEnabled} />`}
             </div>
           </div>`} />
+        <${DashboardStats} api=${api} filters=${statsFilters} onChange=${setStatsFilters} open=${openStatisticsTarget} agentLabel=${label} />
       </main>`}
-    ${tab === "board" && html`
+    ${tab === "board" && !agentTarget && html`
       <main class="wide view-board" aria-labelledby="board-heading">
         <h1 class="view-title" id="board-heading">Board</h1>
-        <${Board} api=${api} agents=${model.agents} tick=${extTick} commentTick=${boardCommentTick} target=${boardTarget} /></main>`}
-    ${tab === "notes" && html`<main class="wide view-notes" aria-labelledby="notes-heading">
+        <${Board} api=${api} agents=${model.agents} tick=${extTick} commentTick=${boardCommentTick}
+          target=${boardTarget} onOpenNote=${openNoteIfEnabled} /></main>`}
+    ${tab === "notes" && !agentTarget && html`<main class="wide view-notes" aria-labelledby="notes-heading">
       <h1 class="view-title" id="notes-heading">Notes</h1>
-      <${Notes} api=${api} tick=${extTick} /></main>`}
-    <main class="relay-view" aria-labelledby="relay-heading" hidden=${tab !== "relay"}>
+      <${Notes} api=${api} tick=${extTick} agentLabel=${label} target=${noteTarget} onOpenTicket=${openBoardIfEnabled} /></main>`}
+    <main class="relay-view" aria-labelledby="relay-heading" hidden=${tab !== "relay" || Boolean(agentTarget)}>
       <h1 class="view-title" id="relay-heading">Relay</h1>
-      <${Timeline} log=${model.log} agents=${model.agents} headingId="relay-messages"
+      <${Timeline} log=${model.log} agents=${[...byId.keys()]} label=${label} headingId="relay-messages"
         history=${relayTarget?.view === "relay" ? relayTarget : null} />
       <div class="col relay-roster">
-        <${Agents} agents=${model.agents} work=${work} active=${tab === "relay"} paused=${stream !== "live"}
-          sectionId="relay-agents" selected=${relayTarget?.view === "agent" ? relayTarget.agent : null} />
+        <${AgentGroups} api=${api} agents=${agents} work=${work} active=${tab === "relay" && !agentTarget} paused=${stream !== "live"}
+          onOpen=${openAgent} sectionId="relay-agents" selected=${relayTarget?.view === "agent" ? relayTarget.agent : null} />
         <${Held} held=${model.held} decisions=${decisions} onChange=${reload}
-          onOpenBoard=${openBoardIfEnabled} />
+          onOpenBoard=${openBoardIfEnabled} label=${label} />
       </div>
       <div class="col relay-actions">
-        <${Composer} agents=${model.agents} replyTo=${replyTo} onClearReply=${() => setReplyTo(null)} />
-        <${Inbox} inbox=${inbox} onAck=${ack} onReply=${setReplyTo} />
+        <${Composer} agents=${[...byId.keys()]} label=${label} replyTo=${replyTo} onClearReply=${() => setReplyTo(null)} />
+        <${Inbox} inbox=${inbox} onAck=${ack} onReply=${setReplyTo} label=${label} />
       </div>
-    </main>`;
+    </main>
+    </div>
+    </div>`;
 }
 
 const root = document.getElementById("app");

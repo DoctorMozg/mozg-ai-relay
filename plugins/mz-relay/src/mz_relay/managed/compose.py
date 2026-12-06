@@ -26,10 +26,10 @@ from mz_relay.managed.control import ControlDeps, ProjectControl
 from mz_relay.managed.driver import DeliveryAcceptance, DriverEvent, DriverRegistry
 from mz_relay.managed.inbox_wake import ManagedInboxWake
 from mz_relay.managed.keeper_client import KeeperClient, KeeperError, KeeperPhase, KeeperStatus
-from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
+from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed, project_record
 from mz_relay.managed.schedule_runtime import ScheduleRuntime
 from mz_relay.managed.supervisor import ManagedSupervisor, SupervisorDeps
-from mz_relay.managed.team_data import CurrentAttempt, pool_allows_work
+from mz_relay.managed.team_data import CurrentAttempt, pool_allows_work, worker_record
 from mz_relay.managed.usage_view import UsageCard, UsageObservation, usage_cards
 from mz_relay.paths import Paths
 from mz_relay.roster import MANAGED_PREFIX, AgentSpec, Harness, RosterCache
@@ -287,6 +287,14 @@ class ManagedRuntime:
     def _check_handoff(
         self, db: sqlite3.Connection, ref: AttemptRef, prepared: PreparedLaunch | None
     ) -> None:
+        if prepared is not None:
+            member = worker_record(db, ref.worker_id)
+            desired = None if member is None else project_record(db, member.project)
+            if member is None or member.spec is None or desired is None:
+                raise RelayError("conflict", "managed worker is no longer desired")
+            if prepared.request.profile.zone != desired.spec.zone:
+                raise RelayError("conflict", "prepared launch is outside the project zone")
+            self.config().resolve_profile(member.spec, zone=desired.spec.zone)
         self.control.board_wakes.check_handoff(db, ref)
         self.schedules.check_handoff(db, ref)
         self.inbox_wake.check_handoff(db, ref, prepared)
@@ -299,12 +307,16 @@ class ManagedRuntime:
 
     @classmethod
     def open(cls, deps: ManagedDeps) -> ManagedRuntime | None:
-        if load_managed_config(deps.paths) is None:
-            if (deps.paths.state_dir / RESTORE_INTENT).exists():
+        config = load_managed_config(deps.paths)
+        restore_pending = (deps.paths.state_dir / RESTORE_INTENT).exists()
+        if config is None:
+            if restore_pending:
                 raise ManagedConfigError("managed configuration is required to recover a restore")
             return None
         missing = {"board", "notes"} - set(deps.extensions.names())
         if missing:
+            if not (config.repositories or config.profiles or restore_pending):
+                return None
             raise ManagedConfigError(
                 f"managed mode requires extensions: {', '.join(sorted(missing))}"
             )
@@ -337,7 +349,10 @@ class ManagedRuntime:
 
     def _set_credential(self, ref: AttemptRef, credential: str) -> None:
         with self.project_lock:
-            self.identity.set_credential(ref, credential)
+            keeper = self.keeper(ref)
+            with keeper.open_directory() as directory:
+                launch = keeper.read_launch(directory)
+            self.identity.set_credential(ref, credential, zone=launch.profile.zone)
 
     def attest(self, ref: AttemptRef, token: str, connection_id: int) -> None:
         current = self._epochs.get(ref.worker_id)
@@ -510,7 +525,11 @@ class ManagedRuntime:
                 selection.action is ControlAction.POOL_SCALE
                 and selection.project == project
                 and selection.repo_alias in config.repositories
-                and selection.profile_ids <= config.profiles.keys()
+                and all(
+                    (profile := config.profiles.get(profile_id)) is not None
+                    and profile.zone == selection.zone
+                    for profile_id in selection.profile_ids
+                )
             ),
         )
         for key in keys:

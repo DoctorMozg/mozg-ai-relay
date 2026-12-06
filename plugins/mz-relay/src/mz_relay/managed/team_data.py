@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
 from mz_relay.errors import RelayError
-from mz_relay.ext.board_admin import write_grant
+from mz_relay.ext import board_data
 from mz_relay.ids import new_id
 from mz_relay.managed.contracts import (
     AttemptRef,
@@ -55,20 +56,15 @@ TEAM_SCHEMA = (
         spawn_attempt TEXT REFERENCES managed_attempts(attempt_id))""",
 )
 
-_WORKER_SELECT = """
-    SELECT w.*, COALESCE(g.access, p.default_access) AS board_access
-    FROM managed_workers w JOIN projects p ON p.name = w.project
-    LEFT JOIN grants g ON g.project = w.project AND g.agent = w.worker_id"""
+_WORKER_SELECT = "SELECT w.* FROM managed_workers w"
 
 EFFECTIVE_WORKER_SELECT = """
     SELECT w.worker_id, w.project, w.slot_key,
            COALESCE(w.profile_id, s.profile_id) AS profile_id,
            COALESCE(w.launch_spec, s.launch_spec) AS launch_spec,
-           COALESCE(w.limits, s.limits) AS limits,
-           COALESCE(g.access, p.default_access) AS board_access
-    FROM managed_workers w JOIN projects p ON p.name = w.project
-    LEFT JOIN managed_pool_workers s ON s.worker_id = w.worker_id
-    LEFT JOIN grants g ON g.project = w.project AND g.agent = w.worker_id"""
+           COALESCE(w.limits, s.limits) AS limits
+    FROM managed_workers w
+    LEFT JOIN managed_pool_workers s ON s.worker_id = w.worker_id"""
 
 
 @dataclass(frozen=True)
@@ -142,18 +138,11 @@ def _limits(grants: GrantSet) -> _Limits:
     return {"actions": sorted(grants.actions), "send_peers": sorted(grants.send_peers)}
 
 
-def _board_access(grants: GrantSet) -> str:
-    if grants.board_write:
-        return "write"
-    return "read" if grants.board_read else "none"
-
-
 def canonical_worker(worker: WorkerSpec) -> object:
     return (
         worker.slot_key,
         worker.profile_id,
         _launch(worker),
-        _board_access(worker.grants),
         _limits(worker.grants),
     )
 
@@ -164,15 +153,12 @@ def _worker(row: sqlite3.Row) -> ManagedWorker:
         return ManagedWorker(project, worker_id, slot, None)
     launch = cast(_LaunchData, json.loads(row["launch_spec"]))
     limits = cast(_Limits, json.loads(row["limits"]))
-    access = row["board_access"]
     spec = WorkerSpec(
         slot,
         Harness(launch["harness"]),
         row["profile_id"],
         launch["role"],
         GrantSet(
-            access in ("read", "write"),
-            access == "write",
             frozenset(WorkerAction(action) for action in limits["actions"]),
             frozenset(limits["send_peers"]),
         ),
@@ -216,7 +202,7 @@ def pool_allows_work(db: sqlite3.Connection, worker_id: str) -> bool:
 
 
 def team_records(db: sqlite3.Connection, project: str) -> tuple[ManagedWorker, ...]:
-    """Read desired workers with their configured board grants."""
+    """Read the project's desired workers."""
     return tuple(
         _worker(row)
         for row in db.execute(
@@ -248,10 +234,8 @@ def save_workers(
     db: sqlite3.Connection,
     project: str,
     workers: tuple[WorkerSpec, ...],
-    *,
-    preserve_board_grants_for: frozenset[str] = frozenset(),
 ) -> None:
-    """Replace desired slots and update grants in the caller's write transaction."""
+    """Replace desired slots in the caller's write transaction."""
     desired = {worker.slot_key: worker for worker in workers}
     identities: dict[str, str] = {}
     rows = db.execute(
@@ -283,8 +267,12 @@ def save_workers(
                 "WHERE worker_id = ?",
                 (worker_id,),
             )
-            # A revoked identity must stay denied even when board defaults grant access.
-            write_grant(db, project, worker_id, "none")
+        if row["limits"] is not None and (
+            worker is None or WorkerAction.CLAIM not in worker.grants.actions
+        ):
+            previous = cast(_Limits, json.loads(row["limits"]))
+            if WorkerAction.CLAIM in previous["actions"]:
+                _retire_worker_claims(db, project, worker_id)
 
     for worker in workers:
         worker_id = identities.get(worker.slot_key)
@@ -303,6 +291,43 @@ def save_workers(
                 worker_id,
             ),
         )
-        # An untouched worker's effective access may come from the project default.
-        if worker.slot_key not in preserve_board_grants_for:
-            write_grant(db, project, worker_id, _board_access(worker.grants))
+
+
+def save_worker_grants(db: sqlite3.Connection, worker: ManagedWorker, grants: GrantSet) -> None:
+    if not db.in_transaction or worker.spec is None:
+        raise ValueError("updating permissions requires a defined worker and a transaction")
+    limits = json.dumps(_limits(grants))
+    if db.execute(
+        "UPDATE managed_pool_workers SET limits=? WHERE worker_id=?", (limits, worker.worker_id)
+    ).rowcount:
+        db.execute(
+            """INSERT INTO managed_pool_grants(worker_id,limits) VALUES (?,?)
+               ON CONFLICT(worker_id) DO UPDATE SET limits=excluded.limits""",
+            (worker.worker_id, limits),
+        )
+    else:
+        db.execute(
+            "UPDATE managed_workers SET limits=? WHERE worker_id=?", (limits, worker.worker_id)
+        )
+    if WorkerAction.CLAIM in worker.spec.grants.actions - grants.actions:
+        _retire_worker_claims(db, worker.project, worker.worker_id)
+
+
+def _retire_worker_claims(db: sqlite3.Connection, project: str, worker_id: str) -> None:
+    now = time.time()
+    rows = db.execute(
+        "SELECT id,state FROM tasks WHERE project=? AND assignee=? "
+        "AND attempt_id IS NOT NULL AND state IN ('in_progress','review')",
+        (project, worker_id),
+    ).fetchall()
+    for row in rows:
+        in_review = row["state"] == "review"
+        board_data.set_state(
+            db, row["id"], "review" if in_review else "open", now, keep_assignee=in_review
+        )
+        board_data.add_event(db, row["id"], now, "user", "claim_revoked")
+    db.execute(
+        "UPDATE tasks SET designated_worker=NULL,version=version+1 WHERE project=? "
+        "AND designated_worker=? AND state IN ('open','in_progress','review')",
+        (project, worker_id),
+    )

@@ -6,13 +6,13 @@ import { FAKE_TOKEN } from "../testing/fake_relayd.ts";
 import { type OcPlugin, OcRig, sessionEvent } from "../testing/fake_opencode.ts";
 import { type RigOptions, TEST_TIMEOUT, useRig } from "../testing/rig.ts";
 import { AdapterClient, countLines, delay, exchange, waitUntil } from "../testing/support.ts";
-import { MzRelayPlugin } from "./mz_relay.ts";
+import adapter from "./mz_relay.ts";
 
 const SECRET_WORDS = "zebra-quartz-4471";
 
 // Every test here starts from a plugin whose adapter socket already accepts.
 const startRig = useRig(async (opts?: RigOptions) => {
-  const rig = await OcRig.start(MzRelayPlugin as unknown as OcPlugin, opts);
+  const rig = await OcRig.start(adapter.server as OcPlugin, opts);
   try {
     await rig.listening();
   } catch (err) {

@@ -347,6 +347,9 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
     keep_alive = profile.get("keep_alive_s", DEFAULT_KEEP_ALIVE_S)
     if not isinstance(keep_alive, int | float) or isinstance(keep_alive, bool):
         raise ValueError("invalid keeper keep_alive_s")
+    local = profile["local"]
+    if not isinstance(local, bool):
+        raise ValueError("invalid keeper local profile setting")
     warnings = tuple(
         ResourceWarning(wire_text(item["reference"]), wire_text(item["reason"]))
         for item in map(wire_object, wire_items(resources["warnings"]))
@@ -364,6 +367,8 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
             tools=ToolMode(wire_text(profile["tools"])),
             scope=ProfileScope(wire_text(profile["scope"])),
             keep_alive_s=keep_alive,
+            zone=wire_text(profile["zone"]),
+            local=local,
         ),
         workspace=PreparedWorkspace(
             path=Path(wire_text(ws["path"])),

@@ -28,7 +28,13 @@ NAME_VARIABLES = ("CLAUDE_PLUGIN_OPTION_RELAY_NAME", "MZ_RELAY_NAME")
 MANAGED_AUTH_FILE = "MZ_RELAY_MANAGED_AUTH_FILE"
 ORCHESTRATOR_AUTH_FILE = "MZ_RELAY_ORCHESTRATOR_AUTH_FILE"
 PLANNER_TOOLS = frozenset(
-    {"board_planner_notices", "board_planner_ack", "board_planner_edit", "board_planner_handoff"}
+    {
+        "board_planner_notices",
+        "board_planner_ack",
+        "board_planner_edit",
+        "board_planner_handoff",
+        "board_planner_review",
+    }
 )
 CODEX_RECONNECT_FILE = "MZ_RELAY_CODEX_RECONNECT_FILE"
 MAX_PROOF = 4096

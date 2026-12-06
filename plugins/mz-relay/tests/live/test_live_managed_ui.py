@@ -527,7 +527,12 @@ def signed_in(files: ManagedFiles, env: Mapping[str, str], binary: str) -> Itera
 
 def create_project(ui: Session, project: str = "team", title: str = "Team") -> None:
     ui.action(
-        "create", slug=project, title=title, repo_alias="local", operation_id=f"create-{project}"
+        "create",
+        slug=project,
+        title=title,
+        repo_alias="local",
+        zone="personal",
+        operation_id=f"create-{project}",
     )
 
 
@@ -580,8 +585,6 @@ def editor_workers() -> dict[str, dict[str, object]]:
             "profile_id": "local-builder",
             "role": "Build the feature",
             "grants": {
-                "board_read": True,
-                "board_write": True,
                 "actions": ["claim", "update"],
                 "send_peers": ["alice"],
             },
@@ -596,8 +599,6 @@ def editor_workers() -> dict[str, dict[str, object]]:
             "profile_id": "codex",
             "role": "Review the feature",
             "grants": {
-                "board_read": True,
-                "board_write": True,
                 "actions": ["review"],
                 "send_peers": [],
             },
@@ -639,7 +640,7 @@ def editor_create(ui: Session, files: ManagedFiles, project: str) -> None:
     ui.fill_editor("Harness", "opencode")
     ui.fill_editor("Profile", "local-builder")
     ui.fill_editor("Role", "Initial builder")
-    for grant in ("Board read", "Board write", "Claim", "Update"):
+    for grant in ("Claim", "Update"):
         ui.check(grant)
     ui.fill_editor("Send peers", "alice")
     ui.fill_editor("Workspace mode", "worktree")
@@ -1125,6 +1126,7 @@ def test_signed_in_backend_authorizes_aliases_and_replays_writes(
             "slug": "team",
             "title": "Team",
             "repo_alias": "local",
+            "zone": "personal",
             "operation_id": "create-team",
         }
         assert ui.request("/api/managed", signed_in=False)["status"] == 401
@@ -1214,6 +1216,7 @@ def test_signed_in_backend_authorizes_aliases_and_replays_writes(
         )
         ui.fill("Project name", "from-ui", within=".managed")
         ui.fill("Project title", "Created from browser", within=".managed")
+        ui.fill("Trust zone", "personal", within=".managed")
         ui.fill("Repository", "local", within=".managed")
         ui.click("^Create project$", within=".managed")
         ui.until(

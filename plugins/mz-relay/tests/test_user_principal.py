@@ -213,7 +213,7 @@ class TestRoster:
     def test_an_agent_named_user_is_refused(self) -> None:
         raw = (
             'version = 1\n[agents.user]\nharness = "opencode"\nlabel = "personal"\n'
-            'role = "x"\ndescription = "y"\n'
+            'zone = "personal"\nrole = "x"\ndescription = "y"\n'
         )
 
         with pytest.raises(RosterError, match="reserved"):

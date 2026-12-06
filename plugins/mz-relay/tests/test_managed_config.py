@@ -54,6 +54,7 @@ executable = "{executable}"
 account = "personal"
 model = "model-a"
 label = "personal"
+zone = "personal"
 environment = ["PATH"]
 tools = "read_only"
 scope = "workspace"
@@ -64,6 +65,8 @@ executable = "{executable}"
 account = "work"
 model = "model-b"
 label = "corporate"
+zone = "company-b"
+local = true
 tools = "full"
 scope = "workspace"
 
@@ -80,6 +83,15 @@ actions = ["create", "team_save", "start", "status", "dispatch"]
 
 def test_missing_config_disables_managed_mode(paths: Paths) -> None:
     assert load_managed_config(paths) is None
+
+
+def test_resolve_profile_requires_the_project_zone(paths: Paths, config_file: Path) -> None:
+    config = load_managed_config(paths)
+    assert config is not None
+    worker = WorkerSpec("review", Harness.CODEX, "primary", "Reviewer")
+    assert config.resolve_profile(worker, zone="personal").zone == "personal"
+    with pytest.raises(ManagedConfigError, match="zone"):
+        config.resolve_profile(worker, zone="company-b")
 
 
 @pytest.mark.parametrize("kind", ["public", "symlink", "fifo", "directory", "foreign-owner"])
@@ -122,6 +134,9 @@ def test_unsafe_owner_files(
         ('model = "model-a"', "model = " + "9" * 5000, "TOML"),
         ('model = "model-a"', "model = " + "[" * 1500 + "0" + "]" * 1500, "TOML"),
         ('model = "model-a"', "model = 3", "model"),
+        ('zone = "personal"', "", "zone"),
+        ('zone = "personal"', 'zone = "Company A"', "zone"),
+        ("local = true", 'local = "true"', "local"),
         ('tools = "read_only"', 'tools = "unrestricted"', "tools"),
         ('environment = ["PATH"]', 'environment = ["SECRET=value"]', "environment"),
         (
@@ -160,16 +175,21 @@ def test_duplicate_proof_cannot_cross_authority_boundaries(paths: Paths, config_
 def test_local_aliases_and_harnesses(paths: Paths, config_file: Path) -> None:
     config = load_managed_config(paths)
     assert config is not None
-    assert config.resolve_repository(ProjectSpec("demo-a", "Demo", "main")) == config_file.parent
+    assert (
+        config.resolve_repository(ProjectSpec("demo-a", "Demo", "main", "personal"))
+        == config_file.parent
+    )
     with pytest.raises(ManagedConfigError, match="repository"):
-        config.resolve_repository(ProjectSpec("demo-a", "Demo", "missing"))
+        config.resolve_repository(ProjectSpec("demo-a", "Demo", "missing", "personal"))
     worker = WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer")
-    assert config.resolve_profile(worker).model == "model-a"
-    assert config.resolve_profile(replace(worker, profile_id="secondary")).account == "work"
+    primary = config.resolve_profile(worker, zone="personal")
+    assert (primary.model, primary.zone, primary.local) == ("model-a", "personal", False)
+    secondary = config.resolve_profile(replace(worker, profile_id="secondary"), zone="company-b")
+    assert (secondary.account, secondary.zone, secondary.local) == ("work", "company-b", True)
     with pytest.raises(ManagedConfigError, match="profile"):
-        config.resolve_profile(replace(worker, profile_id="missing"))
+        config.resolve_profile(replace(worker, profile_id="missing"), zone="personal")
     with pytest.raises(ManagedConfigError, match="harness"):
-        config.resolve_profile(replace(worker, harness=Harness.PI))
+        config.resolve_profile(replace(worker, harness=Harness.PI), zone="personal")
 
 
 @pytest.mark.parametrize("resource", ["executable", "repository"])
@@ -188,10 +208,12 @@ def test_unavailable_resource_preserves_operator_access(
     assert authorized is not None
     if resource == "executable":
         with pytest.raises(ManagedConfigError, match=resource):
-            authorized.resolve_profile(WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer"))
+            authorized.resolve_profile(
+                WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer"), zone="personal"
+            )
     else:
         with pytest.raises(ManagedConfigError, match=resource):
-            authorized.resolve_repository(ProjectSpec("demo-a", "Demo", "main"))
+            authorized.resolve_repository(ProjectSpec("demo-a", "Demo", "main", "personal"))
 
 
 def test_broken_external_alias_preserves_operator_access(paths: Paths, config_file: Path) -> None:
@@ -211,30 +233,28 @@ def test_broken_external_alias_preserves_operator_access(paths: Paths, config_fi
     config = load_managed_config(paths)
     assert config is not None
     worker = WorkerSpec("reviewer", Harness.CODEX, "primary", "reviewer")
-    assert config.resolve_profile(worker).executable == executable
+    assert config.resolve_profile(worker, zone="personal").executable == executable
 
     alias.unlink()
     authorized = config.authorize_operator(OPERATOR_PROOF)
     assert authorized is not None
     with pytest.raises(ManagedConfigError, match="executable"):
-        authorized.resolve_profile(worker)
+        authorized.resolve_profile(worker, zone="personal")
 
     alias.touch(mode=0o700)
     authorized = config.authorize_operator(OPERATOR_PROOF)
     assert authorized is not None
     with pytest.raises(ManagedConfigError, match="executable root"):
-        authorized.resolve_profile(worker)
+        authorized.resolve_profile(worker, zone="personal")
 
 
 def test_spec_rejects_invalid_identifiers_and_defaults_to_no_grants() -> None:
     with pytest.raises(ValueError, match="slug"):
-        ProjectSpec("../board", "Title", "main")
+        ProjectSpec("../board", "Title", "main", "personal")
     with pytest.raises(ValueError, match="base_ref"):
         WorkspaceSpec(WorkspaceMode.CURRENT, "main")
     worker = WorkerSpec("reviewer", Harness.CODEX, "primary", "orchestrator")
     assert worker.grants == GrantSet()
-    assert not worker.grants.board_read
-    assert not worker.grants.board_write
     assert not worker.grants.actions
     assert not worker.grants.send_peers
     assert AttemptRef.fresh("mzr-reviewer") != AttemptRef.fresh("mzr-reviewer")
@@ -250,11 +270,13 @@ version = 1
 harness = "pi"
 role = "reviewer"
 label = "local"
+zone = "personal"
 description = "Planner"
 [agents.impostor]
 harness = "pi"
 role = "orchestrator"
 label = "local"
+zone = "personal"
 description = "Impostor"
 """,
         pw_home=paths.pw_home,
@@ -264,11 +286,14 @@ description = "Impostor"
     registration = Registration(
         "relay-token", "planner", Harness.PI, "mcp", None, None, 1, 0.0, 0.0, True
     )
-    request = ControlSelection(ControlAction.CREATE, "demo-one", "main", frozenset({"primary"}))
+    request = ControlSelection(
+        ControlAction.CREATE, "demo-one", "main", frozenset({"primary"}), zone="personal"
+    )
     assert config.authorize_orchestrator(registration, roster, request, ORCHESTRATOR_PROOF)
     for wrong in (
         replace(request, project="other"),
         replace(request, repo_alias="missing"),
+        replace(request, zone="company-b"),
         replace(request, profile_ids=frozenset({"primary", "secondary"})),
         replace(request, action=ControlAction.RESTART),
     ):

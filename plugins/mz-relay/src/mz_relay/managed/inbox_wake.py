@@ -11,6 +11,7 @@ from typing import cast
 
 from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
+from mz_relay.ext import board_watchers
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import new_id
 from mz_relay.managed.attempts import PreparedLaunch
@@ -21,7 +22,7 @@ from mz_relay.managed.records import ManagedProject, MutationScope, project_reco
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
 from mz_relay.managed.team_data import current_attempt, worker_record
 from mz_relay.managed.workspace import WorkspaceRequest, verify_prepared_workspace
-from mz_relay.roster import USER_NAME, Roster
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, USER_NAME, Roster
 
 log = logging.getLogger(__name__)
 _BATCH = 8
@@ -76,10 +77,22 @@ class ManagedInboxWake:
             changed = self._admit(worker, config, roster) or changed
         return changed
 
-    def _authorized_mail(self, roster: Roster, worker: str, now: float) -> dict[MessageKey, Status]:
+    def _authorized_mail(
+        self, db: sqlite3.Connection, roster: Roster, worker: str, now: float
+    ) -> dict[MessageKey, Status]:
         allowed = {}
         for key, status in self.deps.store.managed_wake_mail(worker, now).items():
-            source, _ = key
+            source, identity = key
+            if source == BOARD_SIGNAL_SOURCE:
+                row = self.deps.store.get(source, identity)
+                target = roster.agents.get(worker)
+                if (
+                    row is not None
+                    and target is not None
+                    and board_watchers.admits(db, target, row.envelope.body)
+                ):
+                    allowed[key] = status
+                continue
             caller = roster.agents.get(source)
             if roster.allows_inbound(worker, source) and (
                 source == USER_NAME or (caller is not None and worker in caller.may_send_to)
@@ -89,12 +102,11 @@ class ManagedInboxWake:
 
     def _admit(self, worker: str, config: ManagedConfig, roster: Roster) -> bool:
         now = self.deps.clock.now()
-        mail = self._authorized_mail(roster, worker, now)
-        eligible = {key for key, status in mail.items() if status in _PICKUP}
-        if not eligible:
-            return False
-
         with self.deps.records.connect() as db, transaction(db):
+            mail = self._authorized_mail(db, roster, worker, now)
+            eligible = {key for key, status in mail.items() if status in _PICKUP}
+            if not eligible:
+                return False
             row = db.execute(
                 "SELECT * FROM managed_inbox_wakes WHERE worker_id=?", (worker,)
             ).fetchone()
@@ -128,12 +140,13 @@ class ManagedInboxWake:
             try:
                 desired, spec = self._target(db, config, project, worker)
                 config.resolve_repository(desired.spec)
-                config.resolve_profile(spec)
+                config.resolve_profile(spec, zone=desired.spec.zone)
                 target = ControlSelection(
                     ControlAction.START,
                     project,
                     desired.spec.repo_alias,
                     frozenset({spec.profile_id}),
+                    zone=desired.spec.zone,
                 )
                 scope = MutationScope(USER_NAME, lambda selection: selection == target)
                 self.deps.supervisor.start_worker(
@@ -202,13 +215,13 @@ class ManagedInboxWake:
         if project is None:
             raise RelayError("conflict", "managed inbox wake no longer has a configured worker")
         desired, spec = self._target(db, config, project, ref.worker_id)
-        mail = self._authorized_mail(roster, ref.worker_id, self.deps.clock.now())
+        mail = self._authorized_mail(db, roster, ref.worker_id, self.deps.clock.now())
         if not any(mail.get(key) in _PICKUP for key in _keys(row["admitted"])):
             raise RelayError("conflict", "managed inbox wake no longer has admitted mail")
 
         if prepared is None or prepared.request.attempt != ref:
             raise RelayError("conflict", "managed inbox wake has no exact prepared launch")
-        profile = config.resolve_profile(spec)
+        profile = config.resolve_profile(spec, zone=desired.spec.zone)
         workspace_request = WorkspaceRequest(
             config.resolve_repository(desired.spec),
             spec.workspace,

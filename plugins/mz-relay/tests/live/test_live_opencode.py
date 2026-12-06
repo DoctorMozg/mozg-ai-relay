@@ -47,18 +47,17 @@ ROSTER = (
     """\
 version = 1
 
-[policy]
-hold_corporate_to_personal = false
-
 [agents.architect]
 harness = "pi"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Plans the work; a test client with tools only."
 
 [agents.helper]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "helper"
 description = "Answers questions about the project."
 tools = "read_only"
@@ -197,9 +196,7 @@ def test_opencode_gets_peer_messages_in_its_main_session_under_the_peer_agent(
         )
         assert online, f"helper never came online: {relayd_status(paths.socket)}"
         main = cli.main_session()
-        architect = stack.enter_context(
-            Architect(paths.socket, project, harness="pi", target="helper")
-        )
+        architect = stack.enter_context(Architect(paths, project, harness="pi", target="helper"))
 
         # (b) a read_only peer message runs under mz-relay-peer and cannot write
         gate = project / f"gate-{nonce}.txt"

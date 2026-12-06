@@ -21,6 +21,7 @@ function archiveBytes(content) {
 }
 
 const nonempty = (value) => typeof value === "string" && value.trim().length > 0;
+const validZone = (value) => typeof value === "string" && /^[a-z][a-z0-9-]{0,31}$/.test(value);
 const relayId = (value) => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/.test(value);
 const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -36,7 +37,7 @@ async function exportedGit(download, receipt) {
   const checksum = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
   if (checksum !== download.archive_sha256) throw unreadableReceipt();
   const manifest = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  if (manifest?.version !== 1 || !record(manifest.git)
+  if (manifest?.version !== 2 || !record(manifest.git) || !validZone(manifest.project?.zone)
     || manifest.project?.slug !== receipt.project_id || manifest.project.revision !== receipt.revision) {
     throw unreadableReceipt();
   }
@@ -242,20 +243,21 @@ export function createManagedControls({ api, newId = () => crypto.randomUUID() }
       const write = writes.get(project())?.get(state.action);
       return write?.error ? execute(write.operation) : null;
     },
-    create({ slug, title, repo_alias }) {
+    create({ slug, title, repo_alias, zone }) {
       if (state.pending) return null;
       if (!state.catalog?.repositories.some(({ alias }) => alias === repo_alias)) {
         return validate("Choose an authorized repository.");
       }
-      return send("create", { slug, title, repo_alias });
+      if (!validZone(zone)) return validate("Enter a valid trust zone.");
+      return send("create", { slug, title, repo_alias, zone });
     },
     saveTeam(workers, revision = savedRevision, { id, saved } = {}) {
       if (!project() || revision == null || state.pending) return null;
       const slots = new Set();
       for (const worker of workers) {
-        if (!state.catalog?.profiles.some(({ id, harness }) =>
-          id === worker.profile_id && harness === worker.harness)) {
-          return validate("Choose an authorized profile for each worker’s harness.");
+        if (!state.catalog?.profiles.some(({ id, harness, zone }) =>
+          id === worker.profile_id && harness === worker.harness && zone === context.snapshot?.zone)) {
+          return validate("Choose a profile in this project’s zone for each worker.");
         }
         if (!/^[a-z][a-z0-9-]{0,31}$/.test(worker.slot_key) || !worker.role.trim()
           || slots.has(worker.slot_key)) return validate("Use a unique slot and role for every worker.");
@@ -350,7 +352,7 @@ function Check({ label, checked, onChange }) {
 const WORKER_ACTIONS = ["claim", "update", "review", "note"];
 const BLANK_WORKER = {
   slot_key: "", harness: "", profile_id: "", role: "",
-  grants: { board_read: false, board_write: false, actions: [], send_peers: [] },
+  grants: { actions: [], send_peers: [] },
   workspace: { mode: "current", base_ref: null }, guides: [], skills: [], initial_prompt: "",
 };
 
@@ -386,9 +388,7 @@ function WorkerEditor({ worker, profiles, disabled, onChange, onRemove }) {
           options=${[choice("", "Choose profile"), ...aliases.map((profile) => choice(profile.id))]} required />
         <${Field} label="Role" value=${worker.role} onChange=${edit("role")} required />
       </div>
-      <div class="managed-checks" role="group" aria-label="Grants">
-        <${Check} label="Board read" checked=${worker.grants.board_read} onChange=${grant("board_read")} />
-        <${Check} label="Board write" checked=${worker.grants.board_write} onChange=${grant("board_write")} />
+      <div class="managed-checks" role="group" aria-label="Worker actions">
         ${WORKER_ACTIONS.map((action) => html`<${Check} key=${action}
           label=${action[0].toUpperCase() + action.slice(1)} checked=${worker.grants.actions.includes(action)}
           onChange=${(checked) => grant("actions")(WORKER_ACTIONS.filter((name) =>
@@ -419,7 +419,7 @@ function WorkerEditor({ worker, profiles, disabled, onChange, onRemove }) {
 }
 
 function CreateProject({ controls, state, onCreated }) {
-  const [form, setForm] = useState({ slug: "", title: "", repo_alias: "" });
+  const [form, setForm] = useState({ slug: "", title: "", repo_alias: "", zone: "" });
   const edit = (field) => (value) => setForm((previous) => ({ ...previous, [field]: value }));
   async function submit(event) {
     event.preventDefault();
@@ -431,6 +431,7 @@ function CreateProject({ controls, state, onCreated }) {
       <div class="managed-fields">
         <${Field} label="Project name" value=${form.slug} onChange=${edit("slug")} required />
         <${Field} label="Project title" value=${form.title} onChange=${edit("title")} required />
+        <${Field} label="Trust zone" value=${form.zone} onChange=${edit("zone")} required />
         <${Field} label="Repository" value=${form.repo_alias} onChange=${edit("repo_alias")} required
           options=${[choice("", "Choose repository"), ...(state.catalog?.repositories ?? []).map(({ alias }) => choice(alias))]} />
       </div>
@@ -646,17 +647,66 @@ function WorkerPools({ api, controls, projectId, state, snapshot, close }) {
     </section>`;
 }
 
-export function ManagedActions({ api, controls, state, projectId, snapshot, loading }) {
+function ProfileCatalog({ api, onClose }) {
+  const [result, setResult] = useState(null);
+  const [reload, setReload] = useState(0);
+  const heading = useRef(null);
+  useLayoutEffect(() => { heading.current?.focus(); }, []);
+  useEffect(() => {
+    const request = new AbortController();
+    api(actionUrl("profiles"), {}, request.signal).then(
+      ({ profiles }) => { if (!request.signal.aborted) setResult({ profiles }); },
+      (error) => { if (!request.signal.aborted) setResult({ error: error.message }); },
+    );
+    return () => request.abort();
+  }, [api, reload]);
+
+  return html`
+    <section class="panel managed-action-panel" aria-label="Agent profiles">
+      <div class="managed-section-heading">
+        <h2 ref=${heading} tabindex="-1">Agent profiles</h2>
+        <button type="button" onClick=${onClose}>Close</button>
+      </div>
+      ${!result && html`<p role="status">Loading agent profiles…</p>`}
+      ${result?.error && html`<p role="alert" class="error">${result.error}
+        <button type="button" onClick=${() => { setResult(null); setReload((value) => value + 1); }}>Retry</button></p>`}
+      ${result?.profiles?.length === 0 && html`<p class="muted">No managed profiles configured.</p>`}
+      ${result?.profiles?.length > 0 && html`
+        <p class="muted">Profile definitions are configured in <code>managed.toml</code>.</p>
+        <ul>
+          ${[...result.profiles].sort((a, b) => a.id.localeCompare(b.id)).map((profile) => html`
+            <li key=${profile.id}>
+              <details>
+                <summary><strong>${profile.id}</strong> <span class="muted">· ${profile.harness} · ${profile.zone}</span></summary>
+                <dl class="agent-facts">
+                  <div><dt>Model</dt><dd><code>${profile.model}</code></dd></div>
+                  <div><dt>Executable</dt><dd><code>${profile.executable ?? "Unavailable"}</code></dd></div>
+                  <div><dt>Account</dt><dd><code>${profile.account ?? "Unavailable"}</code></dd></div>
+                  <div><dt>Trust zone</dt><dd>${profile.zone}</dd></div>
+                  <div><dt>Label</dt><dd>${profile.label}</dd></div>
+                  <div><dt>Local model</dt><dd>${profile.local ? "Yes" : "No"}</dd></div>
+                  <div><dt>Tools</dt><dd>${profile.tools}</dd></div>
+                  <div><dt>Workspace scope</dt><dd>${profile.scope}</dd></div>
+                  ${profile.keep_alive_s != null && html`<div><dt>Idle timeout</dt><dd>${profile.keep_alive_s} s</dd></div>`}
+                </dl>
+              </details>
+            </li>`)}
+        </ul>`}
+    </section>`;
+}
+
+export function ManagedActions({ api, controls, state, projectId, snapshot, loading, agentLabel, onOpenTicket }) {
   const [panel, setPanel] = useState(null);
   const [editor, setEditor] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [file, setFile] = useState(null);
+  const profilesButton = useRef(null);
   const read = useRef(0);
   const selection = useRef(projectId);
   useLayoutEffect(() => {
     selection.current = projectId;
     read.current += 1;
-    setPanel((previous) => previous === "create" ? previous : null);
+    setPanel((previous) => previous === "create" || previous === "profiles" ? previous : null);
     setEditor(null);
     setLoadError(null);
   }, [projectId]);
@@ -743,6 +793,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
     <div class="managed-actions" aria-label="Project actions">
       <div class="managed-action-row">
         <button type="button" disabled=${loading || state.pending} onClick=${() => open("create")}>New project</button>
+        <button type="button" ref=${profilesButton} aria-expanded=${panel === "profiles"} disabled=${state.pending}
+          onClick=${() => open(panel === "profiles" ? null : "profiles")}>Profiles</button>
         ${projectId && html`
           <button type="button" disabled=${state.pending} onClick=${() => open("team")}>Edit team</button>
           <button type="button" disabled=${state.pending} onClick=${() => open("pools")}>Worker pools</button>
@@ -764,6 +816,10 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
         ${state.canRetry && html`<button type="button" onClick=${() => execute(controls.retry)}>${retryLabel}</button>`}
       </p>`}
       <${ActionResult} state=${state} />
+      ${panel === "profiles" && html`<${ProfileCatalog} api=${api} onClose=${() => {
+        open(null);
+        profilesButton.current?.focus();
+      }} />`}
       ${panel === "create" && html`
         <${CreateProject} controls=${controls} state=${state} onCreated=${() => setPanel(null)} />
         ${loadError && html`<button type="button" onClick=${() => open("create")}>Reload repository aliases</button>`}`}
@@ -776,7 +832,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
           ${(loadError || teamBlocked) && html`<button type="button" disabled=${state.pending}
             onClick=${() => open("team")}>Reload saved team</button>`}
           ${editor?.workers.map((worker, index) => html`<${WorkerEditor} key=${worker.editKey} worker=${worker}
-            profiles=${state.catalog.profiles} disabled=${state.pending || teamBlocked}
+            profiles=${state.catalog.profiles.filter(({ zone }) => zone === snapshot?.zone)}
+            disabled=${state.pending || teamBlocked}
             onChange=${(next) => editWorkers(editor.workers.map((current, i) => i === index ? next : current))}
             onRemove=${() => editWorkers(editor.workers.filter((_, i) => i !== index))} />`)}
           <div class="managed-action-row">
@@ -785,7 +842,8 @@ export function ManagedActions({ api, controls, state, projectId, snapshot, load
             <button type="submit" disabled=${!editor?.dirty || state.pending || teamBlocked}>Save team</button>
           </div>
         </form>`}
-      ${panel === "notes" && projectId && html`<${Notes} key=${projectId} api=${api} projectId=${projectId} />`}
+      ${panel === "notes" && projectId && html`<${Notes} key=${projectId} api=${api} projectId=${projectId}
+        agentLabel=${agentLabel} onOpenTicket=${onOpenTicket} />`}
       ${panel === "pools" && projectId && html`<${WorkerPools} key=${projectId}
         api=${api} controls=${controls} projectId=${projectId} state=${state}
         snapshot=${snapshot} close=${() => open(null)} />`}

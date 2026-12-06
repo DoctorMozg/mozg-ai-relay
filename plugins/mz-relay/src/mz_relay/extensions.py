@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from mz_relay.ext.board_planner import HandoffAuthority, HandoffOrigin
+    from mz_relay.ext.board_review_request import ReviewRequest
 
 from mz_relay.errors import PolicyViolation, RelayError
 from mz_relay.managed.contracts import AttemptRef, GrantSet, WorkerAction
@@ -28,14 +29,7 @@ log = logging.getLogger(__name__)
 TOOL_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 EVENT_BATCH = 200
 EVENT_WAIT_S = 1.0
-BOARD_RESERVATION_ACTIONS = frozenset(
-    {
-        "reserve",
-        "revoke_reservation",
-        "repair_managed_reservation",
-    }
-)
-BOARD_OPERATOR_PROOF_ACTIONS = BOARD_RESERVATION_ACTIONS | {"archive_task", "restore_task"}
+PROJECT_EXTENSIONS = frozenset({"board", "notes"})
 CURSOR_DDL = (
     "CREATE TABLE IF NOT EXISTS mz_ext_cursor("
     "id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)"
@@ -52,8 +46,11 @@ _MANAGED_TOOLS = {
     "board_claim": WorkerAction.CLAIM,
     "board_update": WorkerAction.UPDATE,
     "board_review": WorkerAction.REVIEW,
+    "board_watcher_notices": None,
+    "board_watcher_ack": None,
     "notes_search": None,
     "notes_add": WorkerAction.NOTE,
+    "notes_add_links": WorkerAction.NOTE,
 }
 
 
@@ -66,16 +63,14 @@ class ManagedAccess:
     grants: GrantSet
     dispatch_is_admitted: Callable[[sqlite3.Row], bool] | None = None
 
-    def permits(self, action: WorkerAction | None, *, write: bool = False) -> bool:
-        if action is None:
-            return self.grants.board_write or (self.grants.board_read and not write)
-        return self.grants.board_write and action in self.grants.actions
+    def permits(self, action: WorkerAction | None) -> bool:
+        return action is None or action in self.grants.actions
 
     def permits_tool(self, caller: AgentSpec, name: str) -> bool:
         if caller.name != self.attempt.worker_id:
             return False
-        if name == "board_comment":
-            return caller.tools is not ToolMode.READ_ONLY and self.permits(None, write=True)
+        if name in {"board_comment", "board_watch"}:
+            return caller.tools is not ToolMode.READ_ONLY
         return name in _MANAGED_TOOLS and self.permits(_MANAGED_TOOLS[name])
 
 
@@ -92,6 +87,7 @@ class ToolCall:
     planner: PlannerScope | None = None
     handoff_authority: HandoffAuthority | None = None
     permits_handoff: Callable[[HandoffOrigin], bool] | None = None
+    send_review: Callable[[ReviewRequest], dict[str, object]] | None = None
 
 
 @dataclass(frozen=True)
@@ -288,15 +284,15 @@ class Extensions:
             with loaded.lock:
                 loaded.db.close()
 
-    def can_read_board_project(self, project: str, *agents: str) -> bool:
-        """Check Board ACLs without running a tool or renewing or sweeping claims."""
-        from mz_relay.ext.board_data import access
+    def can_access_board_project(self, project: str, zone: str) -> bool:
+        """Check the project zone without running a tool or renewing claims."""
+        from mz_relay.ext.board_data import can_access
 
         board = self._loaded.get("board")
         if board is None:
             return False
         with board.lock:
-            return all(access(board.db, project, agent) != "none" for agent in agents)
+            return can_access(board.db, project, zone)
 
     def board_wake_page(
         self,
@@ -305,8 +301,10 @@ class Extensions:
         *,
         planner: PlannerScope | None = None,
         permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
+        static_agents: Mapping[str, AgentSpec] | None = None,
     ) -> BoardWakePage:
         """Read one bounded page in Board priority order, without running tools."""
+        from mz_relay.ext import board_watchers
         from mz_relay.ext.board_data import PRIORITY_MAX, static_wake_page
         from mz_relay.ext.board_observation import wake_page
         from mz_relay.ext.board_planner import admits_origin
@@ -315,18 +313,33 @@ class Extensions:
         if board is None:
             return BoardWakePage()
         with board.lock:
+            planner_project = planner.project if planner is not None else ""
+            if after is not None and after[0] == board_watchers.WAKE_PRIORITY:
+                return board_watchers.wake_page(
+                    board.db, worker, after, planner_project=planner_project
+                )
             if planner is not None and planner.principal == worker.name:
-                page = wake_page(board.db, planner, after)
+                page = wake_page(board.db, planner, after, zone=worker.zone)
                 if page.operations:
                     return page
             if after is not None and after[0] > PRIORITY_MAX:
                 after = None
             page = static_wake_page(board.db, worker, after)
+            if page.after is None:
+                watches = board_watchers.wake_page(
+                    board.db, worker, None, planner_project=planner_project
+                )
+                if not page.operations:
+                    return watches
+                if watches.operations:
+                    page = BoardWakePage(page.operations, (board_watchers.WAKE_PRIORITY, "", 0))
             return BoardWakePage(
                 tuple(
                     operation
                     for operation in page.operations
-                    if admits_origin(board.db, operation, permits_handoff)
+                    if admits_origin(
+                        board.db, operation, permits_handoff, static_agents=static_agents
+                    )
                 ),
                 page.after,
             )
@@ -340,8 +353,10 @@ class Extensions:
         planner: PlannerScope | None = None,
         permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
         planner_handoffs_only: bool = False,
+        static_agents: Mapping[str, AgentSpec] | None = None,
     ) -> Iterator[bool]:
         """Hold Board's writer boundary across the final check and admitted launch."""
+        from mz_relay.ext import board_watchers
         from mz_relay.ext.board_data import next_static_reservation, transaction
         from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX, admits_wake
         from mz_relay.ext.board_planner import admits_origin
@@ -351,17 +366,23 @@ class Extensions:
             yield False
             return
         with board.lock, transaction(board.db):
-            if operation_id.startswith(PLANNER_WAKE_PREFIX):
+            if operation_id.startswith(board_watchers.WAKE_PREFIX):
+                yield board_watchers.admits(board.db, worker, operation_id)
+            elif operation_id.startswith(PLANNER_WAKE_PREFIX):
                 yield (
                     planner is not None
                     and planner.principal == worker.name
-                    and admits_wake(board.db, planner, operation_id)
+                    and admits_wake(board.db, planner, operation_id, zone=worker.zone)
                 )
             else:
                 yield (
                     next_static_reservation(board.db, worker, operation_id=operation_id) is not None
                     and admits_origin(
-                        board.db, operation_id, permits_handoff, required=planner_handoffs_only
+                        board.db,
+                        operation_id,
+                        permits_handoff,
+                        required=planner_handoffs_only,
+                        static_agents=static_agents,
                     )
                 )
 
@@ -386,9 +407,10 @@ class Extensions:
             for tool in loaded.tools.values():
                 full_name = f"{name}_{tool.name}"
                 if tool.planner_only:
+                    static_board_write = tool.mutates and full_name != "board_planner_review"
                     with loaded.lock:
                         if managed is not None or not allows_feed(
-                            loaded.db, planner, caller.name, write=tool.mutates
+                            loaded.db, planner, caller, write=static_board_write
                         ):
                             continue
                 if managed is not None:
@@ -425,6 +447,7 @@ class Extensions:
         planner: PlannerScope | None = None,
         handoff_authority: HandoffAuthority | None = None,
         permits_handoff: Callable[[HandoffOrigin], bool] | None = None,
+        send_review: Callable[[ReviewRequest], dict[str, object]] | None = None,
     ) -> dict[str, object]:
         loaded, tool = self._tool(full_name)
         if managed is not None:
@@ -445,6 +468,7 @@ class Extensions:
                 planner,
                 handoff_authority,
                 permits_handoff,
+                send_review,
             )
             return self._run(
                 full_name,

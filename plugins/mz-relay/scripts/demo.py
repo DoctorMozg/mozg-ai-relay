@@ -275,16 +275,18 @@ class Demo:
         except RelayError as exc:
             raise DemoError(f"relay home {self._home} is not usable: {exc}") from exc
         config = self._config
-        doc["policy"]["hold_corporate_to_personal"] = config.hold
         agents = doc["agents"]
         agents["architect"]["claude_config_dir"] = str(config.architect_config)
         agents["builder"]["claude_config_dir"] = str(config.builder_config)
         agents["reviewer"]["codex_home"] = str(config.codex_home)
-        lines = [
-            f"version = {_toml_value(doc['version'])}",
-            "",
-            *_toml_table("policy", doc["policy"]),
-        ]
+        lines = [f"version = {_toml_value(doc['version'])}"]
+        for zone, routes in doc["policy"]["zone_routes"].items():
+            if not config.hold:
+                routes = {
+                    target: "allow" if action == "hold" else action
+                    for target, action in routes.items()
+                }
+            lines += ["", *_toml_table(f"policy.zone_routes.{zone}", routes)]
         for name, table in agents.items():
             lines += ["", *_toml_table(f"agents.{name}", table)]
         try:
@@ -543,7 +545,7 @@ def parse_args(argv: Sequence[str]) -> DemoConfig:
     parser.add_argument(
         "--no-hold",
         action="store_true",
-        help="deliver corporate-to-personal messages without holding them",
+        help="deliver messages across the demo's two zones without holding them",
     )
     parser.add_argument(
         "--timeout",

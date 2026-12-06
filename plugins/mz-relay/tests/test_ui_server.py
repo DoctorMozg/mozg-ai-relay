@@ -20,6 +20,7 @@ from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.paths import Paths
+from mz_relay.relayd import read_operator_proof
 from mz_relay.roster import USER_NAME
 from mz_relay.ui_server import (
     KEEPALIVE_S,
@@ -102,6 +103,15 @@ class Ui:
             return client.call(op, args)
 
 
+def configure_project_operator(paths: Paths) -> None:
+    config = paths.config_dir / "managed.toml"
+    proof = paths.config_dir / "operator.key"
+    config.touch(mode=0o600)
+    proof.touch(mode=0o600)
+    config.write_text('operator_capability = "operator.key"\n')
+    proof.write_text("fixture-project-operator-capability\n")
+
+
 def cli_client(paths: Paths) -> RelayClient:
     client = RelayClient(paths.socket)
     client.connect(client="cli")
@@ -131,7 +141,12 @@ def read_event(resp: http.client.HTTPResponse) -> dict[str, str]:
 
 @contextmanager
 def serving_ui(paths: Paths) -> Iterator[Ui]:
-    cfg = UiConfig(connect=lambda: cli_client(paths), token=new_token(), static=bundled_static())
+    cfg = UiConfig(
+        connect=lambda: cli_client(paths),
+        token=new_token(),
+        static=bundled_static(),
+        operator_proof=lambda: read_operator_proof(paths),
+    )
     server = UiServer(cfg)
     serving = InThread(server.serve_forever)
     live = Ui(server=server, paths=paths)
@@ -153,7 +168,8 @@ def ui(daemon_paths: Paths) -> Iterator[Ui]:
 
 @pytest.fixture
 def board_ui(relay_paths: Paths) -> Iterator[Ui]:
-    roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+    configure_project_operator(relay_paths)
+    roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board", "notes"]\n'
     with running_daemon(relay_paths, roster_text=roster), serving_ui(relay_paths) as live:
         yield live
 
@@ -161,7 +177,8 @@ def board_ui(relay_paths: Paths) -> Iterator[Ui]:
 @pytest.fixture
 def work_ui(relay_paths: Paths, monkeypatch: pytest.MonkeyPatch) -> Iterator[Ui]:
     monkeypatch.setattr(service, "PEER_PAGE_SIZE", 2)
-    roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+    configure_project_operator(relay_paths)
+    roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board", "notes"]\n'
     with running_daemon(relay_paths, roster_text=roster), serving_ui(relay_paths) as live:
         yield live
 
@@ -612,13 +629,23 @@ class TestUiCommand:
 
 class TestExtensionActions:
     def test_a_board_action_runs_as_the_user_and_answers_its_data(self, board_ui: Ui) -> None:
-        created = ui_ok(board_ui.post("/api/ext/board/create_project", {"name": "web"}))
+        created = ui_ok(
+            board_ui.post("/api/ext/board/create_project", {"name": "web", "zone": "company-a"})
+        )
         overview = ui_ok(board_ui.post("/api/ext/board/overview", {}))
 
-        assert created["text"] == "created project web, default access none"
+        assert created["text"] == "created project web in zone company-a"
         projects = overview["projects"]
         assert isinstance(projects, list)
-        assert [p["name"] for p in projects] == ["web"]
+        assert [(p["name"], p["zone"]) for p in projects] == [("web", "company-a")]
+
+    @pytest.mark.parametrize("ext", ["board", "notes"])
+    def test_project_data_requires_local_operator_proof(self, board_ui: Ui, ext: str) -> None:
+        (board_ui.paths.config_dir / "operator.key").unlink()
+        action = "overview" if ext == "board" else "list"
+        response = board_ui.post(f"/api/ext/{ext}/{action}", {})
+        assert response.status == 403
+        assert read_json(response)["error"]["code"] == "bad_token"  # type: ignore[index]
 
     def test_an_action_error_keeps_its_relay_code(self, board_ui: Ui) -> None:
         resp = board_ui.post("/api/ext/board/approve", {"id": "web-9"})
@@ -631,7 +658,9 @@ class TestExtensionActions:
         assert ui.post(path, {}).status == 404
 
     def test_extension_actions_need_our_origin(self, board_ui: Ui) -> None:
-        resp = board_ui.post("/api/ext/board/create_project", {"name": "web"}, {"Origin": None})
+        resp = board_ui.post(
+            "/api/ext/board/create_project", {"name": "web", "zone": "personal"}, {"Origin": None}
+        )
 
         assert resp.status == 403
 

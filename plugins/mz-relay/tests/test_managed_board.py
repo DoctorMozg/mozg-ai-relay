@@ -1,4 +1,4 @@
-"""Managed tools use a project-scoped attempt and stored board permissions."""
+"""Managed tools use a project-scoped attempt with the project's zone."""
 
 from __future__ import annotations
 
@@ -14,14 +14,15 @@ import pytest
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_admin import designate_worker
-from mz_relay.ext.board_data import LEASE_S, SCHEMA, release_attempt_claims, transaction
+from mz_relay.ext.board_data import LEASE_S, release_attempt_claims, transaction
 from mz_relay.ext.notes import Notes
 from mz_relay.extensions import Extensions, ManagedAccess
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, WorkerAction, WorkerSpec
+from mz_relay.managed.driver import wire_items, wire_object
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.roster import AgentSpec, Harness, Label, ToolMode
 
-GRANTS = GrantSet(True, True, frozenset(WorkerAction))
+GRANTS = GrantSet(frozenset(WorkerAction))
 TICKET = {"title": "Implement", "body": "Make it work", "acceptance": "Tests pass"}
 
 
@@ -30,6 +31,7 @@ def agent(name: str, tools: ToolMode = ToolMode.READ_ONLY, role: str = "worker")
         name,
         Harness.CODEX,
         Label.LOCAL,
+        "personal",
         role,
         "",
         frozenset(),
@@ -50,7 +52,7 @@ class ManagedTools:
             migrate_managed(db)
         scope = MutationScope("operator", lambda selection: True)
         self.records.create_project(
-            ProjectSpec("team", "Team project", "main"),
+            ProjectSpec("team", "Team project", "main", "personal"),
             scope=scope,
             operation_id="create-team",
             workers=[
@@ -58,8 +60,7 @@ class ManagedTools:
                 WorkerSpec("judge", Harness.CODEX, "primary", "reviewer", GRANTS),
             ],
         )
-        self.ext.human("board", "set_access", {"project": "team", "access": "write"}, 0)
-        self.ext.human("board", "create_project", {"name": "other", "default_access": "write"}, 0)
+        self.ext.human("board", "create_project", {"name": "other", "zone": "company-a"}, 0)
         self.contexts = {}
         for worker in self.records.team("team"):
             ref = AttemptRef.fresh(worker.worker_id)
@@ -85,11 +86,10 @@ class ManagedTools:
         return self.ext.call(caller, tool, args, now, managed=managed)
 
     def post(self, project: str = "team") -> str:
-        return str(
-            self.ext.call(
-                agent("operator", ToolMode.FULL), "board_post", {"project": project, **TICKET}, 1
-            )["id"]
-        )
+        caller = agent("operator", ToolMode.FULL)
+        if project == "other":
+            caller = replace(caller, zone="company-a")
+        return str(self.ext.call(caller, "board_post", {"project": project, **TICKET}, 1)["id"])
 
 
 @pytest.fixture(name="managed_tools")
@@ -125,6 +125,30 @@ def test_managed_visibility_and_unlisted_calls(managed_tools: ManagedTools) -> N
         assert caught.value.code in {"not_found", "not_allowed"}
 
 
+def test_managed_ticket_links_require_update_permission_and_the_current_claim(
+    managed_tools: ManagedTools,
+) -> None:
+    rig = managed_tools
+    ticket = rig.post()
+    note = rig.call("notes_add", {"project": "team", "title": "Finding", "body": "Detail"})
+    links = [{"kind": "note", "id": note["id"]}]
+    rig.call("board_claim", {"id": ticket})
+    args = {"id": ticket, "links": links}
+    with pytest.raises(RelayError, match="not in progress with you"):
+        rig.call("board_update", args, slot="judge")
+
+    scope = rig.contexts["build"]
+    rig.contexts["build"] = replace(
+        scope, grants=replace(GRANTS, actions=GRANTS.actions - {WorkerAction.UPDATE})
+    )
+    with pytest.raises(RelayError, match="is not allowed for this worker"):
+        rig.call("board_update", args)
+
+    rig.contexts["build"] = scope
+    rig.call("board_update", args)
+    assert rig.call("board_get", {"id": ticket})["links"] == links
+
+
 def test_managed_comments_require_active_project_write(managed_tools: ManagedTools) -> None:
     rig = managed_tools
     ticket, other = rig.post(), rig.post("other")
@@ -132,7 +156,7 @@ def test_managed_comments_require_active_project_write(managed_tools: ManagedToo
     scope = rig.contexts["judge"]
     name = scope.attempt.worker_id
     caller = agent(name, ToolMode.FULL)
-    rig.contexts["judge"] = replace(scope, grants=GrantSet(True, True, frozenset()))
+    rig.contexts["judge"] = replace(scope, grants=GrantSet(frozenset()))
     tool = "board_comment"
     args = {"id": ticket, "comment": "Looks good so far."}
 
@@ -152,16 +176,10 @@ def test_managed_comments_require_active_project_write(managed_tools: ManagedToo
     with pytest.raises(RelayError, match=f"no task {other}"):
         rig.call(tool, {**args, "id": other}, slot="judge", tools=ToolMode.FULL)
 
-    rig.contexts["judge"] = replace(scope, grants=GrantSet(True, False, frozenset()))
-    assert tool not in {entry["name"] for entry in rig.ext.tools_for(caller, rig.contexts["judge"])}
-    with pytest.raises(RelayError, match="is not allowed for this worker"):
-        rig.call(tool, args, slot="judge", tools=ToolMode.FULL)
-
     rig.contexts["judge"] = scope
-    rig.ext.human("board", "set_access", {"project": "team", "agent": name, "access": "read"}, 11)
-    with pytest.raises(RelayError, match="may read team"):
-        rig.call(tool, args, slot="judge", tools=ToolMode.FULL, now=11)
-    rig.ext.human("board", "set_access", {"project": "team", "agent": name, "access": "write"}, 12)
+    with pytest.raises(RelayError) as denied:
+        rig.ext.call(replace(caller, zone="company-a"), tool, args, 11, managed=scope)
+    assert denied.value.code == "not_found"
     rig.contexts["judge"] = replace(scope, attempt=AttemptRef.fresh(name))
     with pytest.raises(RelayError, match="attempt is no longer active"):
         rig.call(tool, args, slot="judge", tools=ToolMode.FULL, now=12)
@@ -275,17 +293,30 @@ def test_managed_board_does_not_expose_foreign_dependencies_or_notices(
 ) -> None:
     rig = managed_tools
     foreign = rig.post("other")
+    caller = agent("operator", ToolMode.FULL)
+    with pytest.raises(RelayError, match=f"no task {foreign}"):
+        rig.ext.call(
+            caller, "board_post", {"project": "team", **TICKET, "depends_on": [foreign]}, 1
+        )
+    rig.ext.human("board", "create_project", {"name": "shared", "zone": "personal"}, 1)
+    shared = rig.post("shared")
     own = str(
         rig.ext.call(
-            agent("operator", ToolMode.FULL),
+            caller,
             "board_post",
-            {"project": "team", **TICKET, "depends_on": [foreign]},
+            {"project": "team", **TICKET, "depends_on": [shared]},
             1,
         )["id"]
     )
     worker = rig.contexts["build"].attempt.worker_id
-    rig.ext.human("board", "reassign", {"id": foreign, "agent": worker}, 2)
-    assert foreign not in str(rig.call("board_get", {"id": own})["text"])
+    with rig.records.connect() as db:
+        db.execute(
+            "INSERT INTO notices(agent,text,project) VALUES (?,?,?)",
+            (worker, f"Notice for {foreign}", "other"),
+        )
+    details = str(rig.call("board_get", {"id": own})["text"])
+    assert shared not in details
+    assert foreign not in details
     assert foreign not in str(rig.call("board_list", {})["text"])
 
 
@@ -314,16 +345,7 @@ def test_designation_is_separate_from_claim_and_filters_the_queue(
         designate_worker(db, "team", routed, worker)
 
 
-@pytest.mark.parametrize(
-    "revoked",
-    [
-        replace(GRANTS, board_write=False),
-        replace(GRANTS, actions=GRANTS.actions - {WorkerAction.CLAIM}),
-    ],
-)
-def test_team_save_retires_revoked_claim_and_designation(
-    managed_tools: ManagedTools, revoked: GrantSet
-) -> None:
+def test_team_save_retires_revoked_claim_and_designation(managed_tools: ManagedTools) -> None:
     rig = managed_tools
     first, second = rig.post(), rig.post()
     build = rig.contexts["build"].attempt.worker_id
@@ -333,6 +355,7 @@ def test_team_save_retires_revoked_claim_and_designation(
     project = rig.records.project("team")
     assert project is not None
     original = rig.records.worker_specs("team")
+    revoked = replace(GRANTS, actions=GRANTS.actions - {WorkerAction.CLAIM})
     revised = tuple(
         replace(spec, grants=revoked) if spec.slot_key == "build" else spec for spec in original
     )
@@ -340,6 +363,21 @@ def test_team_save_retires_revoked_claim_and_designation(
     revision = rig.records.save_team(
         "team", revised, expected_revision=project.revision, scope=scope, operation_id="demote-1"
     )
+    overview = rig.ext.human("board", "overview", {}, 11)
+    projects = {
+        str(project["name"]): project
+        for project in map(wire_object, wire_items(overview["projects"]))
+    }
+    assert projects["team"]["workers"] == [
+        {"id": build, "role": "worker", "slot": "build", "assignable": False},
+        {
+            "id": rig.contexts["judge"].attempt.worker_id,
+            "role": "reviewer",
+            "slot": "judge",
+            "assignable": True,
+        },
+    ]
+    assert projects["other"]["workers"] is None
     rig.records.save_team(
         "team", original, expected_revision=revision, scope=scope, operation_id="restore-1"
     )
@@ -348,7 +386,7 @@ def test_team_save_retires_revoked_claim_and_designation(
     rig.call("board_claim", {"id": second}, slot="judge", now=13)
 
 
-def test_owner_move_reassign_and_grant_demotion_retire_claim(managed_tools: ManagedTools) -> None:
+def test_owner_move_and_reassign_retire_the_original_claim(managed_tools: ManagedTools) -> None:
     rig = managed_tools
     ticket = rig.post()
     build, judge = (rig.contexts[slot].attempt.worker_id for slot in ("build", "judge"))
@@ -378,25 +416,8 @@ def test_owner_move_reassign_and_grant_demotion_retire_claim(managed_tools: Mana
             "SELECT state, designated_worker, assignee, attempt_id, lease_until FROM tasks"
         ).fetchone()
         assert tuple(row) == ("open", judge, None, None, None)
-    rig.call("board_claim", {"id": ticket}, slot="judge", now=17)
-
-    before = rig.records.project("team")
-    assert before is not None
-    for level, now in [("read", 18), ("write", 20)]:
-        rig.ext.human(
-            "board", "set_access", {"project": "team", "agent": judge, "access": level}, now
-        )
-    rig.call("board_get", {"id": ticket}, slot="judge", now=21)
-    with pytest.raises(RelayError, match="not in progress with you"):
-        rig.call("board_update", {"id": ticket, "note": "retired"}, slot="judge", now=21)
-    after = rig.records.project("team")
-    assert after is not None
-    assert after.revision == before.revision + 2
+    assert rig.call("board_claim", {"id": ticket}, slot="judge", now=17)["id"] == ticket
     with rig.records.connect() as db:
-        row = db.execute(
-            "SELECT state, designated_worker, assignee, attempt_id, lease_until FROM tasks"
-        ).fetchone()
-        assert tuple(row) == ("open", None, None, None, None)
         assert (
             db.execute(
                 "SELECT count(*) FROM task_events WHERE kind = 'note' AND note = ?",
@@ -424,30 +445,17 @@ def test_owner_move_cannot_make_the_submitter_an_independent_reviewer(
     rig.call("board_review", {"id": ticket, "decision": "approve"}, slot="judge")
 
 
-def test_board_v1_migration_preserves_legacy_claims_and_notices(tmp_path: Path) -> None:
-    with closing(sqlite3.connect(tmp_path / "board.db", isolation_level=None)) as db:
-        for statement in SCHEMA:
-            db.execute(statement)
+def test_legacy_board_is_rejected_without_reassigning_its_data(tmp_path: Path) -> None:
+    path = tmp_path / "board.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.execute("PRAGMA user_version = 1")
-        db.execute("INSERT INTO projects VALUES ('legacy', 'Legacy', 'write', 0, 0)")
-        db.execute(
-            "INSERT INTO tasks VALUES ('legacy-1', 'legacy', 1, 'Task', 'Body', 'Check', "
-            "'in_progress', 0, 'user', 'worker', 30, 1, 0, 0)"
-        )
-        db.execute("INSERT INTO notices(agent, text) VALUES ('worker', 'Existing reminder')")
-    ext = Extensions([Board()], tmp_path)
-    try:
-        caller = agent("worker", ToolMode.FULL)
-        got = str(ext.call(caller, "board_get", {"id": "legacy-1"}, 10)["text"])
-        assert "Existing reminder" in got
-        assert "held by worker" in got
-        ext.call(caller, "board_update", {"id": "legacy-1", "state": "review"}, 11)
-        with ManagedRecords(tmp_path / "board.db").connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == Board.schema_version
-            claim = db.execute("SELECT state, assignee, attempt_id, designated_worker FROM tasks")
-            assert tuple(claim.fetchone()) == ("review", "worker", None, None)
-    finally:
-        ext.close()
+        db.execute("CREATE TABLE projects(name TEXT, default_access TEXT)")
+        db.execute("INSERT INTO projects VALUES ('legacy', 'write')")
+    with pytest.raises(RuntimeError, match="requires a new Board database"):
+        Extensions([Board()], tmp_path)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("SELECT * FROM projects").fetchall() == [("legacy", "write")]
 
 
 def test_rejection_resumes_a_live_claim_until_its_lease_expires(

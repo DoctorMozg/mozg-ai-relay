@@ -5,207 +5,67 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
-import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from typing import TypedDict
 
 from mz_relay.ext import board_data as data
+from mz_relay.ext import board_watchers, item_links
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 from mz_relay.ids import valid_id
 from mz_relay.managed.contracts import AttemptRef, ProcessState
-from mz_relay.roster import USER_NAME
+from mz_relay.roster import NAME_RE, USER_NAME
 
 log = logging.getLogger(__name__)
 
 PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 PROJECT_PAGE_SIZE = 100
-GRANT_LEVELS = (*data.ACCESS, "inherit")
 
 
-@dataclass(frozen=True)
-class BoardGrant:
-    project: str
-    agent: str | None
-    access: str
+class BoardWorker(TypedDict):
+    id: str
+    role: str
+    slot: str
+    assignable: bool
 
-    @classmethod
-    def parse(cls, arguments: Mapping[str, object]) -> BoardGrant:
-        args = board_args(arguments, {"project", "agent", "access"})
-        return cls(
-            args.text("project"), args.optional_text("agent"), args.choice("access", GRANT_LEVELS)
+
+def _board_workers(db: sqlite3.Connection, project: str) -> list[BoardWorker]:
+    from mz_relay.managed.team_data import current_attempt, pool_allows_work, project_peers
+
+    workers: list[BoardWorker] = []
+    for worker in project_peers(db, project):
+        if worker.spec is None:
+            continue
+        attempt = current_attempt(db, worker.worker_id)
+        workers.append(
+            {
+                "id": worker.worker_id,
+                "role": worker.spec.role,
+                "slot": worker.slot_key,
+                "assignable": (
+                    attempt is not None
+                    and attempt.process_state in (ProcessState.STARTING, ProcessState.RUNNING)
+                    and data.may_claim(db, project, worker.worker_id)
+                    and pool_allows_work(db, worker.worker_id)
+                ),
+            }
         )
-
-    def apply(self, db: sqlite3.Connection, *, actor: str, now: float) -> int | None:
-        """Apply and audit a direct grant change in the caller's transaction."""
-        if not db.in_transaction:
-            raise ValueError("setting Board access requires a transaction")
-        write_grant(db, self.project, self.agent, self.access, now=now, actor=actor)
-        db.execute(
-            "INSERT INTO board_access_changes(project, agent, access, actor, at) "
-            "VALUES(?, ?, ?, ?, ?)",
-            (self.project, self.agent, self.access, actor, now),
-        )
-        if not data.managed_project(db, self.project):
-            return None
-        # A stale team save must not overwrite the newer grant decision.
-        row = db.execute(
-            "UPDATE managed_projects SET revision=revision+1 WHERE project=? RETURNING revision",
-            (self.project,),
-        ).fetchone()
-        return int(row[0])
+    return workers
 
 
-def insert_project(
-    db: sqlite3.Connection, name: str, title: str, now: float, *, access: str = "none"
-) -> None:
+def insert_project(db: sqlite3.Connection, name: str, title: str, now: float, *, zone: str) -> None:
     """Insert a board project in the caller's transaction."""
     if not isinstance(name, str) or PROJECT_RE.fullmatch(name) is None:
         raise ExtensionError("invalid_args", f"project name must match {PROJECT_RE.pattern}")
+    if not isinstance(zone, str) or NAME_RE.fullmatch(zone) is None:
+        raise ExtensionError("invalid_args", "zone must be a valid trust zone name")
     board_args({"title": title}, {"title"}).text("title")
-    if access not in data.ACCESS:
-        raise ExtensionError("invalid_args", "invalid default project access")
     if db.execute("SELECT 1 FROM projects WHERE name = ?", (name,)).fetchone():
         raise ExtensionError("conflict", f"project {name} exists")
     db.execute(
-        "INSERT INTO projects(name, title, default_access, created_at) VALUES(?, ?, ?, ?)",
-        (name, title, access, now),
+        "INSERT INTO projects(name, title, zone, created_at) VALUES(?, ?, ?, ?)",
+        (name, title, zone, now),
     )
-
-
-def write_grant(
-    db: sqlite3.Connection,
-    project: str,
-    agent: str | None,
-    access: str,
-    *,
-    now: float | None = None,
-    actor: str = USER_NAME,
-) -> None:
-    """Write a board grant in the caller's transaction."""
-    args = board_args({"project": project, "agent": agent}, {"project", "agent"})
-    args.text("project")
-    args.optional_text("agent")
-    if access not in GRANT_LEVELS:
-        raise ExtensionError("invalid_args", "invalid project access")
-    current = db.execute(
-        "SELECT default_access, archived FROM projects WHERE name = ?", (project,)
-    ).fetchone()
-    if current is None:
-        raise data.not_found(f"project {project}")
-    if agent is None:
-        static_grant_may_revoke = (
-            not current["archived"] and current["default_access"] == "write" and access != "write"
-        )
-    else:
-        static_grant_may_revoke = access != "write" and data.access(db, project, agent) == "write"
-    if agent is None:
-        if access == "inherit":
-            raise ExtensionError("invalid_args", "the default access cannot inherit")
-        db.execute("UPDATE projects SET default_access = ? WHERE name = ?", (access, project))
-    elif access == "inherit":
-        db.execute("DELETE FROM grants WHERE project = ? AND agent = ?", (project, agent))
-    else:
-        db.execute(
-            "INSERT INTO grants(project, agent, access) VALUES(?, ?, ?) "
-            "ON CONFLICT(project, agent) DO UPDATE SET access = excluded.access",
-            (project, agent, access),
-        )
-
-    _retire_revoked_claims(
-        db,
-        project,
-        time.time() if now is None else now,
-        agent,
-        actor=actor,
-        static_grant_may_revoke=static_grant_may_revoke,
-    )
-
-
-def _retire_revoked_claims(
-    db: sqlite3.Connection,
-    project: str,
-    now: float,
-    agent: str | None = None,
-    *,
-    actor: str = USER_NAME,
-    static_grant_may_revoke: bool = False,
-) -> None:
-    managed = data.managed_project(db, project)
-    if not managed:
-        rows = db.execute(
-            "SELECT r.operation_id, r.ticket_id, r.worker FROM static_reservations r "
-            "JOIN tasks t ON t.id=r.ticket_id AND t.designated_worker=r.worker "
-            "WHERE t.project=? AND r.active=1 "
-            "AND (? IS NULL OR r.worker=?)",
-            (project, agent, agent),
-        ).fetchall()
-        for row in rows:
-            if data.access(db, project, row["worker"]) != "write":
-                data.retire_static_reservation(
-                    db, row["ticket_id"], operation_id=row["operation_id"]
-                )
-                data.add_event(
-                    db,
-                    row["ticket_id"],
-                    now,
-                    actor,
-                    "reservation_revoked",
-                    f"{row['worker']} no longer has Board write access",
-                )
-    if not managed and not static_grant_may_revoke:
-        return
-
-    def lost_static_write(name: str) -> bool:
-        if not static_grant_may_revoke:
-            return False
-        if agent is not None:
-            return data.access(db, project, name) != "write"
-        # An explicit override is unaffected by a demotion of the project default.
-        override = db.execute(
-            "SELECT 1 FROM grants WHERE project = ? AND agent = ?", (project, name)
-        ).fetchone()
-        return override is None
-
-    query = (
-        "SELECT * FROM tasks WHERE project = ? AND state IN ('open', 'in_progress', 'review') "
-        "AND (state = 'in_progress' OR attempt_id IS NOT NULL OR designated_worker IS NOT NULL)"
-    )
-    params: tuple[str, ...] = (project,)
-    if agent is not None:
-        query += " AND (assignee = ? OR designated_worker = ?)"
-        params += (agent, agent)
-    tasks = db.execute(query, params).fetchall()
-    for task in tasks:
-        assignee = task["assignee"]
-        if assignee is not None and (agent is None or assignee == agent):
-            if task["attempt_id"] is not None:
-                revoke = managed and not data.may_claim(db, project, assignee)
-            else:
-                revoke = task["state"] == "in_progress" and lost_static_write(assignee)
-            if revoke:
-                in_review = task["state"] == "review"
-                data.set_state(
-                    db,
-                    task["id"],
-                    "review" if in_review else "open",
-                    now,
-                    keep_assignee=in_review,
-                )
-                data.add_event(db, task["id"], now, actor, "claim_revoked")
-        designated = task["designated_worker"]
-        if designated is None or (agent is not None and designated != agent):
-            continue
-        revoke_designation = (
-            not data.may_claim(db, project, designated)
-            if managed
-            else lost_static_write(designated)
-        )
-        if revoke_designation:
-            db.execute(
-                "UPDATE tasks SET designated_worker = NULL, version = version + 1 WHERE id = ?",
-                (task["id"],),
-            )
 
 
 def designate_worker(
@@ -285,11 +145,13 @@ class BoardAdmin:
             HumanAction("create_project", self.create_project),
             HumanAction("archive_project", self.archive_project),
             HumanAction("archive_task", self.archive_task),
+            HumanAction("archive_done", self.archive_done),
             HumanAction("restore_task", self.restore_task),
-            HumanAction("set_access", self.set_access),
             HumanAction("move", self.move),
             HumanAction("reprioritize", self.reprioritize),
+            HumanAction("add_links", self.add_links),
             HumanAction("reassign", self.reassign),
+            HumanAction("watch", board_watchers.change),
             HumanAction("reserve", self.reserve),
             HumanAction("revoke_reservation", self.revoke_reservation),
             HumanAction("repair_managed_reservation", self.repair_managed_reservation),
@@ -301,14 +163,12 @@ class BoardAdmin:
         ]
 
     def create_project(self, call: HumanCall) -> dict[str, object]:
-        args = board_args(call.args, {"name", "title", "default_access"})
-        name = args.text("name")
-        access = args.choice("default_access", data.ACCESS, "none")
+        args = board_args(call.args, {"name", "title", "zone"})
+        name, zone = args.text("name"), args.text("zone")
         with data.transaction(call.db):
-            insert_project(
-                call.db, name, args.optional_text("title") or name, call.now, access=access
-            )
-        return {"text": f"created project {name}, default access {access}"}
+            insert_project(call.db, name, args.optional_text("title") or name, call.now, zone=zone)
+        log.info("created Board project %s in %s", name, zone)
+        return {"text": f"created project {name} in zone {zone}"}
 
     def archive_project(self, call: HumanCall) -> dict[str, object]:
         name = board_args(call.args, {"name"}).text("name")
@@ -317,20 +177,48 @@ class BoardAdmin:
                 "UPDATE projects SET archived = 1 WHERE name = ?", (name,)
             ).rowcount:
                 raise data.not_found(f"project {name}")
-            _retire_revoked_claims(call.db, name, call.now)
+            data.retire_ineligible_reservations(call.db, call.static_agents, call.now, project=name)
+            tasks = call.db.execute(
+                "SELECT id, state FROM tasks WHERE project=? "
+                "AND state IN ('in_progress', 'review') AND attempt_id IS NOT NULL",
+                (name,),
+            ).fetchall()
+            for task in tasks:
+                in_review = task["state"] == "review"
+                data.set_state(
+                    call.db,
+                    task["id"],
+                    "review" if in_review else "open",
+                    call.now,
+                    keep_assignee=in_review,
+                )
+                data.add_event(call.db, task["id"], call.now, USER_NAME, "claim_revoked")
+            call.db.execute(
+                "UPDATE tasks SET designated_worker=NULL, version=version+1 WHERE project=? "
+                "AND state='open' AND designated_worker IS NOT NULL",
+                (name,),
+            )
         return {"text": f"archived project {name}; agents can still read it"}
-
-    def set_access(self, call: HumanCall) -> dict[str, object]:
-        grant = BoardGrant.parse(call.args)
-        project, agent, access = grant.project, grant.agent, grant.access
-        with data.transaction(call.db):
-            grant.apply(call.db, actor=USER_NAME, now=call.now)
-        if agent is None:
-            return {"text": f"{project} default access is now {access}"}
-        return {"text": f"{agent} on {project}: {access}"}
 
     def archive_task(self, call: HumanCall) -> dict[str, object]:
         return self._set_task_archive(call, archived=True)
+
+    def archive_done(self, call: HumanCall) -> dict[str, object]:
+        project = board_args(call.args, {"project"}).text("project")
+        db = call.db
+        with data.transaction(db):
+            if data.project_zone(db, project) is None:
+                raise data.not_found(f"project {project}")
+            tickets = db.execute(
+                "UPDATE tasks SET archived=1, version=version+1, updated_at=? "
+                "WHERE project=? AND state='done' AND archived=0 RETURNING id",
+                (call.now, project),
+            ).fetchall()
+            for ticket in tickets:
+                data.add_event(db, ticket["id"], call.now, USER_NAME, "archived")
+        count = len(tickets)
+        log.info("operator archived %d done Board tickets in %s", count, project)
+        return {"text": f"Archived {count} done tickets.", "archived_count": count}
 
     def restore_task(self, call: HumanCall) -> dict[str, object]:
         return self._set_task_archive(call, archived=False)
@@ -380,6 +268,16 @@ class BoardAdmin:
             )
             data.add_event(call.db, task["id"], call.now, "user", "reprioritized", str(priority))
         return {"text": f"{task['id']} priority is now {priority}"}
+
+    def add_links(self, call: HumanCall) -> dict[str, object]:
+        task_id = board_args(call.args, {"id", "links"}).text("id")
+        links = item_links.parse_links(call.args.get("links"))
+        if not links:
+            raise ExtensionError("invalid_args", "supply at least one link")
+        with data.transaction(call.db):
+            task = self._unarchived_task(call.db, task_id)
+            updated = data.append_task_links(call, task, links)
+        return {"text": f"updated links on {task_id}", "id": task_id, "links": updated}
 
     def reserve(self, call: HumanCall) -> dict[str, object]:
         from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
@@ -531,6 +429,11 @@ class BoardAdmin:
             elif agent is None:
                 data.set_state(db, task["id"], "open", call.now, keep_assignee=False)
             else:
+                target = None if call.static_agents is None else call.static_agents.get(agent)
+                if target is None or not data.can_write(db, task["project"], target):
+                    raise ExtensionError(
+                        "not_allowed", "agent is not eligible to claim this project"
+                    )
                 data.retire_static_reservation(db, task["id"])
                 db.execute(
                     "UPDATE tasks SET assignee = ?, state = CASE state WHEN 'open' THEN "
@@ -570,16 +473,21 @@ class BoardAdmin:
         return {"text": f"cancelled {task['id']}"}
 
     def projects(self, call: HumanCall) -> dict[str, object]:
-        """A bounded project catalog for surfaces that do not render tickets or grants."""
+        """A bounded project catalog for surfaces that do not render tickets."""
         after = board_args(call.args, {"after"}).optional_text("after")
         if after is not None and PROJECT_RE.fullmatch(after) is None:
             raise ExtensionError("invalid_args", "invalid Board project cursor")
         rows = call.db.execute(
-            "SELECT name, title, archived FROM projects WHERE name > ? ORDER BY name LIMIT ?",
+            "SELECT name, title, zone, archived FROM projects WHERE name > ? ORDER BY name LIMIT ?",
             (after or "", PROJECT_PAGE_SIZE + 1),
         ).fetchall()
         projects = [
-            {"name": row["name"], "title": row["title"], "archived": bool(row["archived"])}
+            {
+                "name": row["name"],
+                "title": row["title"],
+                "zone": row["zone"],
+                "archived": bool(row["archived"]),
+            }
             for row in rows[:PROJECT_PAGE_SIZE]
         ]
         cursor = projects[-1]["name"] if len(rows) > PROJECT_PAGE_SIZE else None
@@ -599,16 +507,17 @@ class BoardAdmin:
             if not archived:
                 data.reclaim(db, call.now)
                 data.retire_ineligible_reservations(db, call.static_agents, call.now)
-            grants: dict[str, dict[str, str]] = {}
-            for row in db.execute("SELECT project, agent, access FROM grants ORDER BY agent"):
-                grants.setdefault(row["project"], {})[row["agent"]] = row["access"]
             projects = [
                 {
                     "name": row["name"],
                     "title": row["title"],
-                    "default_access": row["default_access"],
+                    "zone": row["zone"],
                     "archived": bool(row["archived"]),
-                    "grants": grants.get(row["name"], {}),
+                    "workers": (
+                        _board_workers(db, row["name"])
+                        if data.managed_project(db, row["name"])
+                        else None
+                    ),
                 }
                 for row in db.execute("SELECT * FROM projects ORDER BY name")
             ]
@@ -675,7 +584,10 @@ class BoardAdmin:
             "task": {
                 **{key: task[key] for key in (*data.TASK_FIELDS, "body", "acceptance")},
                 "archived": bool(task["archived"]),
+                "links": item_links.load_links(task["links"]),
             },
             "deps": [dict(dep) for dep in deps],
             "events": [dict(event) for event in events],
+            "watchers": board_watchers.membership(db, task_id),
+            "watcher_candidates": board_watchers.eligible(db, task, call.static_agents or {}),
         }

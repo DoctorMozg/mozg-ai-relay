@@ -28,6 +28,7 @@ from relay_rig import (
     InThread,
     McpProc,
     ServiceRig,
+    project_operator,
     pull_roster,
     running_daemon,
     wait_until,
@@ -38,12 +39,14 @@ REVIEWER = """
 [agents.dave]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews finished board tasks."
 
 [agents.frank]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "auditor"
 description = "Reads the board, changes nothing."
 tools = "read_only"
@@ -74,7 +77,24 @@ class BoardRig:
 
     def human(self, action: str, **args: object) -> str:
         cli = self.rig.hello(client="cli")
-        return str(self.rig.call(cli, "ext_human", ext="board", action=action, args=args)["text"])
+        result = self.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action=action,
+            args=args,
+            operator_credential=self.rig.project_operator(),
+        )
+        return str(result["text"])
+
+    def rezone(self, agent: str, zone: str) -> None:
+        old = self.rig.roster.current().get(agent).zone
+        prefix, separator, rest = self.rig.roster_path.read_text().partition(f"[agents.{agent}]\n")
+        assert separator
+        self.rig.write_roster(
+            prefix + separator + rest.replace(f'zone = "{old}"', f'zone = "{zone}"', 1)
+        )
+        self.tokens.pop(agent, None)
 
     def state(self, task: str) -> str:
         """The stored state, read past the board so no sweep runs first."""
@@ -89,7 +109,7 @@ class BoardRig:
 def b(relay_home: Path) -> Iterator[BoardRig]:
     rig = ServiceRig(relay_home, extra_agents=REVIEWER, extensions=[Board()])
     live = BoardRig(rig)
-    live.human("create_project", name="web", title="Website", default_access="write")
+    live.human("create_project", name="web", title="Website", zone="personal")
     try:
         yield live
     finally:
@@ -111,34 +131,86 @@ class TestBrief:
         assert "board_claim" not in reader
 
 
+class TestLinks:
+    def test_holder_appends_links_and_the_operator_can_read_them(self, b: BoardRig) -> None:
+        prerequisite = b.post()
+        ticket_link = {"kind": "ticket", "id": prerequisite}
+        file_link = {"kind": "file", "path": "src/login.py", "line": 23}
+        url_link = {"kind": "url", "url": "https://example.org/login"}
+        ticket = b.post(links=[ticket_link, file_link])
+
+        assert b.refused("bob", "update", id=ticket, links=[url_link]).code == "conflict"
+        b.tool("bob", "claim", id=ticket)
+        b.tool("bob", "update", id=ticket, links=[file_link, url_link])
+        assert b.state(ticket) == "in_progress"
+
+        detail = b.tool("alice", "get", id=ticket)
+        assert detail["links"] == [ticket_link, file_link, url_link]
+        assert '"path":"src/login.py"' in str(detail["text"])
+        cli = b.rig.hello(client="cli")
+        result = b.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action="task",
+            args={"id": ticket},
+            operator_credential=b.rig.project_operator(),
+        )
+        assert wire_object(result["task"])["links"] == detail["links"]
+
+    def test_operator_adds_links_but_operational_zone_access_does_not_cross_projects(
+        self, b: BoardRig
+    ) -> None:
+        b.human("create_project", name="other", zone="personal")
+        other = b.post(project="other")
+        foreign = [{"kind": "ticket", "id": other}]
+        assert b.refused("alice", "post", project="web", links=foreign, **TASK).code == "not_found"
+        ticket = b.post()
+        b.tool("bob", "claim", id=ticket)
+        refused = b.refused("bob", "update", id=ticket, state="review", links=foreign)
+        assert refused.code == "not_found"
+        assert b.state(ticket) == "in_progress"
+        with pytest.raises(RelayError, match="linked ticket not found"):
+            b.human("add_links", id=ticket, links=foreign)
+        b.human("add_links", id=ticket, links=[{"kind": "file", "path": "README.md"}])
+        assert b.tool("bob", "get", id=ticket)["links"] == [{"kind": "file", "path": "README.md"}]
+
+    def test_migrating_the_zoned_board_schema_preserves_existing_tickets(self) -> None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE task_events(id INTEGER PRIMARY KEY, task TEXT, kind TEXT)")
+            db.execute("CREATE TABLE board_observations(ticket_id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO tasks VALUES ('web-1')")
+            Board().migrate(db, 12)
+            assert db.execute("SELECT id, links FROM tasks").fetchone() == ("web-1", "[]")
+
+
 class TestAccess:
     def test_an_agent_with_no_access_gets_not_found_for_the_project_and_its_tasks(
         self, b: BoardRig
     ) -> None:
         task = b.post()
-        b.human("set_access", project="web", agent="carol", access="none")
 
         for tool, args in (("list", {"project": "web"}), ("get", {"id": task}), ("post", TASK)):
             extra = {"project": "web"} if tool == "post" else {}
             assert b.refused("carol", tool, **args, **extra).code == "not_found"
         assert "web" not in b.text("carol", "list")
 
-    def test_read_access_lists_but_cannot_change(self, b: BoardRig) -> None:
+    def test_read_only_harness_lists_but_cannot_change(self, b: BoardRig) -> None:
         task = b.post()
-        b.human("set_access", project="web", agent="carol", access="read")
 
-        assert task in b.text("carol", "list", project="web")
-        assert b.refused("carol", "claim", id=task).code == "not_allowed"
+        assert task in b.text("frank", "list", project="web")
+        assert b.refused("frank", "claim", id=task).code == "not_allowed"
 
-    def test_a_grant_overrides_the_default_and_inherit_drops_it(self, b: BoardRig) -> None:
-        b.human("create_project", name="corp", default_access="none")
-        b.human("set_access", project="corp", agent="bob", access="write")
+    def test_separate_zones_each_read_and_write_their_own_projects(self, b: BoardRig) -> None:
+        b.human("create_project", name="corp", zone="company-a")
 
-        assert b.post("bob", "corp") == "corp-1"
+        assert b.post("carol", "corp") == "corp-1"
         assert b.refused("alice", "list", project="corp").code == "not_found"
-
-        b.human("set_access", project="corp", agent="bob", access="inherit")
-        assert b.refused("bob", "list", project="corp").code == "not_found"
+        assert b.refused("alice", "post", project="web", depends_on=["corp-1"], **TASK).code == (
+            "not_found"
+        )
+        assert b.refused("carol", "list", project="web").code == "not_found"
 
     def test_an_archived_project_is_read_only(self, b: BoardRig) -> None:
         b.post()
@@ -150,7 +222,7 @@ class TestAccess:
     def test_only_the_user_creates_projects(self, b: BoardRig) -> None:
         assert b.refused("alice", "post", project="new", **TASK).code == "not_found"
         with pytest.raises(RelayError, match="exists"):
-            b.human("create_project", name="web")
+            b.human("create_project", name="web", zone="personal")
 
 
 class TestPosting:
@@ -160,7 +232,7 @@ class TestPosting:
         assert (error.code, "acceptance" in error.message) == ("invalid_args", True)
 
     def test_ids_count_per_project(self, b: BoardRig) -> None:
-        b.human("create_project", name="api", default_access="write")
+        b.human("create_project", name="api", zone="personal")
 
         assert [b.post(), b.post(project="api"), b.post()] == ["web-1", "api-1", "web-2"]
 
@@ -176,27 +248,24 @@ class TestPosting:
 
 
 class TestTaskArchive:
-    def test_existing_ticket_stays_visible_when_the_archive_column_is_added(self) -> None:
-        with closing(sqlite3.connect(":memory:")) as db:
-            Board().migrate(db, 0)
-            db.execute("DROP INDEX tasks_archive")
-            db.execute("ALTER TABLE tasks DROP COLUMN archived")
-            db.execute("INSERT INTO projects VALUES ('web', 'Website', 'write', 0, 1)")
-            db.execute(
-                "INSERT INTO tasks (id, project, n, title, body, acceptance, state, creator, "
-                "created_at, updated_at) VALUES ('web-1', 'web', 1, 'Fix login', 'Body', "
-                "'Acceptance', 'done', 'alice', 1, 2)"
-            )
-            board_data.add_event(db, "web-1", 2, "bob", "approve")
-
-            Board().migrate(db, 10)
-
-            assert db.execute("SELECT id, state, archived FROM tasks").fetchall() == [
-                ("web-1", "done", 0)
-            ]
-            assert db.execute("SELECT task, actor, kind FROM task_events").fetchall() == [
-                ("web-1", "bob", "approve")
-            ]
+    def test_bulk_archive_only_moves_done_tickets_in_one_project(self, b: BoardRig) -> None:
+        finished = [b.post(), b.post()]
+        active = b.post(depends_on=finished)
+        cancelled = b.post()
+        b.human("create_project", name="other", zone="personal")
+        unrelated = b.post(project="other")
+        for ticket in [*finished, unrelated]:
+            b.human("move", id=ticket, state="done")
+        b.human("cancel", id=cancelled)
+        assert b.human("archive_done", project="web") == "Archived 2 done tickets."
+        assert b.human("archive_done", project="web") == "Archived 0 done tickets."
+        assert b.state(cancelled) == "cancelled"
+        assert f"{active} [open, ready]" in b.text("bob", "list", project="web")
+        assert unrelated in b.text("bob", "list", project="other", state="done")
+        for ticket in finished:
+            assert "Archived" in b.text("bob", "get", id=ticket)
+        b.human("restore_task", id=finished[0])
+        assert finished[0] in b.text("bob", "list", project="web", state="done")
 
     def test_archive_preserves_history_and_completed_dependencies(self, b: BoardRig) -> None:
         finished = b.post()
@@ -207,7 +276,14 @@ class TestTaskArchive:
         cli = b.rig.hello(client="cli")
 
         def action(name: str, **args: object) -> dict[str, object]:
-            return b.rig.call(cli, "ext_human", ext="board", action=name, args=args)
+            return b.rig.call(
+                cli,
+                "ext_human",
+                ext="board",
+                action=name,
+                args=args,
+                operator_credential=b.rig.project_operator(),
+            )
 
         for ticket in (finished, cancelled):
             action("archive_task", id=ticket)
@@ -265,6 +341,7 @@ class TestTaskArchive:
                 ext="board",
                 action="overview",
                 args={"project": "web", "archived": True, **args},
+                operator_credential=b.rig.project_operator(),
             )
 
         first = page()
@@ -319,15 +396,6 @@ class TestReadyQueue:
 
 
 class TestLeases:
-    def test_default_change_leaves_an_unaffected_operator_assignment(self, b: BoardRig) -> None:
-        task = b.post()
-        b.human("set_access", project="web", agent="bob", access="read")
-        b.human("reassign", id=task, agent="bob")
-
-        b.human("set_access", project="web", access="read")
-
-        assert b.state(task) == "in_progress"
-
     def test_an_expired_claim_goes_back_to_open_and_the_creator_hears_of_it(
         self, b: BoardRig
     ) -> None:
@@ -351,10 +419,7 @@ class TestLeases:
 
         assert "in_progress" in b.text("alice", "get", id=task)
 
-    @pytest.mark.parametrize("access", ["read", "none"])
-    def test_a_stale_claim_renews_only_while_the_holder_can_write(
-        self, b: BoardRig, access: str
-    ) -> None:
+    def test_a_claim_is_not_renewed_after_the_holder_changes_zone(self, b: BoardRig) -> None:
         task = b.post()
         b.tool("bob", "claim", id=task)
         b.rig.clock.advance(10)
@@ -365,8 +430,7 @@ class TestLeases:
             assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
                 renewed,
             )
-            # Reproduce a stale lease already persisted before grant changes retired claims.
-            db.execute("INSERT INTO grants VALUES ('web', 'bob', ?)", (access,))
+            b.rezone("bob", "company-a")
             b.rig.clock.advance(10)
             b.tool("bob", "list")
             assert db.execute("SELECT lease_until FROM tasks WHERE id=?", (task,)).fetchone() == (
@@ -475,7 +539,7 @@ class TestReview:
         task = b.post()
         b.tool("bob", "claim", id=task)
         b.tool("bob", "update", id=task, state="review")
-        b.human("set_access", project="web", agent="bob", access="read")
+        b.rezone("bob", "company-a")
 
         b.tool("dave", "review", id=task, decision="reject", note="Needs a test")
         assert b.state(task) == "open"
@@ -505,7 +569,14 @@ class TestComments:
             b.tool("bob", "comment", id=ticket, comment="The tests pass.")
             assert db.execute(query).fetchall() == before
 
-        view = b.rig.call(cli, "ext_human", ext="board", action="task", args={"id": ticket})
+        view = b.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action="task",
+            args={"id": ticket},
+            operator_credential=b.rig.project_operator(),
+        )
         assert [e["kind"] for e in view["events"]] == ["posted", "claimed", "comment", "comment"]
         assert view["events"][-2:] == [
             {"at": at, "actor": "alice", "kind": "comment", "note": "How is the fix going?"},
@@ -556,9 +627,7 @@ class TestComments:
         ticket = b.post()
         assert b.refused("alice", "comment", id="web-2", comment="x").code == "not_found"
         assert b.refused("frank", "comment", id=ticket, comment="x").code == "not_allowed"
-        for access, error in [("read", "not_allowed"), ("none", "not_found")]:
-            b.human("set_access", project="web", agent="carol", access=access)
-            assert b.refused("carol", "comment", id=ticket, comment="x").code == error
+        assert b.refused("carol", "comment", id=ticket, comment="x").code == "not_found"
         b.human("archive_project", name="web")
         assert b.refused("alice", "comment", id=ticket, comment="x").code == "not_allowed"
 
@@ -613,11 +682,20 @@ class TestInRelayd:
         self, relay_paths: Paths, relay_env: dict[str, str]
     ) -> None:
         roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+        proof = project_operator(relay_paths)
         with running_daemon(relay_paths, roster_text=roster):
             with closing(RelayClient(relay_paths.socket)) as cli:
                 cli.connect(client="cli")
-                args = {"name": "web", "default_access": "write"}
-                cli.call("ext_human", {"ext": "board", "action": "create_project", "args": args})
+                args = {"name": "web", "zone": "personal"}
+                cli.call(
+                    "ext_human",
+                    {
+                        "ext": "board",
+                        "action": "create_project",
+                        "args": args,
+                        "operator_credential": proof,
+                    },
+                )
             with closing(RelayClient(relay_paths.socket)) as agent:
                 agent.connect(client="mcp")
                 reg = agent.call(
@@ -661,11 +739,20 @@ class TestInRelayd:
     def claimed_task(self, paths: Paths, clock: Clock) -> Iterator[ClaimedTask]:
         """A running relayd with the board, where bob holds alice's task web-1."""
         roster = pull_roster(paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+        proof = project_operator(paths)
         with running_daemon(paths, roster_text=roster, clock=clock), ExitStack() as stack:
             cli = stack.enter_context(closing(RelayClient(paths.socket)))
             cli.connect(client="cli")
-            args = {"name": "web", "default_access": "write"}
-            cli.call("ext_human", {"ext": "board", "action": "create_project", "args": args})
+            args = {"name": "web", "zone": "personal"}
+            cli.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "create_project",
+                    "args": args,
+                    "operator_credential": proof,
+                },
+            )
             live = ClaimedTask(paths)
             for name in ("alice", "bob"):
                 agent = stack.enter_context(closing(RelayClient(paths.socket)))
@@ -735,20 +822,26 @@ class ClaimedTask:
 
 
 class TestUserViews:
-    def test_overview_shows_every_project_grant_and_task_and_records_no_event(
+    def test_overview_shows_every_project_zone_and_task_and_records_no_event(
         self, b: BoardRig
     ) -> None:
-        b.human("create_project", name="corp", default_access="none")
-        b.human("set_access", project="corp", agent="bob", access="write")
+        b.human("create_project", name="corp", zone="company-a")
         first = b.post()
         b.post(depends_on=[first])
         head = b.rig.call(b.rig.hello(client="cli"), "watch")["last_seq"]
 
         cli = b.rig.hello(client="cli")
-        view = b.rig.call(cli, "ext_human", ext="board", action="overview")
+        view = b.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action="overview",
+            operator_credential=b.rig.project_operator(),
+        )
 
         projects = {p["name"]: p for p in view["projects"]}
-        assert projects["corp"]["grants"] == {"bob": "write"}
+        assert projects["corp"]["zone"] == "company-a"
+        assert projects["web"]["zone"] == "personal"
         assert [(t["id"], t["ready"]) for t in view["tasks"]] == [("web-1", True), ("web-2", False)]
         assert b.rig.call(cli, "watch")["last_seq"] == head
 
@@ -758,8 +851,22 @@ class TestUserViews:
         b.tool("bob", "claim", id=first)
 
         cli = b.rig.hello(client="cli")
-        view = b.rig.call(cli, "ext_human", ext="board", action="task", args={"id": second})
-        claimed = b.rig.call(cli, "ext_human", ext="board", action="task", args={"id": first})
+        view = b.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action="task",
+            args={"id": second},
+            operator_credential=b.rig.project_operator(),
+        )
+        claimed = b.rig.call(
+            cli,
+            "ext_human",
+            ext="board",
+            action="task",
+            args={"id": first},
+            operator_credential=b.rig.project_operator(),
+        )
 
         assert view["task"]["body"] == TASK["body"]
         assert view["deps"] == [{"id": first, "state": "in_progress"}]
@@ -779,6 +886,7 @@ class TestBoardCommand:
     @pytest.fixture
     def board_relayd(self, relay_paths: Paths, agent_free_env: dict[str, str]) -> Iterator[Paths]:
         roster = pull_roster(relay_paths.config_dir) + '\n[extensions]\nenabled = ["board"]\n'
+        project_operator(relay_paths)
         with running_daemon(relay_paths, roster_text=roster):
             yield relay_paths
 
@@ -789,17 +897,17 @@ class TestBoardCommand:
     def test_actions_take_key_value_pairs_and_print_the_result(
         self, board_relayd: Paths, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        assert self.run("create_project", "name=web", "default_access=write") == 0
+        assert self.run("create_project", "name=web", "zone=personal") == 0
         assert self.run("overview") == 0
 
         out = capsys.readouterr().out
-        assert "created project web, default access write" in out
+        assert "created project web in zone personal" in out
         assert "1 projects, 0 tasks" in out
 
     def test_json_values_keep_their_type(
         self, board_relayd: Paths, capsys: pytest.CaptureFixture[str]
     ) -> None:
-        self.run("create_project", "name=web", "default_access=write")
+        self.run("create_project", "name=web", "zone=personal")
         with closing(RelayClient(board_relayd.socket)) as agent:
             agent.connect(client="mcp")
             reg = agent.call(

@@ -39,7 +39,7 @@ from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.service import RelayService, ServiceDeps
 from relay_rig import SRC, ServiceRig, envelope, mid, wait_until
-from test_managed_identity import SCOPE
+from test_managed_identity import SCOPE, set_test_profile
 from test_managed_identity import managed_rig as managed_rig
 from test_managed_mcp import service_wire
 
@@ -237,6 +237,7 @@ def _profile(executable: Path) -> HarnessProfile:
         frozenset({"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}),
         ToolMode.READ_ONLY,
         ProfileScope.READ_ONLY,
+        zone="personal",
     )
 
 
@@ -246,7 +247,7 @@ def claude_rig(
 ) -> Iterator[_ClaudeRig]:
     relay, identity = managed_rig
     identity.records.create_project(
-        ProjectSpec("claude", "Claude", "repo"),
+        ProjectSpec("claude", "Claude", "repo", "personal"),
         scope=SCOPE,
         operation_id="create-claude",
         workers=(WorkerSpec("builder", Harness.CLAUDE, "test", "builder"),),
@@ -325,8 +326,9 @@ def claude_rig(
 
 def _prepare(rig: _ClaudeRig, request: LaunchRequest, mode: str) -> None:
     rig.relay.home.joinpath("probe-mode").write_text(mode)
+    set_test_profile(rig.identity, request.profile)
     auth = rig.client.prepare(request)
-    rig.identity.set_credential(rig.client.attempt, auth.credential)
+    rig.identity.set_credential(rig.client.attempt, auth.credential, zone=request.profile.zone)
 
 
 @pytest.mark.parametrize(

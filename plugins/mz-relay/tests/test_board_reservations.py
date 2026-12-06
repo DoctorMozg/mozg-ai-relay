@@ -14,11 +14,11 @@ from unittest.mock import Mock
 
 import pytest
 import test_board
-from mz_relay.cli import EXIT_ERROR, EXIT_OK, Terminal, main
+from mz_relay.cli import EXIT_OK, Terminal, main
 from mz_relay.client import RelayClient
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
-from mz_relay.extensions import BOARD_RESERVATION_ACTIONS, Extensions
+from mz_relay.extensions import Extensions
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.relayd import relay_ui_config
 from mz_relay.ui_server import UiServer, _Handler
@@ -28,17 +28,6 @@ from test_board import BoardRig
 base_board = test_board.b
 
 OPERATOR = "reservation-fixture-proof"
-
-
-class ReservationBoard(BoardRig):
-    def human(self, action: str, **args: object) -> str:
-        if action not in BOARD_RESERVATION_ACTIONS:
-            return super().human(action, **args)
-        client = self.rig.hello(client="cli")
-        result = self.rig.call(
-            client, "ext_human", ext="board", action=action, args=args, operator_credential=OPERATOR
-        )
-        return str(result["text"])
 
 
 @pytest.fixture(name="b")
@@ -51,7 +40,7 @@ def reservation_board(base_board: BoardRig) -> BoardRig:
         path = root / name
         path.touch(mode=0o600)
         path.write_text(contents)
-    return ReservationBoard(base_board.rig)
+    return base_board
 
 
 class ServiceClient(RelayClient):
@@ -159,9 +148,9 @@ def test_revocation_and_reassign_invalidate_only_the_old_reservation(b: BoardRig
     assert b.tool("bob", "reservation")["reservation"] is None
     assert isinstance(b.tool("dave", "reservation")["reservation"], dict)
 
-    b.human("set_access", project="web", agent="dave", access="read")
-    assert "no longer has Board write access" in b.human("task", id=ticket)
-    b.human("set_access", project="web", agent="dave", access="write")
+    b.rezone("dave", "company-a")
+    assert "no longer eligible to claim" in b.human("task", id=ticket)
+    b.rezone("dave", "personal")
     assert b.tool("dave", "reservation")["reservation"] is None
     b.human("reserve", **{**replacement, "operation_id": "reserve-3"})
     b.human("reassign", id=ticket, agent="bob")
@@ -231,8 +220,7 @@ def test_cli_and_signed_in_ui_load_local_operator_proof(
     monkeypatch.setenv("MZ_RELAY_HOME", str(b.rig.home))
     monkeypatch.setattr(DaemonLauncher, "connect", connect)
     command = ["reserve", *(f"{key}={value}" for key, value in args.items())]
-    assert main(["board", *command], terminal=terminal) == EXIT_ERROR
-    assert main(["board", "--operator", *command], terminal=terminal) == EXIT_OK
+    assert main(["board", *command], terminal=terminal) == EXIT_OK
 
     cfg = relay_ui_config(b.rig.paths, lambda: ServiceClient(b))
     server = cast(
@@ -246,7 +234,7 @@ def test_cli_and_signed_in_ui_load_local_operator_proof(
     assert browser_post(server, "/api/ext/board/reserve", next_request, signed=True) == 200
     assert (
         main(
-            ["board", "--operator", "revoke_reservation", "operation_id=reserve-2"],
+            ["board", "revoke_reservation", "operation_id=reserve-2"],
             terminal=terminal,
         )
         == EXIT_OK

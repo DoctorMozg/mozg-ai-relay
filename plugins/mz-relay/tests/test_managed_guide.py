@@ -57,10 +57,12 @@ def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
 
     config = load_managed_config(Paths(root / "state", root / "run", root, tmp_path))
     assert config is not None
-    assert config.resolve_repository(ProjectSpec("demo-team", "Demo", "local")) == root / "repo"
+    zone = roster.get("planner").zone
+    project = ProjectSpec("demo-team", "Demo", "local", zone)
+    assert config.resolve_repository(project) == root / "repo"
 
     workers = [decode_worker(row) for row in json.loads(team_example)]
-    profiles = frozenset(config.resolve_profile(worker).id for worker in workers)
+    profiles = frozenset(config.resolve_profile(worker, zone=zone).id for worker in workers)
     assert len(workers) == len(profiles) == len(Harness)
     assert {worker.harness for worker in workers} == set(Harness)
     assert profiles == config.profiles.keys()
@@ -91,10 +93,11 @@ def test_sample_config_and_team_agree(guide: str, tmp_path: Path) -> None:
         ControlAction.EXPORT,
     }
     for action in ControlAction:
-        selection = ControlSelection(action, "demo-team", "local", profiles)
+        selection = ControlSelection(action, "demo-team", "local", profiles, zone=zone)
         assert config.allows_orchestrator("planner", selection) is (action in sample_actions)
     assert not config.allows_orchestrator(
-        "planner", ControlSelection(ControlAction.START, "another-team", "local", profiles)
+        "planner",
+        ControlSelection(ControlAction.START, "another-team", "local", profiles, zone=zone),
     )
 
 

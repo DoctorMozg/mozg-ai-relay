@@ -219,8 +219,3 @@ export function boardColumns(tasks, project, { cancelled = false } = {}) {
   }
   return columns;
 }
-
-// The access an agent has on a project: its grant, else the project's default.
-export function accessOf(project, agent) {
-  return project.grants[agent] ?? project.default_access;
-}

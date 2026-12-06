@@ -21,9 +21,10 @@ from mz_relay.install import toml_string
 from mz_relay.launcher import daemon_env
 from mz_relay.managed.config import ManagedConfigError, _read_private
 from mz_relay.managed.keeper_client import ProcessIdentity, write_record
+from mz_relay.opencode_wake import launch_wake
 from mz_relay.paths import Paths
 from mz_relay.roster import BOARD_SIGNAL_SOURCE, NAME_RE, AgentSpec, Harness, Roster
-from mz_relay.wake_enrollment import NativeBinding, native_command
+from mz_relay.wake_enrollment import NativeBinding, native_command, start_opencode
 
 log = logging.getLogger(__name__)
 
@@ -330,6 +331,27 @@ class WakeRecords:
 
 def launch_static(paths: Paths, spec: AgentSpec, argv: tuple[str, ...]) -> ProcessIdentity:
     """Start the enrolled foreground command without forwarding Relay message text."""
+    if spec.harness is Harness.OPENCODE:
+        executable, session, message = argv
+        enrollment = _enrollments(
+            _read_private(paths.config_dir / "wake.toml", "wake.toml", CONFIG_LIMIT)
+        ).get(spec.name)
+        if (
+            enrollment is None
+            or enrollment.stopped
+            or enrollment.native is None
+            or enrollment.native.session != session
+            or spec.cwd is None
+        ):
+            raise OSError("OpenCode wake enrollment changed")
+        server = start_opencode(paths, spec, enrollment.native, Path(executable))
+        return launch_wake(
+            server,
+            spec.cwd,
+            session,
+            message,
+            planner=enrollment.native.orchestrator_auth is not None,
+        )
     env = daemon_env(os.environ, paths.pw_home)
     env["MZ_RELAY_NAME"] = spec.name
     if spec.codex_home is not None:
@@ -446,6 +468,9 @@ def store_enrollment(
                         f"authorization = {toml_string(native.authorization)}",
                     )
                 )
+                if native.orchestrator_auth is not None:
+                    auth_path = toml_string(str(native.orchestrator_auth))
+                    lines.append(f"orchestrator_auth = {auth_path}")
             else:
                 lines.append("command = [" + ", ".join(map(toml_string, entry.command)) + "]")
         data = ("\n".join(lines) + "\n").encode()
@@ -521,7 +546,8 @@ class MessageWake:
             spec = roster.agents.get(name)
             if (
                 spec is None
-                or spec.harness not in {Harness.CLAUDE, Harness.CODEX}
+                or spec.harness not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE}
+                or (spec.harness is Harness.OPENCODE and enrollment.native is None)
                 or spec.cwd is None
             ):
                 continue
@@ -565,7 +591,9 @@ class MessageWake:
                 self._board_after[spec.name] = page.after
             return
 
-        if not self._start(spec, enrollment, stopping, admission=admit(spec, operation)):
+        if not self._start(
+            spec, enrollment, stopping, admission=admit(spec, operation), operation=operation
+        ):
             self._records.cancel_board_before_spawn(spec.name, operation)
 
     def _observe(self, name: str, record: Wake, now: float, *, online: bool) -> None:
@@ -591,6 +619,7 @@ class MessageWake:
         stopping: Callable[[], bool],
         *,
         admission: AbstractContextManager[bool] | None = None,
+        operation: str | None = None,
     ) -> bool:
         attempted = False
         process: ProcessIdentity | None = None
@@ -620,7 +649,9 @@ class MessageWake:
                 argv = enrollment.command
                 if enrollment.native is not None:
                     try:
-                        native = native_command(self._paths, spec, enrollment.native)
+                        native = native_command(
+                            self._paths, spec, enrollment.native, operation=operation
+                        )
                         if stopping():
                             return False
                         argv = native.argv

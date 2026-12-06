@@ -47,13 +47,25 @@ class ToolMode(StrEnum):
     READ_ONLY = "read_only"
 
 
+class ZoneAction(StrEnum):
+    ALLOW = "allow"
+    HOLD = "hold"
+    DENY = "deny"
+
+
 @dataclass(frozen=True)
 class PolicySettings:
-    hold_corporate_to_personal: bool = True
     hop_budget: int = 4
     turn_cap: int = 20
     inbox_cap: int = 50
     default_ttl_s: int = 3600
+    zone_routes: Mapping[tuple[str, str], ZoneAction] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def zone_action(self, source_zone: str, recipient_zone: str) -> ZoneAction:
+        default = ZoneAction.ALLOW if source_zone == recipient_zone else ZoneAction.DENY
+        return self.zone_routes.get((source_zone, recipient_zone), default)
 
 
 POLICY_RANGES: Mapping[str, tuple[int, int]] = {
@@ -62,12 +74,12 @@ POLICY_RANGES: Mapping[str, tuple[int, int]] = {
     "inbox_cap": (1, 1000),
     "default_ttl_s": (60, 604800),
 }
-POLICY_KEYS = frozenset({"hold_corporate_to_personal", *POLICY_RANGES})
+POLICY_KEYS = frozenset({"zone_routes", *POLICY_RANGES})
 TOP_LEVEL_KEYS = frozenset({"version", "policy", "extensions", "agents", "inbound", "planner"})
 EXTENSION_KEYS = frozenset({"enabled"})
 EXTENSION_NAME_RE = re.compile(r"[a-z][a-z0-9]{0,15}")
 COMMON_AGENT_KEYS = frozenset(
-    {"harness", "label", "role", "description", "may_send_to", "tools", "cwd"}
+    {"harness", "label", "zone", "local", "role", "description", "may_send_to", "tools", "cwd"}
 )
 HARNESS_KEYS: Mapping[Harness, frozenset[str]] = {
     Harness.CLAUDE: frozenset({"claude_config_dir"}),
@@ -83,6 +95,7 @@ class AgentSpec:
     name: str
     harness: Harness
     label: Label
+    zone: str
     role: str
     description: str
     may_send_to: frozenset[str]
@@ -92,14 +105,17 @@ class AgentSpec:
     codex_home: Path | None
     codex_thread: str | None
     codex_bin: str
+    local: bool = False
 
-    def card(self) -> dict[str, str]:
+    def card(self) -> dict[str, str | bool]:
         """The fields every peer may see about this agent."""
         return {
             "name": self.name,
             "role": self.role,
             "harness": self.harness.value,
             "label": self.label.value,
+            "zone": self.zone,
+            "local": self.local,
             "description": self.description,
             "tools": self.tools.value,
         }
@@ -121,6 +137,22 @@ class Roster:
     attempt_scope: Callable[[str], AbstractContextManager[str | None]] | None = None
     inbound: Mapping[str, frozenset[str]] = field(default_factory=dict)
     planner: PlannerScope | None = None
+
+    def zone_action(self, source: str, recipient: str) -> ZoneAction:
+        receiver = self.agents.get(recipient)
+        if receiver is not None:
+            return self.zone_action_to_zone(source, receiver.zone)
+        if recipient == USER_NAME and source in self.agents:
+            return ZoneAction.ALLOW
+        return ZoneAction.DENY
+
+    def zone_action_to_zone(self, source: str, recipient_zone: str) -> ZoneAction:
+        if source == USER_NAME:
+            return ZoneAction.ALLOW
+        sender = self.agents.get(source)
+        if sender is None:
+            return ZoneAction.DENY
+        return self.policy.zone_action(sender.zone, recipient_zone)
 
     def allows_inbound(self, recipient: str, caller: str) -> bool:
         allowed = self.inbound.get(recipient)
@@ -254,21 +286,40 @@ class _RosterParser:
         if unknown:
             raise self.error(f"policy.{unknown[0]}", f"unknown [policy] key {unknown[0]!r}")
         defaults = PolicySettings()
-        hold = raw.get("hold_corporate_to_personal", defaults.hold_corporate_to_personal)
-        if not isinstance(hold, bool):
-            key = "policy.hold_corporate_to_personal"
-            raise self.error(key, f"{key} must be true or false, got {hold!r}")
         limits = {
             name: self.bounded_int(raw, name, getattr(defaults, name), bounds)
             for name, bounds in POLICY_RANGES.items()
         }
         return PolicySettings(
-            hold_corporate_to_personal=hold,
             hop_budget=limits["hop_budget"],
             turn_cap=limits["turn_cap"],
             inbox_cap=limits["inbox_cap"],
             default_ttl_s=limits["default_ttl_s"],
+            zone_routes=self.parse_zone_routes(raw.get("zone_routes", {})),
         )
+
+    def parse_zone_routes(self, raw: object) -> Mapping[tuple[str, str], ZoneAction]:
+        prefix = "policy.zone_routes"
+        if not isinstance(raw, dict):
+            raise self.error(prefix, f"{prefix} must be a table")
+        routes: dict[tuple[str, str], ZoneAction] = {}
+        for source, destinations in raw.items():
+            source_key = f"{prefix}.{source}"
+            self.validate_zone(source_key, source)
+            if not isinstance(destinations, dict):
+                raise self.error(source_key, f"{source_key} must be a table")
+            for destination in destinations:
+                self.validate_zone(f"{source_key}.{destination}", destination)
+                routes[source, destination] = self.choice(
+                    destinations, source_key, destination, ZoneAction, default=None
+                )
+        return MappingProxyType(routes)
+
+    def validate_zone(self, key: str, value: str) -> None:
+        if not NAME_RE.fullmatch(value):
+            raise self.error(
+                key, f"{key} must be 1-32 characters of a-z, 0-9 and -, starting with a letter"
+            )
 
     def bounded_int(
         self, raw: Mapping[str, object], name: str, default: int, bounds: tuple[int, int]
@@ -307,10 +358,17 @@ class _RosterParser:
             key = f"{prefix}.{foreign[0]}"
             raise self.error(key, f"{key} does not apply to a {harness} agent")
         codex = harness is Harness.CODEX
+        zone = self.text(raw, prefix, "zone", required=True)
+        self.validate_zone(f"{prefix}.zone", zone)
+        local = raw.get("local", False)
+        if not isinstance(local, bool):
+            key = f"{prefix}.local"
+            raise self.error(key, f"{key} must be true or false, got {local!r}")
         return AgentSpec(
             name=name,
             harness=harness,
             label=self.choice(raw, prefix, "label", Label, default=None),
+            zone=zone,
             role=self.text(raw, prefix, "role", max_len=ROLE_MAX, required=True),
             description=self.text(
                 raw, prefix, "description", max_len=DESCRIPTION_MAX, required=True
@@ -326,6 +384,7 @@ class _RosterParser:
             ),
             codex_thread=self.text(raw, prefix, "codex_thread", required=codex) or None,
             codex_bin=self.codex_bin(raw, prefix),
+            local=local,
         )
 
     def choice[E: StrEnum](

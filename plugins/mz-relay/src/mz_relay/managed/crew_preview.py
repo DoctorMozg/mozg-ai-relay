@@ -240,7 +240,11 @@ class CrewPreview:
 
     def _selection(self, project: ManagedProject, *profiles: str) -> ControlSelection:
         return ControlSelection(
-            ControlAction.TEAM_SAVE, project.spec.slug, project.spec.repo_alias, frozenset(profiles)
+            ControlAction.TEAM_SAVE,
+            project.spec.slug,
+            project.spec.repo_alias,
+            frozenset(profiles),
+            zone=project.spec.zone,
         )
 
     def _project(self, slug: str) -> ManagedProject:
@@ -308,6 +312,7 @@ class CrewPreview:
                 _profile_card(profile)
                 for _, profile in sorted(self.config.profiles.items())
                 if slot.isolation != "blind"
+                and profile.zone == project.spec.zone
                 and _compatible(slot, profile)
                 and self.scope.permits(self._selection(project, profile.id))
             ]
@@ -399,7 +404,11 @@ class CrewPreview:
     ) -> tuple[WorkerSpec, HarnessProfile]:
         self.scope.require(self._selection(project, entry.profile_id))
         profile = self.config.profiles.get(entry.profile_id)
-        if profile is None or not _compatible(entry.slot, profile):
+        if (
+            profile is None
+            or profile.zone != project.spec.zone
+            or not _compatible(entry.slot, profile)
+        ):
             raise ValueError(f"{entry.key}: selected profile is unavailable or incompatible")
         if entry.slot.isolation == "blind":
             raise RelayError("not_allowed", f"{entry.key}: verified blind isolation is unavailable")
@@ -415,7 +424,7 @@ class CrewPreview:
             f"{entry.slot.brief}",
         )
         try:
-            self.config.resolve_profile(worker)
+            self.config.resolve_profile(worker, zone=project.spec.zone)
         except ManagedConfigError:
             raise ValueError(f"{entry.key}: selected profile executable is unavailable") from None
         return worker, profile

@@ -9,16 +9,15 @@ from contextlib import contextmanager
 from typing import TypedDict
 
 from mz_relay.clock import iso_utc
-from mz_relay.ext import board_observation
-from mz_relay.extensions import ExtArgs, ExtensionError, ManagedAccess, ToolCall
+from mz_relay.ext import board_observation, item_links
+from mz_relay.extensions import ExtArgs, ExtensionError, HumanCall, ManagedAccess, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
-from mz_relay.roster import MANAGED_PREFIX, AgentSpec, ToolMode
+from mz_relay.roster import MANAGED_PREFIX, USER_NAME, AgentSpec, ToolMode
 
 log = logging.getLogger(__name__)
 
 LEASE_S = 1800
-ACCESS = ("none", "read", "write")
 STATES = ("open", "in_progress", "review", "done", "cancelled")
 ACTIVE = ("open", "in_progress", "review")
 PRIORITY_MIN, PRIORITY_MAX = -100, 100
@@ -32,6 +31,7 @@ LIMITS = {
     "operation_id": 128,
 }
 EVENTS_SHOWN = 10
+LINKS_COLUMN = "links TEXT NOT NULL DEFAULT '[]'"
 TASK_FIELDS = (
     "id",
     "project",
@@ -47,25 +47,39 @@ TASK_FIELDS = (
 
 SCHEMA = (
     """CREATE TABLE projects(
-        name TEXT PRIMARY KEY, title TEXT NOT NULL, default_access TEXT NOT NULL,
+        name TEXT PRIMARY KEY, title TEXT NOT NULL, zone TEXT NOT NULL CHECK(length(zone)>0),
         archived INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)""",
-    """CREATE TABLE grants(
-        project TEXT NOT NULL REFERENCES projects(name), agent TEXT NOT NULL,
-        access TEXT NOT NULL, PRIMARY KEY(project, agent))""",
-    """CREATE TABLE tasks(
+    """CREATE TRIGGER projects_zone_immutable BEFORE UPDATE OF zone ON projects
+        WHEN OLD.zone IS NOT NEW.zone BEGIN
+            SELECT RAISE(ABORT, 'project zone is immutable');
+        END""",
+    f"""CREATE TABLE tasks(
         id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name), n INTEGER NOT NULL,
         title TEXT NOT NULL, body TEXT NOT NULL, acceptance TEXT NOT NULL, state TEXT NOT NULL,
         priority INTEGER NOT NULL DEFAULT 0, creator TEXT NOT NULL, assignee TEXT,
-        lease_until REAL, version INTEGER NOT NULL DEFAULT 1,
-        created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(project, n))""",
+        lease_until REAL, version INTEGER NOT NULL DEFAULT 1, attempt_id TEXT,
+        designated_worker TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
+            CHECK (archived = 0 OR (archived = 1 AND state IN ('done', 'cancelled'))),
+        {LINKS_COLUMN},
+        UNIQUE(project, n))""",
     """CREATE TABLE task_deps(
         task TEXT NOT NULL REFERENCES tasks(id), depends_on TEXT NOT NULL REFERENCES tasks(id),
         PRIMARY KEY(task, depends_on))""",
+    """CREATE TRIGGER task_deps_same_zone BEFORE INSERT ON task_deps
+        WHEN (SELECT p.zone FROM tasks t JOIN projects p ON p.name=t.project
+              WHERE t.id=NEW.task) IS NOT
+             (SELECT p.zone FROM tasks t JOIN projects p ON p.name=t.project
+              WHERE t.id=NEW.depends_on)
+        BEGIN SELECT RAISE(ABORT, 'task dependencies must use the same zone'); END""",
     """CREATE TABLE task_events(
         id INTEGER PRIMARY KEY, task TEXT NOT NULL, at REAL NOT NULL, actor TEXT NOT NULL,
         kind TEXT NOT NULL, note TEXT)""",
-    "CREATE TABLE notices(id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL)",
+    """CREATE TABLE notices(
+        id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
+        project TEXT NOT NULL REFERENCES projects(name))""",
     "CREATE INDEX tasks_ready ON tasks(project, state, priority DESC, n)",
+    "CREATE INDEX tasks_archive ON tasks(project, n) WHERE archived = 1",
 )
 
 RESERVATION_SCHEMA = (
@@ -115,11 +129,6 @@ LIVE_CLAIM = """
         AND a.process_state IN ('starting', 'running'))
 """
 
-PROJECT_ACCESS = """
-    SELECT CASE WHEN p.archived AND COALESCE(g.access, p.default_access) = 'write'
-        THEN 'read' ELSE COALESCE(g.access, p.default_access) END
-    FROM projects p LEFT JOIN grants g ON g.project = p.name AND g.agent = ?
-"""
 UNFINISHED_DEPENDENCIES = """
     SELECT 1 FROM task_deps d JOIN tasks dependency ON dependency.id = d.depends_on
     WHERE dependency.state != 'done'
@@ -132,10 +141,13 @@ def board_args(args: Mapping[str, object], allowed: set[str]) -> ExtArgs:
 
 @contextmanager
 def transaction(db: sqlite3.Connection) -> Iterator[None]:
+    from mz_relay.ext import board_watchers
+
     db.execute("BEGIN IMMEDIATE")
     try:
         yield
         board_observation.flush(db)
+        board_watchers.flush(db)
     except BaseException:
         db.execute("ROLLBACK")
         raise
@@ -146,25 +158,52 @@ def not_found(what: str) -> ExtensionError:
     return ExtensionError("not_found", f"no {what}")
 
 
-def access(db: sqlite3.Connection, project: str, agent: str) -> str:
-    row = db.execute(f"{PROJECT_ACCESS} WHERE p.name = ?", (agent, project)).fetchone()
-    return "none" if row is None else str(row[0])
+def project_zone(db: sqlite3.Connection, project: str) -> str | None:
+    row = db.execute("SELECT zone FROM projects WHERE name = ?", (project,)).fetchone()
+    return None if row is None else str(row[0])
 
 
-def renew_static_claims(db: sqlite3.Connection, agent: str, now: float) -> None:
+def can_access(db: sqlite3.Connection, project: str, zone: str) -> bool:
+    return project_zone(db, project) == zone
+
+
+def project_open(db: sqlite3.Connection, project: str) -> bool:
+    return (
+        db.execute("SELECT 1 FROM projects WHERE name = ? AND archived = 0", (project,)).fetchone()
+        is not None
+    )
+
+
+def can_write(db: sqlite3.Connection, project: str, agent: AgentSpec) -> bool:
+    return (
+        agent.tools is not ToolMode.READ_ONLY
+        and db.execute(
+            "SELECT 1 FROM projects WHERE name = ? AND zone = ? AND archived = 0",
+            (project, agent.zone),
+        ).fetchone()
+        is not None
+    )
+
+
+def renew_static_claims(db: sqlite3.Connection, agent: AgentSpec, now: float) -> None:
+    if agent.tools is ToolMode.READ_ONLY:
+        return
     db.execute(
         "UPDATE tasks SET lease_until = ? WHERE assignee = ? AND state = 'in_progress' "
-        f"AND attempt_id IS NULL AND ({PROJECT_ACCESS} WHERE p.name = tasks.project) = 'write'",
-        (now + LEASE_S, agent, agent),
+        "AND attempt_id IS NULL AND project IN "
+        "(SELECT name FROM projects WHERE zone = ? AND archived = 0)",
+        (now + LEASE_S, agent.name, agent.zone),
     )
 
 
 def require(db: sqlite3.Connection, me: AgentSpec, project: str, need: str) -> None:
-    level = access(db, project, me.name)
+    row = db.execute(
+        "SELECT archived FROM projects WHERE name = ? AND zone = ?", (project, me.zone)
+    ).fetchone()
     # No access looks exactly like no project, so a name gives nothing away.
-    if level == "none":
+    if row is None:
         raise not_found(f"project {project}")
-    if need == "write" and level != "write":
+    if need == "write" and row[0]:
         raise ExtensionError("not_allowed", f"{me.name} may read {project} but not change it")
 
 
@@ -200,14 +239,12 @@ def require_managed(
         return None
     if project != scope.project:
         raise not_found(f"project {project}")
-    if name != scope.attempt.worker_id or not scope.permits(action, write=write):
+    if name != scope.attempt.worker_id or not scope.permits(action):
         raise ExtensionError("not_allowed", "managed action is not allowed")
     worker = worker_record(db, name) if managed_schema(db) else None
     if worker is None or worker.spec is None or worker.project != project:
         raise not_found(f"project {project}")
     require(db, call.caller, project, "write" if write or action is not None else "read")
-    if write and not worker.spec.grants.board_write:
-        raise ExtensionError("not_allowed", "managed Board write grant was revoked")
     if action is not None and action not in worker.spec.grants.actions:
         raise ExtensionError("not_allowed", "managed action grant was revoked")
     current = current_attempt(db, name)
@@ -225,7 +262,7 @@ def task_for(call: ToolCall, task_id: str, need: str) -> sqlite3.Row:
     db, me = call.db, call.caller
     project, _, _ = task_id.rpartition("-")
     if (call.managed is not None and project != call.managed.project) or (
-        access(db, project, me.name) == "none"
+        not can_access(db, project, me.zone)
     ):
         raise not_found(f"task {task_id}")
     task = any_task(db, task_id)
@@ -240,6 +277,20 @@ def any_task(db: sqlite3.Connection, task_id: str) -> sqlite3.Row:
     if task is None:
         raise not_found(f"task {task_id}")
     return task
+
+
+def reviewer_is_independent(db: sqlite3.Connection, task: sqlite3.Row, worker: str) -> bool:
+    if task["assignee"] == worker:
+        return False
+    # Owner moves can clear assignment without removing a worker's retained report.
+    return not managed_project(db, task["project"]) or (
+        db.execute(
+            "SELECT 1 FROM task_events WHERE task=? AND actor=? "
+            "AND kind IN ('note', 'to_review') LIMIT 1",
+            (task["id"], worker),
+        ).fetchone()
+        is None
+    )
 
 
 def ready(db: sqlite3.Connection, task_id: str) -> bool:
@@ -359,9 +410,8 @@ def clear_wake_designation(db: sqlite3.Connection, ticket: str, reservation_id: 
 def can_reserve_for(db: sqlite3.Connection, project: str, worker: AgentSpec) -> bool:
     return (
         not worker.name.startswith(MANAGED_PREFIX)
-        and worker.tools is not ToolMode.READ_ONLY
         and not managed_project(db, project)
-        and access(db, project, worker.name) == "write"
+        and can_write(db, project, worker)
     )
 
 
@@ -538,6 +588,26 @@ def add_notice(db: sqlite3.Connection, project: str, agent: str, text: str) -> N
     db.execute("INSERT INTO notices(project, agent, text) VALUES(?, ?, ?)", (project, agent, text))
 
 
+def append_task_links(
+    call: ToolCall | HumanCall, task: sqlite3.Row, links: list[item_links.ItemLink]
+) -> list[item_links.ItemLink]:
+    db = call.db
+    previous = item_links.load_links(task["links"])
+    merged = item_links.merge_links(task["links"], links)
+    added = merged[len(previous) :]
+    if added:
+        item_links.ensure_targets(db, task["project"], added)
+        # Evidence can be added without changing the ticket's assignment version.
+        db.execute(
+            "UPDATE tasks SET links = ?, updated_at = ? WHERE id = ?",
+            (item_links.dump_links(merged), call.now, task["id"]),
+        )
+        actor = call.caller.name if isinstance(call, ToolCall) else USER_NAME
+        add_event(db, task["id"], call.now, actor, "links_added", str(len(added)))
+        log.info("%s added %d links to %s", actor, len(added), task["id"])
+    return merged
+
+
 def release_attempt_claims(db: sqlite3.Connection, attempt: AttemptRef, now: float) -> None:
     """Release this attempt's dead or expired claims inside the caller's board transaction."""
     if not db.in_transaction:
@@ -578,13 +648,15 @@ def _reclaim(db: sqlite3.Connection, now: float, attempt: AttemptRef | None) -> 
         log.info("reclaimed %s from %s", task["id"], task["assignee"])
 
 
-def can_resume_claim(db: sqlite3.Connection, task: sqlite3.Row) -> bool:
+def can_resume_claim(
+    db: sqlite3.Connection, task: sqlite3.Row, agents: Mapping[str, AgentSpec] | None
+) -> bool:
     if task["attempt_id"] is None:
-        assignee = task["assignee"]
+        assignee = None if agents is None else agents.get(task["assignee"])
         return (
             assignee is not None
             and not managed_project(db, task["project"])
-            and access(db, task["project"], assignee) == "write"
+            and can_write(db, task["project"], assignee)
         )
     if not db.execute(
         f"SELECT 1 FROM tasks WHERE id = ? AND {LIVE_CLAIM}", (task["id"],)
@@ -602,7 +674,7 @@ def may_claim(db: sqlite3.Connection, project: str, worker_id: str) -> bool:
         and worker.project == project
         and worker.spec is not None
         and WorkerAction.CLAIM in worker.spec.grants.actions
-        and access(db, project, worker_id) == "write"
+        and project_open(db, project)
     )
 
 
@@ -670,8 +742,10 @@ def task_text(
         f"acceptance: {task['acceptance']}",
         "--- body ---",
         task["body"],
-        "--- events ---",
     ]
+    if task["links"] != "[]":
+        lines.extend(("--- links ---", task["links"]))
+    lines.append("--- events ---")
     for event in reversed(events):
         note = f": {event['note']}" if event["note"] else ""
         lines.append(f"{event['actor']} {event['kind']}{note}")

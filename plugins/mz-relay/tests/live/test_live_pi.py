@@ -31,18 +31,17 @@ ROSTER = (
     """\
 version = 1
 
-[policy]
-hold_corporate_to_personal = false
-
 [agents.architect]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Plans the work; a test client with tools only."
 
 [agents.scout]
 harness = "pi"
 label = "personal"
+zone = "personal"
 role = "scout"
 description = "Reads code and answers questions."
 tools = "read_only"
@@ -78,9 +77,7 @@ def test_pi_gets_peer_messages_and_a_read_only_peer_run_cannot_write(
             lambda: "scout" in online_names(relayd_status(paths.socket)), START_S, POLL_S
         )
         assert registered, f"scout never came online; pane:\n{pane.screen()}"
-        architect = stack.enter_context(
-            Architect(paths.socket, work, harness="opencode", target="scout")
-        )
+        architect = stack.enter_context(Architect(paths, work, harness="opencode", target="scout"))
 
         # (a) a peer message is handed to Pi and confirmed through `seen`
         ping = architect.send(f"Reply with the single word PONG-{nonce}.", kind="inform")

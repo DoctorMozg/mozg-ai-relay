@@ -10,8 +10,9 @@ from threading import Event
 from unittest.mock import patch
 
 import pytest
+from mz_relay.clock import iso_utc
 from mz_relay.delivery import DeliveryEngine, EngineDeps
-from mz_relay.envelope import Status
+from mz_relay.envelope import Envelope, Kind, Status
 from mz_relay.errors import RelayError
 from mz_relay.ids import new_id
 from mz_relay.managed import inbox_wake
@@ -28,11 +29,12 @@ from mz_relay.managed.workspace import (
     verify_prepared_workspace,
 )
 from mz_relay.presence import AttemptAuth
-from mz_relay.roster import Harness
+from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.roster import BOARD_SIGNAL_SOURCE, Harness
 from mz_relay.service import RelayService
 from mz_relay.store import StatusChange
 from relay_rig import PROC_WAIT_S, wait_until
-from test_dispatch_decisions import PROJECT, DispatchScenario
+from test_dispatch_decisions import ATTEMPT_PROOF, PROJECT, DispatchScenario, set_dispatch_zone_rule
 from test_dispatch_decisions import scenario as scenario
 from test_managed_control import OPERATOR, ManagedFiles, catalog, create, rows, team, worker_specs
 from test_managed_control import managed_files as managed_files
@@ -56,7 +58,8 @@ def send(scenario: DispatchScenario, *, as_user: bool = True) -> str:
     if as_user:
         service.rig.call(service.rig.hello(client="cli"), "send_as_user", **args)
     else:
-        service.rig.call(service.alice, "send", token=service.token, **args)
+        alice, token = service.rig.connect("alice")
+        service.rig.call(alice, "send", token=token, **args)
     return message
 
 
@@ -187,16 +190,147 @@ def test_existing_warm_attempt_is_never_replaced(
             "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
             (str(rig.home), ref.attempt_id),
         )
-    service.runtime.identity.set_credential(ref, "fixture-warm-proof")
     conn = rig.hello()
     token = rig.register(
-        conn, ref.worker_id, managed_attempt=ref.attempt_id, managed_credential="fixture-warm-proof"
+        conn, ref.worker_id, managed_attempt=ref.attempt_id, managed_credential=ATTEMPT_PROOF
     )["token"]
     msg = send(scenario)
     service.runtime.reconcile(rig.service)
     assert started(fake_keepers) == {}
     (received,) = rig.call(conn, "inbox", token=token)["messages"]
     assert received["envelope"]["id"] == msg
+
+
+def test_wake_reconciliation_queues_signals_for_current_online_watchers(
+    scenario: DispatchScenario,
+) -> None:
+    service = scenario.service
+    rig = service.rig
+    daemon = RelayDaemon(
+        DaemonConfig(paths=rig.paths, clock=rig.clock), dict.fromkeys(Harness, rig.adapter)
+    )
+    daemon._service = rig.service
+    daemon._store = rig.store
+    daemon._extensions = rig.extensions
+    daemon._wake_roster = rig.roster
+    daemon._managed = service.runtime
+    operator = rig.hello(client="cli")
+    for ref in (scenario.target, scenario.alternate):
+        with service.records.connect() as db:
+            db.execute(
+                "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
+                (str(rig.home), ref.attempt_id),
+            )
+        rig.register(
+            rig.hello(),
+            ref.worker_id,
+            harness=rig.service.effective_roster().get(ref.worker_id).harness,
+            managed_attempt=ref.attempt_id,
+            managed_credential=ATTEMPT_PROOF,
+        )
+        rig.call(
+            operator,
+            "ext_human",
+            ext="board",
+            action="watch",
+            args={"id": scenario.ticket, "watcher": ref.worker_id, "watching": True},
+            operator_credential=OPERATOR,
+        )
+
+    rig.call(
+        service.alice,
+        "ext_call",
+        token=service.token,
+        tool="board_comment",
+        args={"id": scenario.ticket, "comment": "Notify both current watchers"},
+    )
+    for _ in range(6):
+        daemon._reconcile_board_signals()
+    signals = rig.store.sent_by(BOARD_SIGNAL_SOURCE)
+    assert len(signals) == 2
+    assert {signal.envelope.to for signal in signals} == {
+        scenario.target.worker_id,
+        scenario.alternate.worker_id,
+    }
+    assert all(signal.status is Status.QUEUED for signal in signals)
+
+
+@pytest.mark.parametrize("keep_watching", [True, False])
+def test_watcher_inbox_wake_rechecks_subscription(
+    scenario: DispatchScenario,
+    managed_files: ManagedFiles,
+    cold_worker: str,
+    fake_keepers: OfflineRuntime,
+    keep_watching: bool,
+) -> None:
+    service = scenario.service
+    rig = service.rig
+    worker, ticket = cold_worker, scenario.ticket
+    operator = rig.hello(client="cli")
+
+    def watch(watching: bool) -> None:
+        rig.call(
+            operator,
+            "ext_human",
+            ext="board",
+            action="watch",
+            args={"id": ticket, "watcher": worker, "watching": watching},
+            operator_credential=OPERATOR,
+        )
+
+    watch(True)
+    rig.call(
+        service.alice,
+        "ext_call",
+        token=service.token,
+        tool="board_comment",
+        args={"id": ticket, "comment": "Please review this context"},
+    )
+    spec = rig.service.effective_roster().get(worker)
+    (operation,) = rig.extensions.board_wake_page(spec, None).operations
+    assert operation.startswith(f"watcher-notice:{ticket}:")
+    message = new_id()
+    now = rig.clock.now()
+    envelope = Envelope(
+        message,
+        BOARD_SIGNAL_SOURCE,
+        worker,
+        Kind.INFORM,
+        message,
+        None,
+        0,
+        iso_utc(now),
+        600,
+        spec.label,
+        False,
+        operation,
+    )
+    rig.store.insert_message(envelope, Status.QUEUED, now, next_attempt_at=now)
+    service.runtime.reconcile(rig.service)
+    assert started(fake_keepers) == {}
+
+    if not keep_watching:
+        watch(False)
+    enroll(managed_files, worker)
+    service.runtime.reconcile(rig.service)
+    if not keep_watching:
+        assert started(fake_keepers) == {}
+        return
+
+    ((ref, keeper),) = started(fake_keepers).items()
+    assert ref.worker_id == worker
+    conn = rig.hello()
+    token = rig.register(
+        conn,
+        worker,
+        cwd=str(keeper.read_launch(keeper.directory).workspace.path),
+        managed_attempt=ref.attempt_id,
+        managed_credential=keeper.read_auth(keeper.directory).credential,
+    )["token"]
+    inbox = rig.call(conn, "inbox", token=token)["messages"]
+    assert isinstance(inbox, list)
+    [received] = inbox
+    assert received["envelope"]["id"] == message
 
 
 @pytest.mark.parametrize("state", [Status.HELD, Status.DENIED, Status.HANDED_OFF, Status.EXPIRED])
@@ -210,20 +344,27 @@ def test_non_deliverable_message_cannot_admit_a_wake(
     service = scenario.service
     rig = service.rig
     enroll(managed_files, cold_worker)
-    msg = send(scenario)
-    assert rig.store.update(
-        "user",
-        msg,
-        StatusChange(state),
-        rig.clock.now(),
-        expected=Status.QUEUED,
-    )
+    if state is Status.HELD:
+        set_dispatch_zone_rule(service, "hold")
+        msg = send(scenario, as_user=False)
+        held = rig.store.get("alice", msg)
+        assert held is not None
+        assert held.status is Status.HELD
+    else:
+        msg = send(scenario)
+        assert rig.store.update(
+            "user",
+            msg,
+            StatusChange(state),
+            rig.clock.now(),
+            expected=Status.QUEUED,
+        )
     service.runtime.reconcile(rig.service)
     assert started(fake_keepers) == {}
     with service.records.connect() as db:
         assert current_attempt(db, cold_worker) is None
     if state is Status.HELD:
-        rig.call(rig.hello(client="cli"), "decide", source="user", id=msg, decision="approve")
+        rig.call(rig.hello(client="cli"), "decide", source="alice", id=msg, decision="approve")
         service.runtime.reconcile(rig.service)
         assert len(started(fake_keepers)) == 1
 

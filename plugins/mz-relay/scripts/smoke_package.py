@@ -209,12 +209,14 @@ class Smoke:
 [agents.alice]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "planner"
 description = "Package smoke client."
 
 [agents.bob]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Package smoke peer."
 
@@ -431,6 +433,7 @@ def exercise(smoke: Smoke, kind: str, artifact: Path) -> None:
                 slug=PROJECT,
                 title="Package smoke",
                 repo_alias="local",
+                zone="personal",
                 operation_id="smoke-create",
             )
             ui.managed("notes_add", project=PROJECT, title=NOTE_TITLE, body=NOTE_BODY)
@@ -451,6 +454,8 @@ def exercise(smoke: Smoke, kind: str, artifact: Path) -> None:
     with smoke.daemon(cli, target, target_env) as ui, smoke.check("restore"):
         restored = ui.managed("restore", archive=archive, operation_id="smoke-restore")
         require(restored.get("project_id") == PROJECT, "restore did not return the demo project")
+        status = ui.request(f"/api/managed?project={PROJECT}")
+        require(status.get("zone") == "personal", "restore did not preserve the project zone")
         notes = ui.managed("notes_list", project=PROJECT).get("notes")
         require(
             isinstance(notes, list)

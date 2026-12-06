@@ -50,7 +50,7 @@ from mz_relay.managed.workspace import PreparedWorkspace
 from mz_relay.presence import AttemptAuth
 from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.service import RelayService
-from mz_relay.store import StatusChange, Store
+from mz_relay.store import RouteZones, StatusChange, Store
 from relay_rig import FakeClock, ServiceRig, envelope, mid
 from test_managed_identity import SCOPE, WORKER, add_worker, launch, register
 from test_managed_recovery import FakeKeeper
@@ -102,6 +102,7 @@ def make_keeper(path: Path, clock: FakeClock, seconds: float = 300) -> _Keeper:
             ToolMode.READ_ONLY,
             ProfileScope.READ_ONLY,
             keep_alive_s=seconds,
+            zone="personal",
         ),
         workspace=PreparedWorkspace(path, path / ".git", "a" * 40, None),
         resources=ResolvedResources(),
@@ -371,6 +372,49 @@ def test_live_claim_defers_release_and_broker_restart_reads_admission_receipt(
             assert keeper.releases == [8]
 
 
+def test_pool_cannot_admit_a_profile_reassigned_to_another_zone(relay_home: Path) -> None:
+    with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
+        configure_dispatch(rig)
+        config_path = rig.paths.config_dir / "managed.toml"
+        config = config_path.read_text().replace(
+            'actions = ["dispatch"]', 'actions = ["dispatch", "pool_scale"]'
+        )
+        config_path.write_text(config)
+        runtime = ManagedRuntime(
+            ManagedDeps(rig.paths, rig.store, rig.roster, rig.extensions, rig.clock)
+        )
+        rig.service = RelayService(
+            replace(
+                rig.service._deps,
+                managed=runtime.identity,
+                managed_control=runtime.control,
+                runtime=runtime,
+            )
+        )
+        add_worker(runtime.identity, "first")
+        pool = PoolKey("first", "build")
+        runtime.control.pools.configure(pool, PoolSpec("build", 1, 2), scope=SCOPE)
+
+        config_path.write_text(config.replace('zone = "personal"', 'zone = "company-b"'))
+        conn, token = rig.connect("alice")
+        with pytest.raises(RelayError, match="pool profile must match the project zone"):
+            rig.call(
+                conn,
+                "managed_control",
+                token=token,
+                orchestrator_credential="alice-fixture-proof",
+                action="pool_scale",
+                args={
+                    "project": pool.project,
+                    "pool": pool.name,
+                    "operation_id": new_id(),
+                    "count": 1,
+                },
+            )
+        runtime.reconcile(rig.service)
+        assert runtime.supervisor.status(pool.project) == ()
+
+
 @pytest.mark.parametrize("dispatch_gate", ["queued", "held", "approved"])
 def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
     relay_home: Path,
@@ -378,10 +422,6 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
     dispatch_gate: str,
 ) -> None:
     with ServiceRig(relay_home, extensions=(Board(), Notes())) as rig:
-        if dispatch_gate != "queued":
-            rig.roster_path.write_text(
-                rig.roster_path.read_text().replace('label = "personal"', 'label = "corporate"', 1)
-            )
         configure_dispatch(rig)
         config_path = rig.paths.config_dir / "managed.toml"
         operator_key = rig.paths.config_dir / "operator.key"
@@ -422,14 +462,12 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
         worker = replace(
             WORKER,
             grants=GrantSet(
-                board_read=True,
-                board_write=True,
                 actions=frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE}),
             ),
         )
         key = PoolKey("first", "build")
         runtime.records.create_project(
-            ProjectSpec(key.project, "Project", "repo"),
+            ProjectSpec(key.project, "Project", "repo", "personal"),
             workers=(worker,),
             scope=SCOPE,
             operation_id=new_id(),
@@ -466,7 +504,7 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
         )
         other = PoolKey("other", key.name)
         runtime.records.create_project(
-            ProjectSpec(other.project, "Other", "repo"),
+            ProjectSpec(other.project, "Other", "repo", "personal"),
             workers=(worker,),
             scope=SCOPE,
             operation_id=new_id(),
@@ -545,7 +583,8 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 (ref.worker_id, ref.attempt_id, now + 900),
             )
         held = envelope(new_id(), to=ref.worker_id, at=now)
-        rig.store.insert_message(held, Status.HELD, now, next_attempt_at=None)
+        zones = RouteZones("personal", "personal")
+        rig.store.insert_message(held, Status.HELD, now, next_attempt_at=None, route_zones=zones)
         admitted = rig.call(
             alice,
             "managed_control",
@@ -570,7 +609,15 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
                 assert row["state"] == "processed"
             delivery = rig.store.get("alice", dispatch_id)
             assert delivery is not None
-            assert delivery.status is Status.HELD
+            assert delivery.status is Status.QUEUED
+            # Exercise pool drain from each delivery state after Board dispatch admission.
+            assert rig.store.update(
+                "alice",
+                dispatch_id,
+                StatusChange(Status.HELD),
+                now,
+                expected=Status.QUEUED,
+            )
             if dispatch_gate == "approved":
                 approval = rig.call(
                     cli, "decide", id=dispatch_id, source="alice", decision="approve"
@@ -598,7 +645,9 @@ def test_pool_floor_notifies_exact_peers_and_drain_preserves_active_claim(
             replace(envelope(new_id(), to=ref.worker_id, at=now), in_reply_to=new_id()),
         )
         for message in ordinary:
-            rig.store.insert_message(message, Status.HELD, now, next_attempt_at=None)
+            rig.store.insert_message(
+                message, Status.HELD, now, next_attempt_at=None, route_zones=zones
+            )
             approved = rig.call(
                 cli, "decide", id=message.id, source=message.source, decision="approve"
             )
@@ -796,13 +845,11 @@ def test_closing_attempt_refuses_new_dispatch_and_preserves_committed_replay(
         spec = replace(
             WORKER,
             grants=GrantSet(
-                board_read=True,
-                board_write=True,
                 actions=frozenset({WorkerAction.CLAIM}),
             ),
         )
         runtime.records.create_project(
-            ProjectSpec("first", "first", "repo"),
+            ProjectSpec("first", "first", "repo", "personal"),
             scope=SCOPE,
             operation_id=new_id(),
             workers=(spec,),

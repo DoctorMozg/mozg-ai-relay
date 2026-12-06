@@ -18,8 +18,9 @@ from types import TracebackType
 from mz_relay.client import RelayClient
 from mz_relay.envelope import Status
 from mz_relay.ids import new_id
+from mz_relay.paths import Paths
 from mz_relay.store import Store, StoredMessage
-from relay_rig import wait_until
+from relay_rig import project_operator, wait_until
 
 START_S = 120.0
 TURN_S = 240.0
@@ -195,9 +196,10 @@ class Architect:
     """A tools-only agent: a RelayClient registered without a wake-up channel, sending to one
     target. `harness` must be one with no session in the test, so replies stay pull-only."""
 
-    def __init__(self, socket: Path, cwd: Path, *, harness: str, target: str) -> None:
+    def __init__(self, paths: Paths, cwd: Path, *, harness: str, target: str) -> None:
+        self._paths = paths
         self._target = target
-        self._client = RelayClient(socket)
+        self._client = RelayClient(paths.socket)
         self._client.connect(client="cli")
         args = {"name": "architect", "harness": harness, "cwd": str(cwd), "pid": os.getpid()}
         self._token = str(self._client.call("register", args)["token"])
@@ -209,16 +211,19 @@ class Architect:
         return msg_id
 
     def seed_board(self) -> str:
-        """Creates project `live`, readable by all, and posts one task; returns the fresh marker
+        """Creates a same-zone project and posts one task; returns the fresh marker
         in its title, which a weak model may quote without the rest of the title."""
         marker = secrets.token_hex(4)
         title = f"Live task {marker}"
-        human = [
-            ("create_project", {"name": BOARD_PROJECT, "default_access": "read"}),
-            ("set_access", {"project": BOARD_PROJECT, "agent": "architect", "access": "write"}),
-        ]
-        for action, args in human:
-            self._client.call("ext_human", {"ext": "board", "action": action, "args": args})
+        self._client.call(
+            "ext_human",
+            {
+                "ext": "board",
+                "action": "create_project",
+                "args": {"name": BOARD_PROJECT, "zone": "personal"},
+                "operator_credential": project_operator(self._paths),
+            },
+        )
         task = {"project": BOARD_PROJECT, "title": title, "body": "-", "acceptance": "-"}
         self._client.call("ext_call", {"token": self._token, "tool": "board_post", "args": task})
         return marker

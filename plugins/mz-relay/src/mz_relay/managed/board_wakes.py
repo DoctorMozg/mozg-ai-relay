@@ -14,6 +14,7 @@ from mz_relay.managed.config import ControlSelection
 from mz_relay.managed.contracts import AttemptRef, ControlAction
 from mz_relay.managed.records import MutationScope, project_record
 from mz_relay.managed.team_data import current_attempt, worker_record
+from mz_relay.roster import ZoneAction
 
 if TYPE_CHECKING:
     from mz_relay.managed.control import ControlDeps
@@ -180,18 +181,33 @@ class BoardWakes:
             config = self.deps.config()
             roster = self.deps.roster.current()
             roster.require_inbound(worker, principal)
-            if principal not in roster.agents or not all(
-                config.allows_orchestrator(
-                    principal, ControlSelection(action, project, repository, profiles)
+            sender = roster.agents.get(principal)
+            if (
+                sender is None
+                or sender.zone != desired.spec.zone
+                or not all(
+                    config.allows_orchestrator(
+                        principal,
+                        ControlSelection(
+                            action, project, repository, profiles, zone=desired.spec.zone
+                        ),
+                    )
+                    for action in (ControlAction.DISPATCH, ControlAction.START)
                 )
-                for action in (ControlAction.DISPATCH, ControlAction.START)
             ):
                 return "board_start_authority_revoked"
             config.resolve_repository(desired.spec)
-            config.resolve_profile(member.spec)
+            profile = config.resolve_profile(member.spec, zone=desired.spec.zone)
         except RelayError:
             return "board_start_authority_unavailable"
-        if row["decision_id"] is not None or config.requires_dispatch_approval(principal):
+        zone_action = roster.zone_action_to_zone(principal, profile.zone)
+        if zone_action is ZoneAction.DENY:
+            return "board_start_zone_denied"
+        if (
+            zone_action is ZoneAction.HOLD
+            or row["decision_id"] is not None
+            or config.requires_dispatch_approval(principal)
+        ):
             approval = DispatchApproval(
                 principal,
                 project,

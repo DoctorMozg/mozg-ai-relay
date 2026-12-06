@@ -11,15 +11,17 @@ import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID, uuid4
 
 from mz_relay import texts
 from mz_relay.adapters.codex_threads import CodexThreadMissing, configured_thread_id, lookup_thread
+from mz_relay.agent_directory import agent_detail, agent_directory
 from mz_relay.clock import Clock, iso_utc
 from mz_relay.dashboard import dashboard_stats
-from mz_relay.delivery import LEASE_S, HarnessAdapter
+from mz_relay.delivery import LEASE_S, HarnessAdapter, peer_route_zones, zone_route_rejection
 from mz_relay.envelope import Envelope, Kind, Status, render_text
 from mz_relay.errors import (
     AuthError,
@@ -31,10 +33,12 @@ from mz_relay.errors import (
     ProtocolMismatch,
     RelayError,
 )
+from mz_relay.ext import board_watchers
 from mz_relay.ext.board_admin import PROJECT_RE
 from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
 from mz_relay.ext.board_planner import Handoff, HandoffAuthority, HandoffOrigin
-from mz_relay.extensions import BOARD_RESERVATION_ACTIONS, Extensions, ManagedAccess
+from mz_relay.ext.board_review_request import ReviewRequest
+from mz_relay.extensions import PROJECT_EXTENSIONS, Extensions, ManagedAccess
 from mz_relay.human_decisions import (
     FINAL_STATUSES,
     OPERATOR_ACTIONS,
@@ -47,7 +51,12 @@ from mz_relay.human_decisions import (
 from mz_relay.human_decisions import tool_catalog as decision_tools
 from mz_relay.identity import IdentityQuery, ManagedIdentity, resolve_identity
 from mz_relay.ids import valid_id
-from mz_relay.managed.config import ControlSelection, ManagedConfigError, load_managed_config
+from mz_relay.managed.config import (
+    ControlSelection,
+    ManagedConfig,
+    ManagedConfigError,
+    load_managed_config,
+)
 from mz_relay.managed.contracts import AttemptRef, ControlAction
 from mz_relay.managed.records import MutationScope
 from mz_relay.managed.usage_view import USAGE_PAGE_LIMIT
@@ -73,6 +82,7 @@ from mz_relay.roster import (
     Roster,
     RosterCache,
     ToolMode,
+    ZoneAction,
 )
 from mz_relay.static_usage import static_usage_card
 from mz_relay.store import (
@@ -146,6 +156,18 @@ def _peer_preview(spec: AgentSpec) -> AgentSpec:
     )
 
 
+def _project_peer_preview(spec: AgentSpec, zone: str | None) -> AgentSpec:
+    if spec.name.startswith(MANAGED_PREFIX) and spec.zone != zone:
+        return replace(spec, role="managed worker", description="")
+    return _peer_preview(spec)
+
+
+def _project_message(env: Envelope) -> bool:
+    return env.source == BOARD_SIGNAL_SOURCE or (
+        env.to.startswith(MANAGED_PREFIX) and env.body.startswith("Ticket: ")
+    )
+
+
 @dataclass
 class ConnState:
     conn_id: int
@@ -197,6 +219,7 @@ class ProjectDispatch:
     message_id: str
     body: str
     attempt_id: str | None = None
+    approval: DispatchApproval | None = None
 
 
 class _Args:
@@ -346,6 +369,7 @@ class RelayService:
             "user_inbox": self._user_inbox,
             "user_ack": self._user_ack,
             "peers": self._peers,
+            "agents": self._agents,
             "work_report": self._work_report,
             "work_get": self._work_get,
             "work_list": self._work_list,
@@ -397,6 +421,7 @@ class RelayService:
                 "managed_control",
                 "crew_templates",
                 "managed_human",
+                "agents",
                 "mcp_ready",
                 "inbox",
                 "work_get",
@@ -474,11 +499,13 @@ class RelayService:
         peers = [
             roster.agents[name]
             for name in sorted(spec.may_send_to)
-            if name in roster.agents and roster.allows_inbound(name, spec.name)
+            if name in roster.agents
+            and roster.allows_inbound(name, spec.name)
+            and roster.zone_action(spec.name, name) is not ZoneAction.DENY
         ]
         omitted = bool(roster.projects) and len(peers) > BRIEF_PEER_LIMIT
         if roster.projects:
-            peers = [_peer_preview(peer) for peer in peers[:BRIEF_PEER_LIMIT]]
+            peers = [_project_peer_preview(peer, spec.zone) for peer in peers[:BRIEF_PEER_LIMIT]]
         lines = [
             f'You are "{spec.name}" on mz-relay, role {spec.role}: {spec.description}',
             "Peers you may message (name : role — description):",
@@ -575,6 +602,7 @@ class RelayService:
                 last_seen=now,
                 online=True,
                 attempt_id=current,
+                zone=spec.zone,
             )
             store.upsert_registration(reg)
         conn.tokens.add(token)
@@ -748,7 +776,7 @@ class RelayService:
             roster.planner is None
             or roster.planner.principal != reg.name
             or reg.attempt_id is not None
-            or reg.client not in {"mcp", "hook"}
+            or not self._planner_signal_client(reg)
         ):
             return
         try:
@@ -761,12 +789,28 @@ class RelayService:
             assert digest is not None
             self._planner_signal_proofs[reg.client] = (reg.token, digest)
 
+    @staticmethod
+    def _planner_signal_client(reg: Registration) -> bool:
+        return reg.client in {"mcp", "hook"} or (
+            reg.client == "opencode" and reg.harness is Harness.OPENCODE
+        )
+
+    def _opencode_wake_inflight(self, worker: AgentSpec) -> bool:
+        if worker.harness is not Harness.OPENCODE:
+            return False
+        wake = self._deps.store.wakes.get(worker.name)
+        return wake is not None and (wake.state == "dispatching" or wake.process is not None)
+
     @contextmanager
     def board_signal_admission(
         self,
         envelope: Envelope,
         registration: Registration | None = None,
     ) -> Iterator[bool]:
+        if envelope.body.startswith(board_watchers.WAKE_PREFIX):
+            with self.watcher_signal_admission(envelope, registration) as allowed:
+                yield allowed
+            return
         store = self._deps.store
         with self.project_lock(), store.registration_lock:
             roster = self._deps.roster.current()
@@ -783,7 +827,9 @@ class RelayService:
                 or reg.name != worker.name
                 or reg.attempt_id is not None
                 or reg.harness is not worker.harness
-                or reg.client not in {"mcp", "hook"}
+                or reg.zone != worker.zone
+                or not self._planner_signal_client(reg)
+                or self._opencode_wake_inflight(worker)
             ):
                 yield False
                 return
@@ -804,14 +850,84 @@ class RelayService:
                 ):
                     yield False
                     return
+            elif reg.client == "opencode":
+                yield False
+                return
             with self._deps.extensions.board_wake_admission(
                 worker,
                 envelope.body,
                 planner=scope,
                 permits_handoff=self.permits_handoff,
                 planner_handoffs_only=True,
+                static_agents=roster.agents,
             ) as allowed:
                 yield allowed and self._deps.roster.current().agents.get(worker.name) == worker
+
+    @contextmanager
+    def watcher_signal_admission(
+        self,
+        envelope: Envelope,
+        registration: Registration | None = None,
+        *,
+        queue: bool = False,
+    ) -> Iterator[bool]:
+        store = self._deps.store
+        with self.project_lock(), store.registration_lock:
+            roster = self.effective_roster()
+            worker = roster.agents.get(envelope.to)
+            attempt = roster.attempts.get(envelope.to)
+            reg = (
+                store.latest_delivery_registration(envelope.to, attempt)
+                if registration is None
+                else store.registration(registration.token)
+            )
+            if worker is None or (
+                not queue
+                and (
+                    reg is None
+                    or not reg.online
+                    or reg.name != worker.name
+                    or reg.attempt_id != attempt
+                    or reg.harness is not worker.harness
+                    or reg.zone != worker.zone
+                    or (worker.name in roster.projects and attempt is None)
+                    or (attempt is None and self._opencode_wake_inflight(worker))
+                )
+            ):
+                yield False
+                return
+            with ExitStack() as fence:
+                if worker.name in roster.projects:
+                    # Managed inbox and push already take a writer fence for the exact attempt.
+                    db = fence.enter_context(self._managed_identity().records.connect())
+                    allowed = board_watchers.admits(db, worker, envelope.body)
+                else:
+                    allowed = fence.enter_context(
+                        self._deps.extensions.board_wake_admission(worker, envelope.body)
+                    )
+                    current = self._deps.roster.current().agents.get(worker.name)
+                    allowed = (
+                        allowed
+                        and current is not None
+                        and current.zone == worker.zone
+                        and current.harness is worker.harness
+                    )
+                if not allowed and not queue:
+                    self._expire_retired_watcher_signal(envelope)
+                yield allowed
+
+    def _expire_retired_watcher_signal(self, envelope: Envelope) -> None:
+        store = self._deps.store
+        row = store.get(BOARD_SIGNAL_SOURCE, envelope.id)
+        if row is None or row.status not in {Status.QUEUED, Status.FALLBACK, Status.HANDED_OFF}:
+            return
+        if store.update_board_signal(
+            row,
+            StatusChange(Status.EXPIRED, reason="ticket watcher notice no longer pending"),
+            self._deps.clock,
+            expected=row.status,
+        ):
+            log.debug("expired retired watcher signal %s", envelope.id)
 
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.control import tool_catalog
@@ -853,12 +969,19 @@ class RelayService:
             reg, roster, proof
         ):
             raise AuthError("crew templates require managed team-save authority")
+        zone = roster.get(reg.name).zone
+        tool, arguments = args.text("tool"), _object(args, "args")
+        if tool in {"crew_template_profiles", "crew_template_preview"}:
+            project = _Args(tool, arguments).text("project")
+            if not self._deps.extensions.can_access_board_project(project, zone):
+                raise NotFound("not_found", "project not found")
         scope = MutationScope(
-            reg.name, lambda selection: config.allows_orchestrator(reg.name, selection)
+            reg.name,
+            lambda selection: (
+                selection.zone == zone and config.allows_orchestrator(reg.name, selection)
+            ),
         )
-        return CrewPreview(managed.records, config, scope).query(
-            args.text("tool"), _object(args, "args")
-        )
+        return CrewPreview(managed.records, config, scope).query(tool, arguments)
 
     def _decision_request(self, conn: ConnState, args: _Args) -> dict[str, object]:
         reg = self._static_mcp(conn, args)
@@ -879,10 +1002,13 @@ class RelayService:
     def _authorize_decision_workflow(self, reg: Registration, args: _Args, project: str) -> None:
         proof = args.optional_text("orchestrator_credential")
         config = load_managed_config(self._deps.paths)
+        roster = self._deps.roster.current()
+        zone = roster.get(reg.name).zone
         if (
             proof is None
             or config is None
-            or not config.allows_human_decisions(reg, self._deps.roster.current(), proof, project)
+            or not config.allows_human_decisions(reg, roster, proof, project)
+            or not self._deps.extensions.can_access_board_project(project, zone)
         ):
             raise AuthError("human decisions require a workflow capability for this Board project")
 
@@ -923,6 +1049,7 @@ class RelayService:
         if (epoch is not None and runtime.archive.read_epoch() != epoch) or action in {
             "create",
             "team_save",
+            "agent_permissions",
             "start",
             "pool_configure",
             "pool_scale",
@@ -933,6 +1060,7 @@ class RelayService:
             "schedule_resume",
             "schedule_retry",
             "notes_add",
+            "notes_add_links",
             "notes_delete",
         }:
             self.notify_managed_change(USER_NAME)
@@ -949,6 +1077,11 @@ class RelayService:
         )
         proof = args.text("orchestrator_credential")
         arguments = _object(args, "args")
+        zone = self._deps.roster.current().get(reg.name).zone
+        if action is not ControlAction.CREATE:
+            project = _Args(action, arguments).text("project")
+            if not self._deps.extensions.can_access_board_project(project, zone):
+                raise NotFound("not_found", "project not found")
 
         def permits(selection: ControlSelection) -> bool:
             current = self._deps.store.registration(reg.token)
@@ -956,6 +1089,7 @@ class RelayService:
             return (
                 selection.action is action
                 and current is not None
+                and current.zone == selection.zone
                 and config is not None
                 and config.authorize_orchestrator(
                     current, self._deps.roster.current(), selection, proof
@@ -964,13 +1098,9 @@ class RelayService:
             )
 
         scope = MutationScope(reg.name, permits)
-        if action is ControlAction.SET_ACCESS:
-            project = _Args(action, arguments).text("project")
-            if not NAME_RE.fullmatch(project):
-                raise EnvelopeError("project must be a Board project name", {"field": "project"})
-            # Check the declared project before resolving a potentially hidden Board target.
-            scope.require(ControlSelection(action, project, None))
         selection = control.select(action, arguments)
+        if selection.zone != zone:
+            raise NotFound("not_found", "project not found")
         scope.require(selection)
         result = control.dispatch(ManagedControlCall(selection, arguments, scope))
         if action is not ControlAction.STATUS:
@@ -998,11 +1128,12 @@ class RelayService:
                 )
         return self._send_from(roster, source, args)
 
-    def _require_operator_proof(self, args: _Args) -> None:
+    def _require_operator_proof(self, args: _Args) -> ManagedConfig:
         proof = args.optional_text("operator_credential")
         config = None if proof is None else load_managed_config(self._deps.paths)
         if config is None or proof is None or config.authorize_operator(proof) is None:
             raise AuthError("restricted route requires the operator capability")
+        return config
 
     def _send_as_user(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "send_as_user")
@@ -1026,7 +1157,19 @@ class RelayService:
             source = self._deps.roster.current().agents.get(dispatch.source)
             if source is None:
                 raise AuthError("project dispatch requires a static orchestrator")
+            if source.zone != roster.get(dispatch.worker).zone:
+                raise PolicyViolation("not_allowed", "dispatch worker is outside the project zone")
             roster.require_inbound(dispatch.worker, source.name)
+            approval = dispatch.approval
+            approved = (
+                approval is not None
+                and approval.requester == dispatch.source
+                and approval.project == dispatch.project
+                and approval.worker_id == dispatch.worker
+                and approval.attempt_id == dispatch.attempt_id
+                and dispatch.body == f"Ticket: {approval.ticket}"
+                and self._deps.store.decisions.approves_dispatch(approval)
+            )
             args = _Args(
                 "project_dispatch",
                 {
@@ -1041,6 +1184,7 @@ class RelayService:
                 roster.get(source.name),
                 args,
                 admitted_dispatch=dispatch.attempt_id is not None,
+                zone_approved=approved,
             )
         self._notify()
         return result
@@ -1055,7 +1199,13 @@ class RelayService:
         )
 
     def _send_from(
-        self, roster: Roster, source: Sender, args: _Args, *, admitted_dispatch: bool = False
+        self,
+        roster: Roster,
+        source: Sender,
+        args: _Args,
+        *,
+        admitted_dispatch: bool = False,
+        zone_approved: bool = False,
     ) -> dict[str, object]:
         msg_id = args.text("id")
         store = self._deps.store
@@ -1089,6 +1239,7 @@ class RelayService:
             recipient_open=store.open_count(req.to),
         )
         decision = Policy(roster).check(req, facts)
+        status = Status.QUEUED if zone_approved else decision.status
         now = self._deps.clock.now()
         env = Envelope(
             id=msg_id,
@@ -1104,9 +1255,9 @@ class RelayService:
             ack_required=decision.ack_required,
             body=req.body,
         )
-        due = now if decision.status is Status.QUEUED else None
+        due = now if status is Status.QUEUED else None
         # A held done closes only once the user approves it; see _decide.
-        closes = req.kind is Kind.DONE and decision.status is not Status.HELD
+        closes = req.kind is Kind.DONE and status is not Status.HELD
         runtime = self._deps.runtime
         managed_request = self._managed_root_request(env) and not admitted_dispatch
         try:
@@ -1119,10 +1270,12 @@ class RelayService:
                     raise RelayError("conflict", "managed pool worker is draining")
                 store.insert_message(
                     env,
-                    decision.status,
+                    status,
                     now,
                     next_attempt_at=due,
                     close_by=source.name if closes else None,
+                    route_zones=peer_route_zones(roster, source.name, req.to),
+                    zone_approved=zone_approved,
                 )
         except DuplicateMessage:
             # A concurrent resend of the same id won the insert; answer as its dedupe.
@@ -1198,6 +1351,30 @@ class RelayService:
             "text": texts.with_notice_suffix(text, pending),
         }
 
+    def _agents(self, conn: ConnState, args: _Args) -> dict[str, object]:
+        _require_cli(conn, "agents")
+        args.only({"id", "after", "operator_credential"})
+        config = self._require_operator_proof(args)
+        agent_id, after = args.optional_text("id"), args.optional_text("after")
+        if (agent_id and after) or any(
+            value is not None and not NAME_RE.fullmatch(value) for value in (agent_id, after)
+        ):
+            raise EnvelopeError("agents: invalid agent ID or cursor")
+        static = self._deps.roster.current()
+        online = self._deps.store.online_names(self.effective_roster().attempts)
+        runtime = self._deps.runtime
+        records = runtime.records if runtime else None
+        if agent_id:
+            return agent_detail(
+                agent_id,
+                static,
+                online,
+                config,
+                records,
+                runtime.control.agent_attempt if runtime else None,
+            )
+        return agent_directory(static.agents, online, config, records, after=after)
+
     def _peers(self, conn: ConnState, args: _Args) -> dict[str, object]:
         roster = self.effective_roster()
         me = None if args.optional_text("token") is None else self._caller(roster, args)
@@ -1214,7 +1391,7 @@ class RelayService:
         for name in names:
             spec = roster.agents[name]
             if roster.projects:
-                spec = _peer_preview(spec)
+                spec = _project_peer_preview(spec, me.zone if me is not None else None)
             agents.append(
                 {
                     **spec.card(),
@@ -1223,6 +1400,7 @@ class RelayService:
                         me is not None
                         and name in me.may_send_to
                         and roster.allows_inbound(name, me.name)
+                        and roster.zone_action(me.name, name) is not ZoneAction.DENY
                     ),
                 }
             )
@@ -1268,8 +1446,8 @@ class RelayService:
             if project is not None and project != assigned_project:
                 raise NotFound("not_found", "project not found")
             project = assigned_project
-        elif project is not None and not self._deps.extensions.can_read_board_project(
-            project, actor.name
+        if project is not None and not self._deps.extensions.can_access_board_project(
+            project, roster.get(actor.name).zone
         ):
             raise NotFound("not_found", "project not found")
         report = WorkReport(
@@ -1281,6 +1459,7 @@ class RelayService:
             else args.work_text("reference", WORK_REFERENCE_MAX_CHARS),
             attempt_id=actor.attempt_id,
             updated_at=self._deps.clock.now(),
+            zone=roster.get(actor.name).zone,
         )
         self._deps.store.replace_work_report(report)
         log.info("%s updated current work", actor.name)
@@ -1301,21 +1480,23 @@ class RelayService:
 
     def _work_visible(self, report: WorkReport, actor: Registration, roster: Roster) -> bool:
         project = report.project
+        zone = roster.get(actor.name).zone
+        if report.zone != zone or roster.get(report.agent).zone != zone:
+            return False
         owner_project = roster.projects.get(report.agent)
         if report.attempt_id is not None and (owner_project is None or owner_project != project):
             return False
-        if report.agent == actor.name:
-            return True
         if project is None:
-            return False
+            return report.agent == actor.name
         access = self._managed_access(actor)
-        if access is not None and (access.project != project or not access.permits(None)):
+        if access is not None and access.project != project:
             return False
-        return self._deps.extensions.can_read_board_project(project, actor.name, report.agent)
+        return self._deps.extensions.can_access_board_project(project, zone)
 
     def _work_list(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "work_list")
-        args.only({"after"})
+        args.only({"after", "operator_credential"})
+        self._require_operator_proof(args)
         after = args.optional_text("after")
         if after is not None and not NAME_RE.fullmatch(after):
             raise EnvelopeError("work_list: invalid cursor", {"field": "after"})
@@ -1362,7 +1543,9 @@ class RelayService:
 
     def _dashboard_stats(self, conn: ConnState, args: _Args) -> dict[str, object]:
         _require_cli(conn, "dashboard_stats")
-        args.only({"project", "hours"})
+        args.only({"project", "hours", "operator_credential"})
+        if (self._deps.paths.state_dir / "ext" / "board.db").is_file():
+            self._require_operator_proof(args)
         hours = args.integer("hours", 24, 720, 168)
         project = args.optional_text("project")
         if hours not in {24, 168, 720}:
@@ -1380,7 +1563,11 @@ class RelayService:
         limit = args.integer("limit", INBOX_LIMIT_MIN, INBOX_LIMIT_MAX, INBOX_LIMIT_DEFAULT)
         store = self._deps.store
         pulled = store.pull_for(
-            me.name, limit, self._deps.clock.now(), attempt_id=roster.attempts.get(me.name)
+            me.name,
+            limit,
+            self._deps.clock.now(),
+            attempt_id=roster.attempts.get(me.name),
+            guard=partial(zone_route_rejection, roster),
         )
         if len(pulled) < limit:
             pulled.extend(self._take_board_signals(conn, args, limit - len(pulled)))
@@ -1416,7 +1603,7 @@ class RelayService:
         self, conn: ConnState, args: _Args, limit: int, *, waiter: bool = False
     ) -> list[StoredMessage]:
         reg = self._registration(args)
-        if reg.attempt_id is not None or reg.token not in conn.tokens or reg.client != conn.client:
+        if reg.token not in conn.tokens or reg.client != conn.client:
             return []
         store, now = self._deps.store, self._deps.clock.now()
         selected: list[StoredMessage] = []
@@ -1552,8 +1739,16 @@ class RelayService:
         with self.project_lock() if managed_request else nullcontext():
             now = self._deps.clock.now()
             if approve:
-                if row.envelope.to in self._deps.roster.current().inbound:
+                roster = self._deps.roster.current()
+                if row.envelope.to in roster.inbound:
                     self._require_operator_proof(args)
+                if row.status is Status.HELD:
+                    if any(name.startswith(MANAGED_PREFIX) for name in (source, row.envelope.to)):
+                        roster = self.effective_roster()
+                    rejection = zone_route_rejection(roster, row, approving=True)
+                    if rejection is not None:
+                        log.info("approval refused for %s from %s: %s", msg_id, source, rejection)
+                        raise PolicyViolation("not_allowed", rejection)
                 runtime = self._deps.runtime
                 if managed_request and runtime is not None:
                     current = store.get(source, msg_id)
@@ -1563,7 +1758,7 @@ class RelayService:
                         and not runtime.allows_new_work(row.envelope.to)
                     ):
                         raise RelayError("conflict", "managed pool worker is draining")
-                change = StatusChange(Status.QUEUED, next_attempt_at=now)
+                change = StatusChange(Status.QUEUED, next_attempt_at=now, zone_approved=True)
             else:
                 change = StatusChange(Status.DENIED, reason=reason)
             closes = approve and row.envelope.kind is Kind.DONE
@@ -1585,7 +1780,11 @@ class RelayService:
         return {"context_id": context_id, "turn_cap": turn_cap}
 
     def _log(self, conn: ConnState, args: _Args) -> dict[str, object]:
-        # The user's view of all traffic: no token, and reading marks nothing as notified.
+        # Reading marks nothing as notified.
+        operator = args.optional_text("operator_credential") is not None
+        if operator:
+            _require_cli(conn, "log")
+            self._require_operator_proof(args)
         context_id = args.optional_text("context_id")
         limit = args.integer("limit", 1, LOG_LIMIT_MAX, LOG_LIMIT_DEFAULT)
         messages: list[dict[str, object]] = []
@@ -1600,7 +1799,7 @@ class RelayService:
                     "status": row.status.value,
                     "reason": row.reason,
                     "time": env.time,
-                    "preview": _preview(env.body),
+                    "preview": "" if _project_message(env) and not operator else _preview(env.body),
                 }
             )
         return {"messages": messages}
@@ -1613,6 +1812,8 @@ class RelayService:
         row = self._deps.store.get(source, msg_id)
         if row is None:
             raise NotFound("not_found", f"no message {msg_id} from {source}")
+        if _project_message(row.envelope):
+            self._require_operator_proof(args)
         return {
             "envelope": row.envelope.to_json(),
             "status": row.status.value,
@@ -1643,11 +1844,12 @@ class RelayService:
             handoff_authority = self._authorize_planner_handoff(
                 roster, planner, Handoff.parse(arguments), args
             )
-        static_agents = (
-            self._deps.roster.current().agents
-            if tool in {"board_claim", "board_planner_handoff"}
+        send_review = (
+            partial(self._send_planner_review, roster, planner.principal)
+            if tool == "board_planner_review" and planner is not None
             else None
         )
+        static_agents = self._deps.roster.current().agents if tool.startswith("board_") else None
         result = extensions.call(
             me,
             tool,
@@ -1658,6 +1860,7 @@ class RelayService:
             planner=planner,
             handoff_authority=handoff_authority,
             permits_handoff=self.permits_handoff,
+            send_review=send_review,
         )
         log.info("%s called %s", me.name, tool)
         no_change = (tool == "board_planner_edit" and result.get("changed") is False) or (
@@ -1668,10 +1871,46 @@ class RelayService:
             self._deps.store.record_ext_change(ext, me.name, now, action=action)
         return result
 
+    def _send_planner_review(
+        self, roster: Roster, principal: str, review: ReviewRequest
+    ) -> dict[str, object]:
+        action = self._require_planner_route(roster, principal, review.worker)
+        config = load_managed_config(self._deps.paths)
+        if (
+            action is ZoneAction.HOLD
+            or config is None
+            or config.requires_dispatch_approval(principal)
+        ):
+            raise AuthError("review handoff requires an approved route")
+        stored = self._deps.store.get(principal, review.message_id)
+        if stored is not None and (
+            stored.envelope.to != review.worker
+            or stored.envelope.kind is not Kind.REQUEST
+            or stored.envelope.body != review.body
+        ):
+            raise RelayError("conflict", "the submission already has a review request")
+        args = _Args(
+            "board_planner_review",
+            {
+                "id": review.message_id,
+                "to": review.worker,
+                "kind": Kind.REQUEST.value,
+                "body": review.body,
+            },
+        )
+        result = self._send_from(roster, roster.get(principal), args)
+        self._notify()
+        return result
+
     def _authorize_planner_handoff(
         self, roster: Roster, scope: PlannerScope, handoff: Handoff, args: _Args
     ) -> HandoffAuthority:
-        self._require_planner_route(roster, scope.principal, handoff.worker)
+        action = self._require_planner_route(roster, scope.principal, handoff.worker)
+        zone = roster.get(scope.principal).zone
+        if roster.get(
+            handoff.worker
+        ).zone != zone or not self._deps.extensions.can_access_board_project(scope.project, zone):
+            raise NotFound("not_found", "project not found")
         config = load_managed_config(self._deps.paths)
         if config is None or not config.authenticates_orchestrator(
             scope.principal, _credential(args.raw("orchestrator_credential"))
@@ -1679,7 +1918,11 @@ class RelayService:
             raise AuthError("planner route capability is unavailable")
         digest = config.named_capability_digest(scope.principal)
         assert digest is not None
-        if handoff.decision_id is None and not config.requires_dispatch_approval(scope.principal):
+        if (
+            handoff.decision_id is None
+            and action is not ZoneAction.HOLD
+            and not config.requires_dispatch_approval(scope.principal)
+        ):
             return HandoffAuthority(digest, None)
         approval = self._handoff_approval(scope.principal, scope.project, handoff)
         decisions = self._deps.store.decisions
@@ -1692,16 +1935,19 @@ class RelayService:
         return HandoffAuthority(digest, decision_id)
 
     @staticmethod
-    def _require_planner_route(roster: Roster, principal: str, worker: str) -> None:
+    def _require_planner_route(roster: Roster, principal: str, worker: str) -> ZoneAction:
         sender = roster.get(principal)
+        action = roster.zone_action(principal, worker)
         if (
             sender.tools is ToolMode.READ_ONLY
             or worker == principal
             or worker not in sender.may_send_to
             or worker not in roster.agents
+            or action is ZoneAction.DENY
         ):
             raise PolicyViolation("not_allowed", "planner route is not allowed")
         roster.require_inbound(worker, principal)
+        return action
 
     @staticmethod
     def _handoff_approval(principal: str, project: str, handoff: Handoff) -> DispatchApproval:
@@ -1721,7 +1967,7 @@ class RelayService:
         if roster.planner != PlannerScope(origin.principal, origin.project):
             return False
         try:
-            self._require_planner_route(roster, origin.principal, origin.request.worker)
+            action = self._require_planner_route(roster, origin.principal, origin.request.worker)
             config = load_managed_config(self._deps.paths)
         except RelayError:
             return False
@@ -1730,7 +1976,9 @@ class RelayService:
         ):
             return False
         if origin.authority.decision_id is None:
-            return not config.requires_dispatch_approval(origin.principal)
+            return action is not ZoneAction.HOLD and not config.requires_dispatch_approval(
+                origin.principal
+            )
         return self._deps.store.decisions.approves_dispatch(
             self._handoff_approval(origin.principal, origin.project, origin.request),
             decision_id=origin.authority.decision_id,
@@ -1743,21 +1991,9 @@ class RelayService:
         extensions, now = self._deps.extensions, self._deps.clock.now()
         arguments = _object(args, "args")
         mutates = extensions.human_mutates(ext, action)
-        if ext == "board" and action in BOARD_RESERVATION_ACTIONS:
+        if ext in PROJECT_EXTENSIONS:
             self._require_operator_proof(args)
-        elif mutates:
-            from mz_relay.managed.control import legacy_managed_target
-
-            if legacy_managed_target(ext, action, arguments, self._deps.paths.state_dir):
-                runtime = self._deps.runtime
-                if runtime is None:
-                    raise AuthError("managed operator controls are unavailable")
-                runtime.authorize_operator(args.optional_text("operator_credential"))
-        static_agents = (
-            self._deps.roster.current().agents
-            if ext == "board" and action in {"reserve", "overview", "task"}
-            else None
-        )
+        static_agents = self._deps.roster.current().agents if ext == "board" else None
         result = extensions.human(ext, action, arguments, now, static_agents=static_agents)
         log.info("user ran %s.%s", ext, action)
         if mutates:
@@ -1797,6 +2033,7 @@ class RelayService:
         clock, store, changed = self._deps.clock, self._deps.store, self._deps.changed
         deadline = clock.now() + timeout_s
         while True:
+            roster = self.effective_roster()
             with ExitStack() as waiter:
                 with self.project_lock(), self._static_token_fence(args):
                     # Keep the condition until wait releases it, so a commit cannot lose a wakeup.
@@ -1811,7 +2048,11 @@ class RelayService:
                     self._registration(args)
                     with self._token_fence(args) as attempt:
                         leased = store.lease_fallback(
-                            me.name, clock.now(), LEASE_S, attempt_id=attempt
+                            me.name,
+                            clock.now(),
+                            LEASE_S,
+                            attempt_id=attempt,
+                            guard=partial(zone_route_rejection, roster),
                         )
                         if leased is None:
                             leased = next(
@@ -1931,6 +2172,10 @@ class RelayService:
         reg = self._maybe_registration(args)
         if reg is None:
             raise AuthError("unknown token; register first")
+        if reg.attempt_id is None:
+            spec = self._deps.roster.current().agents.get(reg.name)
+            if spec is not None and spec.zone != reg.zone:
+                raise AuthError("registration belongs to a different zone; start a new session")
         return reg
 
     def _managed_access(self, reg: Registration) -> ManagedAccess | None:

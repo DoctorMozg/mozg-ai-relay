@@ -38,7 +38,7 @@ from mz_relay.presence import ORCHESTRATOR_AUTH_FILE
 from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.store import StatusChange
 from relay_rig import SRC, ServiceRig, envelope, wait_until
-from test_managed_identity import SCOPE, WORKER, compose_service
+from test_managed_identity import SCOPE, WORKER, compose_service, set_test_profile
 from test_managed_identity import managed_rig as managed_rig
 from test_managed_mcp import service_wire
 
@@ -183,6 +183,7 @@ class _FakeAppServer:
             for name in (
                 "ack",
                 "notes_add",
+                "notes_add_links",
                 "board_get",
                 "board_claim",
                 "board_update",
@@ -527,6 +528,7 @@ def request_for(tmp_path: Path, relay_home: Path) -> LaunchRequest:
             frozenset({"U9_ALLOWED_FIXTURE"}),
             ToolMode.FULL,
             ProfileScope.WORKSPACE,
+            zone="personal",
         ),
         PreparedWorkspace(relay_home, relay_home / ".git", "a" * 40, None),
         ResolvedResources(),
@@ -548,16 +550,14 @@ def activated_keeper(
 ) -> Iterator[tuple[KeeperClient, LaunchRequest]]:
     rig, identity = managed_rig
     mode = getattr(request, "param", None)
-    worker_spec = replace(WORKER, harness=Harness.CODEX)
+    worker_spec = replace(WORKER, harness=Harness.CODEX, profile_id=request_for.profile.id)
     if mode == "read-only-reviewer":
         worker_spec = replace(
             worker_spec,
-            grants=GrantSet(
-                board_read=True, board_write=True, actions=frozenset({WorkerAction.REVIEW})
-            ),
+            grants=GrantSet(actions=frozenset({WorkerAction.REVIEW})),
         )
     identity.records.create_project(
-        ProjectSpec("codex", "Codex", "repo"),
+        ProjectSpec("codex", "Codex", "repo", "personal"),
         scope=SCOPE,
         operation_id="create-codex",
         workers=(worker_spec,),
@@ -595,6 +595,7 @@ def activated_keeper(
     if mode in {"reject-initial", "lose-initial-reply"}:
         (Path(launch.profile.account) / "scenario").write_text(mode)
         launch = replace(launch, initial_prompt=FIRST_PROMPT)
+    set_test_profile(identity, launch.profile)
     auth = client.prepare(launch)
     with identity.records.connect() as db:
         db.execute(
@@ -603,7 +604,7 @@ def activated_keeper(
             "VALUES (?, ?, 0, 'running', ?)",
             (attempt.attempt_id, worker, str(rig.home)),
         )
-    identity.set_credential(attempt, auth.credential)
+    identity.set_credential(attempt, auth.credential, zone=launch.profile.zone)
     yield client, launch
     if client.status_file.exists():
         _kill_activated_keeper_group(client.snapshot())

@@ -19,6 +19,7 @@ enabled = ["board", "notes"]
 [agents.planner]
 harness = "opencode"
 label = "corporate"
+zone = "company-a"
 role = "planner"
 description = "Manages the demo team and hands off Board tickets."
 tools = "full"
@@ -41,6 +42,7 @@ executable = "/srv/relay/bin/claude"
 account = "env"
 model = "claude-model-id"
 label = "corporate"
+zone = "company-a"
 environment = ["ANTHROPIC_API_KEY"]
 tools = "full"
 scope = "workspace"
@@ -51,6 +53,7 @@ executable = "/srv/relay/bin/codex"
 account = "/srv/relay/accounts/codex"
 model = "codex-model-id"
 label = "corporate"
+zone = "company-a"
 tools = "full"
 scope = "read_only"
 
@@ -60,6 +63,7 @@ executable = "/srv/relay/bin/pi"
 account = "anthropic"
 model = "pi-model-id"
 label = "corporate"
+zone = "company-a"
 environment = ["ANTHROPIC_API_KEY"]
 tools = "full"
 scope = "workspace"
@@ -70,6 +74,7 @@ executable = "/srv/relay/bin/opencode"
 account = "env"
 model = "anthropic/opencode-model-id"
 label = "corporate"
+zone = "company-a"
 environment = ["ANTHROPIC_API_KEY"]
 tools = "full"
 scope = "workspace"
@@ -83,6 +88,8 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
 ```
 
 These profiles illustrate the config format. Check each account, CLI and model on the intended host before relying on it.
+
+Every profile needs a `zone`. Relay applies the roster's directional zone rules to managed workers using their profile's zone, alongside the existing peer grants. Use a separate profile and worker for each employer or tenant. For local inference, two profiles can select the same provider and model and declare `local = true`, with separate zones and native sessions. Keep the default `local = false` for cloud providers, including the Pi profile above. See [Trust zones](../../../README.md#trust-zones).
 
 | Harness     | What the managed driver expects                                                                                                                                                                                             |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -106,18 +113,18 @@ The list governs new sends and dispatch retries. Messages already in Relay's que
 ## Enroll a static worker for automatic wake
 
 Run enrollment from the operator terminal with the local operator capability.
-Choose an existing Codex or Claude roster identity and a session UUID from
-its account and workspace. The repository alias in `managed.toml` must point
-to the workspace in the roster. The profile must match the harness and
-account label. Its `account` must be the absolute path of the roster's Codex
-home or Claude config directory.
+Choose an existing roster identity and native session from its account and
+workspace. The repository alias in `managed.toml` must point to the workspace
+in the roster. The profile must match the harness, display label, zone and
+`local` setting. For Codex and Claude, use a session UUID and set `account`
+to the absolute path of the roster's Codex home or Claude config directory.
 
-Relay checks who owns the session. It rejects ambiguous routes, UUIDs saved
+Relay checks who owns the session. It rejects ambiguous routes, IDs saved
 under another identity (even one that is offline), and identities or sessions
 with a persisted Codex cutover. If another online registration could use
 the same account and Relay cannot verify its session, disconnect that
 registration or establish its native binding before retrying. Resolve a
-retained UUID through the identity that owns it.
+retained session through the identity that owns it.
 
 Replace the example roster name, repository alias and profile with your own.
 
@@ -127,12 +134,35 @@ mz-relay wake stop build-agent
 mz-relay wake enable build-agent
 ```
 
-Static wake supports Codex 0.173.0 and Claude Code 2.1.332. Enrollment
-checks the executable version and local sign-in separately. On wake, Relay
-resumes the enrolled session UUID and supplies the MCP configuration with
-the worker's roster name. A named orchestrator capability protects the
-identity even if its managed scope is empty. A planner with this proof still
-needs a session you start yourself.
+For Codex 0.173.0 and Claude Code 2.1.332, enrollment checks the executable
+version and local sign-in separately. On wake, Relay resumes the enrolled
+session UUID and supplies the MCP configuration with the worker's roster name.
+
+OpenCode V2 wake supports 2.4.4. Use an `opencode` profile with `account = "env"`
+and the same canonical workspace in the repository alias, roster `cwd`, and
+existing session. Relay finds OpenCode data under the operator's default
+`~/.local/share`. Configure the provider through the OpenCode account or the
+profile environment. For a named planner, add the matching `[planner]` entry
+to `roster.toml` and pass the absolute path to its managed capability file.
+
+```sh
+mz-relay wake enroll planner --repository main --profile local-opencode \
+  --session "$session_id" --orchestrator-auth-file "$planner_proof_path"
+```
+
+An ordinary static OpenCode watcher omits `--orchestrator-auth-file`. Relay
+verifies the session ID, workspace and profile model, then connects the
+workspace's Relay MCP before starting the turn on a private loopback server.
+A missing session leaves the Board notices pending. Relay reads the current
+enrollment and planner capability before each launch.
+
+For push delivery to an open OpenCode V2 session, install the adapter as
+`index.ts` in a dedicated plugin directory using `mz-relay install opencode --dest`.
+Add the directory to `plugins` in the workspace's OpenCode configuration. Set
+`MZ_RELAY_NAME`, `MZ_RELAY_OPENCODE_SESSION`, and `MZ_RELAY_OPENCODE_WORKSPACE`
+in the process that runs the OpenCode server. The workspace is the canonical
+path to that session's directory. Set `MZ_RELAY_ORCHESTRATOR_AUTH_FILE` for a
+named planner and configure the matching Relay MCP connection for that workspace.
 
 The stop command pauses future launches and leaves the current process
 running. Re-enrollment keeps that pause in place until you enable wake again.
@@ -149,7 +179,7 @@ mz-relay daemon --ui
 
 For automation, call these MCP tools from the authenticated static orchestrator. Use a fresh UUID or ULID for each new `operation_id`. If a call times out, retry with the same ID and arguments to recover its receipt. On a revision conflict, read status and review the current team before submitting a new mutation.
 
-1. Create the project with `project_create`. Pass `slug`, `title`, `repo_alias` and `operation_id`. For this config, use a slug such as `demo-team` and the alias `local`.
+1. Create the project with `project_create`. Pass `slug`, `title`, `repo_alias`, `zone` and `operation_id`. For this config, use a slug such as `demo-team`, the alias `local` and the zone `company-a`. The orchestrator and worker profiles belong to the project zone.
 1. Save the desired team with `project_team_save`. Pass `project` (the slug), the full `workers` array, the returned revision as `expected_revision`, and `operation_id`. Keep `slot_key` values stable across saves to preserve worker identities.
 1. Queue launches with `project_start`. Pass `project`, the saved `expected_revision`, and `operation_id`. The returned jobs are launch receipts.
 1. Poll `project_status` with `project` and follow `next_cursor` as `after` when present. Check job, process, native session and presence state, and wait for `ready` before dispatching.
@@ -164,14 +194,14 @@ This is the `workers` array for the sample team. Put the required review skill a
     "profile_id": "claude-dev",
     "role": "implementer",
     "workspace": {"mode": "worktree", "base_ref": "HEAD"},
-    "grants": {"board_read": true, "board_write": true, "actions": ["claim", "update", "note"]}
+    "grants": {"actions": ["claim", "update", "note"]}
   },
   {
     "slot_key": "reviewer",
     "harness": "codex",
     "profile_id": "codex-review",
     "role": "reviewer",
-    "grants": {"board_read": true, "board_write": true, "actions": ["review", "note"]},
+    "grants": {"actions": ["review", "note"]},
     "skills": [{"skill_id": "review", "mode": "preload", "required": true}]
   },
   {
@@ -180,7 +210,7 @@ This is the `workers` array for the sample team. Put the required review skill a
     "profile_id": "pi-dev",
     "role": "implementer",
     "workspace": {"mode": "worktree"},
-    "grants": {"board_read": true, "board_write": true, "actions": ["claim", "update"]}
+    "grants": {"actions": ["claim", "update"]}
   },
   {
     "slot_key": "researcher",
@@ -188,13 +218,13 @@ This is the `workers` array for the sample team. Put the required review skill a
     "profile_id": "opencode-dev",
     "role": "researcher",
     "workspace": {"mode": "worktree"},
-    "grants": {"board_read": true, "board_write": true, "actions": ["update", "claim", "note"]},
+    "grants": {"actions": ["update", "claim", "note"]},
     "skills": [{"skill_id": "research", "mode": "request", "required": false}]
   }
 ]
 ```
 
-Relay grants control Board access, actions (`claim`, `update`, `review`, `note`) and allowed peer recipients (`send_peers`). Workspace rules come from the selected profile and its harness. The reviewer above has a read-only workspace and can still submit Board reviews and Notes. With `workspace.mode = "current"`, the worker uses the existing checkout, including local changes. With `"worktree"`, it uses an attempt-specific Git worktree outside the checkout under the relay state directory. Set `base_ref` only for a worktree. If omitted, the worktree starts from `HEAD`.
+The project's zone determines Board and Notes access. Additional grants control worker actions (`claim`, `update`, `review`, `note`) and allowed peer recipients (`send_peers`). Workspace rules come from the selected profile and its harness. The reviewer above has a read-only workspace and can still submit Board reviews and Notes. With `workspace.mode = "current"`, the worker uses the existing checkout, including local changes. With `"worktree"`, it uses an attempt-specific Git worktree outside the checkout under the relay state directory. Set `base_ref` only for a worktree. If omitted, the worktree starts from `HEAD`.
 
 Resolve `guides` relative to the configured guide roots and use skill IDs such as `review` for `review/SKILL.md` under a skill root. `preload` asks the harness to admit the skill natively. `request` adds a request to the initial prompt. A missing required skill or unavailable required preload fails the launch. An unavailable optional skill produces a warning and the launch can continue.
 
@@ -220,15 +250,13 @@ Keep all Markdown files inside the package. Give the orchestrator an order of wo
 
 ## Hand off, claim and review work
 
-In the Board view, give the static orchestrator write access to the project. This is separate from its managed project authority. The orchestrator can then call `board_post` with `project`, `title`, `body` and `acceptance`. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
-
-The operator can give an orchestrator `project_set_access` by adding `"set_access"` to its `actions` in `managed.toml` and putting the Board project in its project scope. A Board-only project requires no repository or profile grant. A managed project also requires its repository alias in scope. Changing a managed worker's access requires its profile, and changing the managed project default requires all current team profiles.
-
-Pass `project`, `access` and `operation_id`. Omit `agent` to change the default, or supply a static roster name or current project worker ID to change an override. The levels are `none`, `read` and `write`. Use `inherit` to remove an agent override. Relay records the authenticated actor and applies a retried operation only once. The result includes the managed team revision when applicable.
+The static orchestrator can call `board_post` with `project`, `title`, `body` and `acceptance` when its roster zone matches the project. Managed project commands also require their existing orchestrator capability. Keep dependencies clear or already satisfied for a ticket you want workers to claim now.
 
 To require operator approval for an orchestrator's dispatches, set `human_decisions = true` and `dispatch_approval = true` in that orchestrator's `managed.toml` entry. Before dispatching, call `decision_request` with `kind = "approval"`, the Board `ticket`, the same `operation_id` you will use for dispatch, and a `dispatch` object containing `worker_id`. Include `attempt_id` in that object to bind approval to one attempt. The signed-in operator sees the proposed action and inputs in **Held for you**.
 
-After approval, call `project_dispatch` with the matching project, ticket, worker and operation ID. You can also pass the decision's `id` as `decision_id`. An exact retry returns the existing dispatch, and the relay checks current dispatch authority again before delivery.
+A zone rule of `hold` also requires this approval. Enable `human_decisions` for orchestrators that need to request it. A rule of `deny` refuses the dispatch, including requests that would start an idle worker.
+
+After approval, call `project_dispatch` with the matching project, ticket, worker and operation ID. You can also pass the decision's `id` as `decision_id`. An exact retry returns the existing dispatch while it is still authorized. Relay checks current dispatch authority again before delivery.
 
 - For a designated handoff, call `project_dispatch` with `project`, `ticket_id`, the ready worker's relay `worker_id` from status, and `operation_id`. The receipt returns the designated worker, attempt and handoff message ID. The target claims that exact ticket with `board_claim` and `id`. Other workers cannot claim the reservation. Inspect delivery and recipient ACK separately from the ticket state.
 - For queue work, post a separate unreserved ticket and wait for the Pi `queue-worker` to be ready. Set `queue_worker_id` to its relay worker ID from status, then send an operator request such as `mz-relay send "$queue_worker_id" 'Claim one ticket from demo-team using mcp__relay__board_claim with only the project argument.'` Confirm `mcp__relay__board_claim` appears in the managed Pi worker's direct MCP catalog. With no ticket ID, the Board selects the highest-priority eligible ready ticket. Call the read-only `board_get` tool with the independent ticket's `id`. Check for `in_progress` and `held by` the Pi worker, with no `designated for` line. Call `board_get` on the other ticket to confirm it still names the designated worker.
@@ -237,9 +265,15 @@ After approval, call `project_dispatch` with the matching project, ticket, worke
 
 To clear finished work from the Board, open a Done or Cancelled ticket and choose **Archive task**. Use **Archived** to browse the selected project's archived tasks and **Restore task** to return one to its original state on the Board. Archiving preserves the ticket ID, history and dependencies. Agents can read an archived ticket by ID with `board_get`.
 
+### Watch a Board ticket
+
+As an operator, open the ticket and select **Add watcher** under **Watchers**. Choose an agent that can read the ticket. Use **Remove** next to a watcher to end its subscription. An agent with ticket write access can call `board_watch` with the ticket `id`, the agent's exact Relay name as `watcher`, and `watching = true` or `false`.
+
+Each committed ticket update, including a comment, creates a notice for each watcher. Relay uses the watcher's current delivery and wake configuration. The notice carries a ticket reference. Call `board_watcher_notices` for pending updates, `board_get` for ticket content, and `board_watcher_ack` with the handled `notice_id`.
+
 ### Route a static Board ticket with planner authority
 
-In the signed-in Board view, choose **New project…**, enter `planner-board` as the project name, leave **Default access** at `none`, and choose **Create**. This example uses a separate Board-only project alongside the managed `demo-team`. Open **Access to planner-board** and set access to `write` for the sample `planner` and the static worker you want to receive the ticket. Post the ticket in `planner-board`.
+In the signed-in Board view, choose **New project…** and enter `planner-board` as the project name. Set **Trust zone** to the zone shared by the planner and the static worker. Choose **Create**, then post the ticket in `planner-board`.
 
 In `roster.toml`, add `[planner]` with `principal = "planner"` and `project = "planner-board"` to give the sample planner tools for that Board project.
 
@@ -249,6 +283,8 @@ On the planner's host, start its named MCP process with the existing `[orchestra
 1. Choose a worker with Board claim access. The planner's outbound rules and the worker's inbound rules must allow the route. Call `board_planner_handoff` with the ticket `id`, `expected_version`, `ready_generation` and the exact static roster name as `worker`.
 1. When approval is required and the handoff lacks matching approval, Relay rejects it and includes the operation ID in the error. Call `decision_request` with `kind = "approval"`, a `question`, a short `context` explaining the handoff, the `ticket`, that `operation_id`, and `dispatch` containing `worker_id`, `ticket_version` and `ready_generation`. The operator sees the request in **Held for you**. Check the outcome with `decision_result` using `project = "planner-board"` and the operation ID. Once approved, repeat the handoff with the same inputs and pass the decision ID as `decision_id`. A change to the ticket version, generation or worker requires fresh approval.
 1. The worker reads its reservation with `board_reservation` and passes the ticket's `id` to `board_claim`. Repeat the exact handoff to recover its reservation receipt.
+
+When a notice names a ticket in `review`, choose an independent agent with the Board review grant or a static agent with the `reviewer` role. Call `board_planner_review` with the ticket `id`, `expected_version` from the notice and the exact reviewer ID as `worker`. Relay queues one request for the submission under the planner's usual peer routing policy. A repeat with the same reviewer returns the original receipt. The reviewer reads the ticket and records the verdict with `board_review`. Acknowledge the planner notice once the request is queued. Routes that require approval need operator handling.
 
 ## Schedule recurring Board work
 
@@ -291,7 +327,7 @@ When an attempt fails, is lost or is explicitly stopped, inspect its status and 
 
 `project_save` takes `project` and `operation_id` and returns a local `checkpoint_id`. `project_export` takes the same fields and returns an `export_id` for a portable archive. The operator can save a checkpoint, download an export, or select **Restore archive** from the Managed view.
 
-The archive carries the desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Before restoring, configure the destination's roster, repository alias and profiles. Supply the referenced guides and required skills. Register each static agent named by an archived Board or peer grant in the destination roster, including `planner` in this example. Restore refuses an existing project, local Notes for the same slug, or a worker, ticket, attempt or note ID that is already in use. Use a separate Relay home for a restore rehearsal. After restore, check for missing or conflicting refs and reconcile the dormant worker records before approving a restart.
+The version 2 archive carries the project zone, desired team, Board, Notes, and Git HEAD and local branch/tag pointers. Git objects, staged or unstaged changes, untracked files, local authority files, provider account files and live sessions stay out of the archive. Keep secrets out of prompts, tickets and notes, which travel with the archive. Keep needed Git commits available separately. Restore can recreate pointers only to commits already in the destination's Git store, under a restore namespace. It leaves the checkout and existing refs alone. Before restoring, configure the destination's roster, repository alias and profiles in the archived zone. Supply the referenced guides and required skills. Register each static agent named by an archived peer grant in the destination roster. Restore refuses older archive versions, an existing project, local Notes for the same slug, or a worker, ticket, attempt or note ID that is already in use. Use a separate Relay home for a restore rehearsal. After restore, check for missing or conflicting refs and reconcile the dormant worker records before approving a restart.
 
 ## Read Dashboard statistics
 
@@ -331,10 +367,12 @@ The smoke exercises the installed CLI, daemon and UI, bundled adapters, and arch
 
 ### Four-provider release gate
 
-Run this opt-in check only with authorized, dedicated live profiles for all four harnesses. Set `MZ_RELAY_LIVE_MANAGED_PROFILES` to an absolute TOML file with sections `[profiles.claude]`, `[profiles.codex]`, `[profiles.pi]` and `[profiles.opencode]`. Each takes `provider`, `executable`, `account`, `model`, and optionally `environment` (names of scoped variables present in the launch environment). This file is separate from `managed.toml`. Keep provider secrets in the designated account or environment.
+Run this opt-in check with a dedicated `managed.toml` containing one authorized profile for each harness. Relay selects profiles by their `harness` field. The test uses the executable, account, model, scoped environment names and `local` setting from each profile. It configures a temporary daemon and repository with its own permissions and a single zone for the synthetic mixed-team scenario. Keep credentials in the designated account or environment.
+
+Pass the expected Codex provider separately because its profile names the account directory and model. The check expects Anthropic for Claude Code, the configured account for Pi, and the provider prefix in the OpenCode model ID.
 
 ```bash
-uv run make live-managed
+uv run make live-managed MANAGED_CONFIG=/absolute/path/to/managed.toml EXPECTED_CODEX_PROVIDER=openai
 ```
 
 The gate requires the canonical mixed-team scenario and live evidence from Claude Code, Codex, Pi and OpenCode. It checks native skill availability and admission, real model turns, and the managed team workflow. A missing profile, skipped scenario or missing evidence blocks release acceptance. Offline tests and package smoke cover local behavior. The offline Codex catalog fixture check only established skill discovery under Codex CLI `0.172.0`. Native admission and live acceptance for the four providers remain unverified.

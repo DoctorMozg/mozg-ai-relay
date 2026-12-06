@@ -12,7 +12,6 @@ from mz_relay.errors import IdentityError, RosterError
 from mz_relay.roster import (
     Harness,
     Label,
-    PolicySettings,
     Roster,
     RosterCache,
     ToolMode,
@@ -23,16 +22,12 @@ from mz_relay.roster import (
 EXAMPLE = PLUGIN / "data" / "roster.example.toml"
 PW_HOME = Path("/home/u")
 
-OPENCODE_X = '[agents.x]\nharness = "opencode"\nlabel = "personal"\nrole = "r"\ndescription = "d"\n'
-OPENCODE_Y = '[agents.y]\nharness = "opencode"\nlabel = "personal"\nrole = "r"\ndescription = "d"\n'
-CLAUDE_X = (
-    '[agents.x]\nharness = "claude"\nlabel = "personal"\nrole = "r"\ndescription = "d"\n'
-    'claude_config_dir = "~/.claude"\n'
-)
-CODEX_X = (
-    '[agents.x]\nharness = "codex"\nlabel = "personal"\nrole = "r"\ndescription = "d"\n'
-    'codex_thread = "x"\n'
-)
+ZONE = 'zone = "team-a"\n'
+AGENT_FIELDS = 'label = "personal"\nrole = "r"\ndescription = "d"\n' + ZONE
+OPENCODE_X = '[agents.x]\nharness = "opencode"\n' + AGENT_FIELDS
+OPENCODE_Y = OPENCODE_X.replace("[agents.x]", "[agents.y]")
+CLAUDE_X = '[agents.x]\nharness = "claude"\n' + AGENT_FIELDS + 'claude_config_dir = "~/.claude"\n'
+CODEX_X = '[agents.x]\nharness = "codex"\n' + AGENT_FIELDS + 'codex_thread = "x"\n'
 
 
 def versioned(body: str) -> str:
@@ -70,13 +65,10 @@ class TestExample:
         assert example.get("scout").may_send_to == frozenset({"architect"})
 
     def test_policy_values_match_the_defaults(self, example: Roster) -> None:
-        assert example.policy == PolicySettings(
-            hold_corporate_to_personal=True,
-            hop_budget=4,
-            turn_cap=20,
-            inbox_cap=50,
-            default_ttl_s=3600,
-        )
+        assert example.policy.hop_budget == 4
+        assert example.policy.turn_cap == 20
+        assert example.policy.inbox_cap == 50
+        assert example.policy.default_ttl_s == 3600
 
     def test_card_carries_the_public_agent_fields(self, example: Roster) -> None:
         assert example.get("builder").card() == {
@@ -84,6 +76,8 @@ class TestExample:
             "role": "builder",
             "harness": "claude",
             "label": "corporate",
+            "zone": "company-a",
+            "local": False,
             "description": "Writes code in the corporate repo and sends diffs for review.",
             "tools": "full",
         }
@@ -117,6 +111,9 @@ class TestValidation:
             (versioned(OPENCODE_X.replace("agents.x", "agents." + "a" * 33)), "agents." + "a" * 33),
             (versioned(OPENCODE_X.replace('"opencode"', '"gemini"')), "agents.x.harness"),
             (versioned(OPENCODE_X.replace('"personal"', '"secret"')), "agents.x.label"),
+            (versioned(OPENCODE_X.replace(ZONE, "")), "agents.x.zone"),
+            (versioned(OPENCODE_X.replace(ZONE, 'zone = "Team A"\n')), "agents.x.zone"),
+            (versioned(OPENCODE_X + 'local = "true"\n'), "agents.x.local"),
             (versioned(OPENCODE_X + 'tools = "write"\n'), "agents.x.tools"),
             (versioned(OPENCODE_X + 'colour = "red"\n'), "agents.x.colour"),
             (versioned('colour = "red"\n' + OPENCODE_X), "colour"),
@@ -152,6 +149,9 @@ class TestValidation:
             "name-33-chars",
             "unknown-harness",
             "unknown-label",
+            "missing-zone",
+            "invalid-zone",
+            "invalid-local-flag",
             "unknown-tools",
             "unknown-key",
             "unknown-top-level-key",
@@ -219,6 +219,12 @@ class TestValidation:
         assert x.tools is ToolMode.FULL
         assert x.cwd is None
         assert x.codex_bin == "codex"
+        assert x.local is False
+
+    def test_local_inference_can_be_declared_for_opencode(self) -> None:
+        roster = parse_roster(versioned(OPENCODE_X + "local = true\n"), pw_home=PW_HOME)
+
+        assert roster.get("x").card()["local"] is True
 
     def test_empty_may_send_to_means_nobody(self) -> None:
         roster = parse_roster(
@@ -230,9 +236,45 @@ class TestValidation:
         roster = parse_roster(versioned(CODEX_X), pw_home=PW_HOME)
         assert roster.get("x").codex_home == PW_HOME / ".codex"
 
-    def test_hold_policy_can_be_turned_off(self) -> None:
+    def test_legacy_hold_policy_is_rejected(self) -> None:
         text = versioned(OPENCODE_X + "[policy]\nhold_corporate_to_personal = false\n")
-        assert parse_roster(text, pw_home=PW_HOME).policy.hold_corporate_to_personal is False
+        with pytest.raises(RosterError, match="hold_corporate_to_personal"):
+            parse_roster(text, pw_home=PW_HOME)
+
+    @pytest.mark.parametrize(
+        ("policy", "key"),
+        [
+            ("[policy]\nzone_routes = false\n", "policy.zone_routes"),
+            ('[policy.zone_routes]\nteam-a = "hold"\n', "policy.zone_routes.team-a"),
+            ('[policy.zone_routes.BAD]\nteam-a = "hold"\n', "policy.zone_routes.BAD"),
+            ('[policy.zone_routes.team-a]\nBAD = "hold"\n', "policy.zone_routes.team-a.BAD"),
+            (
+                '[policy.zone_routes.team-a]\nteam-b = "permit"\n',
+                "policy.zone_routes.team-a.team-b",
+            ),
+        ],
+    )
+    def test_malformed_zone_routes_name_the_offending_key(self, policy: str, key: str) -> None:
+        with pytest.raises(RosterError) as caught:
+            parse_roster(versioned(OPENCODE_X + policy), pw_home=PW_HOME)
+        assert caught.value.key == key
+
+    def test_zone_actions_use_direction_and_same_zone_default(self) -> None:
+        roster = parse_roster(
+            versioned(
+                OPENCODE_X
+                + OPENCODE_Y.replace(ZONE, 'zone = "team-b"\n')
+                + OPENCODE_X.replace("[agents.x]", "[agents.z]")
+                + '[policy.zone_routes.team-a]\nteam-b = "hold"\n'
+            ),
+            pw_home=PW_HOME,
+        )
+        assert roster.zone_action("x", "y") == "hold"
+        assert roster.zone_action("y", "x") == "deny"
+        assert roster.zone_action("x", "z") == "allow"
+        assert roster.zone_action("x", "missing") == "deny"
+        assert roster.zone_action("user", "x") == "allow"
+        assert roster.zone_action("x", "user") == "allow"
 
 
 @pytest.fixture

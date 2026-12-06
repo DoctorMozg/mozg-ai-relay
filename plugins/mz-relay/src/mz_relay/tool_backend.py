@@ -62,7 +62,6 @@ CONTROL_TOOLS = {
         ControlAction.DISPATCH,
         ControlAction.SAVE,
         ControlAction.EXPORT,
-        ControlAction.SET_ACCESS,
     )
 }
 

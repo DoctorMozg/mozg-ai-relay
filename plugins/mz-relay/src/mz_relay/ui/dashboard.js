@@ -13,7 +13,7 @@ const timestamp = (at) => new Date(at * 1000);
 
 function destination(target) {
   if (target.ticket) return `Open ticket ${target.ticket}`;
-  if (target.agent) return `Open agent ${target.agent}`;
+  if (target.agent) return `Open agent ${target.agentName ?? target.agent}`;
   if (target.id) return "Open message";
   if (target.view === "board") return "Open Board";
   if (target.view === "agent") return "Open Agents";
@@ -108,7 +108,7 @@ function StateRows({ rows, target, open }) {
   }))} open=${open} />`;
 }
 
-function Usage({ models, open }) {
+function Usage({ models, open, agentLabel }) {
   const sum = (entry) => BigInt(entry.input_tokens ?? 0) + BigInt(entry.output_tokens ?? 0);
   const max = models.reduce((peak, model) => sum(model) > peak ? sum(model) : peak, 1n);
   return html`
@@ -124,7 +124,7 @@ function Usage({ models, open }) {
         <table>
           <thead><tr><th scope="col">Agent</th><th scope="col">Input</th><th scope="col">Output</th><th scope="col">Last context</th></tr></thead>
           <tbody>${model.agents.map((row) => html`<tr key=${row.agent}>
-            <th scope="row"><button class="link" onClick=${() => open({ view: "agent", agent: row.agent })}>${row.agent}</button></th>
+            <th scope="row"><button class="link" onClick=${() => open({ view: "agent", agent: row.agent })}>${agentLabel(row.agent)}</button></th>
             <td>${token(row.input_tokens)}</td><td>${token(row.output_tokens)}</td>
             <td>${token(row.context_tokens)}${row.context_capacity != null && html` / ${token(row.context_capacity)}`}
               ${row.context_at != null && html`<br /><time class="muted" datetime=${timestamp(row.context_at).toISOString()}>
@@ -135,12 +135,13 @@ function Usage({ models, open }) {
     </li>`)}</ul>`;
 }
 
-function Results({ data, open }) {
+function Results({ data, open, agentLabel }) {
   const { tickets, relay, agents, schedules, decisions, usage, links, limits, from, to, hours, project } = data;
   const boardTarget = (row) => links?.board ? {
     view: "board", project: row.project ?? project, ticket: row.ticket,
   } : null;
   const relayTarget = ({ source, id }) => ({ view: "relay", source, id });
+  const agentTarget = ({ agent }) => ({ view: "agent", agent, agentName: agent && agentLabel(agent) });
   return html`<div class="stats-grid">
     <section>
       <h3>Tickets</h3>
@@ -164,11 +165,11 @@ function Results({ data, open }) {
       <h4>Uptime during observed time</h4>
       <${Rows} max=${100} open=${open} rows=${agents.presence.map(({ agent, online_s, observed_s }) => {
         const value = observed_s > 0 ? online_s / observed_s * 100 : 0;
-        return { label: agent, value, text: observed_s > 0 ? `${number.format(value)}% · ${seconds(online_s)} of ${seconds(observed_s)}` : "Unavailable", target: { view: "agent", agent } };
+        return { label: agentLabel(agent), value, text: observed_s > 0 ? `${number.format(value)}% · ${seconds(online_s)} of ${seconds(observed_s)}` : "Unavailable", target: agentTarget({ agent }) };
       })} />
       ${limits?.presence && html`<p class="muted">Showing a limited set of agents.</p>`}
       <h4>Worker jobs</h4>
-      <${StateRows} rows=${agents.jobs} target=${({ agent }) => ({ view: "agent", agent })} open=${open} />
+      <${StateRows} rows=${agents.jobs} target=${agentTarget} open=${open} />
     </section>
     <section>
       <h3>Schedules and decisions</h3>
@@ -180,14 +181,14 @@ function Results({ data, open }) {
     <section class="stats-wide">
       <h3>Usage by model</h3>
       ${usage.length > 0 && html`<p class="muted">Token changes start at the first full hour in the selected range. Context shows the last observation for each agent and model.</p>`}
-      <${Usage} models=${usage} open=${open} />
+      <${Usage} models=${usage} open=${open} agentLabel=${agentLabel} />
       ${limits?.usage && html`<p class="muted">Showing a limited set of models and agents.</p>`}
       ${data.lifetime_usage?.length > 0 && html`
         <h4>Lifetime tokens by agent</h4>
         <table aria-label="Lifetime tokens by agent">
           <thead><tr><th scope="col">Agent</th><th scope="col">Input</th><th scope="col">Output</th></tr></thead>
           <tbody>${data.lifetime_usage.map((row) => html`<tr key=${row.agent}>
-            <th scope="row"><button class="link" onClick=${() => open({ view: "agent", agent: row.agent })}>${row.agent}</button></th>
+            <th scope="row"><button class="link" onClick=${() => open({ view: "agent", agent: row.agent })}>${agentLabel(row.agent)}</button></th>
             <td>${token(row.input_tokens)}</td><td>${token(row.output_tokens)}</td>
           </tr>`)}</tbody>
         </table>
@@ -197,7 +198,7 @@ function Results({ data, open }) {
   </div>`;
 }
 
-export function DashboardStats({ api, filters, onChange, open }) {
+export function DashboardStats({ api, filters, onChange, open, agentLabel = (id) => id }) {
   const { hours, project } = filters;
   const query = new URLSearchParams({ hours });
   if (project) query.set("project", project);
@@ -244,6 +245,6 @@ export function DashboardStats({ api, filters, onChange, open }) {
     ${current?.error && html`<p class="error" role="alert">${current.error.message}
       <button type="button" onClick=${() => { setLoad(null); setRetry((count) => count + 1); }}>Retry statistics</button></p>`}
     ${current?.data?.limits?.projects && html`<p class="muted">The project picker shows a limited set of projects.</p>`}
-    ${current?.data?.tickets && html`<${Results} data=${current.data} open=${open} />`}
+    ${current?.data?.tickets && html`<${Results} data=${current.data} open=${open} agentLabel=${agentLabel} />`}
   </section>`;
 }

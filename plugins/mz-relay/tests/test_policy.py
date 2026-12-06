@@ -72,13 +72,13 @@ def policy(roster: Roster) -> Policy:
 
 
 class TestRouting:
-    def test_personal_to_corporate_request_is_queued_as_a_new_chain(
+    def test_personal_to_corporate_request_is_held_as_a_new_chain(
         self, roster: Roster, policy: Policy
     ) -> None:
         decision = policy.check(request(roster, "architect", "builder"), NO_FACTS)
 
         assert decision == Decision(
-            status=Status.QUEUED,
+            status=Status.HELD,
             hop=0,
             context_id=MSG_ID,
             label=Label.PERSONAL,
@@ -101,20 +101,57 @@ class TestRouting:
 
         assert decision.status is Status.HELD
 
-    def test_hold_turned_off_in_the_roster_queues_corporate_to_personal(self) -> None:
-        roster = example_roster(
-            "hold_corporate_to_personal = true", "hold_corporate_to_personal = false"
-        )
+    def test_allow_rule_queues_corporate_to_personal(self) -> None:
+        roster = example_roster('personal = "hold"', 'personal = "allow"')
 
         decision = Policy(roster).check(request(roster, "builder", "architect"), NO_FACTS)
 
         assert decision.status is Status.QUEUED
 
-    def test_local_sender_is_never_held(self, roster: Roster, policy: Policy) -> None:
+    def test_local_sender_in_the_same_zone_is_queued(self, roster: Roster, policy: Policy) -> None:
         decision = policy.check(request(roster, "scout", "architect"), NO_FACTS)
 
         assert decision.status is Status.QUEUED
         assert decision.label is Label.LOCAL
+
+    def test_local_inference_does_not_bypass_zone_rules(self, roster: Roster) -> None:
+        scout = dataclasses.replace(roster.get("scout"), zone="company-b")
+        isolated = dataclasses.replace(roster, agents={**roster.agents, scout.name: scout})
+
+        assert scout.local
+        with pytest.raises(PolicyViolation, match="zone policy refuses scout -> architect"):
+            Policy(isolated).check(request(isolated, "scout", "architect"), NO_FACTS)
+
+    @pytest.mark.parametrize(("source", "to"), [("builder", "helper"), ("helper", "builder")])
+    @pytest.mark.parametrize("kind", [Kind.REQUEST, Kind.REPLY])
+    def test_two_corporate_zones_cannot_message_or_reply(
+        self, roster: Roster, source: str, to: str, kind: Kind
+    ) -> None:
+        agents = dict(roster.agents)
+        agents["helper"] = dataclasses.replace(
+            agents["helper"], label=Label.CORPORATE, zone="company-b"
+        )
+        agents["builder"] = dataclasses.replace(
+            agents["builder"], may_send_to=agents["builder"].may_send_to | {"helper"}
+        )
+        isolated = dataclasses.replace(roster, agents=agents)
+        if kind is Kind.REPLY:
+            req = request(isolated, source, to, kind=kind, in_reply_to=PARENT_ID)
+            facts = PolicyFacts(parent=ParentFacts(PARENT_ID, 0, to, source))
+        else:
+            req = request(isolated, source, to)
+            facts = NO_FACTS
+
+        with pytest.raises(PolicyViolation) as caught:
+            Policy(isolated).check(req, facts)
+        assert caught.value.code == "not_allowed"
+
+    def test_explicit_deny_overrides_same_zone_default(self) -> None:
+        roster = example_roster('company-a = "hold"', 'company-a = "hold"\npersonal = "deny"')
+
+        with pytest.raises(PolicyViolation) as caught:
+            Policy(roster).check(request(roster, "architect", "reviewer"), NO_FACTS)
+        assert caught.value.code == "not_allowed"
 
     def test_recipient_outside_may_send_to_is_not_allowed(
         self, roster: Roster, policy: Policy
@@ -143,9 +180,10 @@ class TestRouting:
     def test_default_may_send_to_reaches_every_other_agent(
         self, roster: Roster, policy: Policy
     ) -> None:
-        # reviewer has no may_send_to, so it may message all four others.
-        for to in ("architect", "builder", "helper", "scout"):
+        # The zone rule still applies to an implicitly granted peer.
+        for to in ("architect", "helper", "scout"):
             assert policy.check(request(roster, "reviewer", to), NO_FACTS).status is Status.QUEUED
+        assert policy.check(request(roster, "reviewer", "builder"), NO_FACTS).status is Status.HELD
 
 
 class TestChains:
@@ -282,7 +320,7 @@ class TestBody:
     def test_body_of_exactly_32000_characters_is_accepted(
         self, roster: Roster, policy: Policy
     ) -> None:
-        req = request(roster, "architect", "builder", body="x" * 32_000)
+        req = request(roster, "architect", "reviewer", body="x" * 32_000)
 
         assert policy.check(req, NO_FACTS).status is Status.QUEUED
 
@@ -307,7 +345,7 @@ class TestBody:
 
     def test_empty_body_is_fine_for_done(self, roster: Roster, policy: Policy) -> None:
         req = request(
-            roster, "architect", "builder", kind=Kind.DONE, body="", in_reply_to=PARENT_ID
+            roster, "architect", "reviewer", kind=Kind.DONE, body="", in_reply_to=PARENT_ID
         )
 
         assert policy.check(req, reply_facts(0)).status is Status.QUEUED
@@ -352,7 +390,7 @@ class TestTurnCap:
     def test_the_twentieth_message_of_a_context_is_accepted(
         self, roster: Roster, policy: Policy
     ) -> None:
-        assert policy.check(reply(roster), context_facts(context_turns=19)).status is Status.QUEUED
+        assert policy.check(reply(roster), context_facts(context_turns=19)).status is Status.HELD
 
     def test_the_twenty_first_message_is_refused_with_the_extend_hint(
         self, roster: Roster, policy: Policy
@@ -366,8 +404,9 @@ class TestTurnCap:
         self, roster: Roster, policy: Policy
     ) -> None:
         facts = context_facts(context_turns=20)
+        req = request(roster, "architect", "reviewer", kind=Kind.DONE, in_reply_to=PARENT_ID)
 
-        assert policy.check(reply(roster, Kind.DONE), facts).status is Status.QUEUED
+        assert policy.check(req, facts).status is Status.QUEUED
 
     @pytest.mark.parametrize("cap", [40, 10], ids=["raised", "lowered"])
     def test_a_context_cap_leaves_room_below_it(
@@ -375,7 +414,7 @@ class TestTurnCap:
     ) -> None:
         facts = context_facts(context_turns=cap - 1, context_cap=cap)
 
-        assert policy.check(reply(roster), facts).status is Status.QUEUED
+        assert policy.check(reply(roster), facts).status is Status.HELD
 
     @pytest.mark.parametrize("cap", [40, 10], ids=["raised", "lowered"])
     def test_a_context_cap_replaces_the_roster_cap_in_the_refusal(
@@ -408,7 +447,7 @@ class TestInboxCap:
     ) -> None:
         facts = context_facts(recipient_open=49)
 
-        assert policy.check(reply(roster), facts).status is Status.QUEUED
+        assert policy.check(reply(roster), facts).status is Status.HELD
 
     def test_a_recipient_with_50_open_messages_is_full(
         self, roster: Roster, policy: Policy
@@ -453,7 +492,7 @@ class TestClosedContext:
     def test_an_open_context_is_not_closed(self, roster: Roster, policy: Policy) -> None:
         facts = context_facts(context_closed_by=None)
 
-        assert policy.check(reply(roster), facts).status is Status.QUEUED
+        assert policy.check(reply(roster), facts).status is Status.HELD
 
 
 class TestGuardOrder:

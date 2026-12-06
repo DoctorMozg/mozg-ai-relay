@@ -148,7 +148,7 @@ class ScheduleRuntime:
         if not config.operator_configured:
             raise RelayError("not_allowed", "schedule requires a configured operator capability")
         config.resolve_repository(desired.spec)
-        config.resolve_profile(member.spec)
+        config.resolve_profile(member.spec, zone=desired.spec.zone)
         return desired, member.spec
 
     def reconcile(self) -> bool:

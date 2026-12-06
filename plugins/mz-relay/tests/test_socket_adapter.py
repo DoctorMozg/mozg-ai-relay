@@ -45,18 +45,21 @@ version = 1
 [agents.alice]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "planner"
 description = "Plans the work."
 
 [agents.piper]
 harness = "pi"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Builds in Pi."
 
 [agents.scout]
 harness = "pi"
 label = "personal"
+zone = "personal"
 role = "scout"
 description = "Reads code in Pi."
 tools = "read_only"
@@ -64,12 +67,14 @@ tools = "read_only"
 [agents.helper]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Builds in OpenCode."
 
 [agents.warden]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "auditor"
 description = "Audits in OpenCode."
 tools = "read_only"

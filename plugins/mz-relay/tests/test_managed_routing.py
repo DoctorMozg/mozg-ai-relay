@@ -29,12 +29,14 @@ from test_managed_identity import SCOPE, WORKER, add_worker, compose_service, la
 from test_managed_identity import managed_rig as managed_rig
 
 
-def configure_dispatch(rig: ServiceRig) -> None:
+def configure_dispatch(
+    rig: ServiceRig, *, principal: str = "alice", zone: str = "personal"
+) -> None:
     root = rig.paths.config_dir
     runner = root / "runner"
     runner.touch(mode=0o700)
-    proof = root / "alice.key"
-    proof.write_text("alice-fixture-proof\n")
+    proof = root / f"{principal}.key"
+    proof.write_text(f"{principal}-fixture-proof\n")
     proof.chmod(0o600)
     config = root / "managed.toml"
     config.write_text(f"""
@@ -47,10 +49,11 @@ executable = "{runner}"
 account = "fixture"
 model = "fixture"
 label = "personal"
+zone = "{zone}"
 tools = "full"
 scope = "workspace"
-[orchestrators.alice]
-capability = "alice.key"
+[orchestrators.{principal}]
+capability = "{principal}.key"
 projects = ["first"]
 profiles = ["test"]
 repositories = ["repo"]
@@ -160,11 +163,84 @@ def test_invalid_profile_disables_peer_routes(
     else:
         profiles["test"] = replace(profile, harness=Harness.PI)
     roster = rig.service.effective_roster()
-    assert roster.get(first).label.value == "local"
-    assert roster.get(first).tools.value == "read_only"
-    assert roster.get(first).may_send_to == set()
+    assert first not in roster.agents
     assert roster.get(peer).may_send_to == set()
     assert first not in roster.get("alice").may_send_to
+
+
+def test_live_attempt_cannot_inherit_a_changed_profile_zone(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    configure_dispatch(rig)
+    config = load_managed_config(rig.paths)
+    assert config is not None
+    profiles = dict(config.profiles)
+    identity.config = lambda: replace(config, profiles=profiles)
+    worker = add_worker(identity, "first")
+    attempt = launch(identity, worker, rig.home)
+    conn = rig.hello()
+    token = register(rig, conn, attempt)
+    assert rig.service.effective_roster().get(worker).zone == "personal"
+
+    profiles["test"] = replace(profiles["test"], zone="company-b")
+    assert worker not in rig.service.effective_roster().agents
+    with pytest.raises(RelayError, match="attempt"):
+        rig.call(conn, "inbox", token=token)
+    with pytest.raises(RelayError, match="attempt"):
+        register(rig, rig.hello(), attempt)
+
+    with pytest.raises(RelayError, match="zone does not match project"):
+        launch(identity, worker, rig.home, zone="company-b")
+    profiles["test"] = replace(profiles["test"], zone="personal")
+    replacement = launch(identity, worker, rig.home)
+    assert register(rig, rig.hello(), replacement)
+    assert rig.service.effective_roster().get(worker).zone == "personal"
+
+
+def test_foreign_profile_never_inherits_project_access_from_a_peer_grant(
+    managed_rig: tuple[ServiceRig, ManagedIdentity],
+) -> None:
+    rig, identity = managed_rig
+    configure_dispatch(rig, principal="carol", zone="company-a")
+    path = rig.paths.config_dir / "managed.toml"
+    raw = path.read_text().replace('profiles = ["test"]', 'profiles = ["test", "review"]')
+    profile = raw[raw.index("[profiles.test]") : raw.index("[orchestrators.carol]")]
+    path.write_text(
+        raw
+        + profile.replace("profiles.test", "profiles.review").replace(
+            'zone = "company-a"', 'zone = "company-b"'
+        )
+    )
+    first = add_worker(identity, "first", zone="company-a")
+    reviewer = replace(WORKER, slot_key="review", profile_id="review")
+    identity.records.save_team(
+        "first", (WORKER, reviewer), expected_revision=0, scope=SCOPE, operation_id="reviewer"
+    )
+    peer = next(w.worker_id for w in identity.records.team("first") if w.slot_key == "review")
+    grants = replace(WORKER.grants, send_peers=frozenset({"carol", peer}))
+    identity.records.save_team(
+        "first",
+        (replace(WORKER, grants=grants), reviewer),
+        expected_revision=1,
+        scope=SCOPE,
+        operation_id="grant-peer",
+    )
+    attempt_a = launch(identity, first, rig.home, zone="company-a")
+    assert peer not in rig.service.effective_roster().agents
+    with pytest.raises(RelayError, match="zone does not match project"):
+        launch(identity, peer, rig.home, zone="company-b")
+    conn = rig.hello()
+    token = register(rig, conn, attempt_a)
+    assert rig.send(conn, token, "carol")["status"] == "queued"
+    with pytest.raises(PolicyViolation, match="not in the roster"):
+        rig.send(conn, token, peer)
+
+    dispatch = ProjectDispatch("carol", "first", first, new_id(), "work", attempt_a.attempt_id)
+    assert rig.service.dispatch_to_worker(dispatch)["status"] == "queued"
+    forbidden = replace(dispatch, worker=peer, message_id=new_id(), attempt_id=None)
+    with pytest.raises(PolicyViolation, match="project"):
+        rig.service.dispatch_to_worker(forbidden)
 
 
 @pytest.mark.parametrize("phase", ["deliver", "confirm"])
@@ -289,13 +365,16 @@ def test_control_hook_reauthorizes_canonical_scope(
     rig, identity = managed_rig
     configure_dispatch(rig)
     identity.config = lambda: load_managed_config(rig.paths)
+    add_worker(identity, "first")
     principal_calls: list[str] = []
 
     class Control:
         def select(
             self, action: ControlAction, arguments: Mapping[str, object]
         ) -> ControlSelection:
-            return ControlSelection(action, str(arguments["project"]), "repo", frozenset({"test"}))
+            return ControlSelection(
+                action, str(arguments["project"]), "repo", frozenset({"test"}), zone="personal"
+            )
 
         def dispatch(self, call: ManagedControlCall) -> dict[str, object]:
             call.scope.require(call.selection)

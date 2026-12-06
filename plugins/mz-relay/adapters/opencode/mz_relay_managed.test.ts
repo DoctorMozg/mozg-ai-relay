@@ -6,9 +6,9 @@ import { test } from "node:test";
 import { type OcPlugin, OcRig } from "../testing/fake_opencode.ts";
 import { TEST_TIMEOUT, useRig } from "../testing/rig.ts";
 import { waitUntil } from "../testing/support.ts";
-import { MzRelayPlugin } from "./mz_relay.ts";
+import adapter from "./mz_relay.ts";
 
-const startRig = useRig((options) => OcRig.start(MzRelayPlugin as unknown as OcPlugin, options));
+const startRig = useRig((options) => OcRig.start(adapter.server as OcPlugin, options));
 
 test("direct daemon spawn retains relay paths and reconnects without capabilities", TEST_TIMEOUT, async () => {
   const rig = await startRig({

@@ -9,7 +9,7 @@ from typing import Protocol
 from mz_relay.envelope import Kind, Status
 from mz_relay.errors import EnvelopeError, PolicyViolation
 from mz_relay.ids import valid_id
-from mz_relay.roster import USER_NAME, Label, Roster
+from mz_relay.roster import USER_NAME, Label, Roster, ZoneAction
 
 log = logging.getLogger(__name__)
 
@@ -101,7 +101,7 @@ class Policy:
     def _decide(self, req: SendRequest, facts: PolicyFacts) -> Decision:
         if not valid_id(req.msg_id):
             raise EnvelopeError(f"message id is not valid: {req.msg_id!r}", {"field": "id"})
-        recipient_label = self._recipient(req)
+        zone_action = self._check_route(req)
         self._check_body(req)
         parent = facts.parent
         if req.in_reply_to is not None and parent is None:
@@ -114,10 +114,9 @@ class Policy:
         # The user's words start a fresh agent chain, so its sends never spend the hop budget.
         hop = 0 if from_user else self._hop(parent)
         self._check_caps(req, context_id, facts, from_user=from_user)
-        held = recipient_label is not None and self._held(req.source.label, recipient_label)
         to_user = req.to == USER_NAME
         return Decision(
-            status=Status.HELD if held else Status.QUEUED,
+            status=Status.HELD if zone_action is ZoneAction.HOLD else Status.QUEUED,
             hop=hop,
             context_id=context_id,
             label=req.source.label,
@@ -125,13 +124,12 @@ class Policy:
             ttl_s=USER_INBOX_TTL_S if to_user else self._roster.policy.default_ttl_s,
         )
 
-    def _recipient(self, req: SendRequest) -> Label | None:
-        """The recipient's label, None for the user, whom every agent may message unheld."""
+    def _check_route(self, req: SendRequest) -> ZoneAction:
         # may_send_to may name the agent itself, so echo is checked first to refuse it anyway.
         if req.to == req.source.name:
             raise PolicyViolation("echo_to_origin", f"{req.source.name} cannot message itself")
         if req.to == USER_NAME:
-            return None
+            return ZoneAction.ALLOW
         recipient = self._roster.agents.get(req.to)
         if recipient is None:
             raise PolicyViolation("unknown_recipient", f"{req.to!r} is not in the roster")
@@ -139,7 +137,12 @@ class Policy:
             raise PolicyViolation(
                 "not_allowed", f"{req.source.name} may not send to {recipient.name}"
             )
-        return recipient.label
+        action = self._roster.zone_action(req.source.name, recipient.name)
+        if action is ZoneAction.DENY:
+            raise PolicyViolation(
+                "not_allowed", f"zone policy refuses {req.source.name} -> {recipient.name}"
+            )
+        return action
 
     def _check_body(self, req: SendRequest) -> None:
         if not req.body and req.kind is not Kind.DONE:
@@ -205,10 +208,3 @@ class Policy:
                 f"{req.to} has {facts.recipient_open} open messages (cap {policy.inbox_cap})",
                 {"inbox_cap": policy.inbox_cap},
             )
-
-    def _held(self, source: Label, recipient: Label) -> bool:
-        return (
-            self._roster.policy.hold_corporate_to_personal
-            and source is Label.CORPORATE
-            and recipient is Label.PERSONAL
-        )

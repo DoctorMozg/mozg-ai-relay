@@ -12,7 +12,6 @@ from itertools import chain, islice
 from typing import cast
 
 from mz_relay.errors import RelayError
-from mz_relay.ext.board_admin import write_grant
 from mz_relay.ext.board_data import transaction
 from mz_relay.ids import new_id, valid_id
 from mz_relay.managed.attempts import AttemptRecords, AttemptStatus, StartResult
@@ -135,15 +134,18 @@ class _Pool:
     repo_alias: str
     revision: int
     archived: bool
+    zone: str
 
     def selection(self, key: PoolKey, action: ControlAction) -> ControlSelection:
-        return ControlSelection(action, key.project, self.repo_alias, frozenset({self.profile_id}))
+        return ControlSelection(
+            action, key.project, self.repo_alias, frozenset({self.profile_id}), zone=self.zone
+        )
 
 
 def _pool(db: sqlite3.Connection, key: PoolKey) -> _Pool:
     row = db.execute(
         """SELECT pool.template_id, pool.profile_id, pool.role, pool.minimum, pool.maximum,
-                  pool.enabled, mp.repo_alias, mp.revision, p.archived
+                  pool.enabled, mp.repo_alias, mp.revision, p.archived, p.zone
            FROM managed_worker_pools pool JOIN managed_projects mp USING(project)
            JOIN projects p ON p.name=mp.project WHERE pool.project=? AND pool.name=?""",
         (key.project, key.name),
@@ -291,8 +293,10 @@ class PoolRecords:
             template = db.execute(
                 """SELECT w.worker_id, COALESCE(pool.profile_id, w.profile_id) AS profile_id,
                           COALESCE(pool.role, json_extract(w.launch_spec, '$.role')) AS role,
-                          m.repo_alias, COALESCE(pool.settings_revision, 0) AS settings_revision
+                          m.repo_alias, p.zone,
+                          COALESCE(pool.settings_revision, 0) AS settings_revision
                    FROM managed_workers w JOIN managed_projects m USING(project)
+                   JOIN projects p ON p.name=w.project
                    LEFT JOIN managed_worker_pools pool ON pool.project=w.project AND pool.name=?
                    WHERE w.project=? AND w.slot_key=?
                    AND (w.profile_id IS NOT NULL OR pool.template_id=w.worker_id)""",
@@ -305,6 +309,7 @@ class PoolRecords:
                 key.project,
                 template["repo_alias"],
                 frozenset({template["profile_id"]}),
+                zone=template["zone"],
             )
             scope.require(selection)
             current = int(template["settings_revision"])
@@ -465,7 +470,7 @@ class PoolRecords:
             jobs = []
             for ordinal in ordinals:
                 worker = self._reserve_slot(db, key, slots, ordinal, mutation)
-                self._materialize(db, key.project, pool.template_id, worker)
+                self._materialize(db, pool.template_id, worker)
                 if worker in reusable:
                     db.execute(
                         "UPDATE managed_attempts SET is_current=0 "
@@ -481,29 +486,18 @@ class PoolRecords:
         return StartResult(tuple(jobs), True)
 
     @staticmethod
-    def _materialize(db: sqlite3.Connection, project: str, template: str, worker: str) -> None:
+    def _materialize(db: sqlite3.Connection, template: str, worker: str) -> None:
         inserted = db.execute(
             """INSERT INTO managed_pool_workers(worker_id,profile_id,launch_spec,limits)
-               SELECT ?, profile_id, launch_spec, limits FROM managed_workers WHERE worker_id=?
+               SELECT ?, profile_id, launch_spec,
+                   COALESCE((SELECT limits FROM managed_pool_grants WHERE worker_id=?), limits)
+               FROM managed_workers WHERE worker_id=?
                ON CONFLICT(worker_id) DO UPDATE SET profile_id=excluded.profile_id,
                    launch_spec=excluded.launch_spec, limits=excluded.limits
                RETURNING worker_id""",
-            (worker, template),
+            (worker, worker, template),
         ).fetchone()
         assert inserted is not None
-        # A reused slot keeps its own current grant, including any operator revocation.
-        if (
-            db.execute(
-                "SELECT 1 FROM managed_attempts WHERE worker_id=? LIMIT 1", (worker,)
-            ).fetchone()
-            is None
-        ):
-            access = db.execute(
-                """SELECT COALESCE(g.access,p.default_access) FROM projects p
-                   LEFT JOIN grants g ON g.project=p.name AND g.agent=? WHERE p.name=?""",
-                (template, project),
-            ).fetchone()[0]
-            write_grant(db, project, worker, access)
 
     @staticmethod
     def _validate_count(count: int | None) -> None:
@@ -609,7 +603,6 @@ class PoolRecords:
                 "INSERT INTO managed_workers(worker_id,project,slot_key) VALUES (?,?,?)",
                 (worker, key.project, worker),
             )
-            write_grant(db, key.project, worker, "none")
             db.execute(
                 "INSERT INTO managed_pool_slots(project,pool,ordinal,worker_id) VALUES (?,?,?,?)",
                 (key.project, key.name, ordinal, worker),

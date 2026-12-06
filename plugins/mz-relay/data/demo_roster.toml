@@ -1,12 +1,16 @@
 # The demo's three agents. scripts/demo.py fills in the accounts and the hold setting.
 version = 1
 
-[policy]
-hold_corporate_to_personal = true
+[policy.zone_routes.company-a]
+personal = "hold"
+
+[policy.zone_routes.personal]
+company-a = "hold"
 
 [agents.architect]
 harness = "claude"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Hands the task to builder and closes it with kind=done once the tests pass."
 claude_config_dir = "~/.claude"
@@ -15,6 +19,7 @@ may_send_to = ["builder"]
 [agents.builder]
 harness = "claude"
 label = "corporate"
+zone = "company-a"
 role = "builder"
 description = "Makes the failing tests pass and asks reviewer for a review before replying."
 claude_config_dir = "~/.claude"
@@ -23,6 +28,7 @@ may_send_to = ["architect", "reviewer"]
 [agents.reviewer]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews the builder's change and replies approve or request-changes with reasons."
 codex_home = "~/.codex"

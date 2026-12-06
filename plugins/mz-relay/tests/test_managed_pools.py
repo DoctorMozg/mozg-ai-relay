@@ -7,10 +7,17 @@ from dataclasses import replace
 from threading import Barrier
 
 import pytest
+from mz_relay.agent_directory import save_agent_permissions
 from mz_relay.errors import RelayError
 from mz_relay.managed.archive_data import _archive_worker, _worker_wire
 from mz_relay.managed.attempts import AttemptRecords
-from mz_relay.managed.contracts import AttemptRef, ControlAction, ProcessState
+from mz_relay.managed.contracts import (
+    AttemptRef,
+    ControlAction,
+    GrantSet,
+    ProcessState,
+    WorkerAction,
+)
 from mz_relay.managed.pool_records import PoolDesired, PoolKey, PoolRecords, PoolSpec
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from test_managed_records import PROJECT, WORKER, Authority
@@ -473,6 +480,31 @@ def test_pool_scale_materializes_exact_jobs_without_team_start_bypass(
     with pytest.raises(RelayError, match="insufficient"):
         pools.queue(BUILD, count=1, operation_id="queue-extra", scope=scope, owner="relay")
     assert len(attempts.status(PROJECT.slug)) == 2
+
+
+def test_pool_permissions_are_local_to_the_exact_reusable_worker(
+    pools: PoolRecords, records: ManagedRecords, scope: MutationScope
+) -> None:
+    attempts = AttemptRecords(records)
+    pools.configure(BUILD, PoolSpec(WORKER.slot_key, 0, 2), scope=scope)
+    pools.queue(BUILD, count=2, operation_id="start-for-permissions", scope=scope, owner="relay")
+    assert len(attempts.status(PROJECT.slug)) == 2
+    first, second = pools.slots(BUILD)
+    revised = GrantSet(frozenset({WorkerAction.NOTE}), frozenset({"reviewer"}))
+    receipt = save_agent_permissions(
+        records, first.worker_id, revised, expected_revision=0, operation_id="pool-agent-grants"
+    )
+    assert receipt["revision"] == 1
+    template = records.team(PROJECT.slug)[0]
+    with records.connect() as db:
+        PoolRecords._materialize(db, template.worker_id, first.worker_id)
+    one, two = (records.worker(slot.worker_id) for slot in (first, second))
+    assert one is not None
+    assert one.spec is not None
+    assert one.spec.grants == revised
+    assert two is not None
+    assert two.spec is not None
+    assert two.spec.grants == WORKER.grants
 
 
 def test_pool_scale_checks_selected_scope_before_allocation(

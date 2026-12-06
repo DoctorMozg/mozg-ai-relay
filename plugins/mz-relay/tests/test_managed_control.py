@@ -14,14 +14,19 @@ from typing import cast
 
 import pytest
 from mz_relay.client import RelayClient
-from mz_relay.errors import RelayError
+from mz_relay.envelope import Kind, Status
+from mz_relay.errors import PolicyViolation, RelayError
+from mz_relay.identity import ManagedIdentity
 from mz_relay.ids import new_id
+from mz_relay.managed.config import load_managed_config
 from mz_relay.managed.contracts import AttemptRef
-from mz_relay.managed.driver import wire_items, wire_object
+from mz_relay.managed.driver import wire_items, wire_object, wire_text
 from mz_relay.managed.records import ManagedRecords
+from mz_relay.managed.workspace import WorkspaceRequest, prepare_workspace
 from mz_relay.paths import Paths
-from mz_relay.roster import Harness
-from relay_rig import McpProc, pull_roster, running_daemon
+from mz_relay.policy import Policy, PolicyFacts, SendRequest
+from mz_relay.roster import Harness, parse_roster
+from relay_rig import McpProc, pull_roster, running_daemon, wait_until
 
 OPERATOR = "fixture-operator-proof"
 ORCHESTRATOR = "fixture-orchestrator-proof"
@@ -117,6 +122,7 @@ executable = "{runner}"
 account = "fixture"
 model = "fixture-{harness.value}"
 label = "personal"
+zone = "personal"
 tools = "{"read_only" if harness is Harness.CODEX else "full"}"
 scope = "{"read_only" if harness is Harness.CODEX else "workspace"}"
 """
@@ -156,6 +162,7 @@ def create(mcp: McpProc, slug: str = "team") -> dict[str, object]:
         slug=slug,
         title="Fixture",
         repo_alias="local",
+        zone="personal",
         operation_id=f"create-{slug}",
     )
 
@@ -168,8 +175,6 @@ def worker_specs(profiles: tuple[Harness, ...]) -> list[dict[str, object]]:
             "profile_id": harness.value,
             "role": "reviewer" if harness is Harness.CODEX else "worker",
             "grants": {
-                "board_read": True,
-                "board_write": True,
                 "actions": ["review"] if harness is Harness.CODEX else ["claim", "update", "note"],
             },
         }
@@ -221,6 +226,7 @@ def test_scoped_tools_retry_and_page_over_stdio(
                 slug="team",
                 title="Changed",
                 repo_alias="local",
+                zone="personal",
                 operation_id="create-team",
             )["isError"]
             assert mcp.tool_result(
@@ -228,6 +234,7 @@ def test_scoped_tools_retry_and_page_over_stdio(
                 slug="outside",
                 title="Outside",
                 repo_alias="local",
+                zone="personal",
                 operation_id="outside",
             )["isError"]
             saved = team(mcp, profiles=(Harness.OPENCODE, Harness.CLAUDE))
@@ -280,7 +287,7 @@ def test_composed_crew_preview_over_stdio(
         "[profiles.pi]",
         '[profiles.alternate]\nharness = "claude"\n'
         f'executable = "{files.config.parent / "runner"}"\n'
-        'account = "fixture"\nmodel = "alternate-model"\nlabel = "personal"\n'
+        'account = "fixture"\nmodel = "alternate-model"\nlabel = "personal"\nzone = "personal"\n'
         'tools = "full"\nscope = "workspace"\n[profiles.pi]',
     )
     files.edit_config(
@@ -413,10 +420,294 @@ def test_composed_crew_preview_over_stdio(
             )
             assert saved["revision"] == 1
             assert mcp.tool_result("crew_template_preview", **args)["isError"]
+            verify_review_panel(files, str(preview["base_ref"]))
         with files.mcp(relay_env, name="bob") as outsider:
             assert "crew_template_list" not in catalog(outsider)
             reply = outsider.request("tools/call", {"name": "crew_template_list", "arguments": {}})
             assert "error" in reply
+
+
+def verify_review_panel(files: ManagedFiles, base: str) -> None:
+    records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+    identity = ManagedIdentity(records, lambda: load_managed_config(files.paths))
+    roster = identity.roster(parse_roster(files.roster, pw_home=files.paths.config_dir))
+    policy = Policy(roster)
+    panel = [
+        worker
+        for worker in records.team("team")
+        if worker.slot_key in {"review", "claude-review", "pi-review"}
+    ]
+    assert len(panel) == 3
+    worktree_root = files.repo.with_name("review-worktrees")
+    worktree_root.mkdir(mode=0o700)
+    paths = set()
+    for worker in panel:
+        assert worker.spec is not None
+        request = WorkspaceRequest(
+            files.repo, worker.spec.workspace, AttemptRef.fresh(worker.worker_id), worktree_root
+        )
+        workspace = prepare_workspace(request)
+        assert workspace.base_commit == base
+        paths.add(workspace.path)
+        report = SendRequest(
+            new_id(),
+            roster.agents[worker.worker_id],
+            "alice",
+            Kind.INFORM,
+            "Review result",
+            None,
+            None,
+        )
+        assert policy.check(report, PolicyFacts(None)).status is Status.QUEUED
+        for other in panel:
+            if other != worker:
+                cross_report = SendRequest(
+                    new_id(), report.source, other.worker_id, Kind.INFORM, report.body, None, None
+                )
+                with pytest.raises(PolicyViolation) as denied:
+                    policy.check(cross_report, PolicyFacts(None))
+                assert denied.value.code == "not_allowed"
+    assert len(paths) == 3
+
+
+def test_crew_preview_handoffs_and_existing_workers(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+    ):
+        assert "crew_template_preview" in catalog(mcp)
+        create(mcp)
+        dev = call(mcp, "crew_template_get", template_id="development-crew")
+        panel = call(mcp, "crew_template_get", template_id="review-panel")
+        research = {
+            "template_id": "development-crew",
+            "source_slot": "researcher",
+            "slot_key": "research",
+            "profile_id": "claude",
+        }
+        verify = {
+            "template_id": "review-panel",
+            "source_slot": "codex-review",
+            "slot_key": "verify",
+            "profile_id": "codex",
+        }
+        tests = {
+            **research,
+            "source_slot": "test-writer",
+            "slot_key": "tests",
+            "dependency_bindings": {"researcher": "verify"},
+        }
+        args: dict[str, object] = {
+            "project": "team",
+            "expected_revision": 0,
+            "template_digests": {
+                "development-crew": dev["sha256"],
+                "review-panel": panel["sha256"],
+            },
+            "slots": [tests, research, verify],
+        }
+        proposed = call(mcp, "crew_template_preview", **args)
+        assert wire_items(proposed["order"]).index("verify") < wire_items(proposed["order"]).index(
+            "tests"
+        )
+        evidence = {"evidence": "Review handoff 42"}
+        prior = {**tests, "dependency_bindings": {"researcher": evidence}}
+        preview = call(mcp, "crew_template_preview", **{**args, "slots": [prior, research, verify]})
+        assert preview["declared_prerequisite_evidence"] == {
+            "tests": {"researcher": evidence["evidence"]}
+        }
+        for bad_slot, message in (
+            ({**tests, "dependency_bindings": {"researcher": "missing"}}, "selected crew slot"),
+            ({**tests, "slot_key": "research"}, "duplicate crew slot key"),
+            ({**tests, "dependency_bindings": {"code-writer": "verify"}}, "unknown source"),
+            ({**tests, "profile_id": "codex"}, "unavailable or incompatible"),
+        ):
+            rejected = mcp.tool_result(
+                "crew_template_preview", **{**args, "slots": [bad_slot, research, verify]}
+            )
+            assert rejected["isError"]
+            assert message in str(rejected["content"])
+        assert mcp.tool_result("crew_template_preview", **{**args, "base_ref": "missing-ref"})[
+            "isError"
+        ]
+
+        save_args: dict[str, object] = {"project": "team", "operation_id": "save-handoffs"}
+        saved = call(
+            mcp, "project_team_save", **save_args, expected_revision=0, workers=proposed["workers"]
+        )
+        assert saved["revision"] == 1
+        args["expected_revision"] = 1
+        assert mcp.tool_result("crew_template_preview", **args)["isError"]
+        kept = call(
+            mcp,
+            "crew_template_preview",
+            **args,
+            existing_slots={"tests": "keep", "research": "keep", "verify": "keep"},
+        )
+        assert {row["change"] for row in rows(kept, "slots")} == {"keep"}
+        change = {**research, "profile_id": "opencode"}
+        replacement: dict[str, object] = {
+            **args,
+            "slots": [change],
+            "template_digests": {"development-crew": dev["sha256"]},
+        }
+        assert mcp.tool_result(
+            "crew_template_preview", **replacement, existing_slots={"research": "keep"}
+        )["isError"]
+        changed = call(
+            mcp, "crew_template_preview", **replacement, existing_slots={"research": "replace"}
+        )
+        assert {row["slot_key"]: row["profile_id"] for row in rows(changed, "workers")} == {
+            "tests": "claude",
+            "research": "opencode",
+            "verify": "codex",
+        }
+        assert call(mcp, "project_status", project="team")["revision"] == 1
+        saved = call(
+            mcp,
+            "project_team_save",
+            project="team",
+            operation_id="save-replacement",
+            expected_revision=1,
+            workers=changed["workers"],
+        )
+        assert saved["revision"] == 2
+        status = call(mcp, "project_status", project="team")
+        assert {row["slot_key"]: row["profile_id"] for row in rows(status, "workers")} == {
+            "tests": "claude",
+            "research": "opencode",
+            "verify": "codex",
+        }
+
+
+def test_crew_catalog_paginates_and_filters_profiles(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    root = files.config.parent / "templates"
+    names = [f"custom-{index:02d}" for index in range(34)]
+    for name in names:
+        package = root / name
+        package.mkdir(parents=True)
+        (package / "guide.md").write_text("Run a scoped test")
+        (package / "template.toml").write_text(
+            f'schema_version = 1\nid = "{name}"\ntitle = "Local crew"\n'
+            'description = "Test pagination"\nguide = "guide.md"\n'
+            '[[slots]]\nslot_key = "review"\nrole = "Reviewer"\nbrief = "guide.md"\n'
+        )
+    files.edit_config("operator_capability", f'template_roots = ["{root}"]\noperator_capability')
+    allowed = ["claude", "codex", "pi", "opencode"]
+    files.edit_config(
+        f"profiles = {json.dumps(allowed)}", f"profiles = {json.dumps([*allowed, *names])}"
+    )
+    codex_profile = (
+        files.config.read_text().split("[profiles.codex]", 1)[1].split("[profiles.", 1)[0]
+    )
+    with files.config.open("a") as config:
+        for name in [*names, "ungranted"]:
+            config.write(f"\n[profiles.{name}]{codex_profile}")
+
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+    ):
+        assert "crew_template_profiles" in catalog(mcp)
+        create(mcp)
+        first = call(mcp, "crew_template_list")
+        last = call(mcp, "crew_template_list", after=first["next_cursor"])
+        assert len(rows(first, "templates")) == 32
+        assert last["next_cursor"] is None
+        assert [
+            row["template_id"] for page in (first, last) for row in rows(page, "templates")
+        ] == [*names, "development-crew", "review-panel"]
+
+        profile_args = {
+            "project": "team",
+            "template_id": "review-panel",
+            "slot_key": "codex-review",
+        }
+        first = call(mcp, "crew_template_profiles", **profile_args)
+        last = call(mcp, "crew_template_profiles", **profile_args, after=first["next_cursor"])
+        assert len(rows(first, "profiles")) == 32
+        assert last["next_cursor"] is None
+        assert [row["profile_id"] for page in (first, last) for row in rows(page, "profiles")] == [
+            "codex",
+            *names,
+        ]
+
+        assert mcp.tool_result("crew_template_profiles", **{**profile_args, "project": "outside"})[
+            "isError"
+        ]
+        blocked = call(
+            mcp,
+            "crew_template_profiles",
+            project="team",
+            template_id="development-crew",
+            slot_key="blind-reviewer",
+        )
+        assert blocked["profiles"] == []
+        assert blocked["blocker"] == "blind isolation is unavailable"
+        files.edit_config('repositories = ["local"]', "repositories = []")
+        assert "crew_template_profiles" not in catalog(mcp)
+
+
+def test_crew_start_prepares_pinned_worktree_in_fresh_state(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    assert not (files.paths.state_dir / "worktrees").exists()
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+    ):
+        assert "crew_template_preview" in catalog(mcp)
+        create(mcp)
+        panel = call(mcp, "crew_template_get", template_id="review-panel")
+        proposed = call(
+            mcp,
+            "crew_template_preview",
+            project="team",
+            expected_revision=0,
+            template_digests={"review-panel": panel["sha256"]},
+            slots=[
+                {
+                    "template_id": "review-panel",
+                    "source_slot": "codex-review",
+                    "slot_key": "review",
+                    "profile_id": "codex",
+                }
+            ],
+        )
+        assert call(mcp, "project_status", project="team")["attempts"] == []
+        call(
+            mcp,
+            "project_team_save",
+            project="team",
+            operation_id="save-panel",
+            expected_revision=0,
+            workers=proposed["workers"],
+        )
+        assert call(mcp, "project_status", project="team")["attempts"] == []
+        assert len(wire_items(start(mcp)["jobs"])) == 1
+
+        def finished_preparing() -> bool:
+            (attempt,) = rows(call(mcp, "project_status", project="team"), "attempts")
+            return attempt["stage"] == "handed_off" or attempt["job"] == "failed"
+
+        assert wait_until(finished_preparing, 10)
+        (attempt,) = rows(call(mcp, "project_status", project="team"), "attempts")
+        checkout = Path(str(attempt["workspace_path"]))
+        assert checkout.is_dir(), attempt
+        assert checkout != files.repo
+        assert (
+            subprocess.check_output(
+                ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+            ).strip()
+            == proposed["base_ref"]
+        )
 
 
 def test_discovery_refreshes_capability_on_same_stdio_connection(
@@ -479,6 +770,7 @@ def test_live_scope_fences_valid_repository_and_profile_selections(
         "slug": "demo-other",
         "title": "Other",
         "repo_alias": "other",
+        "zone": "personal",
         "operation_id": "create-other",
     }
     save = {
@@ -512,7 +804,7 @@ def test_live_scope_fences_valid_repository_and_profile_selections(
         assert mcp.tool_result("project_status", project="team")["isError"]
 
 
-def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFiles) -> None:
+def test_operator_board_and_notes_use_the_operator_capability(managed_files: ManagedFiles) -> None:
     files = managed_files
     with running_daemon(files.paths, roster_text=files.roster), files.client() as cli:
         unauthorized = {"action": "list", "args": {}, "operator_credential": ORCHESTRATOR}
@@ -525,14 +817,16 @@ def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFil
             slug="team",
             title="Operator project",
             repo_alias="local",
+            zone="personal",
             operation_id="operator-create",
         )
         assert made["project_id"] == "team"
         (project,) = rows(human(cli, "list", limit=1), "projects")
         assert project["project_id"] == "team"
-        assert {row["id"] for row in rows(human(cli, "profiles"), "profiles")} == {
-            h.value for h in Harness
-        }
+        profiles = rows(human(cli, "profiles"), "profiles")
+        assert {row["id"] for row in profiles} == {h.value for h in Harness}
+        assert all(Path(wire_text(row["executable"])).is_absolute() for row in profiles)
+        assert all(row["account"] and row["keep_alive_s"] for row in profiles)
         (repo,) = rows(human(cli, "repositories"), "repositories")
         assert repo["alias"] == "local"
         saved = human(
@@ -563,9 +857,10 @@ def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFil
         (summary,) = rows(human(cli, "status", project="team"), "tickets")
         assert (summary["id"], summary["priority"]) == (ticket, 7)
         for ext, action, args in (
-            ("board", "set_access", {"project": "team", "access": "write"}),
             ("board", "archive_project", {"name": "team"}),
+            ("board", "projects", {}),
             ("notes", "add", NOTE),
+            ("notes", "list", {}),
         ):
             with pytest.raises(RelayError, match="operator"):
                 cli.call("ext_human", {"ext": ext, "action": action, "args": args})
@@ -575,28 +870,71 @@ def test_operator_notes_and_all_legacy_mutation_shapes(managed_files: ManagedFil
             cli.call("ext_human", {"ext": "notes", "action": "delete", "args": {"id": note["id"]}})
         human(cli, "notes_delete", id=note["id"])
         assert human(cli, "notes_list", project="team")["notes"] == []
-        cli.call("ext_human", {"ext": "board", "action": "create_project", "args": {"name": "old"}})
+        cli.call(
+            "ext_human",
+            {
+                "ext": "board",
+                "action": "create_project",
+                "args": {"name": "other", "zone": "company-b"},
+                "operator_credential": OPERATOR,
+            },
+        )
         assert cli.call(
-            "ext_human", {"ext": "notes", "action": "add", "args": {**NOTE, "project": "old"}}
+            "ext_human",
+            {
+                "ext": "notes",
+                "action": "add",
+                "args": {**NOTE, "project": "other"},
+                "operator_credential": OPERATOR,
+            },
         )["id"]
 
 
-def test_legacy_mutation_classifies_canonical_managed_targets(
+def test_operator_capability_works_with_a_board_only_daemon(managed_files: ManagedFiles) -> None:
+    files = managed_files
+    files.config.write_text('operator_capability = "operator.key"\n')
+    roster = files.roster.replace('enabled = ["board", "notes"]', 'enabled = ["board"]')
+    with running_daemon(files.paths, roster_text=roster), files.client() as cli:
+        arguments = {"ext": "board", "action": "create_project", "args": {"name": "x", "zone": "y"}}
+        with pytest.raises(RelayError, match="operator"):
+            cli.call("ext_human", arguments)
+        assert cli.call("ext_human", {**arguments, "operator_credential": OPERATOR})
+
+
+def test_managed_create_status_and_team_require_matching_zone(
     managed_files: ManagedFiles, relay_env: dict[str, str]
 ) -> None:
-    from mz_relay.managed.control import legacy_managed_target
-
     files = managed_files
-    with running_daemon(files.paths, roster_text=files.roster):
-        with files.mcp(files.orchestrator(relay_env)) as mcp:
-            catalog(mcp)
-            create(mcp)
-        ticket = post(files)
-        state_dir = files.paths.state_dir
-        assert legacy_managed_target("board", "reprioritize", {"id": f" {ticket} "}, state_dir)
-        assert legacy_managed_target("board", "archive_project", {"name": " team "}, state_dir)
-        assert legacy_managed_target("board", "set_access", {"project": " team "}, state_dir)
-        assert legacy_managed_target("notes", "add", {"project": " team "}, state_dir)
+    project = {
+        "slug": "demo-foreign",
+        "title": "Foreign project",
+        "repo_alias": "local",
+        "zone": "company-b",
+        "operation_id": new_id(),
+    }
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+        files.client() as cli,
+    ):
+        assert catalog(mcp) >= CONTROL_TOOLS
+        assert mcp.tool_result("project_create", **project)["isError"]
+        assert human(cli, "create", **project)["project_id"] == project["slug"]
+        assert mcp.tool_result("project_status", project=project["slug"])["isError"]
+        assert human(cli, "status", project=project["slug"])["zone"] == "company-b"
+        create(mcp)
+        files.edit_config(
+            'model = "fixture-opencode"\nlabel = "personal"\nzone = "personal"',
+            'model = "fixture-opencode"\nlabel = "personal"\nzone = "company-b"',
+        )
+        assert mcp.tool_result(
+            "project_team_save",
+            project="team",
+            expected_revision=0,
+            workers=worker_specs((Harness.OPENCODE,)),
+            operation_id=new_id(),
+        )["isError"]
+        assert rows(call(mcp, "project_status", project="team"), "workers") == []
 
 
 def test_status_bounds_large_display_fields_without_losing_stored_text(
@@ -604,7 +942,15 @@ def test_status_bounds_large_display_fields_without_losing_stored_text(
 ) -> None:
     files = managed_files
     with running_daemon(files.paths, roster_text=files.roster), files.client() as cli:
-        human(cli, "create", slug="team", title="Team", repo_alias="local", operation_id=new_id())
+        human(
+            cli,
+            "create",
+            slug="team",
+            title="Team",
+            repo_alias="local",
+            zone="personal",
+            operation_id=new_id(),
+        )
         workers = worker_specs((Harness.OPENCODE,))
         role = "reviewer " + "r" * 1_030_000
         workers[0]["role"] = role
@@ -692,18 +1038,7 @@ def test_restart_approval_is_exact_and_single_use(
         human(cli, "restart", **args, approval_id=receipt)
 
 
-def post(files: ManagedFiles, *, grant: bool = True) -> str:
-    if grant:
-        with files.client() as operator:
-            operator.call(
-                "ext_human",
-                {
-                    "ext": "board",
-                    "action": "set_access",
-                    "operator_credential": OPERATOR,
-                    "args": {"project": "team", "agent": "alice", "access": "write"},
-                },
-            )
+def post(files: ManagedFiles) -> str:
     with files.client("mcp") as client:
         reg = client.call(
             "register",

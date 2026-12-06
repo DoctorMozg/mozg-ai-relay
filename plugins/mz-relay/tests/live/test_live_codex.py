@@ -65,18 +65,17 @@ def live_roster(name: str, codex_home: Path, thread: str, codex_bin: str) -> str
         f"""\
 version = 1
 
-[policy]
-hold_corporate_to_personal = false
-
 [agents.architect]
 harness = "pi"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Plans the work; a test client with tools only."
 
 [agents.{name}]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews changes in a Codex thread."
 codex_home = "{codex_home}"
@@ -153,7 +152,7 @@ def test_a_peer_message_is_queued_into_a_renamed_codex_thread(
         assert took, f"/rename {thread_name} never reached session_index.jsonl:\n{pane.screen()}"
         found = thread_ids[0]
 
-        architect = stack.enter_context(Architect(paths.socket, work, harness="pi", target=name))
+        architect = stack.enter_context(Architect(paths, work, harness="pi", target=name))
         msg_id = architect.send("Reply with the single word PONG.", kind="inform")
 
         def in_rollout() -> bool:

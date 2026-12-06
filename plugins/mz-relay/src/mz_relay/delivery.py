@@ -19,17 +19,46 @@ from mz_relay.roster import (
     AgentSpec,
     Harness,
     Roster,
+    ZoneAction,
 )
 from mz_relay.store import (
     TTL_REASON,
     UNREACHABLE_PREFIX,
     Registration,
+    RouteZones,
     StatusChange,
     Store,
     StoredMessage,
 )
 
 log = logging.getLogger(__name__)
+
+
+def peer_route_zones(roster: Roster, source: str, recipient: str) -> RouteZones | None:
+    sender, receiver = roster.agents.get(source), roster.agents.get(recipient)
+    if sender is None or receiver is None:
+        return None
+    return RouteZones(sender.zone, receiver.zone)
+
+
+def zone_route_rejection(
+    roster: Roster, row: StoredMessage, *, approving: bool = False
+) -> str | None:
+    env = row.envelope
+    if env.source == BOARD_SIGNAL_SOURCE:
+        return None  # Board signals have their own admission fence.
+    action = roster.zone_action(env.source, env.to)
+    if action is ZoneAction.DENY:
+        return "zone policy denies this route"
+    current = peer_route_zones(roster, env.source, env.to)
+    if row.route_zones is not None and row.route_zones != current:
+        return "message zone assignment changed after send"
+    if approving and row.route_zones is None:
+        return "held message has no recorded zone route"
+    if action is ZoneAction.HOLD and not (approving or row.zone_approved):
+        return "zone policy now requires approval"
+    return None
+
 
 BACKOFF_S = (0.0, 2.0, 8.0)
 MAX_ATTEMPTS = 3
@@ -160,14 +189,15 @@ class DeliveryEngine:
     def run_once(self, harness: Harness) -> int:
         """Delivers due QUEUED rows and confirms due HANDED_OFF rows of the harness's recipients."""
         adapter = self._adapter(harness)
-        roster = self._deps.roster()
-        names = [spec.name for spec in roster.agents.values() if spec.harness == harness]
+        names = [
+            spec.name for spec in self._deps.roster().agents.values() if spec.harness == harness
+        ]
         store, now = self._deps.store, self._deps.clock.now()
         handled = 0
         for row in store.due(now, names):
-            handled += self._guarded(roster, adapter, row)
+            handled += self._guarded(harness, adapter, row)
         for row in store.confirm_due(now, names):
-            handled += self._guarded(roster, adapter, row)
+            handled += self._guarded(harness, adapter, row)
         return handled
 
     def sweep(self) -> int:
@@ -257,10 +287,14 @@ class DeliveryEngine:
             raise ValueError(f"no delivery adapter for {harness}")
         return adapter
 
-    def _guarded(self, roster: Roster, adapter: HarnessAdapter, row: StoredMessage) -> int:
+    def _guarded(self, harness: Harness, adapter: HarnessAdapter, row: StoredMessage) -> int:
         # Worker boundary: one bad row must not skip the rest of the harness's rows.
         try:
-            spec = roster.get(row.envelope.to)
+            # Another delivery in this batch can block while the operator edits the roster.
+            roster = self._deps.roster()
+            spec = roster.agents.get(row.envelope.to)
+            if spec is None or spec.harness is not harness:
+                return 0
             store = self._deps.store
             static_codex = spec.harness is Harness.CODEX and not spec.name.startswith(
                 MANAGED_PREFIX
@@ -307,6 +341,13 @@ class DeliveryEngine:
         ):
             self._drop_orphan(row)
             return 1
+        rejection = zone_route_rejection(roster, row)
+        if rejection is not None:
+            change = StatusChange(Status.DENIED, reason=rejection)
+            changed = self._write(row, change, Status.QUEUED, "zone policy")
+            if changed:
+                log.info("push refused %s to %s: %s", row.envelope.id, row.envelope.to, rejection)
+            return int(changed)
         attempt = self._bind(roster, adapter, row)
         if attempt is None:
             return 1
@@ -412,6 +453,8 @@ class DeliveryEngine:
                 return None
             reg = self._deps.store.latest_delivery_registration(spec.name, current)
         attempt = _Attempt(row, spec, adapter, reg, None, current)
+        if reg is not None and reg.zone != spec.zone:
+            return attempt
         route = self._deps.store.codex_cutover_for(spec.name) if attempt.static_codex else None
         if route is not None and route.destination == spec.name:
             if reg is None and row.status is Status.QUEUED:

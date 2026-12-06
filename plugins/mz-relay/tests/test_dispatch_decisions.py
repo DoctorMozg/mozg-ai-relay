@@ -9,6 +9,7 @@ from os import getpid
 
 import pytest
 from mz_relay import __version__
+from mz_relay.envelope import Status
 from mz_relay.errors import RelayError
 from mz_relay.ext.board import Board
 from mz_relay.ext.board_data import transaction
@@ -20,6 +21,7 @@ from mz_relay.managed.records import ManagedRecords
 from mz_relay.managed.team_data import current_attempt
 from mz_relay.roster import Harness
 from mz_relay.service import ConnState, ProjectDispatch, RelayService, ServiceDeps
+from mz_relay.store import StatusChange
 from relay_rig import PROC_WAIT_S, ServiceRig, wait_until
 from test_daemon_managed_ui import home_for, launch_ui
 from test_daemon_managed_ui import operator_tty as operator_tty
@@ -41,6 +43,7 @@ from test_managed_daemon import runtime as runtime
 
 PROJECT = "team"
 OPERATION = "dispatch-ticket"
+ATTEMPT_PROOF = "fixture-attempt-proof"
 
 
 @dataclass(frozen=True)
@@ -131,9 +134,9 @@ def dispatch_service(files: ManagedFiles) -> Iterator[DispatchService]:
         yield DispatchService(rig, runtime, alice, token)
 
 
-def start_fixture_attempt(records: ManagedRecords, worker_id: str) -> AttemptRef:
+def start_fixture_attempt(service: DispatchService, worker_id: str) -> AttemptRef:
     attempt = AttemptRef.fresh(worker_id)
-    with records.connect() as db, transaction(db):
+    with service.records.connect() as db, transaction(db):
         db.execute(
             "UPDATE managed_attempts SET is_current=0, process_state='exited' WHERE worker_id=?",
             (worker_id,),
@@ -143,6 +146,7 @@ def start_fixture_attempt(records: ManagedRecords, worker_id: str) -> AttemptRef
             " VALUES (?, ?, 1, 'running')",
             (attempt.attempt_id, worker_id),
         )
+    service.runtime.identity.set_credential(attempt, ATTEMPT_PROOF, zone="personal")
     return attempt
 
 
@@ -177,6 +181,7 @@ def scenario(managed_files: ManagedFiles) -> Iterator[DispatchScenario]:
             slug=PROJECT,
             title="Dispatch fixture",
             repo_alias="local",
+            zone="personal",
             operation_id="create-dispatch-team",
         )
         service.control(
@@ -186,18 +191,8 @@ def scenario(managed_files: ManagedFiles) -> Iterator[DispatchScenario]:
             operation_id="save-dispatch-team",
             workers=worker_specs((Harness.OPENCODE, Harness.PI)),
         )
-        service.rig.call(
-            service.rig.hello(client="cli"),
-            "ext_human",
-            ext="board",
-            action="set_access",
-            operator_credential=OPERATOR,
-            args={"project": PROJECT, "agent": "alice", "access": "write"},
-        )
         workers = service.records.team(PROJECT)
-        target, alternate = [
-            start_fixture_attempt(service.records, row.worker_id) for row in workers
-        ]
+        target, alternate = [start_fixture_attempt(service, row.worker_id) for row in workers]
         first, second = service.post(), service.post()
         files.edit_config(
             "human_decisions = true", "human_decisions = true\ndispatch_approval = true"
@@ -225,6 +220,116 @@ def effects(records: ManagedRecords) -> DispatchEffects:
             ).fetchone()[0]
         )
     return DispatchEffects(tickets, outbox_count, mutation_count)
+
+
+def set_dispatch_zone_rule(service: DispatchService, action: str) -> None:
+    raw = service.rig.roster_path.read_text()
+    section = "[policy.zone_routes.personal]"
+    service.rig.write_roster(raw.replace(section, f'{section}\npersonal = "{action}"', 1))
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("action", ["deny", "hold"])
+def test_dispatch_zone_gate_precedes_designation(
+    scenario: DispatchScenario, managed_files: ManagedFiles, active: bool, action: str
+) -> None:
+    service = scenario.service
+    managed_files.edit_config("dispatch_approval = true", "dispatch_approval = false")
+    set_dispatch_zone_rule(service, action)
+    binding = scenario.binding()
+    if not active:
+        binding.pop("attempt_id")
+        worker = scenario.target.worker_id
+        with service.records.connect() as db:
+            db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+
+    before, head = effects(service.records), service.event_head
+    with pytest.raises(RelayError) as refused:
+        service.control("dispatch", **scenario.arguments())
+    assert refused.value.code == "not_allowed"
+    assert effects(service.records) == before
+    assert service.event_head == head
+
+    decision = service.request(scenario.ticket, dispatch=binding)
+    service.answer(decision["id"], "approved")
+    args = scenario.arguments(decision_id=decision["id"])
+    if action == "deny":
+        with pytest.raises(RelayError) as forbidden:
+            service.control("dispatch", **args)
+        assert forbidden.value.code == "not_allowed"
+        assert effects(service.records) == before
+    else:
+        submitted = service.control("dispatch", **args)
+        assert submitted["state"] == "pending"
+        assert (submitted["attempt_id"] is not None) == active
+        assert effects(service.records).mutation_count == before.mutation_count + 1
+        if active:
+            with service.runtime.project_lock:
+                assert service.runtime.control.drain(service.rig.service.dispatch_to_worker)
+            message_id = submitted["message_id"]
+            assert isinstance(message_id, str)
+            message = service.rig.store.get("alice", message_id)
+            assert message is not None
+            assert message.zone_approved
+            assert message.status is Status.QUEUED
+        else:
+            assert service.runtime.control.board_wakes.drain()
+            assert service.control("dispatch", **args)["state"] == "admitted"
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("action", ["deny", "hold"])
+def test_pending_dispatch_rechecks_zone_policy(
+    scenario: DispatchScenario, managed_files: ManagedFiles, active: bool, action: str
+) -> None:
+    service = scenario.service
+    managed_files.edit_config("dispatch_approval = true", "dispatch_approval = false")
+    if not active:
+        worker = scenario.target.worker_id
+        with service.records.connect() as db:
+            db.execute("DELETE FROM managed_attempts WHERE worker_id=?", (worker,))
+    service.control("dispatch", **scenario.arguments())
+    set_dispatch_zone_rule(service, action)
+
+    def unexpected_send(request: ProjectDispatch) -> dict[str, object]:
+        pytest.fail(f"dispatch reached delivery after zone policy changed: {request.message_id}")
+
+    with service.runtime.project_lock:
+        if active:
+            assert service.runtime.control.drain(unexpected_send)
+        else:
+            assert service.runtime.control.board_wakes.drain()
+    with service.records.connect() as db:
+        assert db.execute("SELECT count(*) FROM managed_launch_jobs").fetchone()[0] == 0
+        task = db.execute("SELECT designated_worker FROM tasks WHERE id=?", (scenario.ticket,))
+        assert task.fetchone()[0] is None
+
+
+@pytest.mark.parametrize("delivered", [True, False])
+def test_claim_admission_rechecks_zone_until_dispatch_is_delivered(
+    scenario: DispatchScenario, managed_files: ManagedFiles, delivered: bool
+) -> None:
+    service = scenario.service
+    managed_files.edit_config("dispatch_approval = true", "dispatch_approval = false")
+    submitted = service.control("dispatch", **scenario.arguments())
+    message_id = submitted["message_id"]
+    assert isinstance(message_id, str)
+    with service.runtime.project_lock:
+        assert service.runtime.control.drain(service.rig.service.dispatch_to_worker)
+    with service.records.connect() as db:
+        row = db.execute("SELECT * FROM managed_dispatch_outbox").fetchone()
+    assert service.runtime.control.dispatch_is_admitted(row)
+
+    if delivered:
+        assert service.rig.store.update(
+            "alice",
+            message_id,
+            StatusChange(Status.DELIVERED, via="inbox"),
+            service.rig.clock.now(),
+            expected=Status.QUEUED,
+        )
+    set_dispatch_zone_rule(service, "deny")
+    assert service.runtime.control.dispatch_is_admitted(row) == delivered
 
 
 @pytest.mark.parametrize("decision_status", ["missing", "pending", "denied", "unbound"])
@@ -261,7 +366,7 @@ def test_dispatch_gate_rejects_mismatched_approval(
     elif mismatch == "ticket":
         args["ticket_id"] = scenario.alternate_ticket
     elif mismatch == "attempt":
-        start_fixture_attempt(service.records, scenario.target.worker_id)
+        start_fixture_attempt(service, scenario.target.worker_id)
     elif mismatch == "operation":
         args.update(operation_id="different-dispatch", decision_id=row["id"])
     else:
@@ -356,14 +461,13 @@ def test_offline_assignment_reserves_exact_ticket_then_admits_once(
             "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
             (str(service.rig.home), alternate.attempt_id),
         )
-    service.runtime.identity.set_credential(alternate, "fixture-alternate-assignment")
     other_conn = service.rig.hello()
     other_token = service.rig.register(
         other_conn,
         alternate.worker_id,
         harness="pi",
         managed_attempt=alternate.attempt_id,
-        managed_credential="fixture-alternate-assignment",
+        managed_credential=ATTEMPT_PROOF,
     )["token"]
     assert (
         service.rig.call(
@@ -561,7 +665,7 @@ def test_old_reservation_never_clears_replacement_designation(
         assert tuple(row) == ("open", replacement)
 
 
-@pytest.mark.parametrize("change", ["blocked", "revision", "grant", "approval", "authority"])
+@pytest.mark.parametrize("change", ["blocked", "revision", "claim", "approval", "authority"])
 def test_pending_offline_assignment_rechecks_current_facts(
     scenario: DispatchScenario,
     managed_files: ManagedFiles,
@@ -583,9 +687,11 @@ def test_pending_offline_assignment_rechecks_current_facts(
             db.execute(
                 "UPDATE managed_projects SET revision=revision+1 WHERE project=?", (PROJECT,)
             )
-        elif change == "grant":
+        elif change == "claim":
             db.execute(
-                "UPDATE grants SET access='read' WHERE project=? AND agent=?", (PROJECT, worker)
+                "UPDATE managed_workers SET limits=json_set(limits,'$.actions',json('[]')) "
+                "WHERE project=? AND worker_id=?",
+                (PROJECT, worker),
             )
     if change == "approval":
         managed_files.edit_config("dispatch_approval = false", "dispatch_approval = true")
@@ -704,7 +810,7 @@ def test_board_assignment_starts_and_claims_over_the_daemon_socket(
             team(planner)
         (worker,) = records.team(PROJECT)
         ticket = post(files)
-        decoy = post(files, grant=False)
+        decoy = post(files)
         with files.client() as operator:
             operator.call(
                 "ext_human",
@@ -846,7 +952,7 @@ def test_approved_dispatch_replays_after_restart_and_current_authority_is_requir
     with dispatch_service(managed_files) as restarted:
         assert restarted.control("dispatch", **scenario.arguments()) == submitted
         assert restarted.control("dispatch", **args) == submitted
-        start_fixture_attempt(restarted.records, scenario.target.worker_id)
+        start_fixture_attempt(restarted, scenario.target.worker_id)
         assert restarted.control("dispatch", **args) == submitted
         assert effects(restarted.records) == committed
         managed_files.edit_config(', "dispatch"', "")
@@ -864,7 +970,7 @@ def test_slot_approval_without_attempt_allows_new_current_attempt(
     service = scenario.service
     row = service.request(scenario.ticket, dispatch={"worker_id": scenario.target.worker_id})
     service.answer(row["id"], "approved")
-    newer = start_fixture_attempt(service.records, scenario.target.worker_id)
+    newer = start_fixture_attempt(service, scenario.target.worker_id)
     submitted = service.control("dispatch", **scenario.arguments())
     assert submitted["attempt_id"] == newer.attempt_id
     assert effects(service.records).outbox_count == 1

@@ -21,7 +21,7 @@ from mz_relay.managed.schedules import RunState
 from mz_relay.relayd import DaemonConfig, RelayDaemon, _managed_ui
 from mz_relay.service import ConnState, RelayService
 from mz_relay.ui_server import UiConfig, UiServer, _Handler, bundled_static, new_token
-from test_dispatch_decisions import DispatchScenario
+from test_dispatch_decisions import ATTEMPT_PROOF, DispatchScenario
 from test_dispatch_decisions import scenario as scenario
 from test_managed_control import OPERATOR, ManagedFiles
 from test_managed_control import managed_files as managed_files
@@ -351,13 +351,12 @@ def test_worker_failure_retries_same_run_with_a_new_ticket_and_fences_old_report
             "UPDATE managed_attempts SET workspace_path=? WHERE attempt_id=?",
             (str(rig.home), ref.attempt_id),
         )
-    service.runtime.identity.set_credential(ref, "fixture-scheduled-worker")
     conn = rig.hello()
     token = rig.register(
         conn,
         ref.worker_id,
         managed_attempt=ref.attempt_id,
-        managed_credential="fixture-scheduled-worker",
+        managed_credential=ATTEMPT_PROOF,
     )["token"]
     configure(scenario)
     rig.clock.advance(60)

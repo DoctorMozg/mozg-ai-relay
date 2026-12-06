@@ -98,6 +98,7 @@ version = 1
 [agents.architect]
 harness = "claude"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Owns design decisions."
 claude_config_dir = "{self.claude_dir}"
@@ -105,6 +106,7 @@ claude_config_dir = "{self.claude_dir}"
 [agents.reviewer]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews diffs."
 codex_home = "{self.codex_home}"
@@ -115,12 +117,14 @@ tools = "{reviewer_tools}"
 [agents.scout]
 harness = "pi"
 label = "local"
+zone = "personal"
 role = "scout"
 description = "Searches logs."
 
 [agents.helper]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "helper"
 description = "Answers docs questions."
 """

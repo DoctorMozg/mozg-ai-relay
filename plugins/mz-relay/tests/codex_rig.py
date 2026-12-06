@@ -114,6 +114,7 @@ def codex_agent(codex_home: Path, *, codex_bin: str = str(FAKE_CODEX)) -> str:
 [agents.reviewer]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews changes in a Codex thread."
 codex_home = "{codex_home}"

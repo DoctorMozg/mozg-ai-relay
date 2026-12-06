@@ -289,6 +289,7 @@ class AttemptRecords:
                 project,
                 current.spec.repo_alias,
                 frozenset(worker.spec.profile_id for worker in team if worker.spec is not None),
+                zone=current.spec.zone,
             )
             scope.require(selection)
             if (

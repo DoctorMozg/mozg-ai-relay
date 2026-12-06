@@ -27,7 +27,6 @@ from mz_relay.errors import (
     ProtocolMismatch,
     RelayError,
 )
-from mz_relay.extensions import BOARD_OPERATOR_PROOF_ACTIONS
 from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
 from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
@@ -225,7 +224,10 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("name")
     enroll.add_argument("--repository", required=True, help="authorized repository alias")
     enroll.add_argument("--profile", required=True, help="authorized local account profile")
-    enroll.add_argument("--session", required=True, help="existing native session UUID")
+    enroll.add_argument("--session", required=True, help="existing native session ID")
+    enroll.add_argument(
+        "--orchestrator-auth-file", type=Path, help="named proof file for an OpenCode planner"
+    )
     for action in ("stop", "enable"):
         toggle = wake_actions.add_parser(action, help=f"{action} automatic launch for one identity")
         toggle.add_argument("name")
@@ -322,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     snippet.add_argument("--name", required=True, metavar="N", help="the agent's roster name")
     commands.add_parser("doctor", help="check the setup without starting relayd")
     for ext, examples in (
-        ("board", "overview, create_project, set_access, approve, archive_task, restore_task"),
+        ("board", "overview, create_project, approve, archive_task, restore_task"),
         ("notes", "list, delete"),
     ):
         ext_parser = commands.add_parser(ext, help=f"run a {ext} action as the user")
@@ -330,10 +332,6 @@ def build_parser() -> argparse.ArgumentParser:
         ext_parser.add_argument(
             "pairs", nargs="*", type=_pair, metavar="KEY=VALUE", help="a JSON value, or plain text"
         )
-        if ext == "board":
-            ext_parser.add_argument(
-                "--operator", action="store_true", help="use local operator proof for Board actions"
-            )
     ui = commands.add_parser("ui", help="serve the web UI on 127.0.0.1 until Ctrl-C")
     ui.add_argument("--port", type=_port, default=0, metavar="N", help="default: a free port")
     ui.add_argument("--no-open", action="store_true", help="print the address, open no browser")
@@ -460,7 +458,6 @@ def main(
             args.action,
             dict(args.pairs),
             terminal or user_terminal(),
-            operator=getattr(args, "operator", False),
         )
     if args.command == "ui":
         return user.ui(args.port, terminal or user_terminal(), open_browser=not args.no_open)
@@ -483,7 +480,14 @@ def _wake(paths: Paths, args: argparse.Namespace) -> int:
         if args.wake_action == "enroll":
             spec = load_roster(paths.roster, pw_home=paths.pw_home).get(args.name)
             binding = validate_binding(
-                paths, config, spec, args.repository, args.profile, args.session, run=run_in_group
+                paths,
+                config,
+                spec,
+                args.repository,
+                args.profile,
+                args.session,
+                run=run_in_group,
+                orchestrator_auth=args.orchestrator_auth_file,
             )
             stopped = store_enrollment(paths, spec.name, binding=binding)
         else:
@@ -704,6 +708,10 @@ class UserCommands:
         args: dict[str, object] = {"limit": limit}
         if context_id is not None:
             args["context_id"] = context_id
+        try:
+            args["operator_credential"] = read_operator_proof(self._paths)
+        except RelayError as exc:
+            log.debug("operator capability unavailable for project message previews: %s", exc.code)
         with closing(running[0]) as client:
             try:
                 messages = _records(client.call("log", args), "messages")
@@ -805,15 +813,12 @@ class UserCommands:
         action: str,
         args: dict[str, object],
         terminal: Terminal,
-        *,
-        operator: bool = False,
     ) -> int:
         if _refused(terminal, f"{ext} {action}", EXT_REFUSAL):
             return EXIT_USAGE
         request: dict[str, object] = {"ext": ext, "action": action, "args": args}
         try:
-            if operator and ext == "board" and action in BOARD_OPERATOR_PROOF_ACTIONS:
-                request["operator_credential"] = read_operator_proof(self._paths)
+            request["operator_credential"] = read_operator_proof(self._paths)
             with closing(
                 DaemonLauncher(self._paths, clock=SystemClock()).connect(client="cli")
             ) as client:

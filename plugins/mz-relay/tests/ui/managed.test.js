@@ -18,13 +18,13 @@ const projects = (ids, next_cursor = null, watch_seq = 20) => ({
 });
 const title = (id) => ({ atlas: "Atlas Search", harbor: "Harbor CLI", tundra: "Tundra Docs" })[id];
 const snapshot = (project_id, fields = {}) => ({
-  project_id, slug: project_id, title: title(project_id), repo_alias: "local", revision: 7, watch_seq: 20,
+  project_id, slug: project_id, title: title(project_id), repo_alias: "local", zone: "personal", revision: 7, watch_seq: 20,
   workers: [], attempts: [], tickets: [], reports: [], dispatches: [], next_cursor: null, ...fields,
 });
 const worker = (worker_id) => ({ worker_id, slot_key: worker_id, profile_id: "local", harness: "codex", role: "builder" });
 const messageId = "79efdda323ca44a486cbe02dedc4aca1";
 const ticket = { id: "atlas-3", title: "Review index migration", state: "review", priority: 4, assignee: "mz-worker-a", designated_worker: null };
-const boardProject = (name) => ({ name, title: title(name), default_access: "read", grants: {}, archived: false });
+const boardProject = (name) => ({ name, title: title(name), zone: "personal", archived: false });
 
 async function controller() {
   const { createManagedDashboard } = await managed();
@@ -896,9 +896,11 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], relayState = {}, usageCards = {}, dashboardStats = () => ({ projects: [] }) } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], boardWorkers = {}, watcherCandidates = null, relayState = {}, usageCards = {}, agentDetails = [], notes = [], olderNotes = [], profiles = [], dashboardStats = () => ({ projects: [] }) } = {}) {
   const streams = new Set();
   const requests = [];
+  const agentCommands = [];
+  const linkCommands = [];
   let head = 20;
   const boards = [
     { ...ticket, project: "atlas", ready: false, creator: "user", acceptance: "Atlas criterion", body: "Atlas ticket fixture" },
@@ -908,6 +910,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   let boardProjects = ["atlas", "harbor"];
   const hiddenDetails = new Set();
   const boardEvents = new Map();
+  const boardWatchers = new Map();
   let boardOverviewReads = 0;
   let relayStateReads = 0;
   let usageReads = 0;
@@ -936,6 +939,20 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/managed/profiles") return json({ profiles });
+    if (url.pathname === "/api/agents") {
+      const id = url.searchParams.get("id");
+      const entry = agentDetails.find(({ agent }) => agent.id === id);
+      if (id) return entry ? json(entry) : json({ error: { message: "Agent missing" } }, 404);
+      return json({ agents: agentDetails.map(({ agent }) => agent) });
+    }
+    if (url.pathname === "/api/agents/permissions" || url.pathname === "/api/send") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const payload = JSON.parse(Buffer.concat(chunks));
+      agentCommands.push({ path: url.pathname, payload });
+      return json(url.pathname === "/api/send" ? { status: "queued" } : { revision: payload.expected_revision + 1 });
+    }
     if (url.pathname === "/api/dashboard") return json(dashboardStats(url.searchParams));
     if (url.pathname === "/api/message" && url.searchParams.get("id") === "historical-message") {
       return json({ status: "acked", envelope: {
@@ -1026,22 +1043,49 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       const tasks = boards.filter((task) => Boolean(task.archived) === archived && (!project || task.project === project));
       const start = after ? tasks.findIndex((task) => task.id === after) + 1 : 0;
       return json({
-        projects: boardProjects.map(boardProject),
+        projects: boardProjects.map((name) => ({ ...boardProject(name), workers: boardWorkers[name] })),
         tasks: archived ? tasks.slice(start, start + 1) : tasks,
         next_cursor: archived && tasks.length > start + 1 ? tasks[start].id : null,
       });
     }
-    const boardAction = url.pathname.match(/^\/api\/ext\/board\/(task|reprioritize|archive_task|restore_task)$/)?.[1];
+    if (url.pathname === "/api/ext/board/archive_done") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { project } = JSON.parse(Buffer.concat(chunks));
+      const done = boards.filter((task) => task.project === project && task.state === "done" && !task.archived);
+      for (const task of done) task.archived = true;
+      const seq = head + 1;
+      emit("ext", seq, { kind: "ext", ext: "board", action: "archive_done", seq });
+      return json({ text: `Archived ${done.length} done tickets.`, archived_count: done.length });
+    }
+    const boardAction = url.pathname.match(/^\/api\/ext\/board\/(task|reprioritize|archive_task|restore_task|add_links|watch)$/)?.[1];
     if (boardAction) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const { id, priority } = JSON.parse(Buffer.concat(chunks));
+      const { id, priority, links, watcher, watching } = JSON.parse(Buffer.concat(chunks));
       const task = boards.find((item) => item.id === id);
       if (!task || hiddenDetails.has(id)) {
         return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
       }
-      if (boardAction === "task") return json({ task, deps: [], events: boardEvents.get(id) ?? [] });
+      if (boardAction === "task") {
+        const subscriptions = watcherCandidates === null ? {} : {
+          watchers: [...boardWatchers.get(id) ?? []],
+          watcher_candidates: watcherCandidates,
+        };
+        return json({ task, deps: [], events: boardEvents.get(id) ?? [], ...subscriptions });
+      }
+      if (boardAction === "add_links") {
+        linkCommands.push({ type: "ticket", id, links });
+        task.links = [...(task.links ?? []), ...links];
+        return json({ id, links: task.links });
+      }
       const seq = head + 1;
+      if (boardAction === "watch") {
+        const watchers = boardWatchers.get(id) ?? new Set();
+        if (watching) watchers.add(watcher);
+        else watchers.delete(watcher);
+        boardWatchers.set(id, watchers);
+      }
       if (boardAction === "reprioritize") task.priority = priority;
       if (boardAction === "archive_task" || boardAction === "restore_task") {
         task.archived = boardAction === "archive_task";
@@ -1051,7 +1095,24 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       emit("ext", seq, { kind: "ext", ext: "board", action: boardAction, seq });
       return json({ ok: true });
     }
-    if (url.pathname === "/api/ext/notes/list") return json({ projects: ["atlas", "harbor"], notes: [] });
+    if (url.pathname === "/api/ext/notes/list" || url.pathname === "/api/ext/notes/add_links") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { id, project, links } = JSON.parse(Buffer.concat(chunks));
+      const all = [...notes, ...olderNotes];
+      if (links) {
+        linkCommands.push({ type: "note", id, links });
+        const note = all.find((row) => row.id === id);
+        if (!note) return json({ error: { code: "not_found", message: "Note missing" } }, 404);
+        note.links = [...(note.links ?? []), ...links];
+        return json({ id, links: note.links });
+      }
+      return json({
+        projects: ["atlas", "harbor"],
+        notes: id ? all.filter((row) => row.id === id && row.project === project)
+          : notes.filter((row) => !project || row.project === project),
+      });
+    }
     const file = url.pathname === "/" ? "index.html" : /^\/static\/([\w.-]+)$/.exec(url.pathname)?.[1];
     const type = file && mime[file.split(".").at(-1)];
     if (!type) return res.writeHead(404).end();
@@ -1072,6 +1133,8 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
   return {
     url: `http://127.0.0.1:${server.address().port}/`,
     requests,
+    agentCommands,
+    linkCommands,
     setPool: (value) => { pool = value; },
     setBoardProjects: (names) => { boardProjects = names; },
     hideBoardDetail: (id) => hiddenDetails.add(id),
@@ -1145,6 +1208,24 @@ async function openDashboard(t, url, script) {
   return browser;
 }
 
+test("shows profile details from all zones on the Dashboard", browserOnly, async (t) => {
+  const local = { id: "local-coder", harness: "pi", zone: "personal", model: "local-model",
+    executable: "/usr/bin/pi", account: "ollama", label: "local", local: true,
+    tools: "full", scope: "workspace", keep_alive_s: 3600 };
+  const { url } = await serveUi(t, { profiles: [local, { ...local, id: "client-review", zone: "client" }] });
+  const browser = await openDashboard(t, url);
+  const trigger = "[...document.querySelectorAll('.managed-actions button')].find(button => button.textContent === 'Profiles')";
+  const panel = "document.querySelector('[aria-label=\"Agent profiles\"]')";
+  await browser.until(`!!(${trigger})`);
+  await browser.evaluate(`(${trigger}).click()`);
+  await browser.until(`${panel}?.textContent.includes('local-coder') && ${panel}?.textContent.includes('client-review')`);
+  const client = `[...${panel}.querySelectorAll('summary')].find(summary => summary.textContent.includes('client-review'))`;
+  await browser.evaluate(`(${client}).click()`);
+  await browser.until(hasText(panel, /local-model.*\/usr\/bin\/pi.*ollama.*workspace.*3600 s/s));
+  await browser.evaluate(`${panel}.querySelector('button').click()`);
+  await browser.until(`!${panel} && document.activeElement === (${trigger})`);
+});
+
 test("wires live App, scoped Board tickets, Notes, Relay and the managed action slot", browserOnly, async (t) => {
   const { url, requests, setSnapshot, emit } = await serveUi(t);
   const browser = await openDashboard(t, url);
@@ -1184,6 +1265,179 @@ test("wires live App, scoped Board tickets, Notes, Relay and the managed action 
   const count = requestsFor("atlas");
   await browser.evaluate(`(${action}).click()`);
   await until(() => requestsFor("atlas") > count, "the action slot to refresh its selected project");
+});
+
+test("labels Board holders by role and offers only assignable managed workers", browserOnly, async (t) => {
+  const researcher = "mzr-researcher";
+  const writer = "mzr-writer";
+  const { url } = await serveUi(t, {
+    boardWorkers: { atlas: [
+      { id: researcher, role: "Researcher", slot: "researcher", assignable: true },
+      { id: writer, role: "Test Writer", slot: "writer", assignable: false },
+    ] },
+    extraBoardTasks: [{
+      ...ticket, id: "atlas-9", project: "atlas", assignee: null, designated_worker: researcher,
+      title: "Check UI labels", creator: "user", acceptance: "Show role names", body: "Check the Board",
+    }],
+  });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const card = 'document.querySelector(\'[data-ticket="atlas-9"]\')';
+  await browser.until(`${card}?.textContent.includes('Researcher')`);
+  await browser.evaluate(`${card}.click()`);
+  await browser.until(`!!document.querySelector('aside.drawer button[aria-label="Assignment"]')`);
+  await browser.evaluate(`document.querySelector('aside.drawer button[aria-label="Assignment"]').click()`);
+  const holder = 'document.querySelector(\'select[aria-label="Holder"]\')';
+  await browser.until(`${holder}?.value === "${researcher}"`);
+  assert.deepEqual(await browser.evaluate(`Array.from(${holder}.options, ({ value, text }) => [value, text])`), [
+    ["", "nobody"], [researcher, "Researcher"],
+  ]);
+});
+
+test("opens a note card in the side panel and restores focus when it closes", browserOnly, async (t) => {
+  const ending = "Text that belongs only in the full note.";
+  const { url } = await serveUi(t, { notes: [{
+    id: 1, title: "Deployment notes", project: "atlas", author: "planner", kind: "note",
+    created_at: 1796205600, body: `${"Setup details. ".repeat(20)}\n${ending}`,
+  }] });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("notes")}.click()`);
+  const card = `document.querySelector('.note-card')`;
+  const panel = `document.querySelector('aside[aria-label="Note Deployment notes"]')`;
+  await browser.until(`!!${card}`);
+  assert.equal(await browser.evaluate(`${card}.textContent.includes(${JSON.stringify(ending)})`), false);
+  await browser.evaluate(`${card}.focus()`);
+  await browser.enter();
+  await browser.until(`${panel}?.textContent.includes(${JSON.stringify(ending)})`);
+  assert.equal(await browser.evaluate(`document.activeElement.tagName`), "H2");
+  await browser.resize(1280, 900);
+  await browser.until(`${panel}.getBoundingClientRect().left > document.querySelector('.notes-cards').getBoundingClientRect().right`);
+  await browser.resize(390, 844);
+  await browser.until(`${panel}.getBoundingClientRect().bottom < document.querySelector('.notes-cards').getBoundingClientRect().top`);
+  await browser.evaluate(`${panel}.querySelector('button[aria-label="Close"]').click()`);
+  await browser.until(`!${panel} && document.activeElement === ${card}`);
+});
+
+test("reads, copies, follows, and adds scoped item links in the side panels", browserOnly, async (t) => {
+  const file = { kind: "file", path: "src/router.js", line: 14 };
+  const issue = { kind: "url", url: "https://example.com/issues/7", label: "Issue tracker" };
+  const source = {
+    ...ticket, id: "atlas-6", title: "Check routing", project: "atlas", creator: "planner", acceptance: "Tests pass",
+    body: "Check the linked routing note.", links: [
+      file, { kind: "note", id: 3, label: "Routing notes" },
+      { kind: "ticket", id: ticket.id, label: "Migration ticket" },
+      { kind: "url", url: "javascript:alert(1)", label: "Unsafe link" },
+    ],
+  };
+  const note = {
+    id: 3, title: "Older routing notes", project: "atlas", author: "planner", kind: "note",
+    created_at: 1796205600, body: "Only available by its exact ID.",
+    links: [{ kind: "ticket", id: source.id, label: "Back to ticket" }],
+  };
+  const ui = await serveUi(t, { extraBoardTasks: [source], olderNotes: [note] });
+  const browser = await openDashboard(t, ui.url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const openSource = `document.querySelector('button[data-ticket="atlas-6"]')`;
+  await browser.until(`!!${openSource}`);
+  await browser.evaluate(`${openSource}.click()`);
+  const links = `document.querySelector('aside [aria-label="Links"]')`;
+  const button = (label) => `[...${links}.querySelectorAll('button')].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  await browser.until(`${links}?.textContent.includes('src/router.js:14')`);
+  assert.equal(await browser.evaluate(`${links}.querySelector('a[href^="javascript:"]') === null`), true);
+  await browser.evaluate(`Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (path) => { window.copiedPath = path; } } })`);
+  await browser.evaluate(`${button("Copy")}.click()`);
+  await browser.until(`window.copiedPath === 'src/router.js:14'`);
+  await browser.evaluate(`${button("Migration ticket")}.click()`);
+  await browser.until(`!!document.querySelector('aside[aria-label="Task ${ticket.id}"]')`);
+  await browser.evaluate(`${openSource}.click()`);
+  await browser.until(`${links}?.textContent.includes('Routing notes')`);
+
+  const addLink = async () => {
+    await browser.evaluate(`document.querySelector('aside [aria-label="Add link"]').click()`);
+    const form = "document.querySelector('aside form[aria-label=\"Add link\"]')";
+    await browser.evaluate(`(() => {
+      const select = ${form}.querySelector('select');
+      select.value = 'url';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await browser.until(`!!${form}.querySelector('input[type="url"]')`);
+    await browser.evaluate(`(() => {
+      const inputs = Array.from(${form}.querySelectorAll('input'));
+      const values = [${JSON.stringify(issue.url)}, ${JSON.stringify(issue.label)}];
+      inputs.forEach((input, i) => {
+        input.value = values[i];
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    })()`);
+    const submit = `${form}.querySelector('button[type="submit"]')`;
+    await browser.until(`!${submit}.disabled`);
+    await browser.evaluate(`${submit}.click()`);
+    await browser.until(`${links}.querySelector('a[href="${issue.url}"]')?.textContent === '${issue.label}'`);
+  };
+  await addLink();
+  await browser.evaluate(`${button("Routing notes")}.click()`);
+  await browser.until(`!!document.querySelector('aside[aria-label="Note Older routing notes"]')`);
+  assert.equal(await browser.evaluate(`document.querySelector('select[aria-label="Project"]').value`), "atlas");
+  assert.equal(await browser.evaluate(`document.activeElement.tagName`), "H2");
+  await addLink();
+  assert.deepEqual(ui.linkCommands, [
+    { type: "ticket", id: source.id, links: [issue] },
+    { type: "note", id: note.id, links: [issue] },
+  ]);
+  await browser.evaluate(`${button("Back to ticket")}.click()`);
+  await browser.until(`!!document.querySelector('aside[aria-label="Task ${source.id}"]')`);
+});
+
+test("opens the same agent page from Team status and Relay and keeps wire IDs for actions", browserOnly, async (t) => {
+  const id = attempt.worker_id;
+  const writer = { id, display_name: "writer#1", role: "Test Writer", harness: "codex",
+    zone: "personal", project: "atlas", team: "Atlas", online: true };
+  const planner = { id: "planner", display_name: "planner", role: "Planner", harness: "pi",
+    zone: "personal", project: null, team: null, online: true, tools: "read_only" };
+  const ui = await serveUi(t, { agentDetails: [
+    { agent: writer, revision: 7, attempt, permissions: { actions: ["claim"], send_peers: ["planner"], editable: true } },
+    { agent: planner, revision: null, attempt: null, permissions: { actions: [], send_peers: [id], editable: false } },
+  ] });
+  const browser = await openDashboard(t, ui.url);
+  const heading = `document.querySelector('#agent-heading')`;
+  const back = `[...document.querySelectorAll('.agent-page button')].find(button => button.textContent.startsWith('Back to'))`;
+  const agentButton = (scope, value) => `document.querySelector('${scope} [data-agent="${value}"] .agent-link')`;
+  const teamWriter = agentButton(".managed-team", id);
+  const relayWriter = agentButton("#relay-agents", id);
+  await browser.until(`${teamWriter}?.textContent === 'writer#1'`);
+  await browser.evaluate(`${teamWriter}.click()`);
+  await browser.until(`${heading}?.textContent === 'writer#1' && !!document.querySelector('.agent-permissions input')`);
+  assert.equal(await browser.evaluate(`document.activeElement.id`), "agent-heading");
+  await browser.evaluate(`(${back}).click()`);
+  await browser.until(`document.activeElement === ${teamWriter}`);
+  await browser.evaluate(`${nav("relay")}.click()`);
+  await browser.until(`${relayWriter}?.textContent === 'writer#1'`);
+  await browser.until(`!!document.querySelector('#relay-agents section[aria-label="Standalone · personal"]')`);
+  await browser.evaluate(`${relayWriter}.click()`);
+  await browser.until(`${heading}?.textContent === 'writer#1' && !!document.querySelector('.agent-permissions input')`);
+  await browser.evaluate(`document.querySelector('.agent-permissions input').click()`);
+  await browser.evaluate(`document.querySelector('.agent-permissions button[type="submit"]').click()`);
+  await until(() => ui.agentCommands.length === 1, "save permissions");
+  assert.equal(ui.agentCommands[0].payload.id, id);
+  assert.equal(ui.agentCommands[0].payload.expected_revision, 7);
+  assert.deepEqual(ui.agentCommands[0].payload.actions, []);
+  const send = `document.querySelector('.agent-page .composer button[type="submit"]')`;
+  await browser.evaluate(`(() => {
+    const textarea = document.querySelector('.agent-page textarea[aria-label="Message"]');
+    textarea.value = 'Hello from the agent page';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await browser.until(`!${send}.disabled`);
+  await browser.evaluate(`${send}.click()`);
+  await until(() => ui.agentCommands.length === 2, "direct message");
+  assert.deepEqual(ui.agentCommands[1].payload, { to: id, kind: "request", body: "Hello from the agent page" });
+  await browser.resize(390, 844);
+  assert.equal(await browser.evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+  await browser.evaluate(`(${back}).click()`);
+  await browser.until(`!!${agentButton("#relay-agents", "planner")}`);
+  await browser.evaluate(`${agentButton("#relay-agents", "planner")}.click()`);
+  await browser.until(`${heading}?.textContent === 'planner' && document.querySelector('.agent-permissions')?.textContent.includes('writer#1')`);
+  assert.equal(await browser.evaluate(`!!document.querySelector('.agent-permissions input')`), false);
 });
 
 test("renders exact worker usage and last-seen context at desktop and narrow widths", browserOnly, async (t) => {
@@ -1364,7 +1618,7 @@ for (const panel of ["relay", "dashboard"]) {
     await until(() => ui.usageReads() > reads, "the old lifecycle usage request");
     next = replacement.promise;
     if (panel === "relay") {
-      const presence = `document.querySelector('${agents} .agent-identity .status')?.textContent.trim()`;
+      const presence = `document.querySelector('${agents} .managed-facts .status')?.textContent.trim()`;
       ui.emit("presence", 21, { kind: "presence", seq: 21, agent: name, online: false });
       await browser.until(`${presence} === 'offline'`);
       await browser.until("window.heldUsageSignal?.aborted === true");
@@ -1399,28 +1653,36 @@ test("renders activity first at both widths and opens inline work details from t
   await browser.until(hasText("document.querySelector('.managed-overview')", /recent tickets\s+1.*1\s+review.*workers\s+1\s+0\s+online.*recent dispatches\s+1\s+1\s+delivered.*0\s+acknowledged/is));
   assert.equal(await browser.evaluate("document.querySelector('.managed-tool-preview')?.textContent"), "fixture-read");
   await browser.until(hasText("document.querySelector('.managed-agent-graph')", /atlas search migration.*review.*last tool.*fixture-read/is));
-  const layout = `(() => {
-    const first = ${activity};
-    const context = [${team}, ${board}];
-    return context.map(section => ({
-      follows: !!(first.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING),
-      activity: first.getBoundingClientRect().toJSON(),
-      context: section.getBoundingClientRect().toJSON(),
-    }));
-  })()`;
-  const desktop = await browser.evaluate(layout);
-  for (const pair of desktop) {
-    assert.ok(pair.follows, "activity must lead in reading order");
-    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both desktop regions must render");
-    assert.ok(pair.activity.right <= pair.context.left + 1, "context must sit beside activity on desktop");
-  }
-  assert.ok(desktop[0].context.top < desktop[0].activity.bottom, "team status begins alongside activity");
-  await browser.resize(390, 844);
-  const narrow = await browser.evaluate(layout);
-  for (const pair of narrow) {
-    assert.ok(pair.follows && pair.activity.bottom <= pair.context.top + 1, "narrow context must stack after activity");
-    assert.ok(pair.activity.width > 0 && pair.context.width > 0, "both narrow regions must render");
-    assert.ok(pair.activity.right <= 391 && pair.context.right <= 391, "narrow regions must fit the viewport");
+  const layout = `Object.fromEntries(Object.entries({
+    overview: document.querySelector('.managed-project'),
+    actions: document.querySelector('.managed-actions'),
+    activity: ${activity},
+    team: ${team},
+    board: ${board},
+    stats: document.querySelector('#dashboard-statistics'),
+  }).map(([key, element]) => [key, element.getBoundingClientRect().toJSON()]))`;
+  const aligned = (a, b) => Math.abs(a - b) <= 1;
+  for (const width of [1440, 1120, 980, 390]) {
+    await browser.resize(width, 844);
+    const rect = await browser.evaluate(layout);
+    for (const key of ["actions", "board", "stats"]) {
+      assert.ok(aligned(rect[key].left, rect.overview.left) && aligned(rect[key].right, rect.overview.right), key);
+    }
+    assert.ok(rect.overview.bottom < rect.actions.top && rect.actions.bottom < rect.activity.top);
+    assert.ok(Math.max(rect.activity.bottom, rect.team.bottom) < rect.board.top);
+    assert.ok(rect.board.bottom < rect.stats.top);
+    assert.ok(aligned(rect.activity.left, rect.overview.left));
+    assert.ok(aligned(rect.team.right, rect.overview.right));
+    if (width > 1000) {
+      assert.ok(aligned(rect.activity.top, rect.team.top));
+      assert.ok(aligned(rect.activity.bottom, rect.team.bottom));
+      assert.ok(rect.activity.right < rect.team.left);
+    } else {
+      assert.ok(rect.activity.bottom < rect.team.top);
+      assert.ok(aligned(rect.team.left, rect.activity.left));
+      assert.ok(aligned(rect.team.right, rect.activity.right));
+    }
+    assert.equal(await browser.evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
   }
   await browser.until(hasText(team, /process\s*:?\s*running/i));
   await browser.until(hasText(team, /presence\s*:?\s*offline/i));
@@ -1604,7 +1866,7 @@ test("hands keyboard focus to a scoped Board drawer and restores it on close", b
   const { url, emit, hideBoardDetail, setBoardProjects } = await serveUi(t);
   const browser = await openDashboard(t, url);
   const ticketFocused = "document.activeElement.tagName === 'BUTTON' && /Review index migration/.test(document.activeElement.textContent)";
-  const closeFocused = "document.activeElement.tagName === 'BUTTON' && document.activeElement.textContent === 'Close'";
+  const closeFocused = "document.activeElement.tagName === 'BUTTON' && document.activeElement.getAttribute('aria-label') === 'Close'";
   const drawerFocused = "document.activeElement.closest('aside[aria-label=\"Task atlas-3\"]') !== null";
   await tabTo(browser, ticketFocused);
   await browser.enter();
@@ -1693,6 +1955,14 @@ test("filters Dashboard history and opens its matching ticket, message, and agen
   const button = (text) => `[...(${stats}).querySelectorAll('button')].find(button => ${text}.test(button.textContent.trim()))`;
   await browser.until(hasText(stats, /codex-fixture.*9,007,199,254,740,993/s));
   await browser.until(hasText(stats, /context-only\s*No token changes recorded/));
+  await browser.resize(1120, 850);
+  const chartRows = await browser.evaluate(`(() => {
+    const sections = [...(${stats}).querySelectorAll('.stats-grid > section')].slice(0, 2);
+    return sections.map(section => [...section.querySelectorAll('.stats-trend, h4, .stats-timings')]
+      .map(node => node.getBoundingClientRect().top));
+  })()`);
+  assert.equal(chartRows[0].length, 3);
+  chartRows[0].forEach((top, index) => assert.ok(Math.abs(top - chartRows[1][index]) <= 1));
   assert.match(await browser.evaluate(
     `${stats}.querySelector('table[aria-label="Lifetime tokens by agent"]').innerText`,
   ), /9,007,199,254,740,999\s+0/);
@@ -1728,6 +1998,26 @@ test("filters Dashboard history and opens its matching ticket, message, and agen
   await browser.until(hasText("document.querySelector('#relay-agents')", /Historical agent mzr-retired-worker/));
 });
 
+test("archives all Done tickets in the selected Board project", browserOnly, async (t) => {
+  const closed = { ...ticket, project: "atlas", state: "done", ready: false, creator: "user" };
+  const { url } = await serveUi(t, { extraBoardTasks: [
+    { ...closed, id: "atlas-4" }, { ...closed, id: "atlas-5" },
+    { ...closed, id: "harbor-4", project: "harbor" },
+  ] });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const button = (label) => `[...document.querySelectorAll('.board button')].find(b => (b.getAttribute('aria-label') || b.textContent.trim()) === '${label}')`;
+  const card = (id) => `document.querySelector('[data-ticket="${id}"]')`;
+  await browser.until(`!!${card("atlas-4")}`);
+  await browser.evaluate(`(${button("More project actions")}).click()`);
+  await browser.evaluate(`(${button("Archive all done")}).click()`);
+  await browser.until(`!${card("atlas-4")} && !${card("atlas-5")} && !!${card(ticket.id)}`);
+  await browser.until(hasText("document.querySelector('.board')", /Archived 2 done tickets/));
+  assert.equal(await browser.evaluate(`(${button("Archive all done")}).disabled`), true);
+  await browser.evaluate(`(${button("Archived")}).click()`);
+  await browser.until(`!!${card("atlas-4")}`);
+});
+
 test("archives and restores closed Board tickets while keeping their history and links", browserOnly, async (t) => {
   const complete = {
     ...ticket, id: "atlas-4", project: "atlas", title: "Close rollout", state: "done",
@@ -1741,14 +2031,17 @@ test("archives and restores closed Board tickets while keeping their history and
   const drawer = "document.querySelector('.board .drawer')";
   const boardView = "document.querySelector('.board')";
   const button = (label, scope = drawer) =>
-    `[...(${scope})?.querySelectorAll('button') ?? []].find(b => b.textContent.trim() === '${label}')`;
+    `[...(${scope})?.querySelectorAll('button') ?? []].find(b => (b.getAttribute('aria-label') || b.textContent.trim()) === '${label}')`;
   const archiveToggle = button("Archived", "document.querySelector('.board .toolbar')");
+  const moreActions = button("More actions");
   await browser.until(`!!${card(ticket.id)} && !!${card(complete.id)}`);
   await browser.evaluate(`${card(ticket.id)}.click()`);
   await browser.until(hasText(drawer, /Atlas criterion/));
   assert.equal(await browser.evaluate(`!!(${button("Archive task")})`), false);
   await browser.evaluate(`(${button("Close")}).click()`);
   await browser.evaluate(`${card(complete.id)}.click()`);
+  await browser.until(`!!(${moreActions})`);
+  await browser.evaluate(`(${moreActions}).click()`);
   await browser.until(`!!(${button("Archive task")})`);
   await browser.evaluate(`(${button("Archive task")}).click()`);
   await browser.until(`!${card(complete.id)} && !!(${button("Restore task")}) && !!${card(ticket.id)}`);
@@ -1770,6 +2063,7 @@ test("archives and restores closed Board tickets while keeping their history and
   await browser.until(hasText(drawer, /Deployment verified.*archive_task/s));
   assert.equal(await browser.evaluate(`!!${card(complete.id)}`), false);
   assert.equal(await browser.evaluate(`!!(${drawer})?.querySelector('[aria-label="Move to"]')`), false);
+  await browser.evaluate(`(${moreActions}).click()`);
   await browser.evaluate(`(${button("Restore task")}).click()`);
   await browser.until(`!!${card(complete.id)} && !!(${button("Archive task")})`);
   await browser.until(hasText(drawer, /done.*archive_task.*restore_task/s));
@@ -1896,7 +2190,7 @@ for (const [label, catalogError, notice, controls] of [
     } else if (label === "permission denied") {
       const activity = "document.querySelector('.timeline-compact')";
       assert.equal(await browser.evaluate(
-        `Boolean(document.querySelector('#dashboard-statistics').compareDocumentPosition(${activity}) & Node.DOCUMENT_POSITION_FOLLOWING)`,
+        `Boolean(${activity}.compareDocumentPosition(document.querySelector('#dashboard-statistics')) & Node.DOCUMENT_POSITION_FOLLOWING)`,
       ), true);
       assert.equal(await browser.evaluate(`${activity}.querySelectorAll('.messages > li').length`), 5);
       assert.equal(await browser.evaluate(`!${activity}.querySelector('.filters')`), true);
@@ -1984,6 +2278,32 @@ test("Retry after repeated snapshot churn reloads core state without refreshing 
   assert.equal(ui.boardOverviewReads(), overviewReads);
 });
 
+test("adds and removes agents from a ticket's watcher list", browserOnly, async (t) => {
+  const { url } = await serveUi(t, { watcherCandidates: ["roster-agent", "reviewer"] });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const card = `document.querySelector('button[data-ticket="${ticket.id}"]')`;
+  await browser.until(`!!${card}`);
+  await browser.evaluate(`${card}.click()`);
+  const panel = "document.querySelector('section[aria-label=\"Watchers\"]')";
+  const select = `${panel}?.querySelector('select')`;
+  const add = `${panel}?.querySelector('button[type="submit"]')`;
+  const remove = (name) => `${panel}?.querySelector('button[aria-label="Remove ${name} as watcher"]')`;
+  for (const name of ["roster-agent", "reviewer"]) {
+    await browser.until(`!!${select}`);
+    await browser.evaluate(`(() => {
+      const picker = ${select};
+      picker.value = ${JSON.stringify(name)};
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await browser.until(`${add}?.disabled === false`);
+    await browser.evaluate(`${add}.click()`);
+    await browser.until(`!!${remove(name)}`);
+  }
+  await browser.evaluate(`${remove("roster-agent")}.click()`);
+  await browser.until(`!${remove("roster-agent")} && !!${remove("reviewer")}`);
+});
+
 test("Board comments preserve the open ticket's priority draft without refreshing overview", browserOnly, async (t) => {
   const second = { ...ticket, id: "atlas-4", title: "Check rollback", priority: 2, project: "atlas", ready: false, creator: "user", acceptance: "", body: "" };
   const ui = await serveUi(t, { extraBoardTasks: [second] });
@@ -1991,7 +2311,12 @@ test("Board comments preserve the open ticket's priority draft without refreshin
   await tabTo(browser, "document.activeElement.tagName === 'BUTTON' && /Review index migration/.test(document.activeElement.textContent)");
   await browser.enter();
   const drawer = "document.querySelector('aside.drawer')";
-  const priority = `${drawer}?.querySelector('[aria-label="Priority"]')`;
+  const priority = `${drawer}?.querySelector('input[aria-label="Priority"]')`;
+  const togglePriority = `${drawer}?.querySelector('button[aria-label="Priority"]')`;
+  async function openPriority() {
+    await browser.until(`!!${togglePriority}`);
+    await browser.evaluate(`${togglePriority}.click()`);
+  }
   const editPriority = (value) => browser.evaluate(`(() => {
     const input = ${priority};
     input.value = ${JSON.stringify(value)};
@@ -1999,6 +2324,7 @@ test("Board comments preserve the open ticket's priority draft without refreshin
   })()`);
   const card = (id) => `document.querySelector('button[data-ticket="${id}"]')`;
   await browser.until(hasText(drawer, /Events/));
+  await openPriority();
   assert.equal(await browser.evaluate(`${priority}.value`), "4");
   await editPriority("9");
   const priorReads = ui.boardOverviewReads();
@@ -2016,16 +2342,20 @@ test("Board comments preserve the open ticket's priority draft without refreshin
   assert.equal(ui.boardOverviewReads(), priorReads);
 
   await browser.evaluate(`${card(second.id)}.click()`);
+  await openPriority();
   await browser.until(`${priority}?.value === '2'`);
   await browser.until(hasText(drawer, /Reviewed the rollback/));
   await browser.evaluate(`${card(ticket.id)}.click()`);
+  await openPriority();
   await browser.until(`${priority}?.value === '4'`);
   await editPriority("07");
   await browser.evaluate(`[...${drawer}.querySelectorAll('button')].find(button => button.textContent === 'Set priority').click()`);
   await browser.until(hasText(card(ticket.id), /p7/));
   await browser.until(`${priority}?.value === '7'`);
   await browser.evaluate(`${card(second.id)}.click()`);
+  await openPriority();
   await browser.until(`${priority}?.value === '2'`);
   await browser.evaluate(`${card(ticket.id)}.click()`);
+  await openPriority();
   await browser.until(`${priority}?.value === '7'`);
 });

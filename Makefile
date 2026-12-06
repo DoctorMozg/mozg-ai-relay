@@ -84,4 +84,5 @@ $(LIVE:%=live-%): live-%:
 live-managed:
 	PYTHONPATH="plugins/mz-relay/tests:plugins/mz-relay/src$${PYTHONPATH:+:$$PYTHONPATH}" \
 		pytest --disable-plugin-autoload -p managed_live_rig --managed-release --strict-markers \
+		--managed-config="$$MANAGED_CONFIG" --expected-codex-provider="$$EXPECTED_CODEX_PROVIDER" \
 		-o addopts="" -m live_managed plugins/mz-relay/tests/live

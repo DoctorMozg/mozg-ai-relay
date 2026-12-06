@@ -27,9 +27,9 @@ HOOK_S = 30.0
 
 
 def live_roster(cfg_a: Path, cfg_b: Path) -> str:
-    """`livea` (personal, full tools) and `liveb` (corporate, read_only), with no hold rule."""
+    """Two agents in the same test zone, one with full tools and one read_only."""
     return (
-        "version = 1\n\n[policy]\nhold_corporate_to_personal = false\n"
+        "version = 1\n"
         + claude_agent(cfg_a, name="livea")
         + claude_agent(cfg_b, name="liveb", label="corporate", tools="read_only")
     )

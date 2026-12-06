@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from mz_relay.client import peer_cards
 from mz_relay.errors import DaemonUnavailable, RelayError
-from mz_relay.extensions import BOARD_OPERATOR_PROOF_ACTIONS
+from mz_relay.extensions import PROJECT_EXTENSIONS
 from mz_relay.human_decisions import OPERATOR_ACTIONS
 from mz_relay.ids import new_id
 from mz_relay.managed.archive_data import ARCHIVE_LIMIT
@@ -41,6 +41,7 @@ MANAGED_PATH = "/api/managed"
 USAGE_PATH = "/api/usage"
 WORK_PATH = "/api/work"
 DASHBOARD_PATH = "/api/dashboard"
+AGENTS_PATH = "/api/agents"
 MANAGED_ACTIONS = frozenset(
     {
         "create",
@@ -57,6 +58,7 @@ MANAGED_ACTIONS = frozenset(
         "download",
         "restore",
         "notes_add",
+        "notes_add_links",
         "notes_list",
         "notes_delete",
         "profiles",
@@ -241,7 +243,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             args: dict[str, object] = {"hours": int(hours)}
             if project := _one(query, "project"):
                 args["project"] = project
-            self._json(HTTPStatus.OK, self._relay("dashboard_stats", args))
+            self._json(HTTPStatus.OK, self._operator_relay("dashboard_stats", args))
         elif path == USAGE_PATH:
             names = query.get("worker_id", [])
             invalid = any(not NAME_RE.fullmatch(name) for name in names)
@@ -253,10 +255,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             context = _one(query, "context")
             if context:
                 args["context_id"] = context
-            self._json(HTTPStatus.OK, self._relay("log", args))
+            self._json(HTTPStatus.OK, self._operator_relay("log", args))
         elif path == "/api/message":
             source, msg_id = _one(query, "source"), _one(query, "id")
-            self._json(HTTPStatus.OK, self._relay("message", {"source": source, "id": msg_id}))
+            result = self._operator_relay("message", {"source": source, "id": msg_id})
+            self._json(HTTPStatus.OK, result)
         elif path == "/api/events":
             self._events()
         elif path == WORK_PATH:
@@ -265,9 +268,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             after = _one(query, "after")
             if after == "":
                 raise _Refused(HTTPStatus.BAD_REQUEST, "empty work report cursor")
-            self._json(HTTPStatus.OK, self._relay("work_list", {"after": after} if after else {}))
+            result = self._operator_relay("work_list", {"after": after} if after else {})
+            self._json(HTTPStatus.OK, result)
         elif path == MANAGED_PATH:
             self._managed_get(query)
+        elif path == AGENTS_PATH:
+            self._agents_get(query)
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
 
@@ -308,17 +314,41 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, self._relay("user_inbox", {}))
         elif path == "/api/ack":
             self._json(HTTPStatus.OK, self._relay("user_ack", {"id": body.get("id")}))
+        elif path == f"{AGENTS_PATH}/permissions":
+            self._managed("agent_permissions", body)
         elif path.startswith("/api/ext/") and path.count("/") == 4:
             _, _, _, ext, action = path.split("/")
             args = {"ext": ext, "action": action, "args": body}
-            relay = (
-                self._operator_relay
-                if ext == "board" and action in BOARD_OPERATOR_PROOF_ACTIONS
-                else self._relay
-            )
+            relay = self._operator_relay if ext in PROJECT_EXTENSIONS else self._relay
             self._json(HTTPStatus.OK, relay("ext_human", args))
         else:
             raise _Refused(HTTPStatus.NOT_FOUND, f"no route {path}")
+
+    def _agents_get(self, query: dict[str, list[str]]) -> None:
+        ids = query.get("id", [])
+        if query.keys() - {"id"} or (
+            "id" in query and (len(ids) != 1 or not NAME_RE.fullmatch(ids[0]))
+        ):
+            raise _Refused(HTTPStatus.BAD_REQUEST, "invalid agent query")
+        if ids:
+            self._json(HTTPStatus.OK, self._operator_relay("agents", {"id": ids[0]}))
+            return
+        agents: list[object] = []
+        after = ""
+        with closing(self.server.cfg.connect()) as relay:
+            while True:
+                page = relay.call("agents", self._operator_args({"after": after} if after else {}))
+                batch = page.get("agents")
+                cursor = page.get("next_cursor")
+                if not isinstance(batch, list) or (
+                    cursor is not None and (not isinstance(cursor, str) or cursor <= after)
+                ):
+                    raise RelayError("invalid_request", "malformed agent directory page")
+                agents.extend(batch)
+                if cursor is None:
+                    break
+                after = cursor
+        self._json(HTTPStatus.OK, {"agents": agents})
 
     def _managed_get(self, query: dict[str, list[str]]) -> None:
         if query.keys() - {"project", "limit", "after", "definitions"} or any(
@@ -368,6 +398,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _operator_relay(self, op: str, args: Mapping[str, object]) -> dict[str, object]:
         """Offer local proof when available so relayd can authorize restricted routes."""
+        return self._relay(op, self._operator_args(args))
+
+    def _operator_args(self, args: Mapping[str, object]) -> Mapping[str, object]:
         read_proof = self.server.cfg.operator_proof
         if read_proof is not None:
             try:
@@ -377,9 +410,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 log.debug("UI operator capability unavailable: %s", exc.code)
             else:
                 args = {**args, "operator_credential": proof}
-        return self._relay(op, args)
+        return args
 
     def _state(self) -> dict[str, object]:
+        log_args = self._operator_args({"limit": STATE_LOG_LIMIT})
         with closing(self.server.cfg.connect()) as relay:
             # Message transitions and presence events commit with the rows they describe.
             # Retry a mixed read without holding the Store lock during roster lookups.
@@ -390,7 +424,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     "status": relay.call("status", {}),
                     "peers": {"agents": peer_cards(relay.call)},
                     "held": relay.call("held", {}),
-                    "log": relay.call("log", {"limit": STATE_LOG_LIMIT}),
+                    "log": relay.call("log", log_args),
                     "head": head,
                     "stream_id": cursor.get("stream_id"),
                 }

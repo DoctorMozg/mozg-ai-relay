@@ -35,7 +35,6 @@ class ControlAction(StrEnum):
     DISPATCH = "dispatch"
     SAVE = "save"
     EXPORT = "export"
-    SET_ACCESS = "set_access"
     RESTART = "restart"
 
 
@@ -84,6 +83,7 @@ class ProjectSpec:
     slug: str
     title: str
     repo_alias: str
+    zone: str
 
     def __post_init__(self) -> None:
         if not _is_name(self.slug):
@@ -92,6 +92,8 @@ class ProjectSpec:
             raise ValueError("project title must be non-empty")
         if not _is_name(self.repo_alias):
             raise ValueError("invalid repository alias")
+        if not _is_name(self.zone):
+            raise ValueError("invalid project zone")
 
 
 @dataclass(frozen=True)
@@ -128,14 +130,10 @@ class SkillRef:
 
 @dataclass(frozen=True)
 class GrantSet:
-    board_read: bool = False
-    board_write: bool = False
     actions: frozenset[WorkerAction] = frozenset()
     send_peers: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
-        if type(self.board_read) is not bool or type(self.board_write) is not bool:
-            raise ValueError("board grants must be booleans")
         if not isinstance(self.actions, frozenset) or not all(
             isinstance(action, WorkerAction) for action in self.actions
         ):

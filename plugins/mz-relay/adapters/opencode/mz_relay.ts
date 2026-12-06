@@ -1,8 +1,8 @@
 // mz-relay adapter for OpenCode
-// Mirrors the subset of @opencode-ai/plugin PluginInput/Hooks used here (OpenCode 1.19.5 runtime; typings 1.4.3 on this machine).
+// Mirrors the V1 hooks and V2 session API used by the two plugin entry points.
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -19,6 +19,7 @@ interface OcClient {
 interface OcInput {
   client: OcClient;
   directory: string;
+  sessionID?: string;
 }
 interface OcConfig {
   agent?: Record<string, unknown>;
@@ -35,6 +36,18 @@ interface OcHooks {
   dispose(): Promise<void>;
 }
 
+interface OcV2Context {
+  location: { directory: string };
+  session: {
+    get(input: { sessionID: string }): Promise<{
+      id: string;
+      parentID?: string;
+      location: { directory: string };
+    }>;
+    prompt(input: { sessionID: string; text: string; delivery: "queue" }): Promise<unknown>;
+  };
+}
+
 type Frame = Record<string, unknown>;
 
 const APP = "mz-relay";
@@ -42,6 +55,7 @@ const PEER_AGENT_NAME = "mz-relay-peer";
 const NO_SESSION = "no active OpenCode session yet";
 const BACKOFF_MS = [1000, 2000, 5000, 10000, 30000];
 const PRIVATE_MODE = 0o700;
+const MAX_CAPABILITY_BYTES = 4096;
 // sun_path is 108 bytes including the trailing NUL.
 const SOCKET_PATH_LIMIT = 108;
 
@@ -156,6 +170,33 @@ function installedBin(config: string, log: AdapterLog): string | null {
     log.warn(`install record ${path} is not valid JSON`);
   }
   return null;
+}
+
+function plannerCapability(log: AdapterLog): string | undefined {
+  const path = process.env.MZ_RELAY_ORCHESTRATOR_AUTH_FILE;
+  if (!path) return undefined;
+  try {
+    if (!isAbsolute(path)) throw new Error("expected an absolute capability path");
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.uid !== currentUid() || ![0o400, 0o600].includes(info.mode & 0o777)) {
+        throw new Error("capability file must be private");
+      }
+      const buffer = Buffer.alloc(MAX_CAPABILITY_BYTES + 1);
+      const size = readSync(fd, buffer);
+      const proof = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)).replace(/\n$/, "");
+      if (size > MAX_CAPABILITY_BYTES || !proof || /\s/.test(proof)) {
+        throw new Error("invalid capability file");
+      }
+      return proof;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    log.warn("could not read the private planner capability");
+    return undefined;
+  }
 }
 
 function retryDelay(attempt: number): number {
@@ -280,7 +321,11 @@ class Presence {
         cwd: this.params.cwd,
         pid: process.pid,
       };
-      if (this.delivery) args.delivery = this.delivery;
+      if (this.delivery) {
+        args.delivery = this.delivery;
+        const proof = plannerCapability(log);
+        if (proof !== undefined) args.orchestrator_credential = proof;
+      }
       else log.warn("adapter socket is not listening; registering pull-only");
       this.send(socket, 2, "register", args);
     } else if (frame.rid === 2) {
@@ -348,9 +393,11 @@ class OcAdapter {
   listening = false;
   childSessions: Set<string> = new Set();
   lastSession: string | null = null;
+  private readonly sessionID: string | undefined;
 
   constructor(input: OcInput, paths: RelayPaths, log: AdapterLog) {
     this.client = input.client;
+    this.sessionID = input.sessionID;
     this.paths = paths;
     this.log = log;
     this.socketPath = join(paths.run, `oc-${process.pid}.sock`);
@@ -387,7 +434,10 @@ class OcAdapter {
         resolve();
       });
     });
-    if (this.listening) this.presence.delivery = { socket: this.socketPath, pid: process.pid };
+    if (this.listening) {
+      this.presence.delivery = { socket: this.socketPath, pid: process.pid };
+      if (this.sessionID) this.presence.delivery.session_id = this.sessionID;
+    }
   }
 
   accept(socket: net.Socket): void {
@@ -508,7 +558,7 @@ function disabledHooks(): OcHooks {
   return { config: idle, event: idle, "chat.message": idle, dispose: idle };
 }
 
-export const MzRelayPlugin = async (input: OcInput): Promise<OcHooks> => {
+async function server(input: OcInput): Promise<OcHooks> {
   let adapter: OcAdapter;
   try {
     const paths = relayPaths();
@@ -527,4 +577,44 @@ export const MzRelayPlugin = async (input: OcInput): Promise<OcHooks> => {
     "chat.message": (i) => adapter.guard("chat.message", () => adapter.onChat(i.sessionID)),
     dispose: () => adapter.guard("dispose", () => adapter.dispose()),
   };
-};
+}
+
+async function setup(ctx: OcV2Context): Promise<(() => Promise<void>) | undefined> {
+  const sessionID = process.env.MZ_RELAY_OPENCODE_SESSION;
+  if (!sessionID || !/^ses[A-Za-z0-9_-]+$/.test(sessionID)) return undefined;
+
+  const directory = ctx.location.directory;
+  if (directory !== (process.env.MZ_RELAY_OPENCODE_WORKSPACE ?? process.cwd())) return undefined;
+  const ownsSession = async (): Promise<boolean> => {
+    const session = await ctx.session.get({ sessionID });
+    return session.id === sessionID && !session.parentID && session.location.directory === directory;
+  };
+  try {
+    if (!(await ownsSession())) return undefined;
+  } catch {
+    return undefined;
+  }
+  const hooks = await server({
+    directory,
+    sessionID,
+    client: {
+      session: {
+        async promptAsync({ path, body }): Promise<{ error?: unknown }> {
+          if (path.id !== sessionID || body.agent !== undefined) {
+            // V2 cannot apply the V1 read-only agent gate to an existing session.
+            return { error: new Error("OpenCode delivery route cannot satisfy the message policy") };
+          }
+          if (!(await ownsSession())) {
+            return { error: new Error("OpenCode delivery session no longer matches its workspace") };
+          }
+          await ctx.session.prompt({ sessionID, text: body.parts[0].text, delivery: "queue" });
+          return {};
+        },
+      },
+    },
+  });
+  await hooks["chat.message"]({ sessionID }, undefined);
+  return hooks.dispose;
+}
+
+export default { id: APP, server, setup };

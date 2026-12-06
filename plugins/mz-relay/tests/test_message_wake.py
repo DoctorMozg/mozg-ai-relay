@@ -28,7 +28,7 @@ from mz_relay.message_wake import (
 )
 from mz_relay.paths import Paths
 from mz_relay.protocol import PROTOCOL_VERSION, Request
-from mz_relay.relayd import DaemonConfig, RelayDaemon
+from mz_relay.relayd import EXIT_CONFIG, DaemonConfig, RelayDaemon
 from mz_relay.roster import AgentSpec, Harness
 from mz_relay.service import ConnState
 from mz_relay.store import BOARD_SIGNAL_PAGE_SIZE, Registration, StatusChange, Store
@@ -114,6 +114,7 @@ class Rig:
         detail: str = "",
         production: bool = False,
         board: bool = False,
+        notes: bool = True,
         planner: str | None = None,
         run_delivery: bool = True,
         run_wake: bool = True,
@@ -137,11 +138,17 @@ class Rig:
                 path = self.paths.config_dir / name
                 path.touch(mode=0o600)
                 path.write_text(contents)
+        auditor_zone = "personal" if board else "company-a"
+        enabled = json.dumps(["board", "notes"] if notes else ["board"])
         self.paths.roster.write_text(
             f'''version = 1
+[policy.zone_routes.company-a]
+personal = "hold"
+
 [agents.bob]
 harness = "{self.harness}"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Builds planned changes."
 cwd = "{self.paths.config_dir}"
@@ -150,16 +157,19 @@ cwd = "{self.paths.config_dir}"
                 f'claude_config_dir = "{self.paths.config_dir}"\n'
                 if self.harness is Harness.CLAUDE
                 else 'codex_thread = "worker"\n'
+                if self.harness is Harness.CODEX
+                else ""
             )
-            + """
+            + f"""
 [agents.carol]
 harness = "opencode"
 label = "corporate"
+zone = "{auditor_zone}"
 role = "auditor"
 description = "Audits changes."
 may_send_to = ["bob"]
 """
-            + ('\n[extensions]\nenabled = ["board", "notes"]\n' if board else "")
+            + (f"\n[extensions]\nenabled = {enabled}\n" if board else "")
             + (f'\n[planner]\nprincipal="{planner}"\nproject="work"\n' if planner else ""),
             encoding="utf-8",
         )
@@ -258,6 +268,15 @@ may_send_to = ["bob"]
             {"ext": "board", "action": action, "args": args, "operator_credential": OPERATOR},
         )
 
+    def change_zone(self, agent: str, zone: str) -> None:
+        prefix, suffix = self.paths.roster.read_text().split(f"[agents.{agent}]\n", 1)
+        stanza, separator, following = suffix.partition("\n[")
+        assignment = f'zone = "{zone}"'
+        lines = [assignment if line.startswith("zone = ") else line for line in stanza.splitlines()]
+        self.paths.roster.write_text(
+            f"{prefix}[agents.{agent}]\n" + "\n".join(lines) + separator + following
+        )
+
     def board_ticket(self, **extra: object) -> str:
         with self.client("mcp") as planner:
             token = self.register(planner, "carol")
@@ -286,7 +305,7 @@ def rig(request: pytest.FixtureRequest, relay_paths: Paths) -> Rig:
 def test_board_only_wake_preserves_exact_claim_and_fence_on_restart(rig: Rig) -> None:
     with rig.daemon(board=True) as client:
         rig.enroll(stopped=True)
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
@@ -326,7 +345,7 @@ def test_board_wake_preserves_failed_work_and_retries_only_known_failure(
     expected = "uncertain" if uncertain else "failed"
     rig.enroll()
     with rig.daemon(board=True) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
@@ -359,7 +378,7 @@ def test_board_wake_preserves_failed_work_and_retries_only_known_failure(
 def test_message_and_board_share_one_launch_when_both_are_ready(rig: Rig) -> None:
     rig.enroll(stopped=True)
     with rig.daemon(board=True) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
@@ -386,7 +405,7 @@ def test_exhausted_board_reservation_does_not_hide_later_ready_work(
     rig.enroll()
     rig.launcher.error = OSError("launch failed")
     with rig.daemon(board=True) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         first, second = rig.board_ticket(priority=10), rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=first, agent="bob", operation_id="first"
@@ -434,7 +453,7 @@ def test_board_wake_pages_past_blocked_and_exhausted_reservations(
     exhausted_pages = 64
     high_count = (exhausted_pages + 1) * BOARD_WAKE_PAGE_SIZE
     with rig.daemon(board=True, run_wake=False) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         prerequisite = rig.board_ticket()
         ticket = rig.board_ticket()
         rig.board_action(
@@ -502,7 +521,7 @@ def test_board_failure_does_not_delay_message_retry(rig: Rig) -> None:
     rig.enroll()
     rig.launcher.error = OSError("launch failed")
     with rig.daemon(board=True) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         message = new_id()
         now = rig.clock.now()
@@ -560,13 +579,13 @@ def test_board_process_lifecycle_preserves_message_retry_clock(relay_paths: Path
         assert store.wakes.claim("bob", now + RETRY_S, None)
 
 
-@pytest.mark.parametrize("change", ["revoke", "dependency", "grant", "roster", "stop"])
+@pytest.mark.parametrize("change", ["revoke", "dependency", "zone", "roster", "stop"])
 def test_board_wake_rechecks_before_launch(
     rig: Rig, change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rig.enroll(stopped=True)
     with rig.daemon(board=True, run_wake=False) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         prerequisite = rig.board_ticket()
         rig.board_action(client, "move", id=prerequisite, state="done")
         ticket = rig.board_ticket(depends_on=[prerequisite])
@@ -582,8 +601,8 @@ def test_board_wake_rechecks_before_launch(
                 rig.board_action(client, "revoke_reservation", operation_id=operation)
             elif change == "dependency":
                 rig.board_action(client, "move", id=prerequisite, state="open")
-            elif change == "grant":
-                rig.board_action(client, "set_access", project="work", agent="bob", access="read")
+            elif change == "zone":
+                rig.change_zone("bob", "company-a")
             elif change == "roster":
                 path = rig.paths.roster
                 roster = path.read_text()
@@ -609,7 +628,7 @@ def test_board_admission_error_preserves_retry_or_launch_receipt(
 ) -> None:
     rig.enroll()
     with rig.daemon(board=True, run_wake=False) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
@@ -643,7 +662,7 @@ def test_board_spawn_serializes_with_revocation_without_holding_store(
 ) -> None:
     rig.enroll()
     with rig.daemon(board=True, run_wake=False) as client:
-        rig.board_action(client, "create_project", name="work", default_access="write")
+        rig.board_action(client, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(
             client, "reserve", project="work", id=ticket, agent="bob", operation_id="reservation-1"
@@ -699,7 +718,7 @@ def test_board_spawn_serializes_with_revocation_without_holding_store(
 def test_planner_notice_wakes_after_restart_and_stays_private(rig: Rig) -> None:
     rig.enroll()
     with rig.daemon(board=True, planner="bob", run_wake=False) as operator:
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.board_action(operator, "reprioritize", id=ticket, priority=4)
 
@@ -710,10 +729,10 @@ def test_planner_notice_wakes_after_restart_and_stays_private(rig: Rig) -> None:
         assert not rig.launcher.calls
         proof.touch(mode=0o600)
         proof.write_text(PLANNER_PROOF + "\n")
-        rig.board_action(operator, "set_access", project="work", agent="bob", access="none")
+        rig.change_zone("bob", "company-a")
         rig.running.reconcile_wake()
         assert not rig.launcher.calls
-        rig.board_action(operator, "set_access", project="work", agent="bob", access="read")
+        rig.change_zone("bob", "personal")
         rig.running.reconcile_wake()
         assert rig.launcher.calls == [("bob", ("/fake/resume", "session-7"))]
         assert sum(rig.running._store.counts().values()) == 0
@@ -741,7 +760,7 @@ def test_planner_notice_wakes_after_restart_and_stays_private(rig: Rig) -> None:
 def test_planner_handoff_wakes_exact_offline_builder_after_restart(rig: Rig) -> None:
     rig.enroll()
     with rig.daemon(board=True, planner="carol", run_wake=False) as operator:
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         with rig.client("mcp") as planner:
             token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
@@ -774,6 +793,36 @@ def test_planner_handoff_wakes_exact_offline_builder_after_restart(rig: Rig) -> 
         assert claim["id"] == ticket
 
 
+@pytest.mark.parametrize("action", ["allow", "hold"])
+def test_planner_handoff_stays_in_the_project_zone(rig: Rig, action: str) -> None:
+    with (
+        rig.daemon(board=True, planner="carol", run_wake=False) as operator,
+        rig.client("mcp") as planner,
+    ):
+        rig.board_action(operator, "create_project", name="work", zone="personal")
+        ticket = rig.board_ticket()
+        token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
+        rig.change_zone("bob", "company-a")
+        with rig.paths.roster.open("a") as file:
+            file.write(f'\n[policy.zone_routes.personal]\ncompany-a = "{action}"\n')
+
+        with pytest.raises(RelayError, match="project not found"):
+            planner.call(
+                "ext_call",
+                {
+                    "token": token,
+                    "tool": "board_planner_handoff",
+                    "orchestrator_credential": PLANNER_PROOF,
+                    "args": {
+                        "id": ticket,
+                        "expected_version": 1,
+                        "ready_generation": 1,
+                        "worker": "bob",
+                    },
+                },
+            )
+
+
 def test_warm_planner_observation_uses_delivery_without_launch(rig: Rig) -> None:
     rig.enroll()
     with (
@@ -782,7 +831,7 @@ def test_warm_planner_observation_uses_delivery_without_launch(rig: Rig) -> None
         ) as operator,
         rig.client("mcp") as planner,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         rig.register(planner, orchestrator_credential=PLANNER_PROOF)
         ticket = rig.board_ticket()
         rig.running._reconcile_board_signals()
@@ -806,7 +855,7 @@ def test_warm_board_signal_queue_is_bounded_per_recipient(rig: Rig) -> None:
         ) as operator,
         rig.client("mcp") as planner,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         rig.register(planner, orchestrator_credential=PLANNER_PROOF)
         for _ in range(BOARD_SIGNAL_PAGE_SIZE + 1):
             rig.board_ticket()
@@ -835,7 +884,7 @@ def test_ambiguous_board_signal_stays_confirmation_only_through_routes_and_resta
         ) as operator,
         rig.client("mcp") as planner,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         rig.register(
             planner, orchestrator_credential=PLANNER_PROOF, delivery={"socket": "first-route"}
         )
@@ -908,7 +957,7 @@ def test_board_signal_rechecks_deadline_after_final_lock_wait(
         ) as operator,
         rig.client("hook" if path == "wait" else "mcp") as planner,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         token = rig.register(
             planner, orchestrator_credential=PLANNER_PROOF, delivery={"socket": "warm-route"}
         )
@@ -1003,7 +1052,7 @@ def test_warm_builder_signal_survives_restart_without_refreshing_deadline(
         rig.client("mcp") as builder,
         rig.client("mcp") as planner,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         rig.register(builder)
         token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
@@ -1087,7 +1136,7 @@ def test_warm_builder_signal_survives_restart_without_refreshing_deadline(
 def test_revoked_planner_origin_blocks_exact_offline_builder(rig: Rig) -> None:
     rig.enroll()
     with rig.daemon(board=True, planner="carol", run_wake=False) as operator:
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         with rig.client("mcp") as planner:
             token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
@@ -1106,8 +1155,8 @@ def test_revoked_planner_origin_blocks_exact_offline_builder(rig: Rig) -> None:
                 },
             )
 
-    with rig.daemon(board=True, planner="carol", run_wake=False) as operator:
-        rig.board_action(operator, "set_access", project="work", agent="carol", access="read")
+    with rig.daemon(board=True, planner="carol", run_wake=False):
+        rig.change_zone("carol", "company-a")
         rig.running.reconcile_wake()
         assert rig.launcher.calls == []
 
@@ -1123,7 +1172,7 @@ def test_warm_board_signal_waiter_checks_current_planner_proof(
         rig.client("hook") as waiter,
         rig.client("mcp") as alias,
     ):
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         token = rig.register(
             waiter, orchestrator_credential=PLANNER_PROOF, delivery={"rewake": True}
@@ -1144,47 +1193,21 @@ def test_warm_board_signal_waiter_checks_current_planner_proof(
         assert receipt["status"] == (Status.EXPIRED if late_receipt else Status.DELIVERED)
 
 
-def test_legacy_planner_reservation_does_not_block_later_operator_wake(rig: Rig) -> None:
-    rig.enroll()
+def test_legacy_board_schema_stops_daemon_start_without_changing_tasks(rig: Rig) -> None:
     with rig.daemon(board=True, planner="carol", run_wake=False) as operator:
-        rig.board_action(operator, "create_project", name="work", default_access="write")
-        legacy = rig.board_ticket()
-        regular = rig.board_ticket()
-        with rig.client("mcp") as planner:
-            token = rig.register(planner, "carol", orchestrator_credential=PLANNER_PROOF)
-            planner.call(
-                "ext_call",
-                {
-                    "token": token,
-                    "tool": "board_planner_handoff",
-                    "orchestrator_credential": PLANNER_PROOF,
-                    "args": {
-                        "id": legacy,
-                        "expected_version": 1,
-                        "ready_generation": 1,
-                        "worker": "bob",
-                    },
-                },
-            )
-        rig.board_action(
-            operator,
-            "reserve",
-            project="work",
-            id=regular,
-            agent="bob",
-            operation_id="operator-reserve",
-        )
-    with closing(sqlite3.connect(rig.paths.state_dir / "ext" / "board.db")) as db, db:
-        db.execute("DROP TABLE board_handoff_origins")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
+        ticket = rig.board_ticket()
+    board_db = rig.paths.state_dir / "ext" / "board.db"
+    with closing(sqlite3.connect(board_db)) as db, db:
         db.execute("PRAGMA user_version = 8")
 
-    with rig.daemon(board=True, planner="carol", run_wake=False):
-        rig.running.reconcile_wake()
-        assert len(rig.launcher.calls) == 1
-        with closing(sqlite3.connect(rig.paths.db)) as db:
-            assert db.execute("SELECT operation_id FROM board_wake_attempts").fetchall() == [
-                ("operator-reserve",)
-            ]
+    daemon = RelayDaemon(
+        DaemonConfig(paths=rig.paths, clock=rig.clock), {rig.harness: FakeAdapter()}
+    )
+    assert daemon.serve_forever() == EXIT_CONFIG
+    with closing(sqlite3.connect(board_db)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (8,)
+        assert db.execute("SELECT id FROM tasks").fetchall() == [(ticket,)]
 
 
 def test_superseded_planner_notice_is_rechecked_at_spawn(
@@ -1192,7 +1215,7 @@ def test_superseded_planner_notice_is_rechecked_at_spawn(
 ) -> None:
     rig.enroll()
     with rig.daemon(board=True, planner="bob", run_wake=False) as operator:
-        rig.board_action(operator, "create_project", name="work", default_access="write")
+        rig.board_action(operator, "create_project", name="work", zone="personal")
         ticket = rig.board_ticket()
         admit = rig.running._board_wake_admission
 

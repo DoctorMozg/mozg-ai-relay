@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import sqlite3
 import stat
 import subprocess
@@ -18,12 +19,16 @@ from mz_relay.errors import RelayError
 from mz_relay.install import toml_string
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.config import HarnessProfile, ManagedConfig, ProfileScope, load_managed_config
+from mz_relay.opencode_wake import SESSION as OPENCODE_SESSION
+from mz_relay.opencode_wake import WATCHER_WAKE_PROMPT, OpenCodeServer, RelayMcpConfig, session_path
 from mz_relay.paths import Paths
+from mz_relay.presence import ORCHESTRATOR_AUTH_FILE, read_orchestrator_proof
 from mz_relay.procs import Runner, run_in_group
 from mz_relay.roster import MANAGED_PREFIX, NAME_RE, AgentSpec, Harness, ToolMode, load_roster
 
 CLAUDE_WAKE_VERSION = "2.1.332"
 CODEX_WAKE_VERSION = "0.173.0"
+OPENCODE_WAKE_VERSION = "2.4.4"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 SESSION_LINE_LIMIT = 256 * 1024
 WAKE_PROMPT = "Check your Relay Board reservation and inbox. Claim reserved work by exact ID."
@@ -36,15 +41,17 @@ class NativeBinding:
     profile: str
     session: str
     authorization: str
+    orchestrator_auth: Path | None = None
 
     @classmethod
     def parse(cls, raw: object) -> NativeBinding:
-        if not isinstance(raw, dict) or set(raw) != {
+        required = {
             "repository",
             "profile",
             "session",
             "authorization",
-        }:
+        }
+        if not isinstance(raw, dict) or set(raw) - {"orchestrator_auth"} != required:
             raise ValueError("invalid native wake binding")
         repo, profile, session, authorization = (
             raw["repository"],
@@ -52,19 +59,24 @@ class NativeBinding:
             raw["session"],
             raw["authorization"],
         )
+        proof = raw.get("orchestrator_auth")
         if (
             not isinstance(repo, str)
             or not NAME_RE.fullmatch(repo)
             or not isinstance(profile, str)
             or not NAME_RE.fullmatch(profile)
             or not isinstance(session, str)
-            or not _canonical_session(session)
+            or not (_canonical_session(session) or OPENCODE_SESSION.fullmatch(session))
             or not isinstance(authorization, str)
             or len(authorization) != 64
             or any(c not in "0123456789abcdef" for c in authorization)
+            or (
+                proof is not None
+                and (not isinstance(proof, str) or not Path(proof).is_absolute() or "\0" in proof)
+            )
         ):
             raise ValueError("invalid native wake binding")
-        return cls(repo, profile, session, authorization)
+        return cls(repo, profile, session, authorization, None if proof is None else Path(proof))
 
 
 def _canonical_session(value: str) -> bool:
@@ -83,20 +95,32 @@ def _target(
 ) -> tuple[HarnessProfile, Path]:
     if (
         spec.name.startswith(MANAGED_PREFIX)
-        or spec.harness not in {Harness.CLAUDE, Harness.CODEX}
-        or config.is_protected_orchestrator(spec.name)
+        or spec.harness not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE}
+        or (spec.harness is not Harness.OPENCODE and config.is_protected_orchestrator(spec.name))
     ):
-        raise _refuse("wake enrollment requires an unprotected static Codex or Claude identity")
+        raise _refuse("wake enrollment requires an unprotected static agent or OpenCode planner")
     profile = config.profiles.get(profile_id)
     workspace = config.repositories.get(repository)
     if workspace is None or workspace != spec.cwd or not workspace.is_dir():
         raise _refuse("authorized repository must match the roster workspace")
-    if profile is None or profile.harness != spec.harness or profile.label != spec.label:
-        raise _refuse("authorized profile must match the roster harness and account label")
-    account = spec.codex_home if spec.harness is Harness.CODEX else spec.claude_config_dir
+    if (
+        profile is None
+        or profile.harness != spec.harness
+        or profile.label != spec.label
+        or profile.zone != spec.zone
+        or profile.local != spec.local
+    ):
+        raise _refuse("authorized profile must match the roster harness, label, zone and locality")
+    account: Path | None
+    if spec.harness is Harness.OPENCODE:
+        if profile.account != "env":
+            raise _refuse("OpenCode wake requires an env profile", code="wake_account_unavailable")
+        account = workspace
+    else:
+        account = spec.codex_home if spec.harness is Harness.CODEX else spec.claude_config_dir
     if (
         account is None
-        or str(account) != profile.account
+        or (spec.harness is not Harness.OPENCODE and str(account) != profile.account)
         or not account.is_dir()
         or account.resolve() != account
     ):
@@ -128,6 +152,8 @@ def _authorization(
                 "harness": spec.harness.value,
                 "account": profile.account,
                 "label": spec.label.value,
+                "zone": spec.zone,
+                "local": spec.local,
                 "executable": str(profile.executable),
                 "executable_stamp": [
                     binary.st_dev,
@@ -194,7 +220,8 @@ def _check_session(spec: AgentSpec, account: Path, session: str) -> None:
 def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Runner) -> None:
     codex = profile.harness is Harness.CODEX
     env = daemon_env(os.environ, paths.pw_home)
-    env["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = str(account)
+    if profile.harness is not Harness.OPENCODE:
+        env["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = str(account)
     executable = str(profile.executable)
     try:
         result = run([executable, "--version"], env, 5)
@@ -203,12 +230,18 @@ def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Run
             "could not check the configured native executable version",
             code="wake_version_unsupported",
         ) from None
-    expected = CODEX_WAKE_VERSION if codex else CLAUDE_WAKE_VERSION
+    expected = {
+        Harness.CLAUDE: CLAUDE_WAKE_VERSION,
+        Harness.CODEX: CODEX_WAKE_VERSION,
+        Harness.OPENCODE: OPENCODE_WAKE_VERSION,
+    }[profile.harness]
     if result.returncode or VERSION_RE.findall(result.stdout) != [expected]:
         raise _refuse(
             f"static wake requires {profile.harness.value} {expected}",
             code="wake_version_unsupported",
         )
+    if profile.harness is Harness.OPENCODE:
+        return
     args = ["login", "status"] if codex else ["auth", "status", "--json"]
     try:
         status = run([executable, *args], env, 8)
@@ -287,14 +320,17 @@ def _require_uncontested_session(
             ).fetchone():
                 raise _refuse("native session or identity has a persisted Codex cutover")
             rows = db.execute(
-                "SELECT DISTINCT name,online,binding FROM registrations WHERE harness=? "
+                "SELECT DISTINCT name,online,binding,client FROM registrations WHERE harness=? "
                 "AND attempt_id IS NULL AND (online=1 OR binding IS NOT NULL)",
                 (spec.harness.value,),
             ).fetchall()
     except sqlite3.Error:
         raise _refuse("cannot verify saved Relay session ownership") from None
+    if spec.harness is Harness.OPENCODE:
+        _require_opencode_owner(rows, spec.name, session)
+        return
     codex = spec.harness is Harness.CODEX
-    for name, online, raw in rows:
+    for name, online, raw, _ in rows:
         try:
             binding = {} if raw is None else json.loads(raw)
         except ValueError:
@@ -328,6 +364,35 @@ def _require_uncontested_session(
             raise _refuse("an online registration could not be excluded from this native account")
 
 
+def _require_opencode_owner(
+    rows: list[tuple[str, int, str | None, str]], name: str, session: str
+) -> None:
+    bound_online: set[str] = set()
+    pull_only: set[str] = set()
+    for registered, online, raw, client in rows:
+        if raw is None and client == "mcp":
+            if online:
+                pull_only.add(registered)
+            continue
+        try:
+            binding = {} if raw is None else json.loads(raw)
+        except ValueError:
+            raise _refuse("cannot verify a manual OpenCode binding") from None
+        if not isinstance(binding, dict):
+            raise _refuse("cannot verify a manual OpenCode binding")
+        target = binding.get("session_id")
+        if target == session and registered != name:
+            raise _refuse("native session is already recorded under another Relay identity")
+        if online and registered == name and target != session:
+            raise _refuse("the enrolled identity has an unverified or conflicting online session")
+        if online and (not isinstance(target, str) or not OPENCODE_SESSION.fullmatch(target)):
+            raise _refuse("an online OpenCode route could not be excluded from this native account")
+        if online:
+            bound_online.add(registered)
+    if pull_only - bound_online:
+        raise _refuse("a pull-only registration has an unverified online OpenCode session")
+
+
 def validate_binding(
     paths: Paths,
     config: ManagedConfig,
@@ -337,9 +402,24 @@ def validate_binding(
     session: str,
     *,
     run: Runner = run_in_group,
+    orchestrator_auth: Path | None = None,
 ) -> NativeBinding:
     profile, account = _target(config, spec, repository, profile_id)
     authorization = _authorization(spec, profile)
+    if spec.harness is Harness.OPENCODE:
+        _check_native(paths, profile, account, run)
+        _opencode_authority(paths, config, spec, orchestrator_auth)
+        _require_session_owner(paths, spec, account, session)
+        server = OpenCodeServer.start(profile.executable, account, _opencode_env(paths, profile))
+        try:
+            session_path(server, account, session, model=profile.model)
+        finally:
+            server.close()
+        binding = NativeBinding(repository, profile_id, session, authorization, orchestrator_auth)
+        native_command(paths, spec, binding).check_executable()
+        return binding
+    if orchestrator_auth is not None:
+        raise _refuse("only an OpenCode planner can enroll with a named proof")
     _check_session(spec, account, session)
     _require_session_owner(paths, spec, account, session)
     _check_native(paths, profile, account, run)
@@ -376,7 +456,9 @@ class NativeCommand:
             raise _refuse("authorized executable changed before launch; enroll the identity again")
 
 
-def native_command(paths: Paths, spec: AgentSpec, binding: NativeBinding) -> NativeCommand:
+def native_command(
+    paths: Paths, spec: AgentSpec, binding: NativeBinding, *, operation: str | None = None
+) -> NativeCommand:
     config = load_managed_config(paths)
     if config is None:
         raise _refuse("authorized native wake configuration is no longer available")
@@ -384,12 +466,111 @@ def native_command(paths: Paths, spec: AgentSpec, binding: NativeBinding) -> Nat
     executable = profile.executable.lstat()
     if _authorization(spec, profile, executable) != binding.authorization:
         raise _refuse("native wake authorization changed; enroll the identity again")
+    if spec.harness is Harness.OPENCODE:
+        _opencode_authority(paths, config, spec, binding.orchestrator_auth)
+        if OPENCODE_SESSION.fullmatch(binding.session) is None:
+            raise _refuse("invalid native OpenCode session ID")
+        _require_session_owner(paths, spec, account, binding.session)
+        # Retries for one Board generation use the same native prompt identity.
+        if operation is None:
+            message = f"msg_{secrets.token_hex(16)}"
+        else:
+            digest = hashlib.sha256(f"{spec.name}\0{binding.session}\0{operation}".encode())
+            message = f"msg_{digest.hexdigest()[:32]}"
+        return NativeCommand((str(profile.executable), binding.session, message), executable)
     _check_session(spec, account, binding.session)
     _require_session_owner(paths, spec, account, binding.session)
-    return NativeCommand(_native_argv(spec, profile, binding.session), executable)
+    watcher = operation is not None and operation.startswith("watcher-notice:")
+    return NativeCommand(_native_argv(spec, profile, binding.session, watcher=watcher), executable)
 
 
-def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tuple[str, ...]:
+def _opencode_authority(
+    paths: Paths, config: ManagedConfig, spec: AgentSpec, proof_file: Path | None
+) -> None:
+    roster = load_roster(paths.roster, pw_home=paths.pw_home)
+    is_planner = roster.planner is not None and roster.planner.principal == spec.name
+    if not is_planner and not config.is_protected_orchestrator(spec.name) and proof_file is None:
+        return
+    if (
+        not is_planner
+        or proof_file is None
+        or not config.authenticates_orchestrator(spec.name, read_orchestrator_proof(proof_file))
+    ):
+        raise _refuse("OpenCode planner wake requires a matching named proof")
+
+
+def _opencode_env(paths: Paths, profile: HarnessProfile) -> dict[str, str]:
+    env = daemon_env(os.environ, paths.pw_home)
+    # Resolve native data under the operator's account, independently of the Relay config.
+    env["XDG_DATA_HOME"] = str(paths.pw_home / ".local" / "share")
+    env["XDG_CONFIG_HOME"] = str(paths.runtime_dir / "opencode-wake-config")
+    env["OPENCODE_CONFIG_PROJECT_DISABLE"] = "1"
+    env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+    for name in profile.environment:
+        if (
+            name in os.environ
+            and name not in env
+            and not name.startswith(("OPENCODE_", "MZ_RELAY_", "XDG_"))
+        ):
+            env[name] = os.environ[name]
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+        {
+            "automations": False,
+            "share": "disabled",
+            "update": "disable",
+            "permissions": [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "relay_*", "resource": "*", "effect": "allow"},
+            ],
+        }
+    )
+    return env
+
+
+def _relay_mcp_config(paths: Paths, spec: AgentSpec, proof: Path | None) -> RelayMcpConfig:
+    if spec.cwd is None:
+        raise _refuse("OpenCode wake requires a roster workspace")
+    relay = daemon_env(os.environ, paths.pw_home)
+    relay["MZ_RELAY_NAME"] = spec.name
+    if proof is not None:
+        relay[ORCHESTRATOR_AUTH_FILE] = str(proof)
+    return {
+        "type": "local",
+        "command": relay_command("mcp", "--harness", "opencode"),
+        "cwd": str(spec.cwd),
+        "environment": relay,
+        "codemode": False,
+        "protocol": "legacy",
+    }
+
+
+def start_opencode(
+    paths: Paths, spec: AgentSpec, binding: NativeBinding, executable: Path
+) -> OpenCodeServer:
+    config = load_managed_config(paths)
+    if config is None:
+        raise _refuse("authorized native wake configuration is no longer available")
+    profile, workspace = _target(config, spec, binding.repository, binding.profile)
+    _opencode_authority(paths, config, spec, binding.orchestrator_auth)
+    stamp = profile.executable.lstat()
+    if (
+        executable != profile.executable
+        or _authorization(spec, profile, stamp) != binding.authorization
+    ):
+        raise _refuse("native wake authorization changed; enroll the identity again")
+    server = OpenCodeServer.start(
+        profile.executable,
+        workspace,
+        _opencode_env(paths, profile),
+    )
+    server.approved_model = profile.model
+    server.relay_config = _relay_mcp_config(paths, spec, binding.orchestrator_auth)
+    return server
+
+
+def _native_argv(
+    spec: AgentSpec, profile: HarnessProfile, session: str, *, watcher: bool
+) -> tuple[str, ...]:
     launcher, *args = relay_command("mcp", "--harness", spec.harness.value)
     mcp_env = {"MZ_RELAY_NAME": spec.name}
     for key in (
@@ -406,6 +587,7 @@ def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tupl
         or profile.tools is ToolMode.READ_ONLY
         or profile.scope is ProfileScope.READ_ONLY
     )
+    prompt = WATCHER_WAKE_PROMPT if watcher else WAKE_PROMPT
     if spec.harness is Harness.CODEX:
         server = "mcp_servers.mz-relay"
         settings = {
@@ -419,7 +601,10 @@ def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tupl
             "shell_environment_policy.inherit": '"none"',
         }
         # An unattended turn can use these tools while Relay still checks every call.
-        for tool in CODEX_WAKE_APPROVED_TOOLS:
+        codex_tools: tuple[str, ...] = CODEX_WAKE_APPROVED_TOOLS
+        if watcher:
+            codex_tools += ("board_watcher_notices", "board_watcher_ack")
+        for tool in codex_tools:
             settings[f"{server}.tools.{tool}.approval_mode"] = '"approve"'
         overrides = tuple(
             value for key, setting in settings.items() for value in ("-c", f"{key}={setting}")
@@ -433,7 +618,7 @@ def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tupl
             "--model",
             profile.model,
             session,
-            WAKE_PROMPT,
+            prompt,
         )
 
     tools = ["Read", "Glob", "Grep"]
@@ -463,5 +648,5 @@ def _native_argv(spec: AgentSpec, profile: HarnessProfile, session: str) -> tupl
         "--mcp-config",
         mcp,
         "--",
-        WAKE_PROMPT,
+        prompt,
     )

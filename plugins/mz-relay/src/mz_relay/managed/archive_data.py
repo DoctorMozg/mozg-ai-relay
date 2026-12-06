@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import TypedDict, cast
 
 from mz_relay.errors import RelayError
-from mz_relay.ext import board_data
+from mz_relay.ext import board_data, item_links
+from mz_relay.ext.notes import reserve_note_ids
+from mz_relay.extensions import ExtensionError
 from mz_relay.ids import valid_id
 from mz_relay.managed.config import ManagedConfig, ManagedConfigError
 from mz_relay.managed.contracts import (
@@ -44,7 +46,7 @@ from mz_relay.roster import MANAGED_PREFIX, NAME_RE, Harness
 
 ARCHIVE_LIMIT = 512 * 1024
 _MAX_REFS = 512
-_VERSION = 1
+_VERSION = 2
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 _TICKET_ID = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -57,7 +59,6 @@ class ArchiveData(TypedDict):
     version: int
     project: Row
     workers: list[Row]
-    grants: list[Row]
     tickets: list[Row]
     dependencies: list[Row]
     reports: list[Row]
@@ -111,7 +112,7 @@ def decode_worker(value: object) -> WorkerSpec:
         raise ValueError("unsupported worker fields")
     grants = wire_object(args.get("grants", {}))
     workspace = wire_object(args.get("workspace", {}))
-    if grants.keys() - {"board_read", "board_write", "actions", "send_peers"}:
+    if grants.keys() - {"actions", "send_peers"}:
         raise ValueError("unsupported worker grant fields")
     if workspace.keys() - {"mode", "base_ref"}:
         raise ValueError("unsupported worker workspace fields")
@@ -132,12 +133,10 @@ def decode_worker(value: object) -> WorkerSpec:
         profile_id=wire_text(args["profile_id"]),
         role=wire_text(args["role"]),
         grants=GrantSet(
-            _flag(grants, "board_read"),
-            _flag(grants, "board_write"),
-            frozenset(
+            actions=frozenset(
                 WorkerAction(wire_text(item)) for item in wire_items(grants.get("actions", []))
             ),
-            frozenset(map(wire_text, wire_items(grants.get("send_peers", [])))),
+            send_peers=frozenset(map(wire_text, wire_items(grants.get("send_peers", [])))),
         ),
         workspace=WorkspaceSpec(
             WorkspaceMode(wire_text(workspace.get("mode", "current"))),
@@ -216,9 +215,8 @@ _PROJECT_FIELDS = {
     "revision": _integer(),
     "archived": _integer(high=1),
     "created_at": _date,
-    "default_access": _choice(*board_data.ACCESS),
+    "zone": _name,
 }
-_GRANT_FIELDS = {"agent": _name, "access": _choice(*board_data.ACCESS)}
 _TICKET_FIELDS = {
     "id": _ticket_id,
     "n": _integer(low=1),
@@ -243,7 +241,7 @@ _REPORT_FIELDS = {
     "note": _optional(_text(8_000, empty=True)),
 }
 _NOTE_FIELDS = {
-    "id": _integer(low=1),
+    "id": _integer(low=1, high=item_links.MAX_NOTE_ID),
     "author": _name,
     "kind": _choice("decision", "note"),
     "title": _text(200),
@@ -279,8 +277,20 @@ def _rows(raw: object, fields: Mapping[str, Predicate]) -> list[Row]:
     return [_row(row, fields) for row in wire_items(raw)]
 
 
+def _linked_row(raw: object, fields: Mapping[str, Predicate]) -> Row:
+    record = wire_object(raw)
+    row = _row({key: value for key, value in record.items() if key != "links"}, fields)
+    try:
+        links = item_links.parse_links(record.get("links", []))
+    except ExtensionError as exc:
+        raise ValueError("invalid project item links") from exc
+    if links:
+        row["links"] = links
+    return row
+
+
 def _archive_ticket(raw: object) -> Row:
-    ticket = _row({"archived": 0, **wire_object(raw)}, _TICKET_FIELDS)
+    ticket = _linked_row(raw, _TICKET_FIELDS)
     if ticket["archived"] == 1 and ticket["state"] not in ("done", "cancelled"):
         raise ValueError("archived ticket must be done or cancelled")
     return ticket
@@ -315,7 +325,6 @@ def _validate_links(archive: ArchiveData, workers: tuple[ArchiveWorker, ...]) ->
         raise ValueError("duplicate archive worker or slot")
     _unique(archive["tickets"], "id")
     _unique(archive["tickets"], "n")
-    _unique(archive["grants"], "agent")
     _unique(archive["notes"], "id")
     _unique(archive["sessions"], "attempt_id")
     _unique([row for row in archive["sessions"] if row["is_current"] == 1], "worker_id")
@@ -332,6 +341,8 @@ def _validate_links(archive: ArchiveData, workers: tuple[ArchiveWorker, ...]) ->
         for item in archive["dependencies"]
     ) or any(report["task"] not in ids for report in archive["reports"]):
         raise ValueError("archive record refers to an unknown ticket")
+    if any(link["kind"] == "ticket" and link["id"] not in ids for link in _item_links(archive)):
+        raise ValueError("archive item link refers to a ticket outside this project")
     if any(
         t["designated_worker"] is not None and t["designated_worker"] not in workers_by_id
         for t in archive["tickets"]
@@ -360,18 +371,20 @@ def _parse_payload(raw: object) -> ParsedArchive:
         "version": _VERSION,
         "project": project,
         "workers": list(map(wire_object, wire_items(top["workers"]))),
-        "grants": _rows(top["grants"], _GRANT_FIELDS),
         "tickets": [_archive_ticket(ticket) for ticket in wire_items(top["tickets"])],
         "dependencies": _rows(top["dependencies"], _DEPENDENCY_FIELDS),
         "reports": _rows(top["reports"], _REPORT_FIELDS),
-        "notes": _rows(top["notes"], _NOTE_FIELDS),
+        "notes": [_linked_row(note, _NOTE_FIELDS) for note in wire_items(top["notes"])],
         "sessions": _rows(top["sessions"], _SESSION_FIELDS),
         "git": git,
     }
     workers = tuple(map(_archive_worker, portable["workers"]))
     _validate_links(portable, workers)
     spec = ProjectSpec(
-        wire_text(project["slug"]), wire_text(project["title"]), wire_text(project["repo_alias"])
+        wire_text(project["slug"]),
+        wire_text(project["title"]),
+        wire_text(project["repo_alias"]),
+        wire_text(project["zone"]),
     )
     return ParsedArchive(
         spec,
@@ -436,12 +449,30 @@ def _select(db: sqlite3.Connection, statement: str, project: str) -> list[Row]:
     return result
 
 
+def _linked_rows(rows: list[Row]) -> list[Row]:
+    for row in rows:
+        links = item_links.load_links(wire_text(row.pop("links")))
+        if links:
+            row["links"] = links
+    return rows
+
+
+def _item_links(archive: ArchiveData) -> list[item_links.ItemLink]:
+    return [
+        link
+        for row in (*archive["tickets"], *archive["notes"])
+        for link in item_links.parse_links(row.get("links", []))
+    ]
+
+
+def _stored_item_links(row: Row) -> str:
+    return item_links.dump_links(item_links.parse_links(row.get("links", [])))
+
+
 def worker_definition(spec: WorkerSpec) -> Row:
     return {
         **asdict(spec),
         "grants": {
-            "board_read": spec.grants.board_read,
-            "board_write": spec.grants.board_write,
             "actions": sorted(spec.grants.actions),
             "send_peers": sorted(spec.grants.send_peers),
         },
@@ -457,7 +488,7 @@ def _worker_wire(worker: ManagedWorker) -> Row:
 def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
     spec = db.execute(
         "SELECT p.name AS slug, p.title, m.repo_alias, m.revision, p.archived,"
-        " p.created_at, p.default_access FROM managed_projects m"
+        " p.created_at, p.zone FROM managed_projects m"
         " JOIN projects p ON p.name=m.project WHERE m.project=?",
         (project,),
     ).fetchone()
@@ -465,24 +496,24 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
         raise RelayError("not_found", "no managed project")
     workers: list[Row] = []
     size = 0
-    for row in db.execute(f"{_WORKER_SELECT} WHERE w.project=? ORDER BY w.slot_key", (project,)):
+    # Restore inserts the slots in this order, preserving their display name ordinals.
+    for row in db.execute(f"{_WORKER_SELECT} WHERE w.project=? ORDER BY w.rowid", (project,)):
         worker = _worker_wire(_worker(row))
         size += len(json.dumps(worker, ensure_ascii=False).encode())
         if size > ARCHIVE_LIMIT:
             raise _budget_error()
         workers.append(worker)
-    tickets = _select(
-        db,
-        "SELECT id,n,title,body,acceptance,state,priority,creator,designated_worker,"
-        "version,created_at,updated_at,archived FROM tasks WHERE project=? ORDER BY n",
-        project,
+    tickets = _linked_rows(
+        _select(
+            db,
+            "SELECT id,n,title,body,acceptance,state,priority,creator,designated_worker,"
+            "version,created_at,updated_at,archived,links FROM tasks WHERE project=? ORDER BY n",
+            project,
+        )
     )
     for ticket in tickets:
         if ticket["state"] == "in_progress":
             ticket["state"] = "open"
-        if ticket["archived"] == 0:
-            # Keep exports without archived tickets readable by older Relay versions.
-            ticket.pop("archived")
     if db.execute(
         "SELECT 1 FROM task_deps d JOIN tasks t ON t.id=d.task"
         " JOIN tasks p ON p.id=d.depends_on WHERE t.project=? AND p.project<>t.project LIMIT 1",
@@ -500,9 +531,6 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
         "version": _VERSION,
         "project": dict(spec),
         "workers": workers,
-        "grants": _select(
-            db, "SELECT agent,access FROM grants WHERE project=? ORDER BY agent", project
-        ),
         "tickets": tickets,
         "dependencies": dependencies,
         "reports": _select(
@@ -527,10 +555,13 @@ def capture_board(db: sqlite3.Connection, project: str) -> ArchiveData:
 
 
 def capture_notes(db: sqlite3.Connection, project: str) -> list[Row]:
-    return _select(
-        db,
-        "SELECT id,author,kind,title,body,created_at FROM notes WHERE project=? ORDER BY id",
-        project,
+    return _linked_rows(
+        _select(
+            db,
+            "SELECT id,author,kind,title,body,created_at,links "
+            "FROM notes WHERE project=? ORDER BY id",
+            project,
+        )
     )
 
 
@@ -914,26 +945,15 @@ def validate_local(
     archive: ParsedArchive, config: ManagedConfig, principals: Collection[str]
 ) -> RepositoryBinding:
     known = set(principals) | {worker.worker_id for worker in archive.workers}
-    grants = {wire_text(row["agent"]): row["access"] for row in archive.data["grants"]}
-    if grants.keys() - known:
-        raise RelayError("not_allowed", "archive grant names a principal unavailable on this host")
     try:
         binding = bind_repository(config.resolve_repository(archive.project))
         for worker in archive.workers:
             spec = worker.spec
-            access = grants.get(worker.worker_id, archive.data["project"]["default_access"])
             if spec is None:
-                if access != "none":
-                    raise ValueError("retired identity cannot receive Board access")
                 continue
             if spec.grants.send_peers - known:
                 raise RelayError("not_allowed", "archive peer grant names an unavailable principal")
-            if (spec.grants.board_read, spec.grants.board_write) != (
-                access in {"read", "write"},
-                access == "write",
-            ):
-                raise ValueError("worker and Board grants disagree")
-            config.resolve_profile(spec)
+            config.resolve_profile(spec, zone=archive.project.zone)
             resolve_resources(ResourceRequest(spec, config.guide_roots, config.skill_roots, True))
     except (ManagedConfigError, WorkspaceError, ResourceError, ValueError) as exc:
         raise RelayError("invalid_args", "archive has an invalid local mapping or grant") from exc
@@ -1060,12 +1080,11 @@ def restore_board(
         slug = archive.project.slug
         project = archive.data["project"]
         db.execute(
-            "INSERT INTO projects(name,title,default_access,archived,created_at)"
-            " VALUES (?,?,?,?,?)",
+            "INSERT INTO projects(name,title,zone,archived,created_at) VALUES (?,?,?,?,?)",
             (
                 slug,
                 project["title"],
-                project["default_access"],
+                archive.project.zone,
                 project["archived"],
                 project["created_at"],
             ),
@@ -1079,17 +1098,13 @@ def restore_board(
             (slug, json.dumps(archive.data["git"], separators=(",", ":"))),
         )
         _insert_workers(db, slug, archive.workers)
-        db.executemany(
-            "INSERT INTO grants(project,agent,access) VALUES (?,?,?)",
-            ((slug, *_values(row, _GRANT_FIELDS)) for row in archive.data["grants"]),
-        )
         for row in archive.data["tickets"]:
             clean = {**row, "state": "open"} if row["state"] == "in_progress" else row
             db.execute(
                 "INSERT INTO tasks(project,id,n,title,body,acceptance,state,priority,creator,"
-                " designated_worker,version,created_at,updated_at,archived)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (slug, *_values(clean, _TICKET_FIELDS)),
+                " designated_worker,version,created_at,updated_at,archived,links)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (slug, *_values(clean, _TICKET_FIELDS), _stored_item_links(clean)),
             )
         db.executemany(
             "INSERT INTO task_deps(task,depends_on) VALUES (?,?)",
@@ -1113,8 +1128,18 @@ def restore_notes(
         if restore.applied(db):
             return
         db.executemany(
-            "INSERT INTO notes(project,id,author,kind,title,body,created_at)"
-            " VALUES (?,?,?,?,?,?,?)",
-            ((archive.project.slug, *_values(row, _NOTE_FIELDS)) for row in archive.data["notes"]),
+            "INSERT INTO notes(project,id,author,kind,title,body,created_at,links)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (
+                (archive.project.slug, *_values(row, _NOTE_FIELDS), _stored_item_links(row))
+                for row in archive.data["notes"]
+            ),
         )
+        # Keep dangling references from binding to a new note after restore.
+        highest_target = max(
+            (link["id"] for link in _item_links(archive.data) if link["kind"] == "note"),
+            default=0,
+        )
+        if highest_target:
+            reserve_note_ids(db, highest_target)
         restore.record(db)

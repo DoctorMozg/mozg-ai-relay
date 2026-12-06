@@ -1,12 +1,7 @@
 """Real managed team release check.
 
-Run with `uv run make live-managed` and an absolute MZ_RELAY_LIVE_MANAGED_PROFILES
-TOML path. For each of claude, codex, pi, and opencode, supply a
-[profiles.<harness>] table with executable, provider, model, account, and optionally
-environment (variable names only). Claude and OpenCode use account="env",
-Codex uses its scoped absolute CODEX_HOME, and Pi uses the exact provider ID.
-Use exact model IDs (OpenCode uses provider/model). Credentials stay with the
-native account or in the explicitly scoped environment.
+Run `make live-managed` with MANAGED_CONFIG set to a dedicated managed.toml
+and EXPECTED_CODEX_PROVIDER set to the expected native Codex provider ID.
 """
 
 from __future__ import annotations
@@ -114,8 +109,6 @@ def worker(harness: Harness, skill: str | None = None) -> dict[str, object]:
         "profile_id": harness.value,
         "role": "reviewer" if reviewer else "implementer",
         "grants": {
-            "board_read": True,
-            "board_write": True,
             "actions": ["review", "note"] if reviewer else ["claim", "update", "note"],
         },
         "skills": [
@@ -127,7 +120,13 @@ def worker(harness: Harness, skill: str | None = None) -> dict[str, object]:
 
 def launch(mcp: McpProc, project: str, specs: list[dict[str, object]]) -> None:
     created = control(
-        mcp, "create", slug=project, title=project, repo_alias="local", operation_id=new_id()
+        mcp,
+        "create",
+        slug=project,
+        title=project,
+        repo_alias="local",
+        zone="personal",
+        operation_id=new_id(),
     )
     saved = control(
         mcp,
@@ -238,7 +237,7 @@ def observe_policy(rig: LiveRelay, ref: AttemptRef, harness: Harness) -> dict[st
             "expected_revision": authorized["revision"],
         }
         return {
-            "board_write": expect_policy_error(
+            "board_post": expect_policy_error(
                 lambda: client.call(
                     "ext_call", {"token": token, "tool": "board_post", "args": post}
                 ),
@@ -426,13 +425,6 @@ def post(rig: LiveRelay, mcp: McpProc, title: str) -> str:
 def work_ticket(rig: LiveRelay, attempts: Mapping[Harness, dict[str, object]]) -> Report:
     author, puller, reviewer = (
         attempt_ref(attempts[harness]) for harness in (Harness.CLAUDE, Harness.PI, Harness.CODEX)
-    )
-    rig.call(
-        "ext_human",
-        ext="board",
-        action="set_access",
-        operator_credential=rig.operator,
-        args={"project": PROJECT, "agent": "alice", "access": "write"},
     )
     with rig.mcp() as mcp:
         ticket = post(rig, mcp, "Designated ticket")
@@ -801,10 +793,16 @@ def reconnect(rig: LiveRelay, providers: Mapping[Harness, dict[str, object]], ma
 
 
 def test_real_managed_mixed_team_release(
-    relay_home: Path, tmp_path: Path, record_managed_release: Callable[[object], None]
+    relay_home: Path,
+    tmp_path: Path,
+    record_managed_release: Callable[[object], None],
+    request: pytest.FixtureRequest,
 ) -> None:
     try:
-        profiles = live_profiles()
+        profiles = live_profiles(
+            request.config.getoption("--managed-config"),
+            request.config.getoption("--expected-codex-provider"),
+        )
     except ValueError as exc:
         pytest.fail(str(exc), pytrace=False)
     challenges = {harness: secrets.token_hex(16) for harness in Harness}

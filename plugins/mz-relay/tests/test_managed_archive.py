@@ -132,6 +132,7 @@ def create_project(client: RelayClient, slug: str = PROJECT) -> None:
         slug=slug,
         title="Portable team",
         repo_alias="local",
+        zone="personal",
         operation_id=f"create-{slug}",
     )
 
@@ -197,13 +198,16 @@ def sql_rows(files: ManagedFiles, store: str, statement: str) -> list[tuple[obje
 
 def board_and_notes_state(files: ManagedFiles) -> dict[str, list[tuple[object, ...]]]:
     return {
+        "projects": sql_rows(
+            files,
+            "board",
+            "SELECT name,title,zone,archived,created_at FROM projects ORDER BY rowid",
+        ),
         **{
             table: sql_rows(files, "board", f"SELECT * FROM {table} ORDER BY rowid")
             for table in (
-                "projects",
                 "managed_projects",
                 "managed_workers",
-                "grants",
                 "tasks",
                 "task_deps",
                 "task_events",
@@ -317,7 +321,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
     head = git(destination.files.repo, "rev-parse", "HEAD")
     state = Snapshot("mzr-fixture", f"{PROJECT}-1", 1, head, "f" * len(head))
     archive = {
-        "version": 1,
+        "version": 2,
         "project": {
             "slug": PROJECT,
             "title": "Portable team",
@@ -325,13 +329,9 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
             "revision": 1,
             "archived": 0,
             "created_at": 1,
-            "default_access": "none",
+            "zone": "personal",
         },
         "workers": [{"worker_id": state.worker, **worker_specs((Harness.OPENCODE,))[0]}],
-        "grants": [
-            {"agent": "alice", "access": "write"},
-            {"agent": state.worker, "access": "write"},
-        ],
         "tickets": [
             {
                 "id": state.ticket,
@@ -344,6 +344,7 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
                 "version": 1,
                 "created_at": 1,
                 "updated_at": 1,
+                "archived": 0,
             }
         ],
         "dependencies": [],
@@ -379,6 +380,52 @@ def portable(destination: OfflineRuntime) -> tuple[Snapshot, str]:
         },
     }
     return state, seal(archive)
+
+
+def test_project_zone_is_part_of_the_current_archive_schema(
+    portable: tuple[Snapshot, str],
+) -> None:
+    _, content = portable
+    parsed = archive_data.decode_archive(base64.b64decode(content))
+    assert parsed.data["project"]["zone"] == "personal"
+    assert "grants" not in parsed.data
+
+
+def test_item_links_survive_restore_and_export(
+    portable: tuple[Snapshot, str], destination: OfflineRuntime
+) -> None:
+    state, content = portable
+    source = read_archive(content)
+    (ticket,) = rows(source, "tickets")
+    (note,) = rows(source, "notes")
+    removed_note = 10
+    ticket["links"] = [
+        {"kind": "note", "id": state.note},
+        {"kind": "note", "id": removed_note},
+        {"kind": "file", "path": TRACKED, "line": 1, "revision": state.head},
+    ]
+    note["links"] = [
+        {"kind": "ticket", "id": state.ticket},
+        {"kind": "url", "url": "https://example.com/review", "label": "Review"},
+    ]
+    source["tickets"], source["notes"] = [ticket], [note]
+    with destination.daemon(), destination.files.client() as client:
+        restore(client, seal(source))
+        result = human(client, "notes_add", project=PROJECT, title="New note", body="After restore")
+        assert result["id"] == removed_note + 1
+        exported = read_archive(download(client, export_id(human(client, "export", **ARGS))))
+        assert rows(exported, "tickets") == [ticket]
+        assert rows(exported, "notes")[0] == note
+
+
+def test_archive_does_not_admit_external_board_targets(portable: tuple[Snapshot, str]) -> None:
+    _, content = portable
+    source = read_archive(content)
+    (ticket,) = rows(source, "tickets")
+    ticket["links"] = [{"kind": "ticket", "id": "other-1"}]
+    source["tickets"] = [ticket]
+    with pytest.raises(RelayError, match="invalid portable project archive"):
+        archive_data.decode_archive(base64.b64decode(seal(source)))
 
 
 def restore(client: RelayClient, content: str, operation: str = RESTORE_OP) -> dict[str, object]:
@@ -476,16 +523,15 @@ def assert_restored(client: RelayClient, snapshot: Snapshot) -> None:
         assert attempt["native_session_id"] is None
 
 
-def assert_restored_grants(files: ManagedFiles, snapshot: Snapshot) -> None:
-    grants = sql_rows(files, "board", "SELECT agent, access FROM grants WHERE project='team'")
-    assert set(grants) == {("alice", "write"), (snapshot.worker, "write")}
+def assert_restored_zone_and_actions(files: ManagedFiles, snapshot: Snapshot) -> None:
+    assert sql_rows(files, "board", "SELECT zone FROM projects WHERE name='team'") == [
+        ("personal",)
+    ]
     records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
     worker = records.worker(snapshot.worker)
     assert worker is not None
     assert worker.spec is not None
     assert worker.spec.grants == GrantSet(
-        board_read=True,
-        board_write=True,
         actions=frozenset({WorkerAction.CLAIM, WorkerAction.UPDATE, WorkerAction.NOTE}),
     )
 
@@ -535,7 +581,7 @@ def test_checkpoint_and_export_mcp_respect_current_grants(
             exported = call(mcp, "project_export", **export_args)
             artifact = export_id(exported)
             assert "archive" not in exported
-            assert read_archive(download(client, artifact))["version"] == 1
+            assert read_archive(download(client, artifact))["version"] == 2
             action_args = (
                 ("save", ARGS),
                 ("export", {**ARGS, "operation_id": "operator-export"}),
@@ -561,7 +607,7 @@ def test_checkpoint_persists_each_saved_board_and_notes_view(managed_files: Mana
         first_ticket = post(files)
         human(client, "notes_add", project=PROJECT, title="First", body="Before save")
         first = human(client, "save", **ARGS)
-        second_ticket = post(files, grant=False)
+        second_ticket = post(files)
         human(client, "notes_add", project=PROJECT, title="Second", body="After first save")
         second_args = {**ARGS, "operation_id": "later-save"}
         second = human(client, "save", **second_args)
@@ -607,7 +653,16 @@ def test_restore_preserves_records_refs_and_checkout(
             restore(client, seal(altered))
         assert conflict.value.code == "conflict"
         assert_restored(client, snapshot)
-        assert_restored_grants(files, snapshot)
+        assert_restored_zone_and_actions(files, snapshot)
+        with files.client("mcp") as outsider:
+            token = register(outsider, files, "carol")
+            for tool, args in (
+                ("board_get", {"id": snapshot.ticket}),
+                ("notes_search", {"project": PROJECT}),
+            ):
+                with pytest.raises(RelayError) as denied:
+                    outsider.call("ext_call", {"token": token, "tool": tool, "args": args})
+                assert denied.value.code == "not_found"
         unresolved = rows(restored, "unresolved_refs")
         assert {entry["commit"] for entry in unresolved} == {snapshot.missing_commit}
         (available,) = [
@@ -616,8 +671,7 @@ def test_restore_preserves_records_refs_and_checkout(
         restored_ref = wire_text(available["restored_ref"])
         assert restored_ref.startswith("refs/mz-relay/")
         assert git(files.repo, "rev-parse", restored_ref) == snapshot.head
-        # This uses the restored Board grant through the same authenticated posting path.
-        assert post(files, grant=False) != snapshot.ticket
+        assert post(files) != snapshot.ticket
         assert sql_rows(files, "board", "SELECT assignee, lease_until, attempt_id FROM tasks") == [
             (None, None, None),
             (None, None, None),
@@ -663,7 +717,8 @@ def test_export_excludes_host_data_but_keeps_diagnostics(
     ]
     _, content = export_source(managed_files)
     data = read_archive(content)
-    assert data["version"] == 1
+    assert data["version"] == 2
+    assert wire_object(data["project"])["zone"] == "personal"
     git_state = wire_object(data["git"])
     assert git_state["head"] == source_state.head
     assert git_state["dirty"] is True
@@ -844,6 +899,7 @@ def test_download_refuses_a_damaged_stored_archive(
             slug=PROJECT,
             title=title,
             repo_alias="local",
+            zone="personal",
             operation_id="create-team",
         )
         artifact = export_id(human(client, "export", **ARGS))
@@ -1064,12 +1120,11 @@ def assert_archive_progress(
     state = board_and_notes_state(files)
     artifacts = archive_files(files)
     project = wire_object(read_archive(content)["project"])
-    fields = ("slug", "title", "default_access", "archived", "created_at")
+    fields = ("slug", "title", "zone", "archived", "created_at")
     assert state["projects"] == ([tuple(project[key] for key in fields)] if effects >= 2 else [])
     for table, count in (
         ("managed_projects", 1),
         ("managed_workers", 1),
-        ("grants", 2),
         ("tasks", 1),
         ("task_events", 1),
     ):
@@ -1291,7 +1346,9 @@ def test_restore_hides_partial_project_from_managed_board_and_notes_reads(
         ("stale_alias", "invalid_args"),
         ("stale_profile", "invalid_args"),
         ("revoked_principal", "not_allowed"),
-        ("invalid_grant", "invalid_args"),
+        ("legacy_grant", "invalid_args"),
+        ("missing_zone", "invalid_args"),
+        ("wrong_zone_worker", "invalid_args"),
         ("project_collision", "conflict"),
         ("note_collision", "conflict"),
     ],
@@ -1316,36 +1373,25 @@ def test_restore_rejects_invalid_archive_before_publishing(
             content = "%%%not-base64"
         elif problem == "malformed_json":
             content = base64.b64encode(b'{"version": 1,').decode("ascii")
-        elif problem == "invalid_grant":
+        elif problem in {"missing_zone", "wrong_zone_worker"}:
             data = read_archive(content)
-            grants = rows(data, "grants")
-            (grant,) = [row for row in grants if row["agent"] == "alice"]
-            assert grant["access"] == "write"
-            grant["access"] = "owner"
-            data["grants"] = grants
+            project = wire_object(data["project"])
+            if problem == "missing_zone":
+                project.pop("zone")
+            else:
+                project["zone"] = "company-a"
+            data["project"] = project
+            content = seal(data)
+        elif problem == "legacy_grant":
+            data = read_archive(content)
+            data["grants"] = []
             content = seal(data)
         elif problem in {"unknown_version", "unknown_resource", "revoked_principal", "invalid_ref"}:
             data = read_archive(content)
             if problem == "revoked_principal":
-                create_project(client, "control")
-                legacy(
-                    client, "board", "set_access", project="control", agent="carol", access="read"
-                )
-                with files.client("mcp") as reader:
-                    token = register(reader, files, "carol")
-                    reader.call(
-                        "ext_call",
-                        {"token": token, "tool": "board_list", "args": {"project": "control"}},
-                    )
-                data["grants"] = [*rows(data, "grants"), {"agent": "carol", "access": "read"}]
-                roster = files.paths.roster.read_text()
-                assert "[agents.carol]" in roster
-                files.paths.roster.write_text(
-                    roster.partition("[agents.carol]")[0]
-                    + "[extensions]\n"
-                    + roster.partition("[extensions]\n")[2]
-                )
-                expected = ["control"]
+                (worker,) = rows(data, "workers")
+                worker["grants"] = {**wire_object(worker["grants"]), "send_peers": ["missing"]}
+                data["workers"] = [worker]
             elif problem == "unknown_resource":
                 data["files"] = [{"path": "../../operator.key"}]
             elif problem == "invalid_ref":
@@ -1353,7 +1399,7 @@ def test_restore_rejects_invalid_archive_before_publishing(
                 refs["refs"] = [{"name": "refs/heads/../operator.key", "commit": snapshot.head}]
                 data["git"] = refs
             else:
-                data["version"] = 2
+                data["version"] = 1
             content = seal(data)
         elif problem == "project_collision":
             create_project(client)
@@ -1442,8 +1488,6 @@ def test_archive_refuses_cross_project_board_dependency(managed_files: ManagedFi
     with OfflineRuntime(files).daemon(), files.client() as operator, files.client("mcp") as agent:
         create_project(operator)
         create_project(operator, "prerequisites")
-        for project in (PROJECT, "prerequisites"):
-            legacy(operator, "board", "set_access", project=project, agent="alice", access="write")
         token = register(agent, files, "alice")
         prereq = agent.call(
             "ext_call",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import pytest
 from managed_live_rig import (
     LiveRelay,
     expect_policy_error,
+    live_profiles,
     probe_unsupported_profile,
     require_ack_order,
     require_native_observations,
@@ -28,6 +30,70 @@ from mz_relay.roster import Harness, Label, ToolMode
 
 ROOT = Path(__file__).resolve().parents[3]
 HARNESSES = ("claude", "codex", "pi", "opencode")
+
+
+@pytest.fixture
+def release_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    executable = Path(sys.executable).resolve()
+    path = tmp_path / "managed.toml"
+    profiles = [
+        f"""[profiles.{harness}-release]
+harness = "{harness}"
+executable = {json.dumps(str(executable))}
+account = "{"openrouter" if harness == "pi" else "env"}"
+model = "{"anthropic/fixture" if harness == "opencode" else "fixture"}"
+label = "personal"
+zone = "personal"
+tools = "full"
+scope = "workspace"
+environment = ["RELEASE_FIXTURE_KEY"]
+"""
+        for harness in HARNESSES
+    ]
+    path.write_text(
+        f"executable_roots = [{json.dumps(str(executable.parent))}]\n" + "\n".join(profiles)
+    )
+    path.chmod(0o600)
+    monkeypatch.setenv("RELEASE_FIXTURE_KEY", "fixture")
+    return path
+
+
+def test_live_profiles_read_managed_toml(release_config: Path) -> None:
+    profiles = live_profiles(str(release_config), "openai")
+    assert {key.value: profile.provider for key, profile in profiles.items()} == {
+        "claude": "anthropic",
+        "codex": "openai",
+        "pi": "openrouter",
+        "opencode": "anthropic",
+    }
+    assert profiles[Harness.CODEX].fields["environment"] == ["RELEASE_FIXTURE_KEY"]
+    assert profiles[Harness.CODEX].fields["model"] == "fixture"
+
+
+def test_live_profiles_reject_mismatched_harness(release_config: Path) -> None:
+    text = release_config.read_text().replace('harness = "pi"', 'harness = "codex"')
+    release_config.write_text(text)
+    with pytest.raises(ValueError, match="requires exactly one"):
+        live_profiles(str(release_config), "openai")
+
+
+def test_live_profiles_require_expected_codex_provider(release_config: Path) -> None:
+    with pytest.raises(ValueError, match="--expected-codex-provider"):
+        live_profiles(str(release_config), "")
+
+
+def test_live_profiles_reject_config_readable_by_other_users(release_config: Path) -> None:
+    release_config.chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only regular file"):
+        live_profiles(str(release_config), "openai")
+
+
+def test_live_profiles_reject_missing_environment(
+    release_config: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("RELEASE_FIXTURE_KEY")
+    with pytest.raises(ValueError, match="unavailable or invalid scoped environment"):
+        live_profiles(str(release_config), "openai")
 
 
 class MessageEvent(TypedDict):
@@ -592,6 +658,27 @@ def run_offline(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_live_make_target_forwards_managed_config_and_provider(tmp_path: Path) -> None:
+    config = tmp_path / "release config" / "managed.toml"
+    pytest_project(
+        tmp_path,
+        "import pytest\n"
+        "@pytest.mark.live_managed\n"
+        "def test_options(request):\n"
+        f"    assert request.config.getoption('--managed-config') == {str(config)!r}\n"
+        "    assert request.config.getoption('--expected-codex-provider') == 'openai'\n",
+    )
+    result = run_offline(
+        tmp_path,
+        "make",
+        "live-managed",
+        f"MANAGED_CONFIG={config}",
+        "EXPECTED_CODEX_PROVIDER=openai",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+
+
 def test_default_pytest_deselects_managed_live_tests(tmp_path: Path) -> None:
     test = pytest_project(
         tmp_path,
@@ -770,6 +857,7 @@ def test_native_profile_rejection_is_observed_without_launch(harness: Harness) -
         frozenset(),
         ToolMode.FULL,
         ProfileScope.WORKSPACE,
+        zone="personal",
     )
     ref = AttemptRef("mzr-offline", new_id())
     observed = probe_unsupported_profile(profile, ref)

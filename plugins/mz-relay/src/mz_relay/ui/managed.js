@@ -1,9 +1,9 @@
+import { AgentCard } from "./agents.js";
 import { html, useEffect, useLayoutEffect, useRef, useState } from "./preact-htm.module.js";
 import { createManagedControls, ManagedActions } from "./managed_controls.js";
 import { StatusValue } from "./status.js";
-import { usageForAttempt, useWorkerUsage, WorkerUsage } from "./usage.js";
+import { usageForAttempt, useWorkerUsage } from "./usage.js";
 import { BOARD_COLUMNS } from "./view.js";
-import { WorkReport } from "./work.js";
 
 const ACTIVITY_REFRESH_MS = 5000;
 
@@ -437,7 +437,7 @@ function DispatchTrace({ messages, tickets, workers, openTicket }) {
   const [selectedId, select] = useState(null);
   const message = messages.find(({ id }) => id === selectedId) ?? messages[0];
   const ticket = tickets.find(({ id }) => id === message.ticketId);
-  const workerNames = new Map(workers.map((worker) => [worker.worker_id, worker.slot_key]));
+  const workerNames = new Map(workers.map((worker) => [worker.worker_id, worker.display_name ?? worker.slot_key]));
   const workerName = (id) => workerNames.get(id) ?? id;
   return html`
     <section class="managed-activity-group" aria-labelledby="managed-dispatch-heading">
@@ -514,7 +514,7 @@ function Activity({ data, openTicket }) {
     </section>`;
 }
 
-function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, work, usage }) {
+function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, work, usage, onOpenAgent }) {
   const activeTickets = new Map();
   for (const ticket of data.tickets) {
     if (ticket.state === "done" || ticket.state === "cancelled") continue;
@@ -532,36 +532,29 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, wo
           const latest = worker.activity.at(-1);
           const report = work?.reports.get(worker.worker_id);
           const online = work?.presence.get(worker.worker_id) ?? report?.online;
-          const presence = online == null ? worker.presence : online ? "online" : "offline";
+          const agent = {
+            id: worker.worker_id, display_name: worker.display_name ?? worker.slot_key ?? worker.worker_id,
+            harness: worker.harness, role: worker.role, process_state: worker.process, job: worker.job,
+            online: online ?? (worker.presence == null ? null : worker.presence === "online"),
+          };
           return html`
-          <li key=${worker.worker_id}>
-            <div class="managed-activity-row">
-              <strong>${worker.slot_key ?? worker.worker_id}</strong>
-              <span class="managed-harness">${worker.harness}</span>
-            </div>
+          <${AgentCard} key=${worker.worker_id} agent=${agent} work=${work} onOpen=${onOpenAgent}
+            usage=${usageForAttempt(usage.get(worker.worker_id), worker)}>
             ${ticket && html`<p class="managed-job-preview managed-job-ticket">
               ${openTicket ? html`<button class="link managed-ticket" onClick=${() => openTicket(ticket.id)}>${ticket.title}</button>` : ticket.title}
               <${StatusValue} status=${ticket.state} kind="ticket" />
             </p>`}
             ${latest && html`<p class="managed-job-preview"><span class="muted">${latest.tool ? "Last tool" : "Last event"}</span> <code>${latest.tool ?? latest.kind}</code></p>`}
-            <dl class="managed-facts">
-              <div><dt>Process</dt><dd><${StatusValue} status=${worker.process} kind="worker" /></dd></div>
-              <div><dt>Presence</dt><dd><${StatusValue} status=${presence} kind="worker" /></dd></div>
-              <div><dt>Job</dt><dd><${StatusValue} status=${worker.job} kind="worker" /></dd></div>
-            </dl>
-            <${WorkerUsage} usage=${usageForAttempt(usage.get(worker.worker_id), worker)}
-              online=${presence === "online"} />
-            <${WorkReport} report=${report} online=${online} now=${work?.now} />
-            <details class="managed-agent-details">
+            ${!onOpenAgent && html`<details class="managed-agent-details">
               <summary>Worker details</summary>
               <p>${worker.role}</p>
               <code>${worker.worker_id}</code>
               ${worker.workspace && html`<p>Workspace <code>${worker.workspace}</code></p>`}
-            </details>
+            </details>`}
             ${onRestart && ["lost", "exited"].includes(worker.process) && html`
               <button type="button" class="managed-restart" disabled=${actionsPending}
                 onClick=${() => onRestart(worker.worker_id)}>Restart worker</button>`}
-          </li>`;
+          <//>`;
         })}
       </ul>
       ${state.snapshot.next_cursor && html`
@@ -570,7 +563,7 @@ function Team({ data, state, loadMore, openTicket, onRestart, actionsPending, wo
     </section>`;
 }
 
-function BoardContext({ tickets, openBoard, openTicket }) {
+function BoardContext({ tickets, openBoard, openTicket, agentLabel = (id) => id }) {
   return html`
     <section class="panel managed-board">
       <h2>Board context</h2>
@@ -580,7 +573,7 @@ function BoardContext({ tickets, openBoard, openTicket }) {
             ${openTicket ? html`<button class="link managed-ticket" onClick=${() => openTicket(ticket.id)}>${ticket.title}</button>` : html`<strong>${ticket.title}</strong>`}
             <${StatusValue} status=${ticket.state} kind="ticket" />
           </div>
-          <p class="muted"><code>${ticket.id}</code>${ticket.assignee && html` · ${ticket.assignee}`}</p>
+          <p class="muted"><code>${ticket.id}</code>${ticket.assignee && html` · ${agentLabel(ticket.assignee)}`}</p>
         </li>`)}</ul>` : html`<p class="muted">No tickets in this project.</p>`}
       ${openBoard && html`<button onClick=${openBoard}>Open Board</button>`}
     </section>`;
@@ -619,7 +612,7 @@ function watchActivity(dashboard) {
 }
 
 // App shares its controller. Standalone consumers can provide the same API and action slot.
-export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions, relayOverview, work }) {
+export function ManagedView({ api, controller, onProjectChange, onOpenBoard, renderActions, relayOverview, work, onOpenAgent, agentDirectory, agentLabel }) {
   const [dashboard] = useState(() => controller ?? createManagedDashboard({ api }));
   const controls = renderActions ? null : dashboard.actionControls;
   const [actionState, setActionState] = useState(() => controls?.getState());
@@ -662,6 +655,11 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
   }, [state.projectId, onProjectChange]);
   const { projectId, snapshot, status } = state;
   const data = snapshot && projectActivity(snapshot);
+  if (data && agentDirectory) {
+    data.workers = data.workers.map((worker) => ({
+      ...worker, display_name: agentDirectory.get(worker.worker_id)?.display_name ?? worker.display_name,
+    }));
+  }
   const usage = useWorkerUsage(dashboard.actionApi, data?.workers ?? []);
   const canManage = state.catalogLoaded;
   const openTicket = onOpenBoard && ((ticketId) => onOpenBoard(projectId, ticketId));
@@ -671,6 +669,7 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
         <section class="managed-project" aria-label="Project overview">
           <div class="managed-toolbar">
             ${data && html`<h2>${snapshot.title ?? projectId}</h2>`}
+            ${data && html`<span>Trust zone <code>${snapshot.zone}</code></span>`}
             ${state.projects.length > 0 && html`
               <label>Project
                 <select ref=${picker} aria-label="Project" value=${projectId ?? ""} onChange=${(event) => dashboard.selectProject(event.target.value)}>
@@ -700,18 +699,16 @@ export function ManagedView({ api, controller, onProjectChange, onOpenBoard, ren
       ${status === "empty" && html`<p class="panel">No managed projects yet.</p>`}
       ${(status === "idle" || status === "loading") && html`<p class="panel muted" role="status">Loading ${projectId ? "project" : "projects"}…</p>`}
       ${(data || canManage) && html`
-        <div class="managed-grid" ref=${grid}>
-          <div class="managed-primary">
-            ${data && html`<${Activity} key=${projectId} data=${data} openTicket=${openTicket} />`}
-            ${controls && canManage && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
-              state=${actionState} projectId=${projectId} snapshot=${snapshot}
+        <div class="managed-work" ref=${grid}>
+          ${controls && canManage && html`<${ManagedActions} api=${dashboard.actionApi} controls=${controls}
+              state=${actionState} projectId=${projectId} snapshot=${snapshot} agentLabel=${agentLabel} onOpenTicket=${onOpenBoard}
               loading=${!snapshot && (status === "idle" || status === "loading")} />`}
-          </div>
-          ${data && html`<div class="managed-context" key=${projectId}>
+          ${data && html`<div class="managed-grid" key=${projectId}>
+            <${Activity} data=${data} openTicket=${openTicket} />
             <${Team} data=${data} state=${state} work=${work} usage=${usage}
-              loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket}
+              loadMore=${dashboard.loadMoreWorkers} openTicket=${openTicket} onOpenAgent=${onOpenAgent}
               onRestart=${controls?.prepareRestart} actionsPending=${actionState?.pending} />
-            <${BoardContext} tickets=${data.tickets} openTicket=${openTicket}
+            <${BoardContext} tickets=${data.tickets} openTicket=${openTicket} agentLabel=${agentLabel}
               openBoard=${onOpenBoard && (() => onOpenBoard(projectId))} />
           </div>`}
         </div>`}

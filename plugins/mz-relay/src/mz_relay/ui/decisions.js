@@ -85,7 +85,7 @@ export function useDecisionInbox(api, tick) {
   return { rows: [...rows.values()], receipts, readState, refresh, retain, resolve, dismiss };
 }
 
-function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
+function DecisionRequest({ row, api, onOpenBoard, retain, resolve, label }) {
   const [denying, setDenying] = useState(false);
   const [answer, setAnswer] = useState("");
   const [reason, setReason] = useState("");
@@ -171,7 +171,7 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
     <li class="decision-request">
       <h3 class="decision-question">${row.question}</h3>
       <p class="muted decision-meta">
-        Requested by <strong>${row.requester}</strong> ·
+        Requested by <strong>${label(row.requester)}</strong> ·
         ${onOpenBoard
           ? html`<button type="button" class="link" onClick=${() => onOpenBoard(row.project, row.ticket)}>${row.ticket}</button>`
           : html`<code>${row.ticket}</code>`}
@@ -180,7 +180,7 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
         <div class="decision-meta decision-dispatch">
           <div><span class="muted">Action</span> <code>${row.dispatch.action}</code> ·
             <span class="muted">Project</span> <code>${row.project}</code></div>
-          <div><span class="muted">Worker</span> <code>${row.dispatch.worker_id}</code>
+          <div><span class="muted">Worker</span> <strong>${label(row.dispatch.worker_id)}</strong>
             ${row.dispatch.attempt_id && html` ·
               <span class="muted">Attempt</span> <code>${row.dispatch.attempt_id}</code>`}</div>
           ${row.dispatch.action === "static_reservation" && html`
@@ -229,7 +229,7 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve }) {
     </li>`;
 }
 
-export function DecisionRequests({ inbox, api, onOpenBoard }) {
+export function DecisionRequests({ inbox, api, onOpenBoard, label = (id) => id }) {
   const { rows, receipts, readState, refresh, retain, resolve, dismiss } = inbox;
   return html`
     ${readState.loading && html`<p class="muted" role="status">Loading decision requests…</p>`}
@@ -250,7 +250,7 @@ export function DecisionRequests({ inbox, api, onOpenBoard }) {
       <ul class="decision-requests">
         ${rows.map((row) => html`
           <${DecisionRequest} key=${row.id} row=${row} api=${api} onOpenBoard=${onOpenBoard}
-            retain=${retain} resolve=${resolve} />`)}
+            retain=${retain} resolve=${resolve} label=${label} />`)}
       </ul>`}
   `;
 }

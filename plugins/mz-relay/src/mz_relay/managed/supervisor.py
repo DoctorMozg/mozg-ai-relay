@@ -215,14 +215,19 @@ class ManagedSupervisor:
         self, project: str, *, after: str | None = None, limit: int = STATUS_PAGE_LIMIT
     ) -> tuple[AttemptStatus, ...]:
         return tuple(
-            replace(
-                row,
-                ready=self._ready(row),
-                presence=PresenceState.ONLINE
-                if self.deps.online(row.attempt.ref)
-                else PresenceState.OFFLINE,
-            )
-            for row in self.attempts.status(project, after=after, limit=limit)
+            map(self._observed_status, self.attempts.status(project, after=after, limit=limit))
+        )
+
+    def worker_status(self, project: str, revision: int, ref: AttemptRef) -> AttemptStatus:
+        return self._observed_status(self.attempts.exact(project, revision, ref))
+
+    def _observed_status(self, row: AttemptStatus) -> AttemptStatus:
+        return replace(
+            row,
+            ready=self._ready(row),
+            presence=PresenceState.ONLINE
+            if self.deps.online(row.attempt.ref)
+            else PresenceState.OFFLINE,
         )
 
     def ready_for_handoff(self, project: str, revision: int, ref: AttemptRef) -> bool:
@@ -322,10 +327,11 @@ class ManagedSupervisor:
                 raise RelayError("conflict", "managed worker is no longer desired")
             spec = worker.spec
             repository = config.resolve_repository(desired.spec)
-            profile = config.resolve_profile(spec)
+            profile = config.resolve_profile(spec, zone=desired.spec.zone)
             executable_stat = profile.executable.stat()
             path = repository
             if spec.workspace.mode is WorkspaceMode.WORKTREE:
+                self.deps.worktree_root.mkdir(mode=0o700, exist_ok=True)
                 path = self.deps.worktree_root / f"{ref.worker_id}.{ref.attempt_id}"
             prepared = replace(
                 row,

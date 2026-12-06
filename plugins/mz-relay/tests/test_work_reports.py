@@ -8,8 +8,6 @@ from contextlib import closing
 import pytest
 from mz_relay.clock import iso_utc
 from mz_relay.errors import RelayError
-from mz_relay.ext.board_admin import write_grant
-from mz_relay.ext.board_data import transaction
 from mz_relay.identity import ManagedIdentity
 from mz_relay.store import Store
 from relay_rig import ServiceRig
@@ -38,7 +36,8 @@ def test_replacement_survives_reopen_and_reports_server_time(rig: ServiceRig) ->
     }
     assert current == {"report": expected}
     assert rig.call(agent, "work_get", token=token) == current
-    assert rig.call(operator, "work_list") == {"reports": [expected]}
+    proof = rig.project_operator()
+    assert rig.call(operator, "work_list", operator_credential=proof) == {"reports": [expected]}
 
     rig.service.connection_closed(agent)
     with closing(Store(rig.paths.db)) as reopened:
@@ -46,14 +45,16 @@ def test_replacement_survives_reopen_and_reports_server_time(rig: ServiceRig) ->
         assert report is not None
         assert report.summary == "Checking the plan"
         assert report.updated_at == rig.clock.now()
-    assert rig.call(operator, "work_list") == {"reports": [{**expected, "online": False}]}
+    assert rig.call(operator, "work_list", operator_credential=proof) == {
+        "reports": [{**expected, "online": False}]
+    }
 
 
-def test_project_read_access_rechecked_and_unscoped_reports_stay_private(b: BoardRig) -> None:
+def test_project_zone_limits_sharing_and_unscoped_reports_stay_private(b: BoardRig) -> None:
     rig = b.rig
     alice, alice_token = rig.connect("alice")
     bob, bob_token = rig.connect("bob")
-    b.human("set_access", project="web", agent="bob", access="read")
+    carol, carol_token = rig.connect("carol")
 
     rig.call(alice, "work_report", token=alice_token, summary="Private planning")
     hidden = rig.call(bob, "work_get", token=bob_token, agent="alice")
@@ -62,14 +63,9 @@ def test_project_read_access_rechecked_and_unscoped_reports_stay_private(b: Boar
 
     report = rig.call(alice, "work_report", token=alice_token, summary="Testing", project="web")
     assert rig.call(bob, "work_get", token=bob_token, agent="alice") == report
-    b.human("set_access", project="web", agent="bob", access="none")
-    assert rig.call(bob, "work_get", token=bob_token, agent="alice") == hidden
+    assert rig.call(carol, "work_get", token=carol_token, agent="alice") == hidden
     with pytest.raises(RelayError, match="not found"):
-        rig.call(bob, "work_report", token=bob_token, summary="Testing", project="web")
-
-    b.human("set_access", project="web", agent="bob", access="read")
-    b.human("set_access", project="web", agent="alice", access="none")
-    assert rig.call(bob, "work_get", token=bob_token, agent="alice") == hidden
+        rig.call(carol, "work_report", token=carol_token, summary="Testing", project="web")
 
 
 def test_version_three_store_gains_report_storage_without_losing_existing_data(
@@ -82,6 +78,55 @@ def test_version_three_store_gains_report_storage_without_losing_existing_data(
     with closing(Store(rig.paths.db)) as migrated:
         assert migrated.registration(token) is not None
         assert migrated.work_report("alice") is None
+
+
+def test_work_report_is_private_to_the_zone_it_was_written_in(rig: ServiceRig) -> None:
+    conn, token = rig.connect("alice")
+    rig.call(conn, "work_report", token=token, summary="Work from the old zone")
+    roster = rig.roster_path.read_text()
+    rig.write_roster(roster.replace('zone = "personal"', 'zone = "company-a"', 1))
+    rig.service.connection_closed(conn)
+
+    conn, token = rig.connect("alice")
+    assert rig.call(conn, "work_get", token=token) == {"report": None}
+    operator = rig.hello(client="cli")
+    proof = rig.project_operator()
+    [old] = rig.call(operator, "work_list", operator_credential=proof)["reports"]
+    assert old["summary"] == "Work from the old zone"
+
+    replacement = rig.call(conn, "work_report", token=token, summary="Work in the new zone")
+    assert rig.call(conn, "work_get", token=token) == replacement
+    stored = rig.store.work_report("alice")
+    assert stored is not None
+    assert stored.zone == "company-a"
+
+
+def test_version_seven_reports_remain_operator_only_after_upgrade(rig: ServiceRig) -> None:
+    conn, token = rig.connect("alice")
+    with closing(sqlite3.connect(rig.paths.db)) as db, db:
+        db.execute("DROP TABLE work_reports")
+        db.execute(
+            "CREATE TABLE work_reports("
+            "agent TEXT PRIMARY KEY, summary TEXT NOT NULL, project TEXT, reference TEXT, "
+            "attempt_id TEXT, updated_at REAL NOT NULL)"
+        )
+        db.execute(
+            "INSERT INTO work_reports VALUES ('alice', 'Old report', NULL, NULL, NULL, ?)",
+            (rig.clock.now(),),
+        )
+        db.execute("UPDATE meta SET value = '7' WHERE key = 'schema_version'")
+
+    with closing(Store(rig.paths.db)) as upgraded:
+        legacy = upgraded.work_report("alice")
+        assert legacy is not None
+        assert legacy.summary == "Old report"
+        assert legacy.zone is None
+
+    assert rig.call(conn, "work_get", token=token) == {"report": None}
+    operator = rig.hello(client="cli")
+    view = rig.call(operator, "work_list", operator_credential=rig.project_operator())
+    [report] = view["reports"]
+    assert report["summary"] == "Old report"
 
 
 @pytest.mark.parametrize(
@@ -156,9 +201,6 @@ def test_managed_scope_and_attempt_fence(managed_rig: tuple[ServiceRig, ManagedI
     assert report["project"] == "first"
     assert rig.call(other_conn, "work_get", token=other_token, agent=worker) == {"report": None}
     alice, alice_token = rig.connect("alice")
-    assert rig.call(alice, "work_get", token=alice_token, agent=worker) == {"report": None}
-    with identity.records.connect() as db, transaction(db):
-        write_grant(db, "first", "alice", "read", now=rig.clock.now())
     assert rig.call(alice, "work_get", token=alice_token, agent=worker) == {"report": report}
 
     new_conn = rig.hello()
@@ -171,7 +213,7 @@ def test_managed_scope_and_attempt_fence(managed_rig: tuple[ServiceRig, ManagedI
     }
 
 
-def test_managed_report_sharing_ends_on_board_revocation(
+def test_managed_report_sharing_ends_when_the_reader_changes_zone(
     managed_rig: tuple[ServiceRig, ManagedIdentity],
 ) -> None:
     rig, identity = managed_rig
@@ -179,17 +221,19 @@ def test_managed_report_sharing_ends_on_board_revocation(
     conn = rig.hello()
     token = register(rig, conn, launch(identity, worker, rig.home))
     reader, reader_token = rig.connect("alice")
-    with identity.records.connect() as db, transaction(db):
-        write_grant(db, "first", "alice", "read", now=rig.clock.now())
 
     report = rig.call(conn, "work_report", token=token, summary="Checking the build")
     assert rig.call(reader, "work_get", token=reader_token, agent=worker) == report
 
-    with identity.records.connect() as db, transaction(db):
-        write_grant(db, "first", worker, "none", now=rig.clock.now())
-
+    roster = rig.roster_path.read_text()
+    rig.write_roster(roster.replace('zone = "personal"', 'zone = "company-a"', 1))
+    with pytest.raises(RelayError, match="different zone"):
+        rig.call(reader, "work_get", token=reader_token, agent=worker)
+    reader, reader_token = rig.connect("alice")
     assert rig.call(reader, "work_get", token=reader_token, agent=worker) == {"report": None}
     replacement = rig.call(conn, "work_report", token=token, summary="Waiting on review")
     assert rig.call(reader, "work_get", token=reader_token, agent=worker) == {"report": None}
     assert rig.call(conn, "work_get", token=token) == replacement
-    assert rig.call(rig.hello(client="cli"), "work_list") == {"reports": [replacement["report"]]}
+    assert rig.call(
+        rig.hello(client="cli"), "work_list", operator_credential=rig.project_operator()
+    ) == {"reports": [replacement["report"]]}

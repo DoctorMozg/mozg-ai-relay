@@ -232,16 +232,33 @@ def render_from_user(env: Envelope) -> str:
     return "\n".join(lines)
 
 
+PLANNER_NOTICE_PROMPT = (
+    "Call the Relay MCP tool board_planner_notices now to read pending changes. "
+    "Use the tool name shown in your catalog, including its Relay prefix if present. "
+    "Inspect each ticket with board_get. "
+    "For tickets in review, use project_status or peers to find an eligible independent reviewer, "
+    "then call board_planner_review with the ticket ID, notice version, and reviewer ID. "
+    "Acknowledge handled notices with board_planner_ack. If available, also read and acknowledge "
+    "pending ticket watcher notices with board_watcher_notices and board_watcher_ack."
+)
+
+
 def render_text(env: Envelope, roster: Roster) -> str:
     """The delivered text: the user's frame for the user, the peer frame for roster agents."""
     if env.source == USER_NAME:
         return render_from_user(env)
     if env.source == BOARD_SIGNAL_SOURCE:
-        action = (
-            "Read pending changes with board_planner_notices."
-            if env.body.startswith("planner-notice:")
-            else "Read the exact reservation with board_reservation using the operation ID above."
-        )
+        if env.body.startswith("planner-notice:"):
+            action = PLANNER_NOTICE_PROMPT
+        elif env.body.startswith("watcher-notice:"):
+            action = (
+                "Read pending ticket updates with board_watcher_notices. "
+                "Open each ticket with board_get and acknowledge with board_watcher_ack."
+            )
+        else:
+            action = (
+                "Read the exact reservation with board_reservation using the operation ID above."
+            )
         return (
             f"{HEADER_PREFIX}{BOARD_SIGNAL_SOURCE} (Relay Board service) to {env.to}.\n"
             f"{header_nonce(env)}\n"

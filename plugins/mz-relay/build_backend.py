@@ -90,6 +90,8 @@ def build_wheel(
     stem = f"{project['name'].replace('-', '_')}-{project['version']}"
     dist_info = f"{stem}.dist-info"
     name = f"{stem}-{TAG}.whl"
+    license_files = ("LICENSE", "LICENSE-MIT")
+    license_metadata = "".join(f"License-File: {path}\n" for path in license_files)
     metadata = (
         "Metadata-Version: 2.4\n"
         f"Name: {project['name']}\n"
@@ -97,7 +99,7 @@ def build_wheel(
         f"Summary: {project['description']}\n"
         f"Requires-Python: {project['requires-python']}\n"
         f"License-Expression: {project['license']}\n"
-        "License-File: LICENSE\n\n"
+        f"{license_metadata}\n"
     )
     entry_points = "[console_scripts]\n" + "".join(
         f"{command} = {entry}\n" for command, entry in project["scripts"].items()
@@ -120,7 +122,9 @@ def build_wheel(
         wheel.add(
             f"{NATIVE}/bin/_mz_relay_shim", (ROOT / "bin/mz-relay").read_bytes(), executable=True
         )
-        wheel.add(f"{dist_info}/licenses/LICENSE", (ROOT.parents[1] / "LICENSE").read_bytes())
+        for path_name in license_files:
+            license_path = ROOT.parents[1] / path_name
+            wheel.add(f"{dist_info}/licenses/{path_name}", license_path.read_bytes())
         wheel.add(f"{dist_info}/METADATA", metadata.encode())
         wheel.add(f"{dist_info}/entry_points.txt", entry_points.encode())
         wheel.add(f"{dist_info}/WHEEL", wheel_metadata.encode())

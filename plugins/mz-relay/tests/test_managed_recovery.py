@@ -113,11 +113,16 @@ def runtime(managed_rig: tuple[ServiceRig, ManagedIdentity]) -> Runtime:
     def workspace(request: WorkspaceRequest) -> PreparedWorkspace:
         return PreparedWorkspace(request.repository, request.repository, "base", None)
 
+    def set_credential(ref: AttemptRef, proof: str) -> None:
+        client = keeper(ref)
+        request = client.read_launch(client.directory)
+        identity.set_credential(ref, proof, zone=request.profile.zone)
+
     deps = SupervisorDeps(
         config=config,
         worktree_root=rig.home / "worktrees",
         keeper=keeper,
-        set_credential=identity.set_credential,
+        set_credential=set_credential,
         mcp_epoch=epochs.get,
         authorize_restart=lambda approval: approval.receipt_id == "approved-1",
         notify=lambda project: notified.append(attempts.status(project)[0].job),

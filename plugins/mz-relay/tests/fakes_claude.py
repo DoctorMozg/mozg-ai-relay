@@ -77,6 +77,7 @@ def claude_agent(
 [agents.{name}]
 harness = "claude"
 label = "{label}"
+zone = "personal"
 role = "reviewer"
 description = "Reviews changes in a Claude session."
 claude_config_dir = "{config_dir}"
@@ -96,6 +97,7 @@ def claude_roster(config_dir: Path, *, tools: str = "full", twin: bool = False) 
 [agents.sender]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Builds and asks cc for reviews."
 """

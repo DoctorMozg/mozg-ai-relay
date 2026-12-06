@@ -31,6 +31,7 @@ READER = """
 [agents.dave]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reads the board, changes nothing."
 tools = "read_only"

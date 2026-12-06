@@ -6,20 +6,23 @@ import { setImmediate } from "node:timers/promises";
 // Defer the new module import until execution so discovery works on the test-only tree.
 const controlsModule = () => import("../../src/mz_relay/ui/managed_controls.js");
 const action = (name) => `/api/managed/${name}`;
-const snapshot = (project_id, revision, attempts = []) => ({ project_id, revision, attempts });
+const snapshot = (project_id, revision, attempts = []) => ({
+  project_id, revision, attempts, zone: "personal",
+});
 const refused = (code, message, status) => Object.assign(new Error(message), { code, status });
 
 const repositories = [{ alias: "work", path: "/fixture/private/repo" }];
 const profiles = [
-  { id: "review-local", harness: "codex", model: "fixture", label: "personal", scope: "read_only" },
-  { id: "build-local", harness: "opencode", model: "fixture", label: "personal", scope: "workspace" },
+  { id: "review-local", harness: "codex", model: "fixture", label: "personal", zone: "personal", scope: "read_only" },
+  { id: "build-local", harness: "opencode", model: "fixture", label: "personal", zone: "personal", scope: "workspace" },
+  { id: "other-review", harness: "codex", model: "fixture", label: "corporate", zone: "work", scope: "read_only" },
 ];
 const reviewer = {
   slot_key: "reviewer",
   harness: "codex",
   profile_id: "review-local",
   role: "Review the fix",
-  grants: { board_read: true, board_write: true, actions: ["review"], send_peers: ["alice"] },
+  grants: { actions: ["review"], send_peers: ["alice"] },
   workspace: { mode: "worktree", base_ref: "refs/heads/main" },
   guides: ["review.md"],
   skills: [{ skill_id: "review", mode: "request", required: false }],
@@ -88,8 +91,10 @@ test("sends only authorized aliases and the complete saved worker setup", async 
   await noRequest(controls.create({ slug: "new-team", title: "New team", repo_alias: repositories[0].path }));
   await noRequest(controls.saveTeam([{ ...reviewer, profile_id: "unlisted" }]));
   await noRequest(controls.saveTeam([{ ...reviewer, profile_id: "build-local" }]));
+  await noRequest(controls.saveTeam([{ ...reviewer, profile_id: "other-review" }]));
 
-  const title = { slug: "new-team", title: "New team", repo_alias: "work" };
+  const title = { slug: "new-team", title: "New team", repo_alias: "work", zone: "personal" };
+  await noRequest(controls.create({ ...title, zone: "" }));
   const creating = controls.create(title);
   (await request("create", { ...title, operation_id: "operation-1" })).resolve({
     project_id: title.slug, revision: 0,
@@ -398,18 +403,19 @@ test("keeps checkpoint, portable download and restore receipts separate and repl
     .resolve({ project_id: "atlas", revision: 7, checkpoint_id: "checkpoint-b" });
   await nextCheckpoint;
   const manifest = {
-    version: 1,
+    version: 2,
     project: {
       slug: "atlas", revision: 7, title: "\uFEFF", repo_alias: "work",
-      created_at: 1, archived: 0, default_access: "none",
+      created_at: 1, archived: 0, zone: "personal",
     },
-    workers: [], grants: [], tickets: [], dependencies: [], reports: [], notes: [], sessions: [],
+    workers: [], tickets: [], dependencies: [], reports: [], notes: [], sessions: [],
     git: { head: "a".repeat(40), head_ref: null, dirty: true, untracked: true, truncated: false, refs: [] },
   };
   const invalidArchives = [
     [{ ...manifest, notes: [{}] }, manifest],
     [manifest, null],
-    [{ ...manifest, version: 2 }],
+    [{ ...manifest, version: 1 }],
+    [{ ...manifest, project: { ...manifest.project, zone: "" } }],
     [{ ...manifest, project: { ...manifest.project, slug: "harbor" } }],
     [{ ...manifest, project: { ...manifest.project, revision: 6 } }],
   ];

@@ -55,8 +55,14 @@ class HarnessProfile:
     tools: ToolMode
     scope: ProfileScope
     keep_alive_s: float = DEFAULT_KEEP_ALIVE_S
+    zone: str = field(kw_only=True)
+    local: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.zone, str) or not NAME_RE.fullmatch(self.zone):
+            raise ValueError("zone must be a relay name")
+        if not isinstance(self.local, bool):
+            raise ValueError("local must be a boolean")
         if isinstance(self.keep_alive_s, bool) or not (0 < self.keep_alive_s <= sys.float_info.max):
             raise ValueError("keep_alive_s must be positive and finite")
 
@@ -67,8 +73,9 @@ class ControlSelection:
 
     action: ControlAction
     project: str
-    repo_alias: str | None
+    repo_alias: str
     profile_ids: frozenset[str] = frozenset()
+    zone: str = field(kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -76,15 +83,7 @@ class ControlSelection:
             or not isinstance(self.profile_ids, frozenset)
             or not all(
                 isinstance(value, str) and NAME_RE.fullmatch(value)
-                for value in (self.project, *self.profile_ids)
-            )
-            or (
-                self.repo_alias is None
-                and (self.action is not ControlAction.SET_ACCESS or self.profile_ids)
-            )
-            or (
-                self.repo_alias is not None
-                and (not isinstance(self.repo_alias, str) or not NAME_RE.fullmatch(self.repo_alias))
+                for value in (self.project, self.repo_alias, self.zone, *self.profile_ids)
             )
         ):
             raise ValueError("invalid managed control selection")
@@ -127,12 +126,14 @@ class ManagedConfig:
         _require_available(repo, executable=False)
         return repo
 
-    def resolve_profile(self, worker: WorkerSpec) -> HarnessProfile:
+    def resolve_profile(self, worker: WorkerSpec, *, zone: str) -> HarnessProfile:
         profile = self.profiles.get(worker.profile_id)
         if profile is None:
             raise ManagedConfigError("unknown local harness profile")
         if profile.harness is not worker.harness:
             raise ManagedConfigError("profile harness does not match worker harness")
+        if profile.zone != zone:
+            raise ManagedConfigError("profile zone does not match project zone")
         _require_available(profile.executable, executable=True)
         if not any(profile.executable.is_relative_to(root) for root in self.executable_roots):
             raise ManagedConfigError("profile executable must be under an executable root")
@@ -145,7 +146,7 @@ class ManagedConfig:
             authority is not None
             and authority.digest is not None
             and selection.action in authority.actions
-            and (selection.repo_alias is None or selection.repo_alias in authority.repositories)
+            and selection.repo_alias in authority.repositories
             and selection.profile_ids <= authority.profiles
             and authority.allows_project(selection.project)
         )
@@ -203,7 +204,7 @@ class ManagedConfig:
             return frozenset()
         if authority.repositories:
             return authority.actions
-        return authority.actions & {ControlAction.SET_ACCESS}
+        return frozenset()
 
     def authenticates_orchestrator(self, principal: str, proof: str) -> bool:
         """Check identity without granting a project action."""
@@ -229,7 +230,12 @@ class ManagedConfig:
     ) -> ManagedConfig | None:
         """Return the current authorized snapshot for a service-authenticated static agent."""
         agent = static_roster.agents.get(registration.name)
-        if not registration.online or agent is None or agent.harness is not registration.harness:
+        if (
+            not registration.online
+            or agent is None
+            or agent.harness is not registration.harness
+            or agent.zone != selection.zone
+        ):
             return None
         current = load_managed_config(self._paths)
         if (
@@ -377,7 +383,8 @@ class _ConfigParser:
         table = self.table(
             raw,
             "profiles",
-            "harness executable account model label environment tools scope keep_alive_s",
+            "harness executable account model label zone local "
+            "environment tools scope keep_alive_s",
         )
         executable = self.canonical(table.get("executable"), "executable")
         environment = frozenset(self.names(table.get("environment", []), "environment"))
@@ -394,6 +401,12 @@ class _ConfigParser:
             or not (0 < keep_alive <= sys.float_info.max)
         ):
             raise ManagedConfigError("keep_alive_s must be positive and finite")
+        zone = self.string(table.get("zone"), "zone")
+        if not NAME_RE.fullmatch(zone):
+            raise ManagedConfigError("zone must be a relay name")
+        local = table.get("local", False)
+        if not isinstance(local, bool):
+            raise ManagedConfigError("local must be a boolean")
         return HarnessProfile(
             id=id_,
             harness=self.choice(table.get("harness"), "harness", Harness),
@@ -405,6 +418,8 @@ class _ConfigParser:
             tools=self.choice(table.get("tools"), "tools", ToolMode),
             scope=self.choice(table.get("scope"), "scope", ProfileScope),
             keep_alive_s=keep_alive,
+            zone=zone,
+            local=local,
         )
 
     def authority(self, raw: object, known_profiles: Set[str], known_repos: Set[str]) -> _Authority:

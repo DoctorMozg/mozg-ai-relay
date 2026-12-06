@@ -14,7 +14,7 @@ PW_HOME = Path("/home/u")
 
 def agent(name: str, harness: str, extra: str = "") -> str:
     return (
-        f'[agents.{name}]\nharness = "{harness}"\nlabel = "personal"\n'
+        f'[agents.{name}]\nharness = "{harness}"\nlabel = "personal"\nzone = "personal"\n'
         f'role = "{name}-role"\ndescription = "{name} does things"\n{extra}'
     )
 

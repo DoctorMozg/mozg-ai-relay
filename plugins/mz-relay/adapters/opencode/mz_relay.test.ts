@@ -1,6 +1,6 @@
 // OpenCode plugin core: one export, the config hook's MCP and peer-agent entries, the socket and dispose.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import { join } from "node:path";
@@ -8,11 +8,11 @@ import { describe, test } from "node:test";
 
 import { FakeRelayd } from "../testing/fake_relayd.ts";
 import { type OcConfig, type OcPlugin, OcRig } from "../testing/fake_opencode.ts";
-import { type RigOptions, runDirLinkedTo, TEST_TIMEOUT, useRig } from "../testing/rig.ts";
+import { AdapterRig, type RigOptions, runDirLinkedTo, TEST_TIMEOUT, useRig } from "../testing/rig.ts";
 import { delay, exchange, socketAccepts, waitUntil } from "../testing/support.ts";
 import * as adapter from "./mz_relay.ts";
 
-const startRig = useRig((opts?: RigOptions) => OcRig.start(adapter.MzRelayPlugin as unknown as OcPlugin, opts));
+const startRig = useRig((opts?: RigOptions) => OcRig.start(adapter.default.server as OcPlugin, opts));
 const BIN = "/opt/mz-relay/bin/mz-relay";
 const INSTALLED = { bin: BIN, version: "0.1.0" };
 // sun_path holds 107 bytes plus the trailing NUL.
@@ -29,9 +29,10 @@ describe("module shape", () => {
     assert.equal(source.split("\n")[0], "// mz-relay adapter for OpenCode");
   });
 
-  test("the module has exactly one export, the MzRelayPlugin function", () => {
-    assert.deepEqual(Object.keys(adapter), ["MzRelayPlugin"]);
-    assert.equal(typeof adapter.MzRelayPlugin, "function");
+  test("the module exports one plugin with V1 and V2 entry points", () => {
+    assert.deepEqual(Object.keys(adapter), ["default"]);
+    assert.equal(typeof adapter.default.server, "function");
+    assert.equal(typeof adapter.default.setup, "function");
   });
 });
 
@@ -135,6 +136,44 @@ describe("pull-only registration when the socket cannot listen", () => {
     const register = await r.fakeRelayd.waitFor("register");
     assert.equal("delivery" in register.args, false);
   });
+});
+
+test("a private planner capability goes to Relay registration", TEST_TIMEOUT, async () => {
+  const r = await startRig({
+    setup: (home) => {
+      const proof = join(home.home, "planner.key");
+      writeFileSync(proof, "planner-proof\n", { mode: 0o600 });
+      return { MZ_RELAY_ORCHESTRATOR_AUTH_FILE: proof };
+    },
+  });
+  await r.chat("planner-session");
+  const registration = await r.fakeRelayd.waitFor("register");
+  assert.equal(registration.args.orchestrator_credential, "planner-proof");
+  assert.ok(!r.home.readLog("oc").includes("planner-proof"));
+});
+
+test("V2 pushes into the configured native session", TEST_TIMEOUT, async () => {
+  const r = new AdapterRig("oc");
+  const sessionID = "ses_exact";
+  const prompts: unknown[] = [];
+  let dispose: (() => Promise<void>) | undefined;
+  try {
+    await r.prepare({ env: { MZ_RELAY_OPENCODE_SESSION: sessionID } }, { MZ_RELAY_NAME: "helper" });
+    dispose = await adapter.default.setup({
+      location: { directory: process.cwd() },
+      session: {
+        get: async () => ({ id: sessionID, location: { directory: process.cwd() } }),
+        prompt: async (input: unknown) => { prompts.push(input); },
+      },
+    });
+    await r.fakeRelayd.waitFor("register");
+    const result = await exchange(r.socket, { op: "deliver", id: "board", text: "Check Board notices", gate: "full" });
+    assert.deepEqual(result, { ack: "board", state: "delivered" });
+    assert.deepEqual(prompts, [{ sessionID, text: "Check Board notices", delivery: "queue" }]);
+  } finally {
+    await dispose?.();
+    await r.stop();
+  }
 });
 
 describe("never throws into OpenCode", () => {

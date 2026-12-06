@@ -1,4 +1,8 @@
-.managed {
+.managed,
+.managed-work {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -11,10 +15,10 @@
 }
 
 .managed-project {
-  margin-bottom: 12px;
-  padding: 14px 16px;
+  padding: 15px;
   background: var(--panel);
-  border-radius: var(--surface-radius);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
 }
 
 .managed-toolbar h2 {
@@ -118,29 +122,27 @@
 
 .managed-grid {
   display: grid;
-  grid-template-columns: minmax(0, 2.05fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
   align-items: start;
-  gap: 12px;
+  gap: 16px;
 }
 
-.managed-grid:not(:has(.managed-context)) {
+.managed-grid:not(:has(.managed-context, .managed-team)) {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.managed-primary {
-  display: grid;
-  gap: 12px;
-  min-width: 0;
+.managed-grid > .managed-board {
+  grid-column: 1 / -1;
+}
+
+.managed-work .managed-grid {
+  align-items: stretch;
 }
 
 .managed-context {
   display: grid;
-  gap: 12px;
+  gap: 16px;
   min-width: 0;
-}
-
-.dashboard-setup {
-  margin-block-end: 12px;
 }
 
 .dashboard-projects button {
@@ -289,6 +291,7 @@
 
 .managed-board > ul {
   display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -361,6 +364,13 @@
   font-size: 12px;
 }
 
+.managed-team .work-report > p:first-child {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
 .managed-agent-details {
   margin-top: 5px;
   color: var(--muted);
@@ -376,7 +386,7 @@
   }
 }
 
-@media (max-width: 960px) {
+@container app-content (max-width: 920px) {
   .managed-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -423,16 +433,20 @@
 }
 
 .managed-actions {
-  margin-bottom: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  padding: 11px 15px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
 }
 
-@media (min-width: 800px) {
+@container app-content (min-width: 800px) {
   .managed-actions {
-    grid-template-columns: max-content minmax(0, 1fr);
-    align-items: start;
+    grid-template-columns: minmax(0, 1fr) auto;
   }
-
-  .managed-actions > :not(.managed-action-row, .managed-archive) {
+  .managed-actions > :not(.managed-action-row, .managed-archive),
+  .managed-actions:has(.managed-archive[open]) > .managed-archive {
     grid-column: 1 / -1;
   }
 }
@@ -573,11 +587,13 @@
   width: 100%;
   min-height: 40px;
   padding: 6px;
+  border-block-start: 2px solid transparent;
   overflow-wrap: anywhere;
 }
 
-.dispatch-row[aria-pressed="true"] {
-  background: color-mix(in srgb, var(--signal) 16%, var(--panel));
+.dispatch-layout .dispatch-row[aria-pressed="true"] {
+  border-block-start-color: var(--signal);
+  background: color-mix(in srgb, var(--signal) 8%, var(--panel));
 }
 
 .dispatch-row:hover {

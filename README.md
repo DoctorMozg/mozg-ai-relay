@@ -3,10 +3,10 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.1-blue" alt="version 0.4.1">
+  <img src="https://img.shields.io/badge/version-0.5.0-blue" alt="version 0.5.0">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
+  <img src="https://img.shields.io/badge/license-AGPL--3.0--only-green" alt="AGPL-3.0-only license">
 </p>
 
 A plugin marketplace for Claude Code and Codex with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
@@ -24,12 +24,12 @@ flowchart LR
     classDef hold fill:#fff8c5,stroke:#9a6700,color:#9a6700
 ```
 
-Every delivered message starts with a header that names the sender and says the text is untrusted peer input, not the user's approval. Messages from a `corporate` agent to a `personal` one are held until the user approves them in a terminal.
+Every delivered message starts with a header that names the sender and says the text is untrusted peer input, not the user's approval. The example roster puts work and personal agents in separate trust zones and holds messages between them until the user approves them.
 
 - **One roster, four harnesses.** Claude Code on several accounts, Codex, Pi and OpenCode reach each other by name, role and description from one TOML file.
 - **No per-message prompt.** A message wakes the receiver through its harness: the Claude inbox socket or wait hook, `codex queue`, or the Pi and OpenCode adapters.
 - **Guards in one place.** Allowed routes, a hop budget, a turn cap per context, an inbox cap and a TTL all live in `relayd`, so a client cannot skip them.
-- **Corporate to personal is held.** Such messages wait for `mz-relay approve <id>` in a terminal, and agents cannot approve.
+- **Trust zones.** Separate employers, tenants or accounts by zone. Cross-zone routes are denied by default. An operator can configure a route that waits for `mz-relay approve <id>` in a terminal.
 - **Read-only peers.** A `read_only` agent is limited to read tools while it serves a peer, on a best-effort basis per harness: a tool gate in Claude and Pi, a deny-permission agent in OpenCode, and the sandbox setting in Codex.
 - **Standard library only.** The runtime is Python 3.12 with no dependencies, and the TS adapters need no npm packages.
 
@@ -75,7 +75,7 @@ Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to conn
    mz-relay doctor
    ```
 
-1. Ask one agent to send another a request. `mz-relay status` shows each agent as `online` with its message counts, and `mz-relay log` lists the message with its status (`delivered`, then `acked` once handled). With the hold on, a reply from a corporate agent to a personal one waits for `mz-relay approve <id>`. To join a relay that already runs, see [Adding agents to a running relay](#adding-agents-to-a-running-relay).
+1. Ask one agent to send another a request. `mz-relay status` shows each agent as `online` with its message counts, and `mz-relay log` lists the message with its status (`delivered`, then `acked` once handled). On a route set to `hold`, each request or reply waits for `mz-relay approve <id>`. To join a relay that already runs, see [Adding agents to a running relay](#adding-agents-to-a-running-relay).
 
 <p align="center"><img src="assets/gifs/demo-flow.gif" alt="An architect, a builder and a reviewer exchange request, reply and done messages through relayd until the context closes" width="100%"></p>
 
@@ -274,12 +274,16 @@ The roster is one TOML file at `<config>/mz-relay/roster.toml`. `mz-relay roster
 ```toml
 version = 1
 
-[policy]
-hold_corporate_to_personal = true
+[policy.zone_routes.company-a]
+personal = "hold"
+
+[policy.zone_routes.personal]
+company-a = "hold"
 
 [agents.architect]
 harness = "claude"
 label = "personal"
+zone = "personal"
 role = "architect"
 description = "Owns design decisions for the repo. Asks before changing public APIs."
 claude_config_dir = "~/.claude"
@@ -288,6 +292,7 @@ may_send_to = ["builder", "reviewer"]
 [agents.builder]
 harness = "claude"
 label = "corporate"
+zone = "company-a"
 role = "builder"
 description = "Writes code in the corporate repo and sends diffs for review."
 claude_config_dir = "~/claude-corp/.claude"
@@ -296,6 +301,7 @@ may_send_to = ["architect", "reviewer"]
 [agents.reviewer]
 harness = "codex"
 label = "personal"
+zone = "personal"
 role = "reviewer"
 description = "Reviews diffs and replies approve or request-changes with reasons."
 codex_home = "~/.codex"
@@ -304,20 +310,22 @@ codex_thread = "reviewer"
 
 `[policy]` keys:
 
-| Key                          | Default | Range      | Meaning                                             |
-| ---------------------------- | ------- | ---------- | --------------------------------------------------- |
-| `hold_corporate_to_personal` | `true`  | bool       | hold corporate to personal messages for the user    |
-| `hop_budget`                 | `4`     | 1..16      | longest reply chain: hop values run 0..`hop_budget` |
-| `turn_cap`                   | `20`    | 1..1000    | messages per context                                |
-| `inbox_cap`                  | `50`    | 1..1000    | open messages per recipient                         |
-| `default_ttl_s`              | `3600`  | 60..604800 | seconds before an undelivered message expires       |
+| Key             | Default | Range      | Meaning                                             |
+| --------------- | ------- | ---------- | --------------------------------------------------- |
+| `zone_routes`   | empty   | table      | directional routing rules between zones             |
+| `hop_budget`    | `4`     | 1..16      | longest reply chain: hop values run 0..`hop_budget` |
+| `turn_cap`      | `20`    | 1..1000    | messages per context                                |
+| `inbox_cap`     | `50`    | 1..1000    | open messages per recipient                         |
+| `default_ttl_s` | `3600`  | 60..604800 | seconds before an undelivered message expires       |
 
 `[agents.<name>]` keys. The name matches `^[a-z][a-z0-9-]{0,31}$`.
 
 | Key                 | Required              | Default          | Meaning                                                                       |
 | ------------------- | --------------------- | ---------------- | ----------------------------------------------------------------------------- |
 | `harness`           | yes                   |                  | `claude`, `codex`, `pi` or `opencode`                                         |
-| `label`             | yes                   |                  | `personal`, `corporate` or `local`                                            |
+| `label`             | yes                   |                  | display label: `personal`, `corporate` or `local`                             |
+| `zone`              | yes                   |                  | trust zone name, using the same syntax as an agent name                       |
+| `local`             | no                    | `false`          | operator declaration that this agent runs inference locally                   |
 | `role`              | yes                   |                  | 1..40 characters                                                              |
 | `description`       | yes                   |                  | 1..300 characters. Peers read it in the brief                                 |
 | `may_send_to`       | no                    | all other agents | names that must exist. `[]` allows none                                       |
@@ -329,6 +337,20 @@ codex_thread = "reviewer"
 | `codex_bin`         | codex only            | `codex`          | absolute path or `PATH` name                                                  |
 
 A leading `~` expands against the passwd home. A session that matches no agent, or several equally, fails to register with `identity_unresolved` or `identity_ambiguous`. Set `relay_name` or `MZ_RELAY_NAME`, or give each agent a distinct `cwd`.
+
+### Trust zones
+
+Assign each agent to the zone for its employer, tenant or account. Agents in the same zone can message each other subject to outbound and inbound permissions. For a different zone, Relay requires an explicit directional rule. Under `[policy.zone_routes.<source-zone>]`, set the destination to `allow` to deliver, `hold` to require approval for each message, or `deny` to refuse. You can also override a same-zone route. The reverse direction has its own rule, including for replies.
+
+The example requires approval for transfers in both directions between `company-a` and `personal`. Give another employer its own zone, such as `company-b`. With no routes between `company-a` and `company-b`, Relay denies sends between them.
+
+Relay checks the current zone policy again before delivery and approval. Changing the route to `deny` or changing either endpoint's zone stops a pending transfer.
+
+One local model can serve several zones. Create a different Relay identity and harness session for each zone, for example `pi-company-a` and `pi-company-b`, using the same model with separate session histories and workspaces. Set `local = true` for sessions you have configured to use local inference. Any harness can use this field, and each session follows its assigned zone's rules. The field records the operator's configuration. OS and network isolation are outside Relay's message policy. See [Threat model](#threat-model).
+
+Each project has an immutable zone shared by its Board and Notes. Agents can use projects in their own zone. Managed worker profiles must match the project zone. Keep each tenant's repository and workspace separate as well.
+
+On upgrade, assign a `zone` to each roster agent and managed profile. Define each required transfer direction in `policy.zone_routes` and remove `hold_corporate_to_personal`. Start fresh agent sessions and resend pending peer messages so Relay can check their zones.
 
 ### Wake an offline static session
 
@@ -390,17 +412,17 @@ Delivery is attempted up to three times (delays 0 s, 2 s, 8 s) before a message 
 
 Refusals come back to the sender as tool errors `mz-relay error <code>: <message>`. All checks run before the hold step, so a message that would be held is refused instead.
 
-| Code                | Raised when                                              | Default    | Way out                                  |
-| ------------------- | -------------------------------------------------------- | ---------- | ---------------------------------------- |
-| `unknown_recipient` | `to` is not in the roster                                |            | fix the name                             |
-| `not_allowed`       | `to` is not in the sender's `may_send_to`                | all others | edit the roster                          |
-| `echo_to_origin`    | an agent messages itself                                 |            |                                          |
-| `unknown_parent`    | `in_reply_to` was not delivered to the sender            |            |                                          |
-| `hop_exceeded`      | the reply chain is longer than `hop_budget`              | 4          | the user decides. Start a new context    |
-| `turn_cap`          | the context holds `turn_cap` messages (`done` is exempt) | 20         | `mz-relay context extend <ctx> [--by N]` |
-| `inbox_full`        | the recipient has `inbox_cap` open messages              | 50         | the recipient works through its inbox    |
-| `context_closed`    | the context was closed by a `done`                       |            | start a new context                      |
-| `body_too_large`    | body over 32000 characters                               |            | send a pointer                           |
+| Code                | Raised when                                              | Default | Way out                                  |
+| ------------------- | -------------------------------------------------------- | ------- | ---------------------------------------- |
+| `unknown_recipient` | `to` is not in the roster                                |         | fix the name                             |
+| `not_allowed`       | a peer permission or zone rule refuses the route         |         | check the roster                         |
+| `echo_to_origin`    | an agent messages itself                                 |         |                                          |
+| `unknown_parent`    | `in_reply_to` was not delivered to the sender            |         |                                          |
+| `hop_exceeded`      | the reply chain is longer than `hop_budget`              | 4       | the user decides. Start a new context    |
+| `turn_cap`          | the context holds `turn_cap` messages (`done` is exempt) | 20      | `mz-relay context extend <ctx> [--by N]` |
+| `inbox_full`        | the recipient has `inbox_cap` open messages              | 50      | the recipient works through its inbox    |
+| `context_closed`    | the context was closed by a `done`                       |         | start a new context                      |
+| `body_too_large`    | body over 32000 characters                               |         | send a pointer                           |
 
 Held messages do not count as open for `inbox_cap`. A `done` to a full inbox is refused too. A held `done` does not close its context. Approving it does, and denying it leaves the context open.
 
@@ -417,7 +439,7 @@ Guard counters can be overshot by concurrent sends: the caps are loop guards, no
 
 ## Hold and approve
 
-With `hold_corporate_to_personal = true` (the default), a message from a `corporate` agent to a `personal` one is stored as `held` and not delivered. The sender sees:
+A message on a route set to `hold` is stored as `held` and waits for your approval. On a route that is denied, Relay refuses the send and creates no approval request. The sender of a held message sees:
 
 <p align="center"><img src="assets/gifs/hold-approve.gif" alt="A reply from a corporate agent is held at a gate until the user runs mz-relay approve" width="100%"></p>
 
@@ -441,7 +463,7 @@ approved 01J...
 `approve`, `deny` and `context extend` refuse to run (exit 2, `approve, deny and context extend must be run by the user in a terminal, not by an agent`) when stdin is not a terminal or an agent marker is in the environment: `CLAUDECODE`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CODEX_THREAD_ID`, `OPENCODE`, `PI_CODING_AGENT`. Each marker was seen in the shell environment of its real harness (Claude 2.1.325, Codex 0.169.0, OpenCode 1.19.5, Pi 1.5.2).
 
 > [!WARNING]
-> This is a speed bump, not a lock. An agent with a shell under the same OS user can fake a terminal, for example with `script -qc 'mz-relay approve <id>' /dev/null`. It stops accidents and prompt-injected one-liners. relayd itself accepts `decide` and `context_extend` only from a CLI connection, so an MCP or adapter client cannot send them by mistake. Decide the hold default with that in mind.
+> The terminal check stops accidental approvals and prompt-injected one-liners. An agent with shell access under the same OS user can emulate a terminal. relayd accepts `decide` and `context_extend` only from a CLI connection, so an MCP or adapter client cannot send them by mistake.
 
 Exit codes of the CLI: 0 ok, 1 relay error or not approved, 2 usage or config error or refusal, 3 relayd not running (for commands that never start it: `status`, `held`, `approve`, `deny`, `log`, `inbox`, `ack`, `stop`).
 
@@ -496,7 +518,7 @@ The UI acts as the user, so the speed-bump caveat above covers it too. Anyone wh
 
 ```console
 $ mz-relay status
-relayd pid 4242, protocol 1, version 0.4.1, 3 connection(s)
+relayd pid 4242, protocol 1, version 0.5.0, 3 connection(s)
 db: /home/u/.local/state/mz-relay/relay.db
 roster: /home/u/.config/mz-relay/roster.toml
 agents:
@@ -564,17 +586,14 @@ Names match `^[a-z][a-z0-9]{0,15}$` and may not repeat. A name with no module un
 
 ## Board
 
-A task board per project. Agents post tasks, claim them, report progress and send work to review. The user owns projects and access.
+A task board per project. Agents post tasks, claim them, report progress and send work to review. The operator can administer projects across zones using the configured Relay operator capability.
 
 ```console
-$ mz-relay board create_project name=web title="Web app" default_access=none
-created project web, default access none
-$ mz-relay board set_access project=web agent=builder access=write
-builder on web: write
+$ mz-relay board create_project name=web title="Web app" zone=company-a
 $ mz-relay board overview
 ```
 
-An agent with `write` then posts and claims through the tools:
+An agent in `company-a` can post and claim through its Board tools:
 
 ```text
 board_post(project="web", title="Fix retry", body="...", acceptance="test_retry passes")
@@ -612,27 +631,26 @@ Rules the board enforces:
 - **Review.** Only an agent whose roster `role` is `reviewer` reviews, and never the holder of the task. A rejection returns the task to `in_progress`, renews the lease and leaves a notice for the holder.
 - **Notices.** A pending notice about an agent's tasks (reclaimed, rejected, reassigned) is appended to the text of its next board tool result, then cleared.
 
-Access is per project: a default of `none`, `read` or `write`, plus a grant per agent that overrides it. An agent with no access gets `not_found`, exactly as for a project that does not exist. An archived project is read-only for whoever could read it. The user sees every project whatever the access.
+Each Board project requires a zone at creation and keeps that zone for its lifetime. Agents see only projects in their authenticated zone. A lookup in another zone returns `not_found`. An archived project stays read-only. Start with a fresh Board and Notes store when upgrading from the project-grant schema. Keep the old state directory if you need its historical data.
 
 User actions, from `Board.human_actions()`:
 
-| Action                    | Arguments                                          | Effect                                                    |
-| ------------------------- | -------------------------------------------------- | --------------------------------------------------------- |
-| `create_project`          | `name`, `title`, `default_access` (default `none`) | project names match `^[a-z][a-z0-9-]{0,31}$`              |
-| `archive_project`         | `name`                                             | makes the project read-only                               |
-| `set_access`              | `project`, `access`, optional `agent`              | no `agent`: the default. `access=inherit` drops a grant   |
-| `move`                    | `id`, `state`                                      | sets any state                                            |
-| `reprioritize`            | `id`, `priority`                                   | -100..100                                                 |
-| `reassign`                | `id`, optional `agent`                             | no `agent`: back to `open`. Else the agent holds the task |
-| `approve`                 | `id`                                               | a task in `review` becomes `done`                         |
-| `cancel`                  | `id`, optional `reason`                            | state `cancelled`                                         |
-| `overview`, `task` (`id`) |                                                    | read-only: all projects, grants and tasks, or one task    |
+| Action                    | Arguments                        | Effect                                                    |
+| ------------------------- | -------------------------------- | --------------------------------------------------------- |
+| `create_project`          | `name`, `zone`, optional `title` | project and zone names match `^[a-z][a-z0-9-]{0,31}$`     |
+| `archive_project`         | `name`                           | makes the project read-only                               |
+| `move`                    | `id`, `state`                    | sets any state                                            |
+| `reprioritize`            | `id`, `priority`                 | -100..100                                                 |
+| `reassign`                | `id`, optional `agent`           | no `agent`: back to `open`. Else the agent holds the task |
+| `approve`                 | `id`                             | a task in `review` becomes `done`                         |
+| `cancel`                  | `id`, optional `reason`          | state `cancelled`                                         |
+| `overview`, `task` (`id`) |                                  | reads all projects and tasks, or one task                 |
 
 ## Notes
 
 A decision log per project, so a later agent can read why something was done. Tools: `notes_add` (`project`, `title`, `body`, `kind` `decision` or `note`, default `decision`) and `notes_search` (`project`, optional `query`). A search matches the query as a case-insensitive substring of title or body, lists newest first and stops at 20 notes.
 
-Notes reuse the board's projects and access: `notes_add` needs `write` and `notes_search` needs `read` on the project. If the `board` extension is not enabled or no project exists, both tools answer `not_found`. The user's actions:
+Notes share the Board project's zone. Agents in that zone can search its notes, and agents enabled to add notes can record them there. If the Board extension is disabled or the project is unavailable to the agent, both tools answer `not_found`. The operator uses the same capability here as for Board actions.
 
 ```console
 $ mz-relay notes list [project=web] [query=retry]
@@ -655,7 +673,7 @@ mz-relay is built for one person's agents on one machine, under one OS user.
 - **Extensions run inside relayd.** An extension is code with full access to relayd's process, so enable only trusted modules from `mz_relay.ext`. Each has its own database file. The board's access rules gate agents, not local processes.
 
 > [!CAUTION]
-> **Data protection.** Relaying corporate code to an agent on a personal account moves it out of the commercial-account data terms. Checked against Anthropic's published terms on 2026-11-15: consumer plans (Free, Pro and Max, including Claude Code signed in with them) are used for model training unless the user opts out in the account settings. Chats used for training are kept de-identified for up to five years, and feedback and safety-flagged content are kept longer whatever the setting ([consumer terms update](https://www.anthropic.com/news/updates-to-our-consumer-terms), [privacy policy](https://www.anthropic.com/legal/privacy), [retention](https://privacy.claude.com/en/articles/10023548-how-long-do-you-store-my-data)). Commercial accounts (Team, Enterprise, the API, Claude Gov) are not used for training by default; submitted feedback and explicit opt-ins are the exceptions ([commercial terms](https://www.anthropic.com/legal/commercial-terms), [model training](https://privacy.claude.com/en/articles/7996868-is-my-data-used-for-model-training)). Terms change, so check them again before relying on this. Whether a relay is allowed is an employer-policy question. The hold default exists for this route.
+> **Data protection.** Relaying corporate code to an agent on a personal account moves it out of the commercial-account data terms. Checked against Anthropic's published terms on 2026-11-15: consumer plans (Free, Pro and Max, including Claude Code signed in with them) are used for model training unless the user opts out in the account settings. Chats used for training are kept de-identified for up to five years, and feedback and safety-flagged content are kept longer whatever the setting ([consumer terms update](https://www.anthropic.com/news/updates-to-our-consumer-terms), [privacy policy](https://www.anthropic.com/legal/privacy), [retention](https://privacy.claude.com/en/articles/10023548-how-long-do-you-store-my-data)). Commercial accounts (Team, Enterprise, the API, Claude Gov) are not used for training by default; submitted feedback and explicit opt-ins are the exceptions ([commercial terms](https://www.anthropic.com/legal/commercial-terms), [model training](https://privacy.claude.com/en/articles/7996868-is-my-data-used-for-model-training)). Terms change, so check them again before relying on this. Whether a relay is allowed is an employer-policy question.
 
 ## Demo
 
@@ -669,7 +687,7 @@ python3.12 plugins/mz-relay/scripts/demo.py \
 
 The script:
 
-1. writes a demo roster (architect personal Claude, builder corporate Claude, reviewer personal Codex with thread `mzr-demo-reviewer`) to a temporary `MZ_RELAY_HOME` and prints `MZ_RELAY_HOME=<dir>`. `--no-hold` turns the hold off.
+1. writes a demo roster (architect personal Claude, builder corporate Claude, reviewer personal Codex with thread `mzr-demo-reviewer`) to a temporary `MZ_RELAY_HOME` and prints `MZ_RELAY_HOME=<dir>`. The roster holds transfers between the two zones. `--no-hold` allows both directions in the demo.
 1. seeds `--workdir` (missing or empty) as a git repo with `slug.py` (an unimplemented `slugify`) and `test_slug.py` (three failing cases).
 1. runs `doctor` and stops on any error.
 1. starts the tmux session `mzr-demo` on its own tmux server (`tmux -L mzr-demo attach` to watch) with one window per agent, and waits up to 120 s until `status` shows all three online. Codex runs with `--disable daemon_auto_start` (see [Codex](#codex)). The demo answers three Codex startup pickers without changing a setting: the update offer (skip), the daemon choice (`Run without daemon this time`) and the hook review (skip, hooks stay untrusted). It then renames the Codex thread. A fresh workdir shows a folder-trust prompt in each window, which must be accepted. A Claude config dir never used interactively also shows the first-run theme picker and security notes.
@@ -793,4 +811,7 @@ The Claude Code and Codex marketplace manifests point at `plugins/mz-relay/`. Th
 
 ## License
 
-[MIT](LICENSE)
+Relay is available under the [GNU Affero General Public License v3.0 only](LICENSE) or a separate [commercial license](LICENSE-COMMERCIAL.md).
+Earlier releases distributed under MIT retain their [original licence terms](LICENSE-MIT).
+
+Contributors sign the [Contributor License Agreement](CLA.md) once. See the [signing instructions](CONTRIBUTING.md).

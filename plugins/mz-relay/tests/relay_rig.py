@@ -18,6 +18,7 @@ import socket
 import subprocess
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -66,6 +67,8 @@ DAVE_PI = """
 [agents.dave]
 harness = "pi"
 label = "local"
+local = true
+zone = "personal"
 role = "tester"
 description = "Runs checks on a local model."
 """
@@ -75,6 +78,7 @@ ERIN_CORPORATE = """
 [agents.erin]
 harness = "opencode"
 label = "corporate"
+zone = "company-a"
 role = "auditor"
 description = "Audits changes from a second corporate account."
 may_send_to = ["alice"]
@@ -86,9 +90,16 @@ def pull_roster(home: Path) -> str:
     return f"""\
 version = 1
 
+[policy.zone_routes.company-a]
+personal = "hold"
+
+[policy.zone_routes.personal]
+company-a = "allow"
+
 [agents.alice]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "planner"
 description = "Plans the work and hands tasks to bob."
 cwd = "{home / "alice"}"
@@ -96,12 +107,14 @@ cwd = "{home / "alice"}"
 [agents.bob]
 harness = "opencode"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Builds what alice plans and reports back."
 
 [agents.carol]
 harness = "opencode"
 label = "corporate"
+zone = "company-a"
 role = "auditor"
 description = "Audits changes from the corporate side."
 may_send_to = ["alice"]
@@ -113,6 +126,21 @@ def paths_in(home: Path) -> Paths:
     from mz_relay.paths import Paths
 
     return Paths.from_env({"MZ_RELAY_HOME": str(home)}, uid=os.getuid(), pw_home=home)
+
+
+def project_operator(paths: Paths) -> str:
+    """Configure an operator for a fresh Board or Notes fixture."""
+    from mz_relay.relayd import read_operator_proof
+
+    config = paths.config_dir / "managed.toml"
+    original = config.read_text() if config.exists() else ""
+    if "operator_capability" not in tomllib.loads(original):
+        proof = paths.config_dir / "project-operator.key"
+        proof.touch(mode=0o600)
+        proof.write_text("fixture-project-zone-operator\n")
+        config.touch(mode=0o600)
+        config.write_text('operator_capability = "project-operator.key"\n' + original)
+    return read_operator_proof(paths)
 
 
 # Builders
@@ -883,6 +911,7 @@ class EngineRig:
                 created_at=created,
                 last_seen=created,
                 online=True,
+                zone=self.roster.get(name).zone,
             )
         )
         return token
@@ -1047,6 +1076,9 @@ class ServiceRig:
         later = self.roster_path.stat().st_mtime_ns + 1_000_000_000
         self.roster_path.write_text(text, encoding="utf-8")
         os.utime(self.roster_path, ns=(later, later))
+
+    def project_operator(self) -> str:
+        return project_operator(self.paths)
 
     def close(self) -> None:
         self.extensions.close()

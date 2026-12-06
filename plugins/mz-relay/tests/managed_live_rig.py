@@ -11,7 +11,6 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tomllib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
@@ -28,7 +27,12 @@ from mz_relay.errors import RelayError
 from mz_relay.launcher import daemon_env, relay_command
 from mz_relay.managed.codex_driver import CodexDriver, CodexDriverError, _descends_from
 from mz_relay.managed.compose import keeper_drivers
-from mz_relay.managed.config import HarnessProfile, ProfileScope, load_managed_config
+from mz_relay.managed.config import (
+    HarnessProfile,
+    ManagedConfigError,
+    ProfileScope,
+    load_managed_config,
+)
 from mz_relay.managed.contracts import AttemptRef, SkillMode
 from mz_relay.managed.driver import (
     DriverEvent,
@@ -371,7 +375,7 @@ class _StrictOutcomes:
             require_native_observations(row, challenges)
             policy = Evidence(row, "provider").child("policy_observation")
             for field, expected in (
-                ("board_write", "not_allowed"),
+                ("board_post", "not_allowed"),
                 ("cross_project_notes", "not_found"),
                 ("project_control", "bad_token"),
             ):
@@ -402,6 +406,8 @@ class _StrictOutcomes:
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption("--managed-release", action="store_true", default=False)
+    parser.addoption("--managed-config", default="", help="Absolute path to live managed.toml")
+    parser.addoption("--expected-codex-provider", default="", help="Expected Codex model provider")
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -419,7 +425,6 @@ def record_managed_release(request: pytest.FixtureRequest) -> Callable[[object],
 
 PROJECT = "team"
 SKILL = "relay-release"
-LIVE_PROFILES_ENV = "MZ_RELAY_LIVE_MANAGED_PROFILES"
 WAIT = 150.0
 
 
@@ -459,42 +464,55 @@ class LiveProfile:
         return output
 
 
-def live_profiles() -> dict[Harness, LiveProfile]:
-    """Read only settings explicitly named for this release run."""
-    if not (name := os.getenv(LIVE_PROFILES_ENV)):
-        raise ValueError(f"{LIVE_PROFILES_ENV} is required for Claude Code, Codex, Pi and OpenCode")
+def live_profiles(name: str, codex_provider: str) -> dict[Harness, LiveProfile]:
+    """Load production profiles for the disposable release test daemon."""
+    path = Path(name)
+    if not path.is_absolute() or path.name != "managed.toml":
+        raise ValueError("--managed-config requires an absolute path to managed.toml")
+    if not safe_identifier(codex_provider, 80):
+        raise ValueError("--expected-codex-provider requires the expected Codex provider ID")
+    home = user_home()
+    paths = Paths.from_env({}, uid=os.getuid(), pw_home=home)
     try:
-        path = Path(name)
-        if not path.is_absolute() or not path.is_file() or path.stat().st_size > 65536:
-            raise ValueError("expected a small absolute TOML profile file")
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
-        tables = wire_object(document.get("profiles"))
-    except (OSError, UnicodeError, ValueError):
-        raise ValueError("could not read the managed release profile file") from None
+        config = load_managed_config(replace(paths, config_dir=path.parent))
+    except ManagedConfigError as exc:
+        raise ValueError(f"invalid release managed.toml: {exc}") from None
+    if config is None:
+        raise ValueError("release managed.toml is missing")
+
     profiles: dict[Harness, LiveProfile] = {}
     for harness in Harness:
-        try:
-            entry = wire_object(tables[harness.value])
-            provider = wire_text(entry.pop("provider"))
-            if not safe_identifier(provider, 80):
-                raise ValueError("invalid provider identifier")
-            for key in ("executable", "account", "model"):
-                wire_text(entry[key])
-            environment = entry.get("environment", [])
-            if not isinstance(environment, list) or any(
-                not isinstance(key, str)
-                or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)
-                or key.startswith(("MZ_RELAY", "PYTHON", "LD_", "XDG_"))
-                or key in {"HOME", "PATH"}
-                or not os.environ.get(key)
-                for key in environment
-            ):
-                raise ValueError("unavailable or invalid scoped environment")
-            if entry.keys() - {"executable", "account", "model", "environment"}:
-                raise ValueError("unexpected profile setting")
-            profiles[harness] = LiveProfile(provider, entry)
-        except (KeyError, ValueError):
-            raise ValueError(f"{harness.value}: authorized release profile is incomplete") from None
+        matches = [profile for profile in config.profiles.values() if profile.harness is harness]
+        if len(matches) != 1:
+            raise ValueError(f"release managed.toml requires exactly one {harness.value} profile")
+        (profile,) = matches
+        provider = {
+            Harness.CLAUDE: "anthropic",
+            Harness.CODEX: codex_provider,
+            Harness.PI: profile.account,
+            Harness.OPENCODE: profile.model.partition("/")[0] if "/" in profile.model else "",
+        }[harness]
+        if not safe_identifier(provider, 80):
+            raise ValueError(f"{harness.value}: invalid provider selector")
+        if not any(profile.executable.is_relative_to(root) for root in config.executable_roots):
+            raise ValueError(f"{harness.value}: executable must be within an executable root")
+        if any(
+            key.startswith(("MZ_RELAY", "PYTHON", "LD_", "XDG_"))
+            or key in {"HOME", "PATH"}
+            or not os.environ.get(key)
+            for key in profile.environment
+        ):
+            raise ValueError(f"{harness.value}: unavailable or invalid scoped environment")
+        profiles[harness] = LiveProfile(
+            provider,
+            {
+                "executable": str(profile.executable),
+                "account": profile.account,
+                "model": profile.model,
+                "environment": sorted(profile.environment),
+                "local": profile.local,
+            },
+        )
     return profiles
 
 
@@ -676,6 +694,7 @@ actions = ["create", "team_save", "start", "status", "dispatch", "save", "export
                 "tools": "read_only" if harness is Harness.CODEX else "full",
                 "scope": scope,
                 "label": "personal",
+                "zone": "personal",
             }
             text += f"\n[profiles.{harness.value}]\n"
             text += "".join(f"{key} = {json.dumps(value)}\n" for key, value in fields.items())

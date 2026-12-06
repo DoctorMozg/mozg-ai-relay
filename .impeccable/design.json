@@ -50,14 +50,14 @@
         "role": "neutral",
         "displayName": "Paper",
         "tonalRamp": [
-          "oklch(15% 0.0007 128.5)",
-          "oklch(26% 0.0016 128.5)",
-          "oklch(37% 0.0023 128.5)",
-          "oklch(49% 0.0028 128.5)",
-          "oklch(61% 0.0028 128.5)",
-          "oklch(73% 0.0021 128.5)",
-          "oklch(84% 0.0014 128.5)",
-          "oklch(95% 0.0005 128.5)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "panel": {
@@ -78,14 +78,14 @@
         "role": "neutral",
         "displayName": "Inset",
         "tonalRamp": [
-          "oklch(15% 0.0009 174.5)",
-          "oklch(26% 0.0019 174.5)",
-          "oklch(37% 0.0028 174.5)",
-          "oklch(49% 0.0035 174.5)",
-          "oklch(61% 0.0035 174.5)",
-          "oklch(73% 0.0026 174.5)",
-          "oklch(84% 0.0017 174.5)",
-          "oklch(95% 0.0006 174.5)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "text": {
@@ -148,56 +148,56 @@
         "role": "neutral",
         "displayName": "Paper dark",
         "tonalRamp": [
-          "oklch(15% 0.0012 219.7)",
-          "oklch(26% 0.0027 219.7)",
-          "oklch(37% 0.0041 219.7)",
-          "oklch(49% 0.0050 219.7)",
-          "oklch(61% 0.0050 219.7)",
-          "oklch(73% 0.0037 219.7)",
-          "oklch(84% 0.0025 219.7)",
-          "oklch(95% 0.0008 219.7)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "panel-dark": {
         "role": "neutral",
         "displayName": "Panel dark",
         "tonalRamp": [
-          "oklch(15% 0.0017 229.1)",
-          "oklch(26% 0.0038 229.1)",
-          "oklch(37% 0.0057 229.1)",
-          "oklch(49% 0.0070 229.1)",
-          "oklch(61% 0.0070 229.1)",
-          "oklch(73% 0.0052 229.1)",
-          "oklch(84% 0.0035 229.1)",
-          "oklch(95% 0.0011 229.1)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "inset-dark": {
         "role": "neutral",
         "displayName": "Inset dark",
         "tonalRamp": [
-          "oklch(15% 0.0013 248.1)",
-          "oklch(26% 0.0028 248.1)",
-          "oklch(37% 0.0042 248.1)",
-          "oklch(49% 0.0051 248.1)",
-          "oklch(61% 0.0051 248.1)",
-          "oklch(73% 0.0038 248.1)",
-          "oklch(84% 0.0025 248.1)",
-          "oklch(95% 0.0008 248.1)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "text-dark": {
         "role": "neutral",
         "displayName": "Text dark",
         "tonalRamp": [
-          "oklch(15% 0.0014 117.9)",
-          "oklch(26% 0.0030 117.9)",
-          "oklch(37% 0.0044 117.9)",
-          "oklch(49% 0.0054 117.9)",
-          "oklch(61% 0.0054 117.9)",
-          "oklch(73% 0.0041 117.9)",
-          "oklch(84% 0.0027 117.9)",
-          "oklch(95% 0.0009 117.9)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "muted-dark": {
@@ -260,14 +260,14 @@
         "role": "neutral",
         "displayName": "Trace text",
         "tonalRamp": [
-          "oklch(15% 0.0007 128.5)",
-          "oklch(26% 0.0016 128.5)",
-          "oklch(37% 0.0023 128.5)",
-          "oklch(49% 0.0028 128.5)",
-          "oklch(61% 0.0028 128.5)",
-          "oklch(73% 0.0021 128.5)",
-          "oklch(84% 0.0014 128.5)",
-          "oklch(95% 0.0005 128.5)"
+          "oklch(15% 0 0)",
+          "oklch(26% 0 0)",
+          "oklch(37% 0 0)",
+          "oklch(49% 0 0)",
+          "oklch(61% 0 0)",
+          "oklch(73% 0 0)",
+          "oklch(84% 0 0)",
+          "oklch(95% 0 0)"
         ]
       },
       "trace-muted": {
@@ -517,7 +517,7 @@
       "refersTo": "button",
       "description": "Board control labeled Open Board.",
       "html": "<button type=\"button\" class=\"ds-button\">Open Board</button>",
-      "css": ".ds-button { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f3f4f2); color: var(--text, #0e0f12); border: 1px solid var(--line-strong, #bcc4c9); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button:disabled { opacity: .5; cursor: default; }"
+      "css": ".ds-button { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f4f4f4); color: var(--text, #0e0f12); border: 1px solid var(--line-strong, #bcc4c9); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button:disabled { opacity: .5; cursor: default; }"
     },
     {
       "name": "Approve button",
@@ -525,7 +525,7 @@
       "refersTo": "button-approve",
       "description": "Board control labeled Approve.",
       "html": "<button type=\"button\" class=\"ds-button-approve\">Approve</button>",
-      "css": ".ds-button-approve { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f3f4f2); color: var(--ok, #1b6b46); border: 1px solid var(--ok, #1b6b46); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button-approve:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button-approve:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button-approve:disabled { opacity: .5; cursor: default; }"
+      "css": ".ds-button-approve { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f4f4f4); color: var(--ok, #1b6b46); border: 1px solid var(--ok, #1b6b46); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button-approve:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button-approve:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button-approve:disabled { opacity: .5; cursor: default; }"
     },
     {
       "name": "Cancel button",
@@ -533,7 +533,7 @@
       "refersTo": "button-cancel",
       "description": "Board control labeled Cancel task.",
       "html": "<button type=\"button\" class=\"ds-button-cancel\">Cancel task</button>",
-      "css": ".ds-button-cancel { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f3f4f2); color: var(--bad, #a3301c); border: 1px solid var(--bad, #a3301c); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button-cancel:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button-cancel:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button-cancel:disabled { opacity: .5; cursor: default; }"
+      "css": ".ds-button-cancel { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 10px; background: var(--bg, #f4f4f4); color: var(--bad, #a3301c); border: 1px solid var(--bad, #a3301c); border-radius: var(--radius, 2px); cursor: pointer; } .ds-button-cancel:hover:not(:disabled) { border-color: var(--accent, #7a5e14); } .ds-button-cancel:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; } .ds-button-cancel:disabled { opacity: .5; cursor: default; }"
     },
     {
       "name": "Search field",
@@ -541,7 +541,7 @@
       "refersTo": "field",
       "description": "Searches a list using the shared field style.",
       "html": "<input type=\"search\" aria-label=\"Search\" placeholder=\"search\" class=\"ds-search\">",
-      "css": ".ds-search { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 8px; background: var(--bg, #f3f4f2); color: var(--text, #0e0f12); border: 1px solid var(--line-strong, #bcc4c9); border-radius: var(--radius, 2px); } .ds-search::placeholder { color: color-mix(in srgb, var(--muted, #5a626c) 90%, var(--text, #0e0f12)); opacity: 1; } .ds-search:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; }"
+      "css": ".ds-search { font: 14px/1.45 system-ui, sans-serif; min-height: 32px; padding: 4px 8px; background: var(--bg, #f4f4f4); color: var(--text, #0e0f12); border: 1px solid var(--line-strong, #bcc4c9); border-radius: var(--radius, 2px); } .ds-search::placeholder { color: color-mix(in srgb, var(--muted, #5a626c) 90%, var(--text, #0e0f12)); opacity: 1; } .ds-search:focus-visible { outline: 2px solid var(--accent, #7a5e14); outline-offset: 1px; }"
     },
     {
       "name": "View navigation",
@@ -573,7 +573,7 @@
       "refersTo": "trace",
       "description": "Groups the dispatch route, delivery and receipts on an ink panel.",
       "html": "<section class=\"ds-trace\" aria-label=\"Selected handoff\"><h3><button>Implement</button></h3><dl><div><dt>Sender</dt><dd>alice</dd></div><div><dt>Recipient</dt><dd>opencode</dd></div><div><dt>Delivery</dt><dd><span class=\"ds-status\"><svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\" focusable=\"false\"><path d=\"m3 8 3 3 7-7\"/></svg><span>delivered</span></span></dd></div></dl><div class=\"ds-receipt\">Awaiting acknowledgement<span>Pull receipt: Another delivery channel</span></div></section>",
-      "css": ".ds-trace { font: 14px/1.45 system-ui, sans-serif; overflow-wrap: anywhere; color: var(--trace-text, #f3f4f2); background: var(--trace, #0e0f12); border: 1px solid #59626a; border-radius: var(--radius, 2px); padding: 13px; } .ds-trace h3 { margin: 0 0 12px; font: 700 16px/1.25 var(--heading-font, Archivo, system-ui, sans-serif); } .ds-trace button { color: #f0d78c; font: inherit; border: 0; padding: 0; background: none; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; } .ds-trace button:focus-visible { outline: 2px solid var(--signal, #cba344); outline-offset: 1px; } .ds-trace dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; gap: 7px; } .ds-trace dl > div { border-top: 2px solid var(--signal, #cba344); padding-top: 7px; } .ds-trace dd { margin: 3px 0 0; font-weight: 650; } .ds-trace dt, .ds-receipt { color: var(--trace-muted, #bdc6ce); font-size: 12px; } .ds-receipt { display: flex; gap: 5px 12px; flex-wrap: wrap; margin-top: 12px; padding-top: 8px; border-top: 1px solid #59626a; } .ds-status { display: inline-flex; align-items: center; gap: 4px; vertical-align: baseline; font-size: 12px; font-weight: 600; } .ds-status svg { width: 1em; height: 1em; flex: none; }"
+      "css": ".ds-trace { font: 14px/1.45 system-ui, sans-serif; overflow-wrap: anywhere; color: var(--trace-text, #f4f4f4); background: var(--trace, #0e0f12); border: 1px solid #59626a; border-radius: var(--radius, 2px); padding: 13px; } .ds-trace h3 { margin: 0 0 12px; font: 700 16px/1.25 var(--heading-font, Archivo, system-ui, sans-serif); } .ds-trace button { color: #f0d78c; font: inherit; border: 0; padding: 0; background: none; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; } .ds-trace button:focus-visible { outline: 2px solid var(--signal, #cba344); outline-offset: 1px; } .ds-trace dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 0; gap: 7px; } .ds-trace dl > div { border-top: 2px solid var(--signal, #cba344); padding-top: 7px; } .ds-trace dd { margin: 3px 0 0; font-weight: 650; } .ds-trace dt, .ds-receipt { color: var(--trace-muted, #bdc6ce); font-size: 12px; } .ds-receipt { display: flex; gap: 5px 12px; flex-wrap: wrap; margin-top: 12px; padding-top: 8px; border-top: 1px solid #59626a; } .ds-status { display: inline-flex; align-items: center; gap: 4px; vertical-align: baseline; font-size: 12px; font-weight: 600; } .ds-status svg { width: 1em; height: 1em; flex: none; }"
     }
   ],
   "narrative": {

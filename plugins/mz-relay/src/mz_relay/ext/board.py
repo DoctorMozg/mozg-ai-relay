@@ -8,9 +8,10 @@ import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
-from mz_relay.ext import board_observation, board_planner
+from mz_relay.ext import board_observation, board_planner, board_watchers, item_links
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import board_args
+from mz_relay.ext.board_review_request import REVIEWER_ROLE, request_review
 from mz_relay.extensions import (
     ExtArgs,
     ExtensionError,
@@ -30,7 +31,6 @@ from mz_relay.store import WORK_EVENT_SOURCE, Event
 log = logging.getLogger(__name__)
 
 OPEN_CAP = 50
-REVIEWER_ROLE = "reviewer"
 
 _STR = {"type": "string"}
 _TASK_ID = {"type": "string", "description": "Task id such as web-3."}
@@ -40,54 +40,25 @@ _POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 class Board:
     name = "board"
-    schema_version = 11
+    schema_version = 14
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
 
     def migrate(self, db: sqlite3.Connection, from_version: int) -> None:
-        if from_version < 1:
-            for statement in data.SCHEMA:
-                db.execute(statement)
-        if from_version < 2:
-            db.execute("ALTER TABLE tasks ADD COLUMN attempt_id TEXT")
-            db.execute("ALTER TABLE notices ADD COLUMN project TEXT")
-        if from_version < 3:
-            db.execute("ALTER TABLE tasks ADD COLUMN designated_worker TEXT")
-        if from_version < 10:
-            # Historical branches reused version numbers. Preserve the installed tables,
-            # observation generations and planner receipts when converging on one version.
-            db.execute("""CREATE TABLE IF NOT EXISTS board_access_changes(
-                id INTEGER PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name),
-                agent TEXT, access TEXT NOT NULL, actor TEXT NOT NULL, at REAL NOT NULL)""")
-            if not db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='static_reservations'"
-            ).fetchone():
-                for statement in data.RESERVATION_SCHEMA:
-                    db.execute(statement)
-            if not db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_observations'"
-            ).fetchone():
-                board_observation.migrate(db)
-            board_observation.migrate_receipts(db)
-            if not db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='static_wake_order'"
-            ).fetchone():
-                db.execute(data.STATIC_WAKE_ORDER_INDEX)
-            if not db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='board_handoff_origins'"
-            ).fetchone():
-                board_planner.migrate_origin(db)
-        if from_version < 11:
-            columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
-            if "archived" not in columns:
-                db.execute(
-                    "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 "
-                    "CHECK (archived = 0 OR (archived = 1 AND state IN ('done', 'cancelled')))"
-                )
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS tasks_archive ON tasks(project, n) WHERE archived = 1"
-            )
+        if from_version == 12:
+            db.execute(f"ALTER TABLE tasks ADD COLUMN {data.LINKS_COLUMN}")
+        if from_version in (12, 13):
+            board_observation.migrate_event_tracking(db)
+            board_watchers.migrate(db)
+            return
+        if from_version:
+            raise RuntimeError("Board zone schema requires a new Board database")
+        for statement in (*data.SCHEMA, *data.RESERVATION_SCHEMA, data.STATIC_WAKE_ORDER_INDEX):
+            db.execute(statement)
+        board_observation.migrate(db)
+        board_planner.migrate_origin(db)
+        board_watchers.migrate(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -109,7 +80,7 @@ class Board:
             ),
             ExtTool(
                 "get",
-                "Read a ticket, recent workflow events and a page of comments. "
+                "Read a ticket, its links, recent workflow events and a page of comments. "
                 "Pass comments_before from the response to read older comments.",
                 object_schema(
                     {"id": _TASK_ID, "comments_before": {"type": "integer", "minimum": 1}}, ["id"]
@@ -132,6 +103,7 @@ class Board:
                             "maximum": data.PRIORITY_MAX,
                         },
                         "depends_on": {"type": "array", "items": _TASK_ID},
+                        "links": item_links.LINKS_SCHEMA,
                     },
                     ["project", "title", "body", "acceptance"],
                 ),
@@ -208,6 +180,18 @@ class Board:
                 planner_only=True,
             ),
             ExtTool(
+                "planner_review",
+                "Ask one eligible worker to independently review a ticket in review. "
+                "Pass the version from the planner notice and the exact reviewer name or ID.",
+                object_schema(
+                    {"id": _TASK_ID, "expected_version": _POSITIVE_INT, "worker": _STR},
+                    ["id", "expected_version", "worker"],
+                ),
+                mutates=True,
+                handler=request_review,
+                planner_only=True,
+            ),
+            ExtTool(
                 "claim",
                 "Take a ready task: by id, or the top ready task of a project. Your claim holds "
                 f"{data.LEASE_S // 60} minutes. Board calls other than comments renew it.",
@@ -217,9 +201,15 @@ class Board:
             ),
             ExtTool(
                 "update",
-                "Report on a task you hold: add a note, hand it to review, or release it to open.",
+                "Report on a task you hold: add a note or links, hand it to review, or release it.",
                 object_schema(
-                    {"id": _TASK_ID, "note": _STR, "state": {"enum": ["review", "open"]}}, ["id"]
+                    {
+                        "id": _TASK_ID,
+                        "note": _STR,
+                        "state": {"enum": ["review", "open"]},
+                        "links": item_links.LINKS_SCHEMA,
+                    },
+                    ["id"],
                 ),
                 mutates=True,
                 handler=self.update,
@@ -236,6 +226,30 @@ class Board:
                 ),
                 mutates=True,
                 handler=self.comment,
+            ),
+            ExtTool(
+                "watch",
+                "Add or remove an agent watcher for a ticket you can write to.",
+                object_schema(
+                    {"id": _TASK_ID, "watcher": _STR, "watching": {"type": "boolean"}},
+                    ["id", "watcher", "watching"],
+                ),
+                mutates=True,
+                handler=board_watchers.change,
+            ),
+            ExtTool(
+                "watcher_notices",
+                "Read your pending ticket watcher notices. Read each ticket with board_get.",
+                object_schema({}),
+                mutates=False,
+                handler=board_watchers.notices,
+            ),
+            ExtTool(
+                "watcher_ack",
+                "Acknowledge a handled ticket watcher notice by its numeric ID.",
+                object_schema({"notice_id": _POSITIVE_INT}, ["notice_id"]),
+                mutates=False,
+                handler=board_watchers.acknowledge,
             ),
             ExtTool(
                 "review",
@@ -326,22 +340,29 @@ class Board:
             text = data.task_text(
                 call.db, task, call.now, scoped=call.managed is not None, comments_before=before
             )
-            return self._answer(call, text)
+            links = item_links.load_links(task["links"])
+            watchers = board_watchers.membership(call.db, task_id)
+            if watchers:
+                text += "\n\nWatchers: " + ", ".join(watchers)
+            return self._answer(call, text, links=links, watchers=watchers)
 
     def post(self, call: ToolCall) -> dict[str, object]:
         if call.managed is not None:
             raise ExtensionError("not_allowed", "managed workers cannot post tickets")
         args = board_args(
-            call.args, {"project", "title", "body", "acceptance", "priority", "depends_on"}
+            call.args, {"project", "title", "body", "acceptance", "priority", "depends_on", "links"}
         )
         project = args.text("project")
+        links = item_links.parse_links(call.args.get("links", []))
         db, me = call.db, call.caller
         with data.transaction(db):
             self._tick(call)
             data.require(db, me, project, "write")
+            item_links.ensure_targets(db, project, links)
             active = db.execute(
-                f"SELECT count(*) FROM tasks WHERE creator = ? AND state IN {data.ACTIVE}",
-                (me.name,),
+                f"SELECT count(*) FROM tasks JOIN projects p ON tasks.project=p.name "
+                f"WHERE tasks.creator = ? AND p.zone = ? AND tasks.state IN {data.ACTIVE}",
+                (me.name, me.zone),
             ).fetchone()[0]
             if active >= OPEN_CAP:
                 raise ExtensionError(
@@ -354,7 +375,8 @@ class Board:
             task_id = f"{project}-{n}"
             db.execute(
                 "INSERT INTO tasks(id, project, n, title, body, acceptance, state, priority, "
-                "creator, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)",
+                "creator, created_at, updated_at, links) "
+                "VALUES(?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)",
                 (
                     task_id,
                     project,
@@ -366,6 +388,7 @@ class Board:
                     me.name,
                     call.now,
                     call.now,
+                    item_links.dump_links(links),
                 ),
             )
             db.executemany(
@@ -385,7 +408,12 @@ class Board:
             (
                 item
                 for item in data.static_reservations(call.db, call.caller, operation_id=operation)
-                if board_planner.admits_origin(call.db, item["operation_id"], call.permits_handoff)
+                if board_planner.admits_origin(
+                    call.db,
+                    item["operation_id"],
+                    call.permits_handoff,
+                    static_agents=call.static_agents,
+                )
             ),
             None,
         )
@@ -395,7 +423,7 @@ class Board:
     def planner_notices(self, call: ToolCall) -> dict[str, object]:
         board_args(call.args, set())
         scope = self._planner_scope(call)
-        result = {"notices": board_observation.notices(call.db, scope)}
+        result = {"notices": board_observation.notices(call.db, scope, zone=call.caller.zone)}
         return {**result, "text": json.dumps(result)}
 
     def planner_ack(self, call: ToolCall) -> dict[str, object]:
@@ -403,14 +431,16 @@ class Board:
         ticket_id, notice_id = args.text("ticket_id"), args.text("id")
         with data.transaction(call.db):
             scope = self._planner_scope(call)
-            acknowledged = board_observation.acknowledge(call.db, scope, ticket_id, notice_id)
+            acknowledged = board_observation.acknowledge(
+                call.db, scope, ticket_id, notice_id, zone=call.caller.zone
+            )
         result = {"acknowledged": acknowledged}
         return {**result, "text": json.dumps(result)}
 
     @staticmethod
     def _planner_scope(call: ToolCall) -> PlannerScope:
         scope = call.planner
-        if scope is None or not board_observation.allows_feed(call.db, scope, call.caller.name):
+        if scope is None or not board_observation.allows_feed(call.db, scope, call.caller):
             raise ExtensionError("not_allowed", "planner notice feed is not available")
         return scope
 
@@ -471,7 +501,10 @@ class Board:
                     (task["id"],),
                 ).fetchone()
                 if static_reservation is not None and not board_planner.admits_origin(
-                    db, static_reservation["operation_id"], call.permits_handoff
+                    db,
+                    static_reservation["operation_id"],
+                    call.permits_handoff,
+                    static_agents=call.static_agents,
                 ):
                     raise ExtensionError("not_allowed", "planner reservation authority changed")
             schedule_board.claim(db, task, me.name, self._attempt_id(call), call.now)
@@ -502,11 +535,12 @@ class Board:
             return self._answer(call, text, id=task["id"])
 
     def update(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"id", "note", "state"})
+        args = board_args(call.args, {"id", "note", "state", "links"})
         note = args.optional_text("note")
         state = args.optional_choice("state", ["review", "open"])
-        if note is None and state is None:
-            raise ExtensionError("invalid_args", "update needs a note, a state or both")
+        links = item_links.parse_links(call.args.get("links", []))
+        if note is None and state is None and not links:
+            raise ExtensionError("invalid_args", "update needs a note, a state or links")
         db, me = call.db, call.caller
         with data.transaction(db):
             self._tick(call, WorkerAction.UPDATE)
@@ -519,7 +553,7 @@ class Board:
             ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
             schedule_board.report(db, task["id"], me.name, attempt_id, state, note)
-            if state is not None or attempt_id is not None:
+            if state is not None or (note is not None and attempt_id is not None):
                 data.set_state(
                     db,
                     task["id"],
@@ -528,13 +562,16 @@ class Board:
                     keep_assignee=state != "open",
                     expected=task if attempt_id is not None else None,
                 )
+            result = {"links": data.append_task_links(call, task, links)} if links else {}
             if note is not None:
                 data.add_event(db, task["id"], call.now, me.name, "note", note)
             if state == "review":
                 data.add_event(db, task["id"], call.now, me.name, "to_review")
             elif state == "open":
                 data.add_event(db, task["id"], call.now, me.name, "released")
-            return self._answer(call, f"updated {task['id']}" + (f": now {state}" if state else ""))
+            return self._answer(
+                call, f"updated {task['id']}" + (f": now {state}" if state else ""), **result
+            )
 
     def comment(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "comment"})
@@ -563,21 +600,12 @@ class Board:
             task = data.task_for(call, args.text("id"), "write")
             if task["state"] != "review":
                 raise ExtensionError("conflict", f"{task['id']} is {task['state']}, not in review")
-            if task["assignee"] == me.name:
+            if not data.reviewer_is_independent(db, task, me.name):
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
-            # Owner moves can clear assignment without removing a worker's retained report.
-            if data.managed_project(db, task["project"]):
-                contribution = db.execute(
-                    "SELECT 1 FROM task_events WHERE task = ? AND actor = ? "
-                    "AND kind IN ('note', 'to_review') LIMIT 1",
-                    (task["id"], me.name),
-                ).fetchone()
-                if contribution is not None:
-                    raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
                 schedule_board.approve(db, task, me.name, call.now)
                 data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
-            elif data.can_resume_claim(db, task):
+            elif data.can_resume_claim(db, task, call.static_agents):
                 db.execute(
                     "UPDATE tasks SET state = 'in_progress', lease_until = ?, "
                     "version = version + 1, updated_at = ? WHERE id = ?",
@@ -603,12 +631,12 @@ class Board:
         grants = data.require_managed(call, project, action)
         data.reclaim(call.db, call.now)
         if scope is None:
-            data.renew_static_claims(call.db, call.caller.name, call.now)
+            data.renew_static_claims(call.db, call.caller, call.now)
         elif (
             grants is not None
             and scope.permits(WorkerAction.CLAIM)
             and WorkerAction.CLAIM in grants.actions
-            and data.access(call.db, project, call.caller.name) == "write"
+            and data.project_open(call.db, project)
         ):
             call.db.execute(
                 "UPDATE tasks SET lease_until = max(lease_until, ?) WHERE "
@@ -622,8 +650,8 @@ class Board:
 
     def _answer(self, call: ToolCall, text: str, **extra: object) -> dict[str, object]:
         """The tool text, with the caller's pending notices appended and cleared."""
-        sql = "FROM notices WHERE agent = ?"
-        params: tuple[str, ...] = (call.caller.name,)
+        sql = "FROM notices WHERE agent = ? AND project IN (SELECT name FROM projects WHERE zone=?)"
+        params: tuple[str, ...] = (call.caller.name, call.caller.zone)
         if call.managed is not None:
             sql += " AND project = ?"
             params += (call.managed.project,)
@@ -635,16 +663,13 @@ class Board:
 
     def _project_lines(self, call: ToolCall) -> str:
         db, me = call.db, call.caller
-        query = "SELECT name, title FROM projects"
-        params: tuple[str, ...] = ()
+        query = "SELECT name, title FROM projects WHERE zone = ?"
+        params: tuple[str, ...] = (me.zone,)
         if call.managed is not None:
-            query += " WHERE name = ?"
-            params = (call.managed.project,)
+            query += " AND name = ?"
+            params += (call.managed.project,)
         lines: list[str] = []
         for project in db.execute(query + " ORDER BY name", params):
-            access = data.access(db, project["name"], me.name)
-            if access == "none":
-                continue
             counts = dict(
                 db.execute(
                     "SELECT state, count(*) FROM tasks WHERE project = ? GROUP BY state",
@@ -652,7 +677,7 @@ class Board:
                 ).fetchall()
             )
             summary = ", ".join(f"{counts.get(s, 0)} {s}" for s in data.ACTIVE)
-            lines.append(f"- {project['name']} ({access}): {project['title']}; {summary}")
+            lines.append(f"- {project['name']}: {project['title']}; {summary}")
         return "board projects you can see:\n" + "\n".join(lines) if lines else "no board projects"
 
     def _task_lines(

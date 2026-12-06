@@ -157,7 +157,7 @@ def test_mcp_send_and_terminal_operator_paths(
     managed_files: ManagedFiles, agent_free_env: dict[str, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     files = managed_files
-    roster = files.roster.replace('label = "personal"', 'label = "corporate"', 1)
+    roster = files.roster.replace('zone = "personal"', 'zone = "company-a"', 1)
     roster += '\n[inbound]\nbob = ["alice"]\n'
     with running_daemon(files.paths, roster_text=roster):
         with files.mcp(agent_free_env) as claimed:

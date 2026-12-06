@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from mz_relay import __version__
 from mz_relay.errors import RelayError, RosterError
 from mz_relay.ext.board import Board
 from mz_relay.identity import ManagedIdentity
+from mz_relay.managed.config import HarnessProfile, load_managed_config
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, WorkerSpec
 from mz_relay.managed.records import ManagedRecords, MutationScope, migrate_managed
 from mz_relay.roster import Harness, parse_roster
@@ -18,7 +20,7 @@ from mz_relay.store import Store
 from relay_rig import ServiceRig, pull_roster
 
 PROOF = "fixture-managed-credential"
-WORKER = WorkerSpec("build", Harness.OPENCODE, "test", "builder", GrantSet(board_read=True))
+WORKER = WorkerSpec("build", Harness.OPENCODE, "test", "builder", GrantSet())
 SCOPE = MutationScope("alice", lambda _: True)
 
 
@@ -47,14 +49,35 @@ def managed_rig(relay_home: Path) -> Iterator[tuple[ServiceRig, ManagedIdentity]
         records = ManagedRecords(rig.paths.state_dir / "ext" / "board.db")
         with records.connect() as db:
             migrate_managed(db)
-        identity = ManagedIdentity(records, lambda: None)
+        config = rig.paths.config_dir / "managed.toml"
+        config.write_text(f"""
+executable_roots = ["{rig.home}"]
+[profiles.test]
+harness = "opencode"
+executable = "{rig.home / "runner"}"
+account = "fixture"
+model = "fixture"
+label = "personal"
+zone = "personal"
+tools = "full"
+scope = "workspace"
+""")
+        config.chmod(0o600)
+        identity = ManagedIdentity(records, lambda: load_managed_config(rig.paths))
         rig.service = compose_service(rig, identity)
         yield rig, identity
 
 
-def add_worker(identity: ManagedIdentity, project: str) -> str:
+def set_test_profile(identity: ManagedIdentity, profile: HarnessProfile) -> None:
+    config = identity.config()
+    assert config is not None
+    updated = replace(config, profiles={**config.profiles, profile.id: profile})
+    identity.config = lambda: updated
+
+
+def add_worker(identity: ManagedIdentity, project: str, *, zone: str = "personal") -> str:
     identity.records.create_project(
-        ProjectSpec(project, project, "repo"),
+        ProjectSpec(project, project, "repo", zone),
         scope=SCOPE,
         operation_id=f"create-{project}",
         workers=(WORKER,),
@@ -62,7 +85,14 @@ def add_worker(identity: ManagedIdentity, project: str) -> str:
     return identity.records.team(project)[0].worker_id
 
 
-def launch(identity: ManagedIdentity, worker: str, path: Path, *, proof: str = PROOF) -> AttemptRef:
+def launch(
+    identity: ManagedIdentity,
+    worker: str,
+    path: Path,
+    *,
+    proof: str = PROOF,
+    zone: str = "personal",
+) -> AttemptRef:
     attempt = AttemptRef.fresh(worker)
     with identity.records.connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -77,7 +107,7 @@ def launch(identity: ManagedIdentity, worker: str, path: Path, *, proof: str = P
             (attempt.attempt_id, worker, str(path)),
         )
         db.commit()
-    identity.set_credential(attempt, proof)
+    identity.set_credential(attempt, proof, zone=zone)
     return attempt
 
 

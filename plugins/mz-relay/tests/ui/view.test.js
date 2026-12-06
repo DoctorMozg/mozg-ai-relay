@@ -4,7 +4,6 @@ import { describe, test } from "node:test";
 
 import { createUsageReader, formatTokenCount, usageForAttempt, usageForScope, WorkerUsage } from "../../src/mz_relay/ui/usage.js";
 import {
-  accessOf,
   applyEvent,
   boardColumns,
   createRelayStateReader,
@@ -484,13 +483,6 @@ describe("board helpers", () => {
     assert.deepEqual(columns.open.map((t) => t.id), ["web-1"]);
     assert.deepEqual(columns.review.map((t) => t.id), ["web-2"]);
     assert.deepEqual(boardColumns(tasks, "web", { cancelled: true }).cancelled.map((t) => t.id), ["web-3"]);
-  });
-
-  test("accessOf prefers a grant over the default", () => {
-    const project = { default_access: "none", grants: { bob: "write" } };
-
-    assert.equal(accessOf(project, "bob"), "write");
-    assert.equal(accessOf(project, "carol"), "none");
   });
 
   test("an ext event names the extension and asks for no relay reload", () => {

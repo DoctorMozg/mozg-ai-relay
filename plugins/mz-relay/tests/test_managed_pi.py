@@ -23,7 +23,7 @@ from mz_relay.adapters.socket_adapter import SocketAdapter
 from mz_relay.identity import ManagedIdentity
 from mz_relay.managed import pi_driver
 from mz_relay.managed.config import HarnessProfile, ProfileScope
-from mz_relay.managed.contracts import GrantSet, ProjectSpec, SkillMode, WorkerSpec
+from mz_relay.managed.contracts import AttemptRef, GrantSet, ProjectSpec, SkillMode, WorkerSpec
 from mz_relay.managed.driver import (
     DeliveryAcceptance,
     DeliveryRequest,
@@ -42,7 +42,7 @@ from mz_relay.presence import MANAGED_AUTH_FILE, ORCHESTRATOR_AUTH_FILE, Attempt
 from mz_relay.roster import Harness, Label, ToolMode
 from mz_relay.service import RelayService, ServiceDeps
 from relay_rig import FakeClock, ServiceRig, wait_until
-from test_managed_identity import PROOF, SCOPE, compose_service, launch
+from test_managed_identity import PROOF, SCOPE, compose_service, launch, set_test_profile
 from test_managed_identity import managed_rig as managed_rig
 from test_managed_mcp import auth_file, service_wire
 
@@ -172,10 +172,10 @@ def launch_request(
 ) -> LaunchRequest:
     rig, identity = managed_rig
     identity.records.create_project(
-        ProjectSpec("pi", "pi", "repo"),
+        ProjectSpec("pi", "pi", "repo", "personal"),
         scope=SCOPE,
         operation_id="create-pi",
-        workers=(WorkerSpec("build", Harness.PI, "test", "builder", GrantSet(board_read=True)),),
+        workers=(WorkerSpec("build", Harness.PI, "test", "builder", GrantSet()),),
     )
     worker = identity.records.team("pi")[0].worker_id
     attempt = launch(identity, worker, rig.home)
@@ -188,7 +188,7 @@ def launch_request(
     monkeypatch.setenv(ORCHESTRATOR_AUTH_FILE, "/should-not-leak")
     skill = rig.home / "SKILL.md"
     skill.write_text("---\nname: fixture\ndescription: Test skill\n---\nFixture content.\n")
-    return LaunchRequest(
+    request = LaunchRequest(
         attempt,
         HarnessProfile(
             "test",
@@ -200,6 +200,7 @@ def launch_request(
             frozenset(),
             ToolMode.FULL,
             ProfileScope.WORKSPACE,
+            zone="personal",
         ),
         PreparedWorkspace(rig.home, rig.home / ".git", "a" * 40, None),
         ResolvedResources(
@@ -207,6 +208,8 @@ def launch_request(
         ),
         auth_file=capability,
     )
+    set_test_profile(identity, request.profile)
+    return request
 
 
 def pi_state(**changes: object) -> dict[str, object]:
@@ -220,6 +223,28 @@ def pi_state(**changes: object) -> dict[str, object]:
             **changes,
         },
     }
+
+
+def test_same_local_pi_model_uses_separate_sessions_in_each_zone(
+    launch_request: LaunchRequest, tmp_path: Path
+) -> None:
+    sessions = set()
+    for worker, zone in (("mzr-local-a", "company-a"), ("mzr-local-b", "company-b")):
+        request = replace(
+            launch_request,
+            attempt=AttemptRef.fresh(worker),
+            profile=replace(launch_request.profile, zone=zone, local=True),
+            auth_file=None,
+        )
+        keeper = KeeperClient(tmp_path / "keeper", request.attempt)
+        keeper.prepare(request)
+        loaded = keeper.read_launch(keeper.directory)
+        assert loaded.profile == request.profile
+        args, _ = pi_driver._launch_args(loaded, keeper.auth_file)
+        sessions.add(args[args.index("--session-dir") + 1])
+        assert args[args.index("--provider") + 1] == launch_request.profile.account
+        assert args[args.index("--model") + 1] == launch_request.profile.model
+    assert len(sessions) == 2
 
 
 def test_pi_rejects_replacement_after_keeper_handoff(

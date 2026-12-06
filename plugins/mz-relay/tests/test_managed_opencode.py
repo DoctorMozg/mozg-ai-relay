@@ -202,6 +202,7 @@ def launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> LaunchRequest:
             frozenset({"FAKE_ACCOUNT_KEY", "FAKE_OC_VERSION"}),
             ToolMode.READ_ONLY,
             ProfileScope.READ_ONLY,
+            zone="personal",
         ),
         workspace=PreparedWorkspace(tmp_path, tmp_path / ".git", "a" * 40, None),
         resources=ResolvedResources(

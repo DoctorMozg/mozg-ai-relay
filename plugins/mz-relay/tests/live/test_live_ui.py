@@ -23,7 +23,7 @@ from mz_relay.human_decisions import DecisionAnswer, DecisionRequest
 from mz_relay.ids import new_id
 from mz_relay.store import Store
 from relay_rig import BIN, daemon_pid, paths_in, pull_roster, stop_daemon, wait_until
-from test_ui_server import Ui
+from test_ui_server import Ui, configure_project_operator
 from test_ui_server import work_ui as work_ui
 
 START_S = 30.0
@@ -81,8 +81,9 @@ def test_the_ui_opens_signs_in_and_reconnects_after_a_relayd_restart(
 ) -> None:
     nonce = secrets.token_hex(4)
     paths = paths_in(relay_home)
-    roster = pull_roster(relay_home) + '\n[extensions]\nenabled = ["board"]\n'
+    roster = pull_roster(relay_home) + '\n[extensions]\nenabled = ["board", "notes"]\n'
     paths.roster.write_text(roster, encoding="utf-8")
+    configure_project_operator(paths)
     opened = relay_home / "opened.txt"
     # webbrowser runs $BROWSER with the address as its one argument.
     recorder = relay_home / "browser.sh"
@@ -217,7 +218,7 @@ def test_held_decision_appears_in_browser_after_requester_disconnects(
     chrome_bin: str, work_ui: Ui, tmp_path: Path
 ) -> None:
     with contextlib.closing(
-        work_ui.post("/api/ext/board/create_project", {"name": "team", "default_access": "write"})
+        work_ui.post("/api/ext/board/create_project", {"name": "team", "zone": "personal"})
     ) as created:
         assert created.status == 200
     requester, token = work_ui.agent("alice")

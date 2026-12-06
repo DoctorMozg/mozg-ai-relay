@@ -117,6 +117,7 @@ def local(
 [agents.{NAME}]
 harness = "{harness}"
 label = "personal"
+zone = "personal"
 role = "builder"
 description = "Tests the exact static wake identity."
 cwd = "{workspace}"
@@ -134,6 +135,7 @@ main = "{workspace}"
 [profiles.native]
 harness = "{harness}"
 label = "personal"
+zone = "personal"
 account = "{account}"
 executable = "{launcher}"
 model = "fixture-model"

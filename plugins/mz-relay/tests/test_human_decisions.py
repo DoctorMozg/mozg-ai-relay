@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from mz_relay.errors import RelayError
+from mz_relay.ext.board import Board
 from mz_relay.ids import new_id
 from relay_rig import ServiceRig, running_daemon
 from test_daemon_managed_ui import Browser, DaemonUi, launch_ui
@@ -37,6 +38,16 @@ def test_authorized_workflow_can_request_and_poll_over_mcp(
     files = managed_files
     files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
     with running_daemon(files.paths, roster_text=files.roster):
+        with files.client() as cli:
+            cli.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "create_project",
+                    "args": {"name": "team", "zone": "personal"},
+                    "operator_credential": UI_OPERATOR_PROOF,
+                },
+            )
         with files.mcp(relay_env) as unspecified:
             assert "decision_request" not in catalog(unspecified)
         with files.mcp(files.orchestrator(relay_env)) as mcp:
@@ -78,6 +89,7 @@ def test_browser_decision_actions_require_sign_in_and_same_origin(
 ) -> None:
     files = managed_files
     files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
+    decision_ui.browser.ok("/api/ext/board/create_project", {"name": "team", "zone": "personal"})
     with files.mcp(files.orchestrator(relay_env)) as mcp:
         assert "decision_request" in catalog(mcp)
         pending = call(mcp, "decision_request", **REQUEST)
@@ -135,6 +147,12 @@ def test_browser_decision_actions_require_sign_in_and_same_origin(
     assert browser.ok(listed, {}) == {"decisions": [later], "next_after": None}
 
 
+@pytest.fixture
+def rig(relay_home: Path) -> Iterator[ServiceRig]:
+    with ServiceRig(relay_home, extensions=(Board(),)) as service:
+        yield service
+
+
 def config(rig: ServiceRig, *, grant: bool = True) -> Path:
     root = rig.paths.config_dir
     for name, proof in (("workflow", PROOF), ("human", OPERATOR), ("other", "fixture-other")):
@@ -163,6 +181,15 @@ human_decisions = true
 """
     )
     path.chmod(0o600)
+    if not rig.extensions.can_access_board_project("team", "personal"):
+        rig.call(
+            rig.hello(client="cli"),
+            "ext_human",
+            ext="board",
+            action="create_project",
+            args={"name": "team", "zone": "personal"},
+            operator_credential=OPERATOR,
+        )
     return path
 
 
@@ -185,7 +212,7 @@ def operator(
 
 
 def test_pending_and_denied_survive_restart_without_workers(relay_home: Path) -> None:
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         config(rig)
         pending = request(rig)
         assert pending["status"] == "pending"
@@ -199,7 +226,7 @@ def test_pending_and_denied_survive_restart_without_workers(relay_home: Path) ->
             request(rig, question="Changed question?")
         assert caught.value.code == "conflict"
 
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         assert operator(rig, "decision_list", {}) == {"decisions": [pending], "next_after": None}
         args = {"id": pending["id"], "status": "denied", "reason": "Checks are stale."}
         denied = operator(rig, "decision_answer", args)
@@ -216,7 +243,7 @@ def test_pending_and_denied_survive_restart_without_workers(relay_home: Path) ->
         assert caught.value.code == "conflict"
         assert operator(rig, "decision_list", {})["decisions"] == []
 
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         assert operator(rig, "decision_result", {"id": pending["id"]}) == denied
         conn, token = rig.connect("alice")
         assert (
@@ -361,7 +388,7 @@ def test_invalid_dispatch_proposals_do_not_create_decisions(
 
 
 def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         config(rig)
         path = rig.paths.db
         conn, token = rig.connect("carol")
@@ -372,7 +399,7 @@ def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:
         db.execute("DROP TABLE IF EXISTS human_decisions")
         db.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
 
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         pending = request(rig)
         assert operator(rig, "decision_list", {})["decisions"] == [pending]
         cli = rig.hello(client="cli")
@@ -385,7 +412,7 @@ def test_migration_keeps_corporate_message_holds(relay_home: Path) -> None:
 def test_version_four_migration_preserves_decision_without_inventing_attribution(
     relay_home: Path,
 ) -> None:
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         config(rig)
         path = rig.paths.db
         pending = request(rig)
@@ -399,7 +426,7 @@ def test_version_four_migration_preserves_decision_without_inventing_attribution
                 db.execute(f"ALTER TABLE human_decisions DROP COLUMN {name}")
         db.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
 
-    with ServiceRig(relay_home) as rig:
+    with ServiceRig(relay_home, extensions=(Board(),)) as rig:
         result = operator(rig, "decision_result", {"id": pending["id"]})
         assert result == {**previous, "operator": None, "reason": None}
         assert operator(rig, "decision_answer", args) == result

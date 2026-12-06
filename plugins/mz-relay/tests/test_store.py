@@ -15,7 +15,7 @@ from typing import cast
 import pytest
 from mz_relay.envelope import Kind, Status
 from mz_relay.errors import StoreError
-from mz_relay.store import DuplicateMessage, StatusChange, Store
+from mz_relay.store import SCHEMA_VERSION, DuplicateMessage, StatusChange, Store
 from relay_rig import PROC_WAIT_S, envelope, mid
 
 # The schema has no time column, so a read rebuilds Envelope.time from created_at.
@@ -41,11 +41,11 @@ class TestOpen:
         with raw(db) as conn:
             assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
-    def test_schema_version_is_recorded_as_6(self, store: Store, db: Path) -> None:
+    def test_schema_version_is_recorded(self, store: Store, db: Path) -> None:
         with raw(db) as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
 
-        assert row == ("6",)
+        assert row == (str(SCHEMA_VERSION),)
 
     def test_a_context_log_reads_through_the_context_index_without_sorting(
         self, store: Store, db: Path
@@ -83,9 +83,30 @@ class TestOpen:
             index = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'messages_context'"
             ).fetchone()
-        assert version == ("6",)
+        assert version == (str(SCHEMA_VERSION),)
         assert index == ("messages_context",)
         assert [stored.envelope for stored in logged] == [env]
+
+    def test_pre_zone_queue_keeps_history_without_delivering_unassigned_peer_data(
+        self, db: Path
+    ) -> None:
+        peer = envelope(mid(1), at=CREATED)
+        operator = envelope(mid(2), source="user", at=CREATED)
+        with closing(Store(db)) as store:
+            for env in (peer, operator):
+                store.insert_message(env, Status.QUEUED, CREATED, next_attempt_at=CREATED)
+        with raw(db) as conn:
+            for column in ("source_zone", "recipient_zone", "zone_approved"):
+                conn.execute(f"ALTER TABLE messages DROP COLUMN {column}")
+            conn.execute("ALTER TABLE registrations DROP COLUMN zone")
+            conn.execute("UPDATE meta SET value = '6' WHERE key = 'schema_version'")
+
+        with closing(Store(db)) as upgraded:
+            peers = upgraded.get(peer.source, peer.id)
+            assert peers is not None
+            assert peers.envelope == peer
+            assert peers.status is Status.DENIED
+            assert [row.envelope for row in upgraded.pull_for("bob", 2, CREATED)] == [operator]
 
     def test_write_waits_for_a_lock_held_by_another_connection(
         self, store: Store, db: Path
@@ -129,7 +150,8 @@ class TestOpen:
             Store(db)
 
         assert caught.value.code == "store_invalid"
-        assert caught.value.message == "database schema 99 is newer than supported 6"
+        expected = f"database schema 99 is newer than supported {SCHEMA_VERSION}"
+        assert caught.value.message == expected
 
     def test_a_failing_rollback_does_not_hide_why_the_transaction_failed(
         self, db: Path, monkeypatch: pytest.MonkeyPatch
@@ -143,7 +165,8 @@ class TestOpen:
         with pytest.raises(StoreError) as caught:
             Store(db)
 
-        assert caught.value.message == "database schema 99 is newer than supported 6"
+        expected = f"database schema 99 is newer than supported {SCHEMA_VERSION}"
+        assert caught.value.message == expected
 
 
 class TestMessages:

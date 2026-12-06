@@ -4,6 +4,22 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
+### Added
+
+- Relay and Team Status share an agent detail page with activity, permissions and a message composer. Managed workers have stable team names such as `coder#1`, and the Profiles page shows configured worker profiles.
+- Board tickets and Notes can link to files and lines, tickets and notes in the same project, and HTTPS URLs. The references are available in the UI and through Relay tools.
+- The Board can archive all done tickets in a project. Ticket watchers and review requests help agents follow work and hand it off for review.
+- OpenCode can wake for eligible Board work and review handoffs.
+
+### Changed
+
+- Relay messaging uses explicit trust zones and directional allow, hold or deny rules. Every roster agent and managed profile requires a `zone`. Cross-zone routes without a rule are denied.
+- Each project's Board and Notes share one immutable zone. Same-zone access replaces project read/write grants. Managed worker profiles must match the project zone, and version 2 archives preserve it. Earlier Board databases and archives require a fresh setup.
+- The dashboard aligns its panels, uses a neutral background, and moves navigation to the side. Board and Notes use a list and detail layout with a shared action toolbar.
+- Relay is available under AGPL-3.0-only and a separate commercial license. Contributions use a CLA.
+
 ## [0.4.1] - 2026-12-06
 
 ### Changed

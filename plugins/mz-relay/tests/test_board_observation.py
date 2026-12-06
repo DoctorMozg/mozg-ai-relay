@@ -64,7 +64,7 @@ def observations(
 
 def test_committed_revisions_coalesce_and_survive_restart(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         ticket = active.post()
         assert observations(active) == (Observation(ticket, 1, True, 1),)
         active.human("reprioritize", id=ticket, priority=1)
@@ -91,8 +91,8 @@ def test_committed_revisions_coalesce_and_survive_restart(relay_home: Path) -> N
 
 def test_readiness_generation_changes_without_a_ticket_revision(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("create_project", name="deps", default_access="write")
+        active.human("create_project", name="web", zone="personal")
+        active.human("create_project", name="deps", zone="personal")
         dependency = active.post(project="deps")
         ticket = active.post(depends_on=[dependency])
         assert observations(active) == (Observation(ticket, 1, False, 0),)
@@ -117,10 +117,10 @@ def test_readiness_generation_changes_without_a_ticket_revision(relay_home: Path
         assert observations(active) == (Observation(ticket, 3, True, 3),)
 
 
-def test_observation_obeys_scope_and_current_acl_without_touching_claims(relay_home: Path) -> None:
+def test_observation_obeys_scope_and_current_zone_without_touching_claims(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("create_project", name="other", default_access="write")
+        active.human("create_project", name="web", zone="personal")
+        active.human("create_project", name="other", zone="personal")
         ticket = active.post()
         active.post(project="other")
         active.tool("alice", "claim", id=ticket)
@@ -139,9 +139,9 @@ def test_observation_obeys_scope_and_current_acl_without_touching_claims(relay_h
         assert observations(active) == (Observation(ticket, 2, False, 1),)
         assert observations(active, principal="alice") == ()
         assert observations(active, project="other") == ()
-        active.human("set_access", project="web", agent="bob", access="none")
+        active.rezone("bob", "company-a")
         assert observations(active) == ()
-        active.human("set_access", project="web", agent="bob", access="read")
+        active.rezone("bob", "personal")
         assert observations(active) == (Observation(ticket, 2, False, 1),)
         assert claim() == before
         active.human("archive_project", name="web")
@@ -156,7 +156,7 @@ def test_pending_observations_page_without_storing_revision_history(
 ) -> None:
     monkeypatch.setattr(board_observation, "PAGE_SIZE", 2)
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         first, second, third = (active.post() for _ in range(3))
         for priority in range(3):
             active.human("reprioritize", id=first, priority=priority)
@@ -202,7 +202,7 @@ def test_planner_discovery_and_calls_require_named_proof_and_own_connection(
     relay_home: Path,
 ) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         active.post()
         workdir = relay_home / "bob"
         workdir.mkdir()
@@ -267,7 +267,7 @@ def test_mcp_uses_private_planner_proof_on_the_registered_socket(
     relay_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         ticket = active.post()
         rig = active.rig
 
@@ -308,8 +308,8 @@ def test_mcp_uses_private_planner_proof_on_the_registered_socket(
 
 def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("create_project", name="other", default_access="write")
+        active.human("create_project", name="web", zone="personal")
+        active.human("create_project", name="other", zone="personal")
         active.post(project="other")
         ticket = active.post(title="Untrusted title", body="Untrusted body")
         active.human("reprioritize", id=ticket, priority=2)
@@ -348,8 +348,7 @@ def test_offline_notice_replays_and_exact_receipts_survive_restart(relay_home: P
 
 def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("set_access", project="web", agent="bob", access="read")
+        active.human("create_project", name="web", zone="personal")
         ticket = active.post()
         active.tool("alice", "claim", id=ticket)
         with closing(sqlite3.connect(db_path(active))) as db:
@@ -372,7 +371,7 @@ def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_ho
             [notice] = notice_page(reply)
             receipt = {"ticket_id": ticket, "id": notice["id"]}
             assert notice["ready"] is False
-            active.human("set_access", project="web", agent="bob", access="none")
+            active.rezone("bob", "company-a")
             denied = active.rig.register(
                 active.rig.hello(), "bob", orchestrator_credential=PLANNER_PROOF
             )
@@ -380,7 +379,7 @@ def test_notice_access_is_rechecked_and_receipts_leave_claims_untouched(relay_ho
             for tool, args in (("notices", {}), ("ack", receipt)):
                 with pytest.raises(RelayError, match="planner notice"):
                     planner_tool(active, tool, **args)
-            active.human("set_access", project="web", agent="bob", access="read")
+            active.rezone("bob", "personal")
             assert planner_tool(active, "notices") == reply
             assert planner_tool(active, "ack", **receipt)["acknowledged"]
             assert db.execute("SELECT * FROM tasks WHERE id=?", (ticket,)).fetchone() == before
@@ -396,8 +395,8 @@ def test_bounded_feed_requeues_readiness_edges_at_same_revision(
 ) -> None:
     monkeypatch.setattr(board_observation, "PAGE_SIZE", 1)
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("create_project", name="deps", default_access="write")
+        active.human("create_project", name="web", zone="personal")
+        active.human("create_project", name="deps", zone="personal")
         dependency = active.post(project="deps")
         ticket = active.post(depends_on=[dependency])
         next_ticket = active.post()
@@ -422,7 +421,7 @@ def test_bounded_feed_requeues_readiness_edges_at_same_revision(
 
 def test_planner_edits_are_reasoned_cas_and_do_not_requeue_themselves(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         task, dependency = active.post(), active.post()
         edit = dict(id=task, expected_version=1, reason="Clarify the acceptance checks")
         result = planner_tool(active, "edit", **edit, priority=4, depends_on=[dependency])
@@ -458,7 +457,7 @@ def test_planner_edits_are_reasoned_cas_and_do_not_requeue_themselves(relay_home
 
 def test_planner_routes_exact_ready_generation_once_across_restart(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         dependency = active.post()
         ticket = active.post(depends_on=[dependency])
         handoff = dict(id=ticket, expected_version=1, ready_generation=1, worker="alice")
@@ -487,7 +486,7 @@ def test_planner_routes_exact_ready_generation_once_across_restart(relay_home: P
 
 def test_planner_handoff_binds_required_human_approval(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         ticket = active.post()
         config_dir = active.rig.paths.config_dir
         operator = config_dir / "operator.key"
@@ -548,19 +547,19 @@ def test_planner_handoff_binds_required_human_approval(relay_home: Path) -> None
             active.tool("alice", "claim", id=ticket)
 
 
-def test_planner_write_admission_checks_grant_scope_and_caller_edge(relay_home: Path) -> None:
+def test_planner_write_admission_checks_zone_scope_and_caller_edge(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
-        active.human("create_project", name="other", default_access="write")
+        active.human("create_project", name="web", zone="personal")
+        active.human("create_project", name="other", zone="personal")
         local, foreign = active.post(), active.post(project="other")
         with pytest.raises(RelayError, match="no task"):
             planner_tool(
                 active, "edit", id=local, expected_version=1, reason="Plan", depends_on=[foreign]
             )
-        active.human("set_access", project="web", agent="bob", access="read")
-        with pytest.raises(RelayError, match="Board write access"):
+        active.rezone("bob", "company-a")
+        with pytest.raises(RelayError, match="caller zone"):
             planner_tool(active, "edit", id=local, expected_version=1, reason="Plan", priority=4)
-        active.human("set_access", project="web", agent="bob", access="write")
+        active.rezone("bob", "personal")
         path = active.rig.roster_path
         path.write_text(path.read_text() + '\n[inbound]\nalice=["carol"]\n')
         with pytest.raises(RelayError, match="inbound"):
@@ -573,7 +572,7 @@ def test_planner_write_admission_checks_grant_scope_and_caller_edge(relay_home: 
 
 def test_managed_board_notices_do_not_grant_static_planner_writes(relay_home: Path) -> None:
     with board(relay_home) as active:
-        active.human("create_project", name="web", default_access="write")
+        active.human("create_project", name="web", zone="personal")
         ticket = active.post()
         with closing(sqlite3.connect(db_path(active), isolation_level=None)) as db:
             migrate_managed(db)

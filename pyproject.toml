@@ -1,6 +1,6 @@
 [project]
 name = "mz-relay-tooling"
-version = "0.4.1"
+version = "0.5.0"
 description = "Shared tooling and tests for the mz-relay plugin"
 requires-python = ">=3.12"
 dependencies = []

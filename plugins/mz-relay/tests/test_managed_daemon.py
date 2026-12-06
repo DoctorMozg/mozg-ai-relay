@@ -44,6 +44,7 @@ from relay_rig import (
 from test_managed_control import (
     ATTEMPT_ENV,
     CONTROL_TOOLS,
+    OPERATOR,
     ManagedFiles,
     call,
     catalog,
@@ -145,7 +146,7 @@ def test_misconfigured_managed_mode_refuses_to_listen(
     assert all(name in caplog.text.lower() for name in {"board", "notes"} - set(extensions))
 
 
-def test_no_config_preserves_legacy_socket(
+def test_no_config_keeps_peer_messaging_available(
     managed_files: ManagedFiles, relay_env: dict[str, str]
 ) -> None:
     files = managed_files
@@ -159,9 +160,15 @@ def test_no_config_preserves_legacy_socket(
             assert "peers" in catalog(mcp)
             assert not (catalog(mcp) & CONTROL_TOOLS)
         with files.client() as cli:
-            cli.call(
-                "ext_human", {"ext": "board", "action": "create_project", "args": {"name": "old"}}
-            )
+            with pytest.raises(RelayError, match="operator capability"):
+                cli.call(
+                    "ext_human",
+                    {
+                        "ext": "board",
+                        "action": "create_project",
+                        "args": {"name": "team", "zone": "personal"},
+                    },
+                )
             with pytest.raises(RelayError, match=r"unavailable|disabled"):
                 human(cli, "list")
     finally:
@@ -829,7 +836,10 @@ def test_dispatch_retry_does_not_match_an_existing_reply(
         assert status["acknowledged"] is False
         assert status["delivery_status"] is None
         assert ticket_designation(files, ticket)[0] is None
-        assert cli.call("message", {"source": "alice", "id": message_id})["status"] == "acked"
+        reply_state = cli.call(
+            "message", {"source": "alice", "id": message_id, "operator_credential": OPERATOR}
+        )
+        assert reply_state["status"] == "acked"
 
 
 @pytest.mark.parametrize("revocation", ["orchestrator", "recipient", "same-worker-new-version"])
@@ -853,8 +863,8 @@ def test_pending_dispatch_rejects_revoked_or_stale_scope(
         designated = by_harness[Harness.OPENCODE]
         other = by_harness[Harness.PI]
         reviewer = by_harness[Harness.CODEX]
-        ticket, unassigned = post(files), post(files, grant=False)
-        open_for_claim = post(files, grant=False)
+        ticket, unassigned = post(files), post(files)
+        open_for_claim = post(files)
         with files.mcp(files.orchestrator(relay_env)) as mcp:
             message_id = str(dispatch(mcp, designated.worker_id, ticket)["message_id"])
         waiting = persisted_retry(runtime, cli, message_id)
@@ -900,7 +910,8 @@ def test_pending_dispatch_rejects_revoked_or_stale_scope(
     elif revocation == "recipient":
         with closing(sqlite3.connect(board)) as db, db:
             db.execute(
-                "UPDATE grants SET access='read' WHERE project='team' AND agent=?",
+                "UPDATE managed_workers SET limits=json_set(limits,'$.actions',json('[]')) "
+                "WHERE project='team' AND worker_id=?",
                 (designated.worker_id,),
             )
     else:

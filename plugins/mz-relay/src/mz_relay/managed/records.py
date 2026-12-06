@@ -43,10 +43,6 @@ _SCHEMA = (
         project TEXT NOT NULL REFERENCES managed_projects(project), repo_alias TEXT NOT NULL,
         profile_ids TEXT NOT NULL, input_hash TEXT NOT NULL, revision INTEGER NOT NULL,
         PRIMARY KEY(principal, operation_id))""",
-    """CREATE TABLE IF NOT EXISTS board_grant_mutations(
-        principal TEXT NOT NULL, operation_id TEXT NOT NULL,
-        project TEXT NOT NULL REFERENCES projects(name), input_hash TEXT NOT NULL,
-        PRIMARY KEY(principal, operation_id))""",
 )
 _USAGE_SCHEMA = """CREATE TABLE IF NOT EXISTS managed_session_usage(
     worker_id TEXT NOT NULL REFERENCES managed_workers(worker_id),
@@ -83,6 +79,9 @@ _POOL_SCHEMA = (
         PRIMARY KEY (principal, operation_id),
         FOREIGN KEY (principal, operation_id)
             REFERENCES managed_mutations(principal, operation_id))""",
+    """CREATE TABLE IF NOT EXISTS managed_pool_grants(
+        worker_id TEXT PRIMARY KEY NOT NULL REFERENCES managed_pool_slots(worker_id),
+        limits TEXT NOT NULL)""",
 )
 
 
@@ -131,16 +130,12 @@ class _Mutation:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         return cls(scope, operation_id, sha256(encoded).hexdigest())
 
-    def _replay(self, db: sqlite3.Connection) -> sqlite3.Row | None:
-        # A principal's operation IDs are shared across both project kinds.
-        key = (self.scope.principal, self.operation_id)
+    def replay(self, db: sqlite3.Connection) -> int | None:
         row: sqlite3.Row | None = db.execute(
-            "SELECT action, project, repo_alias, profile_ids, input_hash, revision "
-            "FROM managed_mutations WHERE principal=? AND operation_id=? "
-            "UNION ALL "
-            "SELECT ?, project, NULL, '[]', input_hash, NULL "
-            "FROM board_grant_mutations WHERE principal=? AND operation_id=?",
-            (*key, ControlAction.SET_ACCESS, *key),
+            "SELECT m.action,m.project,m.repo_alias,m.profile_ids,m.input_hash,m.revision,p.zone "
+            "FROM managed_mutations m JOIN projects p ON p.name=m.project "
+            "WHERE m.principal=? AND m.operation_id=?",
+            (self.scope.principal, self.operation_id),
         ).fetchone()
         if row is None:
             return None
@@ -149,35 +144,13 @@ class _Mutation:
             row["project"],
             row["repo_alias"],
             frozenset(json.loads(row["profile_ids"])),
+            zone=row["zone"],
         )
         self.scope.require(selection)
         if row["input_hash"] != self.input_hash:
             raise RelayError("conflict", "operation ID already used with different input")
         log.debug("replayed %s on %s", selection.action, selection.project)
-        return row
-
-    def replay(self, db: sqlite3.Connection) -> int | None:
-        row = self._replay(db)
-        if row is None:
-            return None
-        if row["revision"] is None:
-            raise RelayError("conflict", "operation ID belongs to a Board-only project")
         return int(row["revision"])
-
-    def replay_board_grant(self, db: sqlite3.Connection) -> bool:
-        row = self._replay(db)
-        if row is None:
-            return False
-        if row["revision"] is not None:
-            raise RelayError("conflict", "operation ID belongs to a managed project")
-        return True
-
-    def record_board_grant(self, db: sqlite3.Connection, project: str) -> None:
-        db.execute(
-            "INSERT INTO board_grant_mutations(principal, operation_id, project, input_hash) "
-            "VALUES (?, ?, ?, ?)",
-            (self.scope.principal, self.operation_id, project, self.input_hash),
-        )
 
     def record(self, db: sqlite3.Connection, selection: ControlSelection, revision: int) -> None:
         db.execute(
@@ -227,13 +200,15 @@ def migrate_managed(db: sqlite3.Connection) -> None:
 def project_record(db: sqlite3.Connection, slug: str) -> ManagedProject | None:
     """Read the board identity and team revision on the caller's connection."""
     row = db.execute(
-        "SELECT p.title, m.repo_alias, m.revision FROM managed_projects m "
+        "SELECT p.title, p.zone, m.repo_alias, m.revision FROM managed_projects m "
         "JOIN projects p ON p.name = m.project WHERE m.project = ?",
         (slug,),
     ).fetchone()
     if row is None:
         return None
-    return ManagedProject(ProjectSpec(slug, row["title"], row["repo_alias"]), row["revision"])
+    return ManagedProject(
+        ProjectSpec(slug, row["title"], row["repo_alias"], row["zone"]), row["revision"]
+    )
 
 
 class ManagedRecords:
@@ -403,17 +378,20 @@ class ManagedRecords:
             spec.slug,
             spec.repo_alias,
             frozenset(worker.profile_id for worker in ordered),
+            zone=spec.zone,
         )
         desired = tuple(map(canonical_worker, ordered))
         mutation = _Mutation.from_input(
-            scope, operation_id, (selection.action, spec.slug, spec.title, spec.repo_alias, desired)
+            scope,
+            operation_id,
+            (selection.action, spec.slug, spec.title, spec.repo_alias, spec.zone, desired),
         )
         with self.connect() as db, transaction(db):
             replay = mutation.replay(db)
             if replay is not None:
                 return replay
             scope.require(selection)
-            insert_project(db, spec.slug, spec.title, time.time())
+            insert_project(db, spec.slug, spec.title, time.time(), zone=spec.zone)
             db.execute(
                 "INSERT INTO managed_projects(project, repo_alias) VALUES (?, ?)",
                 (spec.slug, spec.repo_alias),
@@ -465,12 +443,15 @@ class ManagedRecords:
             )
             profiles.update(row["profile_id"] for row in previous_profiles)
             selection = ControlSelection(
-                ControlAction.TEAM_SAVE, project, current.spec.repo_alias, frozenset(profiles)
+                ControlAction.TEAM_SAVE,
+                project,
+                current.spec.repo_alias,
+                frozenset(profiles),
+                zone=current.spec.zone,
             )
             scope.require(selection)
             if current.revision != expected_revision:
                 raise RelayError("conflict", f"managed team revision is {current.revision}")
-            preserve_grants: frozenset[str] = frozenset()
             if removed_slots is not None:
                 # Match the patch against the same revision and transaction that commits it.
                 existing = {
@@ -482,8 +463,7 @@ class ManagedRecords:
                     raise RelayError("invalid_args", "cannot remove an unknown worker slot")
                 kept = [spec for slot, spec in existing.items() if slot not in removed | changed]
                 ordered = ordered_workers([*kept, *ordered])
-                preserve_grants = frozenset(worker.slot_key for worker in kept)
-            save_workers(db, project, ordered, preserve_board_grants_for=preserve_grants)
+            save_workers(db, project, ordered)
             revision = expected_revision + 1
             db.execute(
                 "UPDATE managed_projects SET revision=? WHERE project=?", (revision, project)

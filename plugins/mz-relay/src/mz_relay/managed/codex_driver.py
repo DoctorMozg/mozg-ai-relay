@@ -452,6 +452,7 @@ def _launch_parameters(request: LaunchRequest) -> Wire:
             for name in (
                 "ack",
                 "notes_add",
+                "notes_add_links",
                 "board_get",
                 "board_claim",
                 "board_update",

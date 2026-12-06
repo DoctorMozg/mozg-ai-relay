@@ -41,6 +41,7 @@ from mz_relay.errors import (
     StoreError,
 )
 from mz_relay.ext.board_observation import PLANNER_WAKE_PREFIX
+from mz_relay.ext.board_watchers import WAKE_PREFIX as WATCHER_WAKE_PREFIX
 from mz_relay.extensions import EVENT_WAIT_S, Extensions, open_extensions
 from mz_relay.managed.compose import KeeperFactory, ManagedDeps, ManagedRuntime
 from mz_relay.managed.config import (
@@ -212,7 +213,7 @@ class RelayDaemon:
             return EXIT_CONFIG
         try:
             extensions = open_extensions(roster.current().extensions, self._paths.state_dir)
-        except (OSError, RuntimeError, sqlite3.Error) as exc:
+        except (OSError, RelayError, RuntimeError, sqlite3.Error) as exc:
             store.close()
             log.error("relayd cannot start its extensions: %s", exc)
             return EXIT_CONFIG
@@ -577,6 +578,7 @@ class RelayDaemon:
                 operation_id,
                 planner=scope,
                 permits_handoff=self._service.permits_handoff,
+                static_agents=self._wake_roster.current().agents,
             ) as eligible:
                 yield (
                     eligible
@@ -590,6 +592,7 @@ class RelayDaemon:
             after,
             planner=self._planner_wake_scope(worker),
             permits_handoff=self._service.permits_handoff,
+            static_agents=self._wake_roster.current().agents,
         )
 
     def _planner_wake_scope(self, worker: AgentSpec) -> PlannerScope | None:
@@ -610,14 +613,18 @@ class RelayDaemon:
     def _reconcile_board_signals(self) -> None:
         if "board" not in self._extensions.names():
             return
-        roster = self._wake_roster.current()
-        online = self._store.online_names() & roster.agents.keys()
-        candidates = {name for name in online if roster.agents[name].harness in self._adapters}
+        roster = self._service.effective_roster()
+        online = self._store.online_names(roster.attempts)
+        candidates = {
+            name
+            for name in online | self._managed_inbox_wake_targets()
+            if (spec := roster.agents.get(name)) is not None and spec.harness in self._adapters
+        }
         if not candidates:
             return
         name = min(candidates, key=lambda worker: (worker <= self._board_signal_worker, worker))
         self._board_signal_worker = name
-        worker = roster.agents[name]
+        worker = self._wake_roster.current().agents.get(name, roster.agents[name])
         page = self._board_wake_page(worker, self._board_signal_cursors.get(name))
         if page.after is None:
             self._board_signal_cursors.pop(name, None)
@@ -644,7 +651,12 @@ class RelayDaemon:
                 False,
                 operation,
             )
-            with self._service.board_signal_admission(envelope) as allowed:
+            admission = (
+                self._service.watcher_signal_admission(envelope, queue=True)
+                if operation.startswith(WATCHER_WAKE_PREFIX)
+                else self._service.board_signal_admission(envelope)
+            )
+            with admission as allowed:
                 if not allowed:
                     continue
                 try:
@@ -652,6 +664,17 @@ class RelayDaemon:
                 except DuplicateMessage:
                     continue
             self._notify()
+
+    def _managed_inbox_wake_targets(self) -> frozenset[str]:
+        if self._managed is None:
+            return frozenset()
+        try:
+            config = load_managed_config(self._paths)
+        except ManagedConfigError:
+            return frozenset()
+        if config is None or not config.operator_configured:
+            return frozenset()
+        return config.inbox_wake_workers
 
     def _wake_messages(self) -> None:
         while not self._stop.is_set() and not self._service.stop_requested.is_set():

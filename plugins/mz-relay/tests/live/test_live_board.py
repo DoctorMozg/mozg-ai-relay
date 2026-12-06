@@ -11,7 +11,14 @@ from pathlib import Path
 import pytest
 from fakes_claude import claude_agent
 from mz_relay.client import RelayClient
-from relay_rig import online_names, paths_in, relayd_status, stop_daemon, wait_until
+from relay_rig import (
+    online_names,
+    paths_in,
+    project_operator,
+    relayd_status,
+    stop_daemon,
+    wait_until,
+)
 from stream_claude import StreamJsonClaude
 
 START_S = 180.0
@@ -56,6 +63,7 @@ def test_a_builder_and_a_reviewer_take_a_task_to_done(
     nonce = secrets.token_hex(4)
     paths = paths_in(relay_home)
     paths.roster.write_text(board_roster(cfg_a, cfg_b), encoding="utf-8")
+    proof = project_operator(paths)
 
     def start(name: str, cfg: Path) -> StreamJsonClaude:
         work = relay_home / name
@@ -82,8 +90,15 @@ def test_a_builder_and_a_reviewer_take_a_task_to_done(
         assert both_online, f"builder and checker not both online: {relayd_status(paths.socket)}"
         with closing(RelayClient(paths.socket)) as user:
             user.connect(client="cli")
-            args = {"name": PROJECT, "default_access": "write"}
-            user.call("ext_human", {"ext": "board", "action": "create_project", "args": args})
+            user.call(
+                "ext_human",
+                {
+                    "ext": "board",
+                    "action": "create_project",
+                    "args": {"name": PROJECT, "zone": "personal"},
+                    "operator_credential": proof,
+                },
+            )
 
         builder.prompt(
             f"Use the mz-relay board tools in project {PROJECT}. Post one task titled "
