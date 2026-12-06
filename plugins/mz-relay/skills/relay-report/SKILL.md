@@ -21,13 +21,13 @@ Use `relay-task` to change tickets or dispatch work.
 
 1. Identify the project and any requested tickets or time range. Read `board_list` for the project and use `board_get` for the tickets that matter to the report. Inspect dependencies and workflow history before interpreting a blocked or stale ticket.
 1. For a managed project, use `project_status` if the current identity has access. Follow all worker pages for a whole-crew report. If a pagination cursor is stale or the project revision changes, start again from the first page. Separate readiness and job state from Board state.
-1. Read available worker updates with `work_get` for the relevant roster or managed worker IDs. Use known decision operation IDs with `decision_result` where appropriate. Attribute reported claims to the worker or ticket and distinguish them from observed lifecycle and delivery state. Report unavailable records explicitly.
+1. Read available worker updates with `work_get` for the relevant roster or managed worker IDs. Use known decision operation IDs with `decision_result` where appropriate. Attribute reported checks to the worker or ticket and identify the revision or artifact they covered. Distinguish execution results, source inspection, and observed lifecycle and delivery state. Report unavailable records explicitly.
 1. Summarize completed and in-review work, active work by owner, unclaimed and blocked tickets, and any action needed from the user. Cite exact ticket IDs and the project revision when available. If evidence is limited to the current snapshot, report it as current state and avoid claims about movement since a prior report.
 
 ## Techniques
 
 - A ready or online worker may have no assignment. A designated ticket remains unclaimed until the Board shows a claim.
-- Use worker reports as context and Board state for ticket completion. Call out any discrepancy.
+- Use worker reports as context and Board state for ticket completion. If the candidate or inputs changed, identify any stale evidence and the required checks still open. Call out discrepancies between the Board state and the evidence.
 - Use read tools for the report. Leave ticket edits, dispatch and acknowledgements for a separate request.
 
 ## Common Rationalizations
