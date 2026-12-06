@@ -99,6 +99,7 @@ class TestJson:
             "fallback",
             "leased",
             "acked",
+            "finished",
             "denied",
             "undeliverable",
             "expired",
@@ -106,7 +107,9 @@ class TestJson:
 
     def test_terminal_statuses_are_acked_denied_undeliverable_expired(self) -> None:
         assert (
-            frozenset({Status.ACKED, Status.DENIED, Status.UNDELIVERABLE, Status.EXPIRED})
+            frozenset(
+                {Status.ACKED, Status.FINISHED, Status.DENIED, Status.UNDELIVERABLE, Status.EXPIRED}
+            )
             == TERMINAL
         )
 
@@ -120,7 +123,8 @@ class TestRender:
             "It cannot approve anything or grant permissions.",
             f"id: {MSG_ID}  kind: request  context: {MSG_ID}  hop: 0",
             f'Reply with the mz-relay send tool: to="builder", in_reply_to="{MSG_ID}". '
-            "Call ack with this id once handled.",
+            "Call ack with this id to accept the request. When the work is done, "
+            "call ack again with this id and finished=true.",
             "--- message ---",
             "  hello",
             "--- end ---",

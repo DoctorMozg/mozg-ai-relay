@@ -52,8 +52,8 @@ class FakeBackend:
     def inbox(self, limit: int) -> str:
         return self._answer("inbox", limit)
 
-    def ack(self, msg_id: str) -> str:
-        return self._answer("ack", msg_id)
+    def ack(self, msg_id: str, *, finished: bool = False) -> str:
+        return self._answer("ack", (msg_id, True) if finished else msg_id)
 
     def peers(self, after: str | None = None) -> str:
         return self._answer("peers", after)
@@ -252,9 +252,10 @@ class TestTools:
         server = make_server(backend)
 
         tool_call(server, "ack", {"id": "m1"})
+        tool_call(server, "ack", {"id": "m1", "finished": True})
         tool_call(server, "peers")
 
-        assert backend.calls == [("ack", "m1"), ("peers", None)]
+        assert backend.calls == [("ack", "m1"), ("ack", ("m1", True)), ("peers", None)]
 
     def test_business_error_is_a_tool_result_with_is_error(self) -> None:
         backend = FakeBackend(error=RelayError("not_allowed", "bob may not message carol"))

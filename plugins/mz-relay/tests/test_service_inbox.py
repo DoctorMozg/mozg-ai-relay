@@ -120,7 +120,7 @@ class TestInbox:
     def test_limit_caps_the_messages_returned(self, rig: ServiceRig) -> None:
         conn_a, alice = rig.connect("alice")
         conn_b, bob = rig.connect("bob")
-        ids = [sent_id(rig, conn_a, alice, "bob", body=f"note {n}") for n in range(3)]
+        ids = [rig.send(conn_a, alice, "bob", f"note {n}", kind="inform")["id"] for n in range(3)]
 
         first = rig.call(conn_b, "inbox", token=bob, limit=2)
         second = rig.call(conn_b, "inbox", token=bob, limit=2)
@@ -149,6 +149,34 @@ class TestInbox:
 
 
 class TestAck:
+    def test_next_request_waits_until_recipient_finishes_the_acked_request(
+        self, rig: ServiceRig
+    ) -> None:
+        conn_a, alice = rig.connect("alice")
+        conn_b, bob = rig.connect("bob")
+        first = sent_id(rig, conn_a, alice, "bob", "First request")
+        second = sent_id(rig, conn_a, alice, "bob", "Second request")
+        notice = rig.send(conn_a, alice, "bob", "An update", kind="inform")["id"]
+
+        result = rig.call(conn_b, "inbox", token=bob)
+        assert [row["envelope"]["id"] for row in result["messages"]] == [first, notice]
+        with pytest.raises(RelayError, match="acknowledge"):
+            rig.call(conn_b, "ack", token=bob, id=first, finished=True)
+        rig.call(conn_b, "ack", token=bob, id=first)
+        pending = rig.call(conn_b, "inbox", token=bob)
+        assert pending["messages"] == []
+        assert pending["active_request"]["envelope"]["id"] == first
+        assert status_of(rig, "alice", second) is Status.QUEUED
+        with pytest.raises(RelayError, match="was sent to alice"):
+            rig.call(conn_a, "ack", token=alice, id=first, finished=True)
+        finished = rig.call(conn_b, "ack", token=bob, id=first, finished=True)
+        assert finished["status"] == "finished"
+        assert rig.call(conn_b, "ack", token=bob, id=first, finished=True) == finished
+        assert rig.call(conn_b, "ack", token=bob, id=first) == finished
+        result = rig.call(conn_b, "inbox", token=bob)
+        assert [row["envelope"]["id"] for row in result["messages"]] == [second]
+        assert result["active_request"] is None
+
     @pytest.mark.parametrize(
         "status", [Status.DELIVERING, Status.HANDED_OFF, Status.DELIVERED, Status.LEASED]
     )

@@ -891,7 +891,7 @@ def test_uncertain_native_submission_is_never_pulled(codex_mcp: CodexMcpRig) -> 
     assert_mcp_status(codex_mcp, msg_id, Status.EXPIRED)
 
 
-def test_worker_ack_and_reply_reach_the_codex_orchestrator(
+def test_worker_ack_reply_and_finish_reach_the_codex_orchestrator(
     codex_mcp: CodexMcpRig, codex: CodexRig, relay_env: dict[str, str]
 ) -> None:
     orchestrator = codex_mcp.mcp
@@ -902,13 +902,15 @@ def test_worker_ack_and_reply_reach_the_codex_orchestrator(
         _, request_id, *_ = orchestrator.tool("send", to="bob", body="Check the patch.").split()
         assert "Check the patch." in worker.tool("inbox")
         assert worker.tool("ack", id=request_id) == f"acked {request_id}"
+        assert_mcp_status(codex_mcp, request_id, Status.ACKED)
         _, reply_id, *_ = worker.tool(
             "send", to="orchestrator", kind="reply", in_reply_to=request_id, body="Patch checked."
         ).split()
+        assert worker.tool("ack", id=request_id, finished=True) == f"finished {request_id}"
         assert_mcp_status(codex_mcp, reply_id, Status.QUEUED, "pull-only:")
 
     inbox = orchestrator.tool("inbox")
-    assert f"- {request_id} → bob: acked" in inbox
+    assert f"- {request_id} → bob: finished" in inbox
     assert f"This answers {request_id}." in inbox
     assert "Patch checked." in inbox
 

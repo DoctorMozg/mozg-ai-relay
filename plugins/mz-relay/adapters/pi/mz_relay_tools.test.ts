@@ -54,6 +54,7 @@ describe("tool registration", () => {
     assert.equal(props("mz_relay_inbox").limit?.minimum, 1);
     assert.equal(props("mz_relay_inbox").limit?.maximum, 50);
     assert.deepEqual(r.pi.tool("mz_relay_ack").parameters.required, ["id"]);
+    assert.equal(props("mz_relay_ack").finished?.type, "boolean");
     assert.equal(props("mz_relay_peers").after?.type, "string");
   });
 });
@@ -130,12 +131,20 @@ describe("tool calls", () => {
     assert.equal(inbox.args.token, FAKE_TOKEN);
   });
 
-  test("ack passes the id with the token", TEST_TIMEOUT, async () => {
-    const r = await registeredRig("ack", "acked m1");
-    assert.deepEqual(await r.pi.tool("mz_relay_ack").execute("call-1", { id: "m1" }), textResult("acked m1"));
-    const ack = await r.fakeRelayd.waitFor("ack");
-    assert.equal(ack.args.id, "m1");
-    assert.equal(ack.args.token, FAKE_TOKEN);
+  test("ack records receipt and forwards an explicit request completion", TEST_TIMEOUT, async () => {
+    const r = await startRig();
+    r.fakeRelayd.onOp("ack", (args) => ({
+      result: { text: args.finished ? "finished m1" : "acked m1" },
+    }));
+    await r.waitRegistered();
+
+    const ack = r.pi.tool("mz_relay_ack");
+    assert.deepEqual(await ack.execute("call-1", { id: "m1" }), textResult("acked m1"));
+    assert.deepEqual(await ack.execute("call-2", { id: "m1", finished: true }), textResult("finished m1"));
+    assert.deepEqual(r.fakeRelayd.framesOf("ack").map((frame) => frame.args), [
+      { id: "m1", token: FAKE_TOKEN },
+      { id: "m1", finished: true, token: FAKE_TOKEN },
+    ]);
   });
 
   test("peers passes the token and cursor and shows relayd's text", TEST_TIMEOUT, async () => {

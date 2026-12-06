@@ -463,7 +463,8 @@ describe("mergeInbox", () => {
 describe("statusTone", () => {
   test("names a tone for every terminal state and falls back to wait", () => {
     assert.equal(statusTone("denied"), "bad");
-    assert.equal(statusTone("acked"), "done");
+    assert.equal(statusTone("acked"), "ok");
+    assert.equal(statusTone("finished"), "done");
     assert.equal(statusTone("something-new"), "wait");
   });
 });

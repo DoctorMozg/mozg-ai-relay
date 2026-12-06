@@ -340,10 +340,23 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
         assert cards["coder"]["send_to_slots"] == ["tests"]
         assert cards["tests"]["send_to_slots"] == ["coder"]
         assert cards["review"]["send_to_slots"] == []
+        assert cards["review"]["relay_send"] is False
         interaction = rows(args, "interactions")[0]
         for invalid_slot in ("outsider", "coder"):
             invalid = {**args, "interactions": [{**interaction, "to_slot": invalid_slot}]}
             assert mcp.tool_result("project_plan_preview", **invalid)["isError"]
+        for from_slot, to_slot in (("review", "@orchestrator"), ("@orchestrator", "review")):
+            unavailable = {
+                **args,
+                "interactions": [
+                    interaction,
+                    {**interaction, "from_slot": from_slot, "to_slot": to_slot},
+                ],
+            }
+            rejected = mcp.tool_result("project_plan_preview", **unavailable)
+            assert rejected["isError"]
+            assert "read-only Codex" in str(rejected["content"])
+            assert "review" in str(rejected["content"])
         unresolved = {**args, "answers": [{"question": "Which revision?", "answer": ""}]}
         assert mcp.tool_result("project_plan_preview", **unresolved)["isError"]
         requested = call(mcp, "project_plan_request", **args, operation_id="board-plan-1")
@@ -391,6 +404,8 @@ def test_plan_approval_binds_exact_preview_and_applies_once(
         assert str(interaction["request"]) in prompts["coder"]
         assert str(interaction["request"]) in prompts["tests"]
         assert str(interaction["request"]) not in prompts["review"]
+        assert "Report your results or blockers through the Relay Board" in prompts["review"]
+        assert "Send ticket reports" not in prompts["review"]
         assert "through the orchestrator" in prompts["review"]
         assert "board_request_test" in prompts["coder"]
         with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
@@ -512,6 +527,26 @@ def test_specialists_and_shared_helpers_in_an_adaptive_plan(
         ]
         assert wire_object(cards["evidence-review"]["grants"])["actions"] == ["review"]
         assert cards["sources"]["web_research"] is True
+        assert cards["advisor"]["relay_send"] is True
+        crew = wire_object(args["crew"])
+        advisor = next(slot for slot in rows(crew, "slots") if slot["slot_key"] == "advisor")
+        lone_advisor = {
+            **args,
+            "crew": {**crew, "slots": [advisor]},
+            "tickets": [
+                {
+                    "key": "advice",
+                    "slot": "advisor",
+                    **TICKET,
+                    "verify": "Read sources",
+                    "after": [],
+                }
+            ],
+            "interactions": [],
+        }
+        rejected = mcp.tool_result("project_plan_preview", **lone_advisor)
+        assert rejected["isError"]
+        assert "read-only Codex cannot send Relay messages for advisor" in str(rejected["content"])
         decision = call(mcp, "project_plan_request", **args, operation_id="seo-plan-1")
         human(operator, "decision_answer", id=decision["id"], status="approved")
         receipt = call(
@@ -572,10 +607,14 @@ def test_specialists_and_shared_helpers_in_an_adaptive_plan(
             policy.check(blocked, PolicyFacts(None))
         for member in records.team("team"):
             assert member.spec is not None
+            prompt = member.spec.initial_prompt
             if member.slot_key in {"advisor", "sources"}:
-                assert "request from an authorized crew peer" in member.spec.initial_prompt
+                assert "request from an authorized crew peer" in prompt
             if member.slot_key == "advisor":
-                assert "Review the audit plan for missing evidence." in member.spec.initial_prompt
+                assert "Review the audit plan for missing evidence." in prompt
+            if member.slot_key == "indexing":
+                assert "Ask approved advisors and web researchers directly for on-demand" in prompt
+                assert "Route other unplanned requests, Board assignments" in prompt
         kept = {
             **args,
             "crew": {
