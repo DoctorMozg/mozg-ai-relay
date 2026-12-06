@@ -28,8 +28,10 @@ WORKFLOW_OPS = frozenset({"decision_request", "decision_result"})
 DECISION_EVENT_SOURCE = "decisions"
 OPERATOR_ACTIONS = frozenset({"decision_list", "decision_answer", "decision_result"})
 ANSWER_TEXT_LIMIT = 4096
+PLAN_CONTEXT_LIMIT = 16 * 1024
 _OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 _TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
+_PLAN_DIGEST = re.compile(r"[a-f0-9]{64}")
 DISPATCH_ACTION: Final = "project_dispatch"
 STATIC_RESERVATION_ACTION: Final = "static_reservation"
 
@@ -186,7 +188,30 @@ class DecisionRequest:
     payload: str
 
     @classmethod
+    def for_plan(cls, project: str, key: str, digest: str, context: str) -> DecisionRequest:
+        if not isinstance(project, str) or not NAME_RE.fullmatch(project):
+            raise _invalid("project", "must be a Board project name")
+        if not isinstance(digest, str) or not _PLAN_DIGEST.fullmatch(digest):
+            raise _invalid("plan_digest", "must be a lowercase SHA-256 digest")
+        context = _text("context", context, PLAN_CONTEXT_LIMIT)
+        if len(context.encode()) > PLAN_CONTEXT_LIMIT:
+            raise _invalid("context", "must fit in 16 KiB")
+        # Bound expansion from control characters so a full page fits the relay frame.
+        if len(json.dumps(context, ensure_ascii=False).encode()) > 2 * PLAN_CONTEXT_LIMIT + 2:
+            raise _invalid("context", "contains too many escaped characters")
+        payload: dict[str, object] = {
+            "kind": "approval",
+            "question": "Create these Board tickets and start this crew?",
+            "context": context,
+            "choices": [],
+            "plan_digest": digest,
+        }
+        return cls(operation_id(key), project, json.dumps(payload))
+
+    @classmethod
     def parse(cls, fields: Mapping[str, object]) -> DecisionRequest:
+        if "plan_digest" in fields:
+            raise _invalid("plan_digest", "is reserved for a plan proposal")
         key = operation_id(fields.get("operation_id"))
         ticket = _text("ticket", fields.get("ticket"), REQUEST_FIELDS["ticket"])
         project, _, number = ticket.rpartition("-")
@@ -287,7 +312,7 @@ class DecisionQueue:
             key = (requester, request.operation_id)
             row = db.execute(lookup, key).fetchone()
             if row is not None:
-                if row["request"] != request.payload:
+                if row["project"] != request.project or row["request"] != request.payload:
                     raise RelayError("conflict", "operation ID belongs to a different request")
                 return _entry(row)
             db.execute(
@@ -324,7 +349,7 @@ class DecisionQueue:
             record["kind"] == "approval"
             and record["status"] == "approved"
             and record["operator"] == USER_NAME
-            and record["ticket"] == approval.ticket
+            and record.get("ticket") == approval.ticket
             and (decision_id is None or record["id"] == decision_id)
             and isinstance(proposal, Mapping)
             and proposal.get("action") == (STATIC_RESERVATION_ACTION if static else DISPATCH_ACTION)
@@ -337,6 +362,21 @@ class DecisionQueue:
                     and proposal.get("ticket_version") == approval.ticket_version
                 )
             )
+        )
+
+    def approves_plan(
+        self, requester: str, project: str, key: str, digest: str, *, decision_id: int
+    ) -> bool:
+        try:
+            record = self.result(requester, project, key)
+        except NotFound:
+            return False
+        return (
+            record["kind"] == "approval"
+            and record["status"] == "approved"
+            and record["operator"] == USER_NAME
+            and record["id"] == decision_id
+            and record.get("plan_digest") == digest
         )
 
     @staticmethod

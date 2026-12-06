@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from collections.abc import Buffer, Sequence
+from collections.abc import Buffer, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TypedDict, cast
 
@@ -230,6 +230,30 @@ def current_attempt(db: sqlite3.Connection, worker_id: str) -> CurrentAttempt | 
     )
 
 
+def _reserve_worker(db: sqlite3.Connection, project: str, slot: str) -> str:
+    worker_id = f"mzr-{new_id().lower()}"
+    db.execute(
+        "INSERT INTO managed_workers(worker_id, project, slot_key) VALUES (?, ?, ?)",
+        (worker_id, project, slot),
+    )
+    return worker_id
+
+
+def reserve_team_slots(
+    db: sqlite3.Connection, project: str, slots: Iterable[str]
+) -> dict[str, str]:
+    """Resolve stable worker IDs before saving a team that references its members."""
+    if not db.in_transaction:
+        raise ValueError("reserving slots requires a Board write transaction")
+    existing = {
+        row["slot_key"]: row["worker_id"]
+        for row in db.execute(
+            "SELECT slot_key, worker_id FROM managed_workers WHERE project = ?", (project,)
+        )
+    }
+    return {slot: existing.get(slot) or _reserve_worker(db, project, slot) for slot in slots}
+
+
 def save_workers(
     db: sqlite3.Connection,
     project: str,
@@ -277,11 +301,7 @@ def save_workers(
     for worker in workers:
         worker_id = identities.get(worker.slot_key)
         if worker_id is None:
-            worker_id = f"mzr-{new_id().lower()}"
-            db.execute(
-                "INSERT INTO managed_workers(worker_id, project, slot_key) VALUES (?, ?, ?)",
-                (worker_id, project, worker.slot_key),
-            )
+            worker_id = _reserve_worker(db, project, worker.slot_key)
         db.execute(
             "UPDATE managed_workers SET profile_id=?, launch_spec=?, limits=? WHERE worker_id=?",
             (

@@ -44,8 +44,9 @@ from mz_relay.managed.keeper_client import (
 from mz_relay.managed.pool_records import PoolKey, PoolRecords, PoolStatus
 from mz_relay.managed.records import ManagedRecords, MutationScope
 from mz_relay.managed.resources import ResourceRequest, resolve_resources
+from mz_relay.managed.team_data import project_peers
 from mz_relay.managed.workspace import PreparedWorkspace, WorkspaceRequest, prepare_workspace
-from mz_relay.roster import Harness
+from mz_relay.roster import MANAGED_PREFIX, Harness
 
 log = logging.getLogger(__name__)
 _WAIT_S = 30
@@ -159,12 +160,23 @@ class ManagedSupervisor:
         return self._pools.protect_idle(ref, self._ready)
 
     def start_team(
-        self, project: str, revision: int, *, operation_id: str, scope: MutationScope
+        self,
+        project: str,
+        revision: int,
+        *,
+        operation_id: str,
+        scope: MutationScope,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[str, ...]:
         result = self.attempts.start(
-            project, revision, operation_id=operation_id, scope=scope, owner=self._owner
+            project,
+            revision,
+            operation_id=operation_id,
+            scope=scope,
+            owner=self._owner,
+            connection=connection,
         )
-        if result.created:
+        if result.created and connection is None:
             self.deps.notify(project)
         return result.jobs
 
@@ -317,6 +329,8 @@ class ManagedSupervisor:
         )
 
     def _launch(self, project: str, queued: AttemptStatus) -> None:
+        from mz_relay.managed.project_plan import launch_fingerprint
+
         row = queued
         ref = row.attempt.ref
         try:
@@ -328,6 +342,30 @@ class ManagedSupervisor:
             spec = worker.spec
             repository = config.resolve_repository(desired.spec)
             profile = config.resolve_profile(spec, zone=desired.spec.zone)
+            fingerprint = launch_fingerprint(repository, profile, spec)
+            peers = {
+                peer
+                for peer in spec.grants.send_peers
+                if peer != ref.worker_id and peer.startswith(MANAGED_PREFIX)
+            }
+            web_research = False
+            with self.records.connect() as db:
+                approved = db.execute(
+                    "SELECT fingerprint FROM managed_plan_launches WHERE job_id=?", (queued.job_id,)
+                ).fetchone()
+                peer_requests = bool(peers) and any(
+                    member.worker_id in peers for member in project_peers(db, project)
+                )
+                if profile.harness is Harness.CLAUDE:
+                    web_grant = db.execute(
+                        "SELECT 1 FROM managed_plan_web_profiles "
+                        "WHERE worker_id=? AND fingerprint=?",
+                        (ref.worker_id, fingerprint),
+                    ).fetchone()
+                    web_research = web_grant is not None
+            if approved is not None and approved[0] != fingerprint:
+                self._fail(project, row, "approved_plan_changed", ProcessState.EXITED)
+                return
             executable_stat = profile.executable.stat()
             path = repository
             if spec.workspace.mode is WorkspaceMode.WORKTREE:
@@ -361,6 +399,8 @@ class ManagedSupervisor:
                 spec.initial_prompt,
                 _WAIT_S,
                 executable_identity=ExecutableIdentity.from_stat(executable_stat),
+                peer_requests=peer_requests,
+                web_research=web_research,
             )
             identity = PreparedLaunch(launch, workspace_request, workspace.path.stat())
             launch.check_executable()

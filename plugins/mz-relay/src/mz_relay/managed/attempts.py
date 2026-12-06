@@ -208,10 +208,23 @@ class AttemptRecords:
             return self._hydrate(db, row.attempt)
 
     def start(
-        self, project: str, revision: int, *, operation_id: str, scope: MutationScope, owner: str
+        self,
+        project: str,
+        revision: int,
+        *,
+        operation_id: str,
+        scope: MutationScope,
+        owner: str,
+        connection: sqlite3.Connection | None = None,
     ) -> StartResult:
         return self._start(
-            project, revision, None, operation_id=operation_id, scope=scope, owner=owner
+            project,
+            revision,
+            None,
+            operation_id=operation_id,
+            scope=scope,
+            owner=owner,
+            connection=connection,
         )
 
     def start_worker(

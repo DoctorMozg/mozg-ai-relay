@@ -932,6 +932,7 @@ class RelayService:
     def _managed_discover(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.control import tool_catalog
         from mz_relay.managed.crew_preview import crew_tool_catalog
+        from mz_relay.managed.project_plan import plan_tool_catalog
 
         managed = self._deps.managed
         if managed is None or self._deps.managed_control is None:
@@ -955,10 +956,13 @@ class RelayService:
             reg, self._deps.roster.current(), proof
         ):
             tools.extend(decision_tools())
+            if {ControlAction.TEAM_SAVE, ControlAction.START, ControlAction.DISPATCH} <= actions:
+                tools.extend(plan_tool_catalog())
         return {"tools": tools}
 
     def _crew_templates(self, conn: ConnState, args: _Args) -> dict[str, object]:
         from mz_relay.managed.crew_preview import CrewPreview
+        from mz_relay.managed.project_plan import PLAN_TOOLS, ProjectPlan
 
         reg = self._static_mcp(conn, args)
         proof = args.text("orchestrator_credential")
@@ -981,7 +985,42 @@ class RelayService:
                 selection.zone == zone and config.allows_orchestrator(reg.name, selection)
             ),
         )
-        return CrewPreview(managed.records, config, scope).query(tool, arguments)
+        crew = CrewPreview(managed.records, config, scope)
+        if tool not in PLAN_TOOLS:
+            return crew.query(tool, arguments)
+        runtime = self._deps.runtime
+        if runtime is None:
+            raise AuthError("managed planning is unavailable")
+        project_fields = (
+            _object(_Args(tool, arguments), "crew")
+            if tool != "project_plan_test_ticket"
+            else arguments
+        )
+        project = _Args(tool, project_fields).text("project")
+        self._authorize_decision_workflow(reg, args, project)
+
+        def permits(selection: ControlSelection) -> bool:
+            current = self._deps.store.registration(reg.token)
+            active = managed.config()
+            return (
+                current is not None
+                and current.zone == selection.zone
+                and active is not None
+                and active.authorize_orchestrator(
+                    current, self._deps.roster.current(), selection, proof
+                )
+                is not None
+            )
+
+        plan = ProjectPlan(
+            CrewPreview(managed.records, config, MutationScope(reg.name, permits)),
+            self._deps.store.decisions,
+            runtime.supervisor,
+        )
+        result = plan.run(tool, arguments, self._deps.clock.now())
+        if tool in {"project_plan_apply", "project_plan_test_ticket"}:
+            self.notify_managed_change(reg.name)
+        return result
 
     def _decision_request(self, conn: ConnState, args: _Args) -> dict[str, object]:
         reg = self._static_mcp(conn, args)

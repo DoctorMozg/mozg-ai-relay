@@ -95,9 +95,60 @@ function Watchers({ id, watchers, candidates, workerName, act }) {
     </section>`;
 }
 
-function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick, onClose, entryFocus, onOpenTicket, onOpenNote, canAddLinks }) {
+function TestHandoffEvidence({ handoff, workerName }) {
+  const report = handoff.test_report ?? handoff.green_report;
+  const implementation = handoff.role === "implementation";
+  return html`
+    <section aria-label="Test handoff">
+      <h3>Test handoff</h3>
+      <p>Test writer <strong>${workerName(handoff.test_writer)}</strong></p>
+      <p>Base commit <code>${handoff.base_commit}</code></p>
+      ${implementation && html`
+        <p>Reviewer <strong>${workerName(handoff.reviewer)}</strong></p>
+        <p>Coder paths <code>${handoff.owned_paths.join(", ")}</code></p>
+        ${handoff.requests.length > 0 && html`<ul>
+          ${handoff.requests.map((request) => html`<li key=${request.request_id}>
+            ${request.expected_behavior}
+            <span class="muted"> · ${request.test_ticket ?? "Awaiting linked test ticket"}</span>
+          </li>`)}
+        </ul>`}`}
+      ${report ? html`
+        <p><strong>${report.result?.toUpperCase() ?? "GREEN"}</strong> reported by ${workerName(report.actor)}</p>
+        <p><code>${report.commit ?? report.commit_id}</code></p>
+        <pre class="body">${report.command}</pre>
+        <pre class="body">${report.details}</pre>
+      ` : html`<p class="muted">Waiting for ${implementation ? "GREEN evidence" : "the test writer's report"}.</p>`}
+      ${handoff.red_exception && html`<p><strong>Recorded RED exception</strong> ${handoff.red_exception}</p>`}
+    </section>`;
+}
+
+function RedExceptionForm({ id, commit, act, onRecorded }) {
+  const [reason, setReason] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function record(event) {
+    event.preventDefault();
+    const text = reason.trim();
+    if (saving || !text) return;
+    setSaving(true);
+    try {
+      if (await act("allow_red_exception", { id, commit, reason: text })) onRecorded();
+    } finally {
+      setSaving(false);
+    }
+  }
+  return html`
+    <form class="action-fields" onSubmit=${record}>
+      <label>RED exception reason
+        <textarea aria-label="RED exception reason" value=${reason} required maxlength="2000"
+          onInput=${(event) => setReason(event.currentTarget.value)}></textarea>
+      </label>
+      <button type="submit" disabled=${saving || !reason.trim()}>Record RED exception</button>
+    </form>`;
+}
+
+function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick, onClose, entryFocus, onOpenTicket, onOpenNote, projectWritable }) {
   const [result, setResult] = useState(null);
-  const [linkRefresh, setLinkRefresh] = useState(0);
+  const [detailRefresh, setDetailRefresh] = useState(0);
   const [priorityDraft, setPriorityDraft] = useState(null);
   const [reason, setReason] = useState("");
   const [changingArchive, setChangingArchive] = useState(false);
@@ -120,10 +171,15 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
         : { error: error.message });
     });
     return () => { current = false; };
-  }, [api, id, projectId, tick, linkRefresh]);
+  }, [api, id, projectId, tick, detailRefresh]);
   const missing = result?.missing;
   const detail = !missing && result?.detail;
   const t = detail?.task;
+  const handoff = detail?.test_handoff;
+  const requiresReviewer = handoff?.role === "implementation";
+  const availableStates = STATES.filter((state) => state !== "done" || !requiresReviewer || t?.state === "done");
+  const canRecordRedException = projectWritable && t?.state === "review"
+    && handoff?.role === "red" && handoff.test_report && !handoff.red_exception;
   const holder = t?.assignee ?? t?.designated_worker ?? "";
   const canAssign = t && !t.archived && (!managed || ["open", "in_progress", "review"].includes(t.state));
   const canArchive = t && (t.archived || t.state === "done" || t.state === "cancelled");
@@ -134,7 +190,7 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
     setResult((current) => current?.detail ? {
       detail: { ...current.detail, task: { ...current.detail.task, links } },
     } : current);
-    setLinkRefresh((current) => current + 1);
+    setDetailRefresh((current) => current + 1);
     setAction((current) => current === "link" ? null : current);
     if (document.activeElement?.closest('form[aria-label="Add link"]')) linkButton.current?.focus();
   }
@@ -173,7 +229,7 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
             expanded=${action === "status"} controls=${actionId} onClick=${() => toggleAction("status")} />
           <${IconAction} icon="priority" label="Priority"
             expanded=${action === "priority"} controls=${actionId} onClick=${() => toggleAction("priority")} />`}
-        ${canAddLinks && !t.archived && html`<${IconAction} icon="link" label="Add link"
+        ${projectWritable && !t.archived && html`<${IconAction} icon="link" label="Add link"
           expanded=${action === "link"} controls=${actionId} onClick=${(event) => {
             linkButton.current = event.currentTarget;
             toggleAction("link");
@@ -192,9 +248,14 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
         </div>`}
         ${action === "status" && !t.archived && html`<div class="action-fields">
           <label>Move to<select aria-label="Move to" value=${t.state} onChange=${(e) => act("move", { id, state: e.target.value })}>
-            ${STATES.map((state) => html`<option key=${state} value=${state}>${state.replace("_", " ")}</option>`)}
+            ${availableStates.map((state) => html`<option key=${state} value=${state}>${state.replace("_", " ")}</option>`)}
           </select></label>
-          ${t.state === "review" && html`<button type="button" class="approve" onClick=${() => act("approve", { id })}>Approve</button>`}
+          ${t.state === "review" && !requiresReviewer && html`<button type="button" class="approve" onClick=${() => act("approve", { id })}>Approve</button>`}
+          ${canRecordRedException && html`<${RedExceptionForm} key=${handoff.test_report.commit}
+            id=${id} commit=${handoff.test_report.commit} act=${act} onRecorded=${() => {
+              setDetailRefresh((current) => current + 1);
+              heading.current?.focus();
+            }} />`}
         </div>`}
         ${action === "priority" && !t.archived && html`<form class="action-fields"
           onSubmit=${(event) => { event.preventDefault(); savePriority(); }}>
@@ -204,7 +265,7 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
           </label>
           <button type="submit">Set priority</button>
         </form>`}
-        ${action === "link" && canAddLinks && !t.archived && html`<${AddItemLink} onAdd=${addLink} />`}
+        ${action === "link" && projectWritable && !t.archived && html`<${AddItemLink} onAdd=${addLink} />`}
         ${action === "more" && html`<div class="action-fields">
           ${canArchive && html`<button type="button" disabled=${changingArchive} onClick=${changeArchive}>
             ${t.archived ? "Restore task" : "Archive task"}
@@ -221,6 +282,7 @@ function Drawer({ id, projectId, api, candidates, workerName, managed, act, tick
         <p>depends on ${detail.deps.map((d) => html`<code key=${d.id}>${d.id}</code> (${d.state}) `)}</p>`}
       <p><b>Acceptance:</b> ${t.acceptance}</p>
       <pre class="body">${t.body}</pre>
+      ${handoff && html`<${TestHandoffEvidence} handoff=${handoff} workerName=${workerName} />`}
       <${ItemLinks} links=${t.links} onOpenTicket=${onOpenTicket}
         onOpenNote=${onOpenNote && ((noteId) => onOpenNote(projectId, noteId))} />
       ${detail.watchers && html`<${Watchers} id=${id} watchers=${detail.watchers}
@@ -385,7 +447,7 @@ export function Board({ api, agents, tick, commentTick = 0, target, onOpenNote }
           api=${api} candidates=${candidates} workerName=${workerName} managed=${managed}
           act=${act} tick=${tick + commentTick} onClose=${closeDrawer}
           entryFocus=${openTicket.entryFocus ?? toolbar.current}
-          onOpenTicket=${openLinkedTicket} onOpenNote=${onOpenNote} canAddLinks=${!current.archived} />`}
+          onOpenTicket=${openLinkedTicket} onOpenNote=${onOpenNote} projectWritable=${!current.archived} />`}
         ${projectPanel && html`<${SidePanel} className="drawer" label=${projectPanelTitle} title=${projectPanelTitle}
           headingRef=${panelHeading} onClose=${closeProjectPanel}>
           ${projectPanel === "create" && html`<${NewProject} act=${act} onCreate=${closeProjectPanel} />`}

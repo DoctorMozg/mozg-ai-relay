@@ -170,9 +170,18 @@ class _Mutation:
 
 def migrate_managed(db: sqlite3.Connection) -> None:
     """Extend a migrated board without consuming its schema version."""
+    from mz_relay.managed.project_plan import PLAN_SCHEMA
+
     with nullcontext() if db.in_transaction else transaction(db):
         db.execute("SELECT name FROM projects LIMIT 0")
-        for statement in (*_SCHEMA, *TEAM_SCHEMA, _USAGE_SCHEMA, *SCHEDULE_SCHEMA, *_POOL_SCHEMA):
+        for statement in (
+            *_SCHEMA,
+            *TEAM_SCHEMA,
+            _USAGE_SCHEMA,
+            *SCHEDULE_SCHEMA,
+            *_POOL_SCHEMA,
+            *PLAN_SCHEMA,
+        ):
             db.execute(statement)
         initialize_usage(db)
         columns = {row[1] for row in db.execute("PRAGMA table_info(managed_session_usage)")}
@@ -410,6 +419,7 @@ class ManagedRecords:
         scope: MutationScope,
         operation_id: str,
         removed_slots: Sequence[str] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> int:
         if not isinstance(project, str) or not NAME_RE.fullmatch(project):
             raise RelayError("invalid_args", "invalid managed project slug")
@@ -429,7 +439,12 @@ class ManagedRecords:
                 raise RelayError("invalid_args", "duplicate or conflicting worker slot change")
             payload += (tuple(sorted(removed)),)
         mutation = _Mutation.from_input(scope, operation_id, payload)
-        with self.connect() as db, transaction(db):
+        if connection is not None and not connection.in_transaction:
+            raise ValueError("saving a team requires a Board write transaction")
+        with (
+            self.connect() if connection is None else nullcontext(connection) as db,
+            transaction(db) if connection is None else nullcontext(),
+        ):
             replay = mutation.replay(db)
             if replay is not None:
                 return replay

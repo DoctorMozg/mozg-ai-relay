@@ -32,6 +32,7 @@ from mz_relay.human_decisions import WORKFLOW_OPS
 from mz_relay.launcher import DaemonLauncher
 from mz_relay.managed.contracts import ControlAction
 from mz_relay.managed.crew_preview import CREW_TOOLS
+from mz_relay.managed.project_plan import PLAN_TOOLS
 from mz_relay.mcp_server import INBOX_LIMIT_MAX, INBOX_LIMIT_MIN, McpServer, SendArgs, WorkOp
 from mz_relay.paths import Paths, user_home
 from mz_relay.presence import (
@@ -190,7 +191,7 @@ class RelayToolBackend:
             and (
                 entry["name"] in CONTROL_TOOLS
                 or entry["name"] in WORKFLOW_OPS
-                or entry["name"] in CREW_TOOLS
+                or entry["name"] in CREW_TOOLS | PLAN_TOOLS
             )
         ]
 
@@ -199,7 +200,7 @@ class RelayToolBackend:
             return self.managed_control(action, arguments)
         if name in WORKFLOW_OPS:
             return self._workflow_call(name, arguments)
-        if name in CREW_TOOLS:
+        if name in CREW_TOOLS | PLAN_TOOLS:
             return self._workflow_call("crew_templates", {"tool": name, "args": dict(arguments)})
         wire: dict[str, object] = {"tool": name, "args": dict(arguments)}
         if (

@@ -281,7 +281,10 @@ class UnsupportedProfile(TypedDict):
 
 
 UNSUPPORTED_PROFILES = {
-    Harness.CLAUDE: ("account", "Claude managed account must be env"),
+    Harness.CLAUDE: (
+        "account",
+        "Claude account must be env or an existing absolute config directory",
+    ),
     Harness.CODEX: ("account", "Codex profile needs a local absolute account directory"),
     Harness.PI: ("read_only_scope", "Pi cannot enforce the read-only profile"),
     Harness.OPENCODE: (

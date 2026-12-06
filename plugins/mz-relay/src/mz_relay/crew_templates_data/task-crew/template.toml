@@ -1,0 +1,32 @@
+schema_version = 1
+id = "task-crew"
+title = "Task Crew"
+description = "Gather evidence, produce deliverables, and review them against the approved brief."
+guide = "orchestrator.md"
+
+[[slots]]
+slot_key = "analyst"
+role = "Analyst"
+brief = "analyst.md"
+
+[[slots]]
+slot_key = "producer"
+role = "Producer"
+brief = "producer.md"
+workspace_write = true
+
+[[slots]]
+slot_key = "reviewer"
+role = "Reviewer"
+brief = "reviewer.md"
+
+[[slots]]
+slot_key = "advisor"
+role = "Advisor"
+brief = "advisor.md"
+
+[[slots]]
+slot_key = "web-researcher"
+role = "Web Researcher"
+harness = "claude"
+brief = "web-researcher.md"

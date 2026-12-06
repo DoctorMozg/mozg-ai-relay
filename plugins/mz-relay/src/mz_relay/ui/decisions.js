@@ -172,9 +172,9 @@ function DecisionRequest({ row, api, onOpenBoard, retain, resolve, label }) {
       <h3 class="decision-question">${row.question}</h3>
       <p class="muted decision-meta">
         Requested by <strong>${label(row.requester)}</strong> ·
-        ${onOpenBoard
+        ${row.ticket && onOpenBoard
           ? html`<button type="button" class="link" onClick=${() => onOpenBoard(row.project, row.ticket)}>${row.ticket}</button>`
-          : html`<code>${row.ticket}</code>`}
+          : html`<code>${row.ticket ?? row.project}</code>`}
       </p>
       ${row.dispatch && html`
         <div class="decision-meta decision-dispatch">

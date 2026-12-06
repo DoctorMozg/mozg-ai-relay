@@ -187,6 +187,7 @@ class _FakeAppServer:
                 "board_get",
                 "board_claim",
                 "board_update",
+                "board_request_test",
                 "board_review",
             )
         }
@@ -878,6 +879,33 @@ def test_failed_probe_is_explicit_and_preserves_thread(
             if expected_probe is ProbeState.FAILED:
                 assert "mcpServer/tool/call" in observed
         assert client.stop().phase is KeeperPhase.STOPPED
+
+
+@pytest.mark.parametrize("peer_requests", [False, True])
+def test_read_only_codex_relay_send_keeps_the_harness_sandbox(
+    request_for: LaunchRequest, peer_requests: bool
+) -> None:
+    from mz_relay.managed.codex_driver import _launch_parameters
+
+    request = replace(
+        request_for,
+        profile=replace(
+            request_for.profile, tools=ToolMode.READ_ONLY, scope=ProfileScope.READ_ONLY
+        ),
+        peer_requests=peer_requests,
+    )
+    params = _launch_parameters(request)
+    config = wire_object(params["config"])
+    relay = wire_object(wire_object(config["mcp_servers"])["mz-relay"])
+    if peer_requests:
+        assert "disabled_tools" not in relay
+        assert wire_object(relay["tools"])["send"] == {"approval_mode": "approve"}
+    else:
+        assert relay["disabled_tools"] == ["send"]
+        assert "send" not in wire_object(relay["tools"])
+    sandbox = wire_object(wire_object(config["permissions"])[wire_text(params["permissions"])])
+    assert sandbox["network"] == {"enabled": False}
+    assert sandbox["filesystem"] == {":minimal": "read", ":workspace_roots": {".": "read"}}
 
 
 @pytest.mark.parametrize(

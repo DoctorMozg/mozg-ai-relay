@@ -56,6 +56,21 @@ if sys.argv[1:] == ["--version"]:
     print("2.1.332 (Claude Code)")
     raise SystemExit(0)
 
+if sys.argv[1:] == ["--setting-sources", "", "auth", "status"]:
+    mode = pathlib.Path("probe-mode").read_text()
+    scope = os.environ["CLAUDE_CONFIG_DIR"]
+    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert "MZ_RELAY_MANAGED_AUTH_FILE" not in os.environ
+    print(json.dumps({
+        "loggedIn": mode != "logged-out",
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": "test@example.invalid",
+        "orgName": "Test Org",
+        "configDirectory": scope if mode != "wrong-home" else "/wrong-home",
+    }))
+    raise SystemExit(mode == "logged-out")
+
 def arg(flag):
     return sys.argv[sys.argv.index(flag) + 1]
 
@@ -88,10 +103,13 @@ def disconnect():
     mcp.stdin.close()
     mcp.wait(timeout=3)
 
+mode = pathlib.Path("probe-mode").read_text()
+home_login = mode.startswith("home-")
 config = arg("--mcp-config")
 servers = json.loads(config if config.startswith("{") else pathlib.Path(config).read_text())
 assert "-p" in sys.argv or "--print" in sys.argv
-assert {"--verbose", "--bare", "--strict-mcp-config", "--replay-user-messages"} <= set(sys.argv)
+assert {"--verbose", "--strict-mcp-config", "--replay-user-messages"} <= set(sys.argv)
+assert ("--bare" in sys.argv) != home_login
 assert arg("--input-format") == arg("--output-format") == "stream-json"
 assert arg("--permission-mode") == "dontAsk"
 assert arg("--setting-sources") == ""
@@ -100,7 +118,12 @@ unsafe_flags = {"--dangerously-skip-permissions", "--allow-dangerously-skip-perm
 assert not unsafe_flags.intersection(sys.argv)
 scope = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 attempt_dir = pathlib.Path(os.environ["MZ_RELAY_MANAGED_AUTH_FILE"]).parent
-assert scope.is_relative_to(attempt_dir) and scope.stat().st_mode & 0o077 == 0
+if home_login:
+    assert scope == pathlib.Path.cwd() / "personal-claude"
+    assert "ANTHROPIC_API_KEY" not in os.environ
+    assert "--no-session-persistence" in sys.argv
+else:
+    assert scope.is_relative_to(attempt_dir) and scope.stat().st_mode & 0o077 == 0
 settings = arg("--settings")
 settings = json.loads(settings if settings.startswith("{") else pathlib.Path(settings).read_text())
 permissions = settings["permissions"]
@@ -109,6 +132,8 @@ assert all(rule in {"Read", "Glob", "Grep"} or rule.startswith("mcp__relay")
            for rule in permissions.get("allow", []))
 assert not settings.get("hooks") and not settings.get("env")
 assert not settings.get("apiKeyHelper")
+if home_login:
+    assert settings.get("disableAllHooks") is True
 assert set(servers["mcpServers"]) == {"relay"}
 relay = servers["mcpServers"]["relay"]
 assert relay["args"][-3:] == ["mcp", "--harness", "claude"]
@@ -119,7 +144,6 @@ assert plugin.is_relative_to(attempt_dir)
 manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
 skill = plugin / "skills/relay-check/SKILL.md"
 assert "isolated skill body" in skill.read_text()
-mode = pathlib.Path("probe-mode").read_text()
 initialized = False
 result_index = 0
 model = "other-model" if mode == "model" else "test-model"
@@ -137,6 +161,13 @@ try:
                 account = {} if mode == "account" else {
                     "apiProvider": "firstParty", "apiKeySource": "ANTHROPIC_API_KEY",
                 }
+                if home_login and mode != "home-key":
+                    account = {
+                        "apiProvider": "firstParty",
+                        "subscriptionType": "Claude Enterprise",
+                        "email": "test@example.invalid",
+                        "organization": "Wrong Org" if mode == "home-wrong-org" else "Test Org",
+                    }
                 commands = [{"name": manifest["name"] + ":relay-check"}]
                 models = [{"value": "sonnet", "resolvedModel": model}]
                 data = dict(commands=commands, models=models,
@@ -148,6 +179,8 @@ try:
             elif initialized and command == "mcp_status":
                 data = {"mcpServers": [{"name": "relay", "status": "connected",
                         "tools": [{"name": "mcp__relay__peers"}]}]}
+                if mode == "home-extra-mcp":
+                    data["mcpServers"].append({"name": "desktop", "status": "connected"})
             else:
                 emit(type="control_response", response=dict(
                      subtype="error", request_id=frame["request_id"], error="unsupported control"))
@@ -474,12 +507,61 @@ def test_unknown_cli_version_is_unsupported(tmp_path: Path, version: str) -> Non
         ClaudeDriver().validate(_profile(binary))
 
 
-def test_named_account_profile_is_unsupported(claude_executable: Path) -> None:
-    from mz_relay.managed.claude_driver import ClaudeDriver
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("home-ok", ProbeState.SUCCEEDED),
+        ("home-key", ProbeState.FAILED),
+        ("home-wrong-org", ProbeState.FAILED),
+        ("home-extra-mcp", ProbeState.FAILED),
+    ],
+)
+def test_native_login_claude_worker_uses_only_its_scoped_relay(
+    claude_rig: _ClaudeRig, claude_executable: Path, mode: str, expected: ProbeState
+) -> None:
+    rig = claude_rig
+    request = replace(
+        rig.request,
+        profile=replace(
+            rig.request.profile, executable=claude_executable, account=str(rig.sentinel.parent)
+        ),
+    )
+    personal_settings = rig.sentinel.read_bytes()
+    _prepare(rig, request, mode)
+    rig.start()
+    assert wait_until(lambda: rig.probe_state() is expected, 8)
+    assert rig.ready() is (expected is ProbeState.SUCCEEDED)
+    if expected is ProbeState.SUCCEEDED:
+        assert DriverEvent("profile_auth", "claude_login_home") in rig.client.attach().events
+        assert DriverEvent("tool", "mcp__relay__peers") in rig.client.attach().events
+    assert rig.client.stop().phase is KeeperPhase.STOPPED
+    assert rig.sentinel.read_bytes() == personal_settings
+    assert list(rig.sentinel.parent.iterdir()) == [rig.sentinel]
 
-    profile = replace(_profile(claude_executable), account="named-account")
+
+@pytest.mark.parametrize("account", ["named-account", "/missing-claude-home"])
+def test_invalid_claude_login_home_is_rejected(claude_executable: Path, account: str) -> None:
+    profile = replace(_profile(claude_executable), account=account)
     with pytest.raises(ValueError, match="account"):
-        ClaudeDriver().validate(profile)
+        claude_driver.ClaudeDriver().validate(profile)
+
+
+@pytest.mark.parametrize("mode", ["logged-out", "wrong-home"])
+def test_claude_login_home_must_be_the_signed_in_account(
+    claude_rig: _ClaudeRig, claude_executable: Path, mode: str
+) -> None:
+    rig = claude_rig
+    rig.relay.home.joinpath("probe-mode").write_text(mode)
+    request = replace(
+        rig.request,
+        profile=replace(
+            rig.request.profile, executable=claude_executable, account=str(rig.sentinel.parent)
+        ),
+        auth_file=rig.relay.home / "unused-proof",
+    )
+    with pytest.raises(ValueError, match="sign in"):
+        claude_driver.ClaudeDriver().start(request)
+    assert not (rig.relay.home / "argv.json").exists()
 
 
 @pytest.mark.parametrize("partial", [False, True])
@@ -857,6 +939,30 @@ def test_full_tool_worker_preloads_skill_into_context(
     assert "isolated skill body" in prompt.read_text()
 
 
+@pytest.mark.parametrize("approved", [False, True])
+def test_read_only_claude_receives_only_approved_web_tools(
+    claude_rig: _ClaudeRig, approved: bool
+) -> None:
+    request = replace(claude_rig.request, web_research=approved)
+    args = claude_driver._managed_command(request, str(uuid4()))
+    tools = set(args[args.index("--tools") + 1].split(","))
+    expected = {"Read", "Glob", "Grep"}
+    if approved:
+        expected.update({"WebSearch", "WebFetch"})
+    assert tools == expected
+    settings = json.loads(args[args.index("--settings") + 1])
+    if approved:
+        assert "--bare" not in args
+        assert "--no-session-persistence" in args
+        assert settings["disableAllHooks"] is True
+        assert settings["autoMemoryEnabled"] is False
+    else:
+        assert "--bare" in args
+    permissions = settings["permissions"]
+    assert set(permissions["allow"]) == expected | {"mcp__relay__*"}
+    assert {"Bash", "Edit", "Write"} <= set(permissions["deny"])
+
+
 def _managed_invocation(binary: Path, pid: int, model: str) -> str:
     argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode().removesuffix("\0").split("\0")
     forbidden = {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}
@@ -966,3 +1072,40 @@ def test_live_managed_claude_compatibility(claude_rig: _ClaudeRig) -> None:
     assert rig.client.stop().phase is KeeperPhase.STOPPED
     print(f"model={model} auth=anthropic_api_key")
     print("empty-start=peers refresh=same-session skill=relay-check input=accepted")
+
+
+@pytest.mark.live_claude
+def test_live_claude_login_home_startup(claude_rig: _ClaudeRig) -> None:
+    account = os.environ.get("MZ_RELAY_LIVE_CLAUDE_ACCOUNT", "")
+    model = os.environ.get("MZ_RELAY_LIVE_CLAUDE_MODEL", "")
+    executable = shutil.which(os.environ.get("MZ_RELAY_LIVE_CLAUDE_EXE", "claude"))
+    if not Path(account).is_absolute() or not model or not executable:
+        pytest.skip("requires an authorized Claude login directory, executable and model")
+    rig = claude_rig
+    client = KeeperClient(
+        rig.client.root,
+        rig.client.attempt,
+        command=rig.client.command,
+        env={"PATH": os.environ["PATH"], "MZ_RELAY_HOME": str(rig.relay.home)},
+    )
+    rig = replace(rig, client=client)
+    request = replace(
+        rig.request,
+        profile=replace(
+            rig.request.profile, executable=Path(executable).resolve(), account=account, model=model
+        ),
+        probe_timeout_s=45,
+    )
+    _prepare(rig, request, "home-ok")
+    try:
+        rig.start()
+        assert wait_until(lambda: rig.probe_state() is not ProbeState.PENDING, 50)
+        state = client.inspect()
+        assert state.probe is ProbeState.SUCCEEDED, state.events
+        assert rig.ready()
+        assert DriverEvent("profile_auth", "claude_login_home") in state.events
+        assert DriverEvent("model", model) in state.events
+        assert DriverEvent("skill_available", "relay-check") in state.events
+        assert DriverEvent("tool", "mcp__relay__peers") in state.events
+    finally:
+        client.stop()

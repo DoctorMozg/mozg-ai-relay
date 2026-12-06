@@ -320,6 +320,14 @@ class ProjectControl:
         with self.records.connect() as db, board_data.transaction(db):
             roster = self.deps.roster.current()
             roster.require_inbound(worker, principal)
+            planned = db.execute(
+                "SELECT worker, principal FROM managed_plan_tickets WHERE ticket=?", (ticket,)
+            ).fetchone()
+            if planned is not None and (planned["worker"], planned["principal"]) != (
+                worker,
+                principal,
+            ):
+                raise RelayError("not_allowed", "dispatch must match the approved plan assignment")
             config = self.deps.config()
             member = worker_record(db, worker)
             if member is None or member.project != slug or member.spec is None:
@@ -338,6 +346,13 @@ class ProjectControl:
                 "SELECT * FROM managed_board_wakes WHERE principal=? AND operation_id=?",
                 (principal, operation),
             ).fetchone()
+            if (
+                planned is not None
+                and row is None
+                and wake is None
+                and not board_data.ready(db, ticket)
+            ):
+                raise RelayError("conflict", "planned ticket waits on unfinished dependencies")
             current = current_attempt(db, worker) if row is None and wake is None else None
             # An approval tied to an old attempt cannot authorize a new session.
             if row is not None:

@@ -401,7 +401,7 @@ def test_wheel_loads_bundled_crew_templates(installed_wheel: InstalledWheel) -> 
         cwd=installed_wheel.cwd,
         env=installed_wheel.env,
     )
-    assert result.stdout.split() == ["development-crew", "review-panel"]
+    assert result.stdout.split() == ["development-crew", "review-panel", "task-crew"]
 
 
 def is_private_child(process: Path, home: Path) -> bool:

@@ -3,7 +3,7 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.5.0-blue" alt="version 0.5.0">
+  <img src="https://img.shields.io/badge/version-0.6.0-blue" alt="version 0.6.0">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
   <img src="https://img.shields.io/badge/license-AGPL--3.0--only-green" alt="AGPL-3.0-only license">
@@ -151,9 +151,10 @@ The [release page](https://github.com/DoctorMozg/mozg-ai-relay/releases/latest) 
 
 Install the plugin, then invoke its `relay-setup` skill to configure the [roster](#roster), check the runtime and verify the current session's Relay identity. Once authorized for a managed project, invoke the `relay-crew` skill to preview a team and approve its launch. The CLI examples below use `mz-relay` for the installed executable or the plugin launcher, `plugins/mz-relay/bin/mz-relay`. Put it on `PATH` (a symlink to it works) or call it by path.
 
-The plugin includes four skills for ongoing work:
+The plugin includes five skills for ongoing work:
 
 - `relay-crew` interviews the user about roles, models, permissions, reviews and reporting. With permission, it saves confirmed project defaults in Notes under `Relay crew preferences` for future crew sessions.
+- `relay-plan` researches the task, proposes a crew and a Board ticket graph, and applies the exact preview after operator approval. Development uses RED, GREEN and independent review. Other work can use focused specialists, reviewers, and shared advisor and web research roles.
 - `relay-task` adds Board tickets, records user guidance and hands off authorized assignments.
 - `relay-notes` finds earlier guidance and records project decisions.
 - `relay-report` reads the Board and worker state to summarize progress, blockers and decisions.
@@ -518,7 +519,7 @@ The UI acts as the user, so the speed-bump caveat above covers it too. Anyone wh
 
 ```console
 $ mz-relay status
-relayd pid 4242, protocol 1, version 0.5.0, 3 connection(s)
+relayd pid 4242, protocol 1, version 0.6.0, 3 connection(s)
 db: /home/u/.local/state/mz-relay/relay.db
 roster: /home/u/.config/mz-relay/roster.toml
 agents:

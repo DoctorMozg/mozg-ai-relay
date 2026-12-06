@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import TypedDict
 
 from mz_relay.clock import iso_utc
-from mz_relay.ext import board_observation, item_links
+from mz_relay.ext import board_handoff, board_observation, item_links
 from mz_relay.extensions import ExtArgs, ExtensionError, HumanCall, ManagedAccess, ToolCall
 from mz_relay.managed.contracts import AttemptRef, GrantSet, ProcessState, WorkerAction
 from mz_relay.message_wake import BOARD_WAKE_PAGE_SIZE, BoardWakeCursor, BoardWakePage
@@ -528,13 +528,43 @@ def retire_ineligible_reservations(
     return retired
 
 
-def top_ready(db: sqlite3.Connection, project: str, agent: str) -> sqlite3.Row | None:
+def top_ready(
+    db: sqlite3.Connection, project: str, agent: str, access: ManagedAccess | None = None
+) -> sqlite3.Row | None:
     rows = db.execute(
         "SELECT * FROM tasks WHERE project = ? AND state = 'open' "
         "AND (designated_worker IS NULL OR designated_worker = ?) ORDER BY priority DESC, n",
         (project, agent),
     )
-    return next((row for row in rows if ready(db, row["id"])), None)
+    return next(
+        (row for row in rows if ready(db, row["id"]) and claim_is_eligible(db, row, agent, access)),
+        None,
+    )
+
+
+def claim_is_eligible(
+    db: sqlite3.Connection, task: sqlite3.Row, agent: str, access: ManagedAccess | None
+) -> bool:
+    if not board_handoff.can_claim(db, task["id"], agent):
+        return False
+    worker = planned_worker(db, task["id"])
+    if worker is None:
+        return True
+    if worker != agent or access is None:
+        return False
+    if has_admitted_dispatch(db, task, access):
+        return True
+    wake = live_wake_ticket(db, access.attempt)
+    return wake is not None and wake["id"] == task["id"]
+
+
+def planned_worker(db: sqlite3.Connection, ticket: str) -> str | None:
+    if not db.execute(
+        "SELECT 1 FROM pragma_table_list WHERE name='managed_plan_tickets' AND schema='main'"
+    ).fetchone():
+        return None
+    row = db.execute("SELECT worker FROM managed_plan_tickets WHERE ticket=?", (ticket,)).fetchone()
+    return str(row["worker"]) if row is not None else None
 
 
 def set_state(
@@ -545,7 +575,10 @@ def set_state(
     *,
     keep_assignee: bool,
     expected: sqlite3.Row | None = None,
+    approval: board_handoff.ReviewApproval | None = None,
 ) -> None:
+    if state == "done":
+        board_handoff.require_done(db, task_id, approval)
     # A worker transition preserves the matching claim. An owner override retires it.
     sql = (
         "UPDATE tasks SET state = ?, assignee = CASE WHEN ? THEN assignee END, "

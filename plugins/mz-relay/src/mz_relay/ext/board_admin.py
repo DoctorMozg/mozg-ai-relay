@@ -9,7 +9,7 @@ from collections.abc import Callable, Sequence
 from typing import TypedDict
 
 from mz_relay.ext import board_data as data
-from mz_relay.ext import board_watchers, item_links
+from mz_relay.ext import board_handoff, board_watchers, item_links
 from mz_relay.ext.board_data import board_args
 from mz_relay.extensions import ExtensionError, HumanAction, HumanCall
 from mz_relay.ids import valid_id
@@ -156,6 +156,7 @@ class BoardAdmin:
             HumanAction("revoke_reservation", self.revoke_reservation),
             HumanAction("repair_managed_reservation", self.repair_managed_reservation),
             HumanAction("approve", self.approve),
+            HumanAction("allow_red_exception", board_handoff.allow_red_exception),
             HumanAction("cancel", self.cancel),
             HumanAction("overview", self.overview, mutates=False),
             HumanAction("projects", self.projects, mutates=False),
@@ -579,6 +580,7 @@ class BoardAdmin:
         events = db.execute(
             "SELECT at, actor, kind, note FROM task_events WHERE task = ? ORDER BY id", (task_id,)
         ).fetchall()
+        handoff = board_handoff.evidence(db, task_id)
         return {
             "text": data.task_text(db, task, call.now),
             "task": {
@@ -590,4 +592,5 @@ class BoardAdmin:
             "events": [dict(event) for event in events],
             "watchers": board_watchers.membership(db, task_id),
             "watcher_candidates": board_watchers.eligible(db, task, call.static_agents or {}),
+            **({"test_handoff": handoff} if handoff else {}),
         }

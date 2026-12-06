@@ -45,6 +45,7 @@ _MANAGED_TOOLS = {
     "board_get": None,
     "board_claim": WorkerAction.CLAIM,
     "board_update": WorkerAction.UPDATE,
+    "board_request_test": WorkerAction.UPDATE,
     "board_review": WorkerAction.REVIEW,
     "board_watcher_notices": None,
     "board_watcher_ack": None,

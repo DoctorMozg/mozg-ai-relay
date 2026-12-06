@@ -39,6 +39,22 @@ def write_package(root: Path, name: str, manifest: str = MANIFEST) -> Path:
     return package
 
 
+def test_bundled_task_crew_scopes_web_research_to_claude() -> None:
+    template = load_catalog(()).templates["task-crew"]
+    assert template.source == "bundled"
+    assert {slot.slot_key: slot.workspace_write for slot in template.slots} == {
+        "advisor": False,
+        "analyst": False,
+        "producer": True,
+        "reviewer": False,
+        "web-researcher": False,
+    }
+    harnesses = {slot.slot_key: slot.harness for slot in template.slots if slot.harness is not None}
+    assert harnesses == {"web-researcher": Harness.CLAUDE}
+    assert all(slot.provider is None for slot in template.slots)
+    assert all(not slot.after and slot.isolation is None for slot in template.slots)
+
+
 def test_local_discovery_reads_guides_and_digests(tmp_path: Path) -> None:
     package = write_package(tmp_path, "custom-package")
     catalog = load_catalog((tmp_path,))

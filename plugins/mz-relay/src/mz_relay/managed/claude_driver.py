@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -43,7 +43,7 @@ from mz_relay.roster import Harness, ToolMode
 
 log = logging.getLogger(__name__)
 
-_VERSION = "2.1.332"
+_SUPPORTED_VERSIONS = ("2.1.332", "2.1.337")
 _TERMINAL_RESULT_SUBTYPES = frozenset(
     {
         "success",
@@ -76,6 +76,48 @@ def _objects(raw: object) -> Iterator[dict[str, object]]:
                 yield wire_object(item)
 
 
+@dataclass(frozen=True, repr=False)
+class _ClaudeLogin:
+    email: str
+    organization: str | None
+
+    @classmethod
+    def authenticate(cls, executable: Path, cwd: Path, env: Mapping[str, str]) -> _ClaudeLogin:
+        try:
+            output = subprocess.run(
+                [str(executable), "--setting-sources", "", "auth", "status"],
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=cwd,
+                env=env,
+                timeout=3,
+            ).stdout
+            status = wire_object(json.loads(output))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise ValueError("Claude could not verify the account home; sign in again") from None
+        email, organization = status.get("email"), status.get("orgName")
+        if (
+            status.get("loggedIn") is not True
+            or status.get("authMethod") != "claude.ai"
+            or status.get("apiProvider") != "firstParty"
+            or status.get("configDirectory") != env["CLAUDE_CONFIG_DIR"]
+            or not isinstance(email, str)
+            or not email
+        ):
+            raise ValueError("Claude could not verify the account home; sign in again")
+        return cls(email, organization if isinstance(organization, str) else None)
+
+    def matches(self, account: Mapping[str, object]) -> bool:
+        return (
+            account.get("apiKeySource") in (None, "none")
+            and bool(account.get("subscriptionType"))
+            and account.get("email") == self.email
+            and (self.organization is None or account.get("organization") == self.organization)
+        )
+
+
 @dataclass
 class _Turn:
     token: str
@@ -90,9 +132,15 @@ class _Turn:
 
 
 class _Stream:
-    def __init__(self, process: subprocess.Popen[bytes], reference: NativeSession) -> None:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        reference: NativeSession,
+        login: _ClaudeLogin | None = None,
+    ) -> None:
         self.process = process
         self.reference = reference
+        self.login = login
         self.state = threading.Condition()
         self.operations = threading.Lock()
         self.events: deque[DriverEvent] = deque(maxlen=OBSERVATION_LIMIT)
@@ -251,10 +299,14 @@ class _Stream:
         if frame.get("session_id") != self.reference.reference:
             return
         if kind == "system" and frame.get("subtype") == "init":
+            key_source = frame.get("apiKeySource")
+            verified_source = (
+                key_source == _API_KEY if self.login is None else key_source in (None, "none")
+            )
             self.identity_verified = (
                 self.model is not None
                 and frame.get("model") == self.model
-                and frame.get("apiKeySource") == _API_KEY
+                and verified_source
                 and frame.get("permissionMode") == "dontAsk"
             )
             if self.identity_verified:
@@ -395,16 +447,25 @@ def _managed_command(request: LaunchRequest, reference: str) -> list[str]:
     read_only = profile.tools is ToolMode.READ_ONLY or profile.scope is ProfileScope.READ_ONLY
     if not read_only:
         tools += ("Edit", "Write", "Skill")
+    if request.web_research:
+        tools += ("WebSearch", "WebFetch")
     permissions = {
         "defaultMode": "dontAsk",
         "allow": [*tools, "mcp__relay__*"],
         "deny": ["Bash", "Edit", "Write", "NotebookEdit", "Agent", "Skill"] if read_only else [],
     }
+    settings: dict[str, object] = {"permissions": permissions}
+    if profile.account == "env" and not request.web_research:
+        auth_flag = "--bare"
+    else:
+        # Bare mode omits the native login and the web tools.
+        auth_flag = "--no-session-persistence"
+        settings.update(disableAllHooks=True, autoMemoryEnabled=False)
     relay, *relay_args = relay_command("mcp", "--harness", "claude")
     command = [
         str(profile.executable),
         "-p",
-        "--bare",
+        auth_flag,
         "--verbose",
         "--input-format",
         "stream-json",
@@ -423,7 +484,7 @@ def _managed_command(request: LaunchRequest, reference: str) -> list[str]:
         "--tools",
         ",".join(tools),
         "--settings",
-        json.dumps({"permissions": permissions}),
+        json.dumps(settings),
         "--mcp-config",
         json.dumps(
             {
@@ -486,6 +547,7 @@ class ClaudeDriver:
     def __init__(self) -> None:
         self._stream: _Stream | None = None
         self._validated: HarnessProfile | None = None
+        self._version: str | None = None
         self._skills: dict[str, ResolvedSkill] = {}
         self._prompt = ""
         self._profile: HarnessProfile | None = None
@@ -493,23 +555,29 @@ class ClaudeDriver:
     def validate(self, profile: HarnessProfile) -> DriverCapabilities:
         if profile.harness is not Harness.CLAUDE or not safe_identifier(profile.model, 80):
             raise ValueError("invalid Claude profile or model identifier")
-        if profile.account != "env":
-            raise ValueError("Claude managed account must be env")
+        account = Path(profile.account)
+        if profile.account != "env" and (not account.is_absolute() or not account.is_dir()):
+            raise ValueError("Claude account must be env or an existing absolute config directory")
         if self._validated != profile:
             try:
-                version = subprocess.run(
+                banner = subprocess.run(
                     [str(profile.executable), "--version"],
                     check=True,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     env=daemon_env(os.environ, user_home()),
+                    text=True,
+                    encoding="ascii",
+                    errors="replace",
                     timeout=3,
                 ).stdout.strip()
             except (OSError, subprocess.SubprocessError):
                 raise ValueError("cannot inspect the configured Claude executable") from None
-            if version != f"{_VERSION} (Claude Code)".encode():
+            version, _, product = banner.partition(" ")
+            if version not in _SUPPORTED_VERSIONS or product != "(Claude Code)":
                 raise ValueError("Claude Code version is unsupported for managed streams")
             self._validated = profile
+            self._version = version
         return DriverCapabilities(
             native_preload=True,
             delivery=True,
@@ -523,22 +591,26 @@ class ClaudeDriver:
             raise ValueError("Claude attempt has already started")
         request.check_executable()
         self.validate(request.profile)
-        key = os.environ.get(_API_KEY) if _API_KEY in request.profile.environment else None
-        if not key:
-            raise ValueError("Claude profile requires an explicitly supplied Anthropic API key")
         if request.auth_file is None:
             raise ValueError("Claude launch requires an attempt capability")
         directory = request.auth_file.parent / "claude"
+        env = daemon_env(os.environ, user_home())
+        login = None
+        if request.profile.account == "env":
+            key = os.environ.get(_API_KEY) if _API_KEY in request.profile.environment else None
+            if not key:
+                raise ValueError("Claude profile requires an explicitly supplied Anthropic API key")
+            env.update(CLAUDE_CONFIG_DIR=str(directory), ANTHROPIC_API_KEY=key)
+        else:
+            env["CLAUDE_CONFIG_DIR"] = str(Path(request.profile.account).resolve(strict=True))
+            login = _ClaudeLogin.authenticate(
+                request.profile.executable, request.workspace.path, env
+            )
         with private_directory(request.auth_file.parent):
             directory.mkdir(mode=0o700)
             self._skills, flags = _stage_resources(request, directory)
         reference = str(uuid4())
-        env = {
-            **daemon_env(os.environ, user_home()),
-            **request.auth_environment(),
-            "CLAUDE_CONFIG_DIR": str(directory),
-            _API_KEY: key,
-        }
+        env.update(request.auth_environment())
         command = [*_managed_command(request, reference), *flags]
         request.check_executable()
         child = subprocess.Popen(
@@ -552,7 +624,7 @@ class ClaudeDriver:
         session = NativeSession(reference, child.pid)
         self._prompt = request.initial_prompt
         self._profile = request.profile
-        self._stream = _Stream(child, session)
+        self._stream = _Stream(child, session, login)
         log.info("started keeper-owned Claude stream")
         return session
 
@@ -624,11 +696,17 @@ class ClaudeDriver:
         assert profile is not None
         hello = stream.control("initialize", deadline)
         account = wire_object(hello.get("account"))
+        if stream.login is None:
+            valid_auth = account.get("apiKeySource") == _API_KEY
+            auth_method = "anthropic_api_key"
+        else:
+            valid_auth = stream.login.matches(account)
+            auth_method = "claude_login_home"
         if (
             hello.get("current_permission_mode") != "dontAsk"
-            or hello.get("claude_code_version") != _VERSION
+            or hello.get("claude_code_version") != self._version
             or account.get("apiProvider") != "firstParty"
-            or account.get("apiKeySource") != _API_KEY
+            or not valid_auth
         ):
             raise _ProtocolError("Claude profile or permissions are unavailable")
         resolved = None
@@ -650,7 +728,7 @@ class ClaudeDriver:
             raise _ProtocolError("Claude did not load the configured skill plugin")
         with stream.state:
             stream.model = resolved
-            stream.events.append(DriverEvent("profile_auth", "anthropic_api_key"))
+            stream.events.append(DriverEvent("profile_auth", auth_method))
             for skill in self._skills:
                 kind = "skill_unavailable" if skill in missing else "skill_available"
                 stream.events.append(DriverEvent(kind, skill))
@@ -658,7 +736,10 @@ class ClaudeDriver:
     def _discovery(self, stream: _Stream, deadline: float) -> None:
         while time.monotonic() < deadline:
             status = stream.control("mcp_status", deadline)
-            for item in _objects(status.get("mcpServers")):
+            servers = list(_objects(status.get("mcpServers")))
+            if stream.login is not None and any(item.get("name") != "relay" for item in servers):
+                raise _ProtocolError("Claude account home exposed an unmanaged MCP server")
+            for item in servers:
                 if item.get("name") != "relay":
                     continue
                 if item.get("status") == "connected":

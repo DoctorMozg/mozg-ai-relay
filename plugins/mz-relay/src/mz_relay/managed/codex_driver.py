@@ -433,6 +433,18 @@ def _launch_parameters(request: LaunchRequest) -> Wire:
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from mz_relay.managed.codex_driver import _exec_mcp; _exec_mcp(sys.argv[2:])"
     )
+    approved_tools: tuple[str, ...] = (
+        "ack",
+        "notes_add",
+        "notes_add_links",
+        "board_get",
+        "board_claim",
+        "board_update",
+        "board_request_test",
+        "board_review",
+    )
+    if request.peer_requests:
+        approved_tools += ("send",)
     mcp: Wire = {
         "command": sys.executable,
         "args": [
@@ -447,20 +459,9 @@ def _launch_parameters(request: LaunchRequest) -> Wire:
         "env": request.auth_environment(),
         "env_vars": sorted(ENV_NAMES),
         # Relay still checks each call against the worker's authenticated grants.
-        "tools": {
-            name: {"approval_mode": "approve"}
-            for name in (
-                "ack",
-                "notes_add",
-                "notes_add_links",
-                "board_get",
-                "board_claim",
-                "board_update",
-                "board_review",
-            )
-        },
+        "tools": {name: {"approval_mode": "approve"} for name in approved_tools},
     }
-    if request.profile.tools is ToolMode.READ_ONLY:
+    if request.profile.tools is ToolMode.READ_ONLY and not request.peer_requests:
         # Preserve explicit ACK and the Board/Notes catalog granted by the relay.
         mcp["disabled_tools"] = ["send"]
     context = [guide.content for guide in request.resources.guides]

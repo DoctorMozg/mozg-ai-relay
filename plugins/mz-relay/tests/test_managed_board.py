@@ -45,7 +45,7 @@ def agent(name: str, tools: ToolMode = ToolMode.READ_ONLY, role: str = "worker")
 
 
 class ManagedTools:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, extra_workers: tuple[WorkerSpec, ...] = ()) -> None:
         self.ext = Extensions([Board(), Notes()], path)
         self.records = ManagedRecords(path / "board.db")
         with self.records.connect() as db:
@@ -58,6 +58,7 @@ class ManagedTools:
             workers=[
                 WorkerSpec("build", Harness.CODEX, "primary", "worker", GRANTS),
                 WorkerSpec("judge", Harness.CODEX, "primary", "reviewer", GRANTS),
+                *extra_workers,
             ],
         )
         self.ext.human("board", "create_project", {"name": "other", "zone": "company-a"}, 0)

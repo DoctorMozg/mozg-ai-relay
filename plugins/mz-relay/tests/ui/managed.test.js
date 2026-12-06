@@ -896,7 +896,7 @@ const inbox = { ...logRow(), id: "inbox-message", status: "delivered", to: "user
 const harborTicket = { ...ticket, id: "harbor-2", title: "Add help examples", assignee: null };
 const report = { ticket_id: ticket.id, at: 1796205600, actor: attempt.worker_id, text: "Index verified locally" };
 
-async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], boardWorkers = {}, watcherCandidates = null, relayState = {}, usageCards = {}, agentDetails = [], notes = [], olderNotes = [], profiles = [], dashboardStats = () => ({ projects: [] }) } = {}) {
+async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty = false, relayStateError = false, extraBoardTasks = [], boardWorkers = {}, boardHandoffs = {}, watcherCandidates = null, relayState = {}, usageCards = {}, agentDetails = [], notes = [], olderNotes = [], profiles = [], dashboardStats = () => ({ projects: [] }) } = {}) {
   const streams = new Set();
   const requests = [];
   const agentCommands = [];
@@ -1058,11 +1058,11 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
       emit("ext", seq, { kind: "ext", ext: "board", action: "archive_done", seq });
       return json({ text: `Archived ${done.length} done tickets.`, archived_count: done.length });
     }
-    const boardAction = url.pathname.match(/^\/api\/ext\/board\/(task|reprioritize|archive_task|restore_task|add_links|watch)$/)?.[1];
+    const boardAction = url.pathname.match(/^\/api\/ext\/board\/(task|reprioritize|archive_task|restore_task|add_links|watch|allow_red_exception)$/)?.[1];
     if (boardAction) {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const { id, priority, links, watcher, watching } = JSON.parse(Buffer.concat(chunks));
+      const { id, priority, links, watcher, watching, commit, reason } = JSON.parse(Buffer.concat(chunks));
       const task = boards.find((item) => item.id === id);
       if (!task || hiddenDetails.has(id)) {
         return json({ error: { code: "not_found", message: "Ticket missing" } }, 404);
@@ -1072,7 +1072,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
           watchers: [...boardWatchers.get(id) ?? []],
           watcher_candidates: watcherCandidates,
         };
-        return json({ task, deps: [], events: boardEvents.get(id) ?? [], ...subscriptions });
+        return json({ task, deps: [], events: boardEvents.get(id) ?? [], test_handoff: boardHandoffs[id], ...subscriptions });
       }
       if (boardAction === "add_links") {
         linkCommands.push({ type: "ticket", id, links });
@@ -1087,6 +1087,12 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
         boardWatchers.set(id, watchers);
       }
       if (boardAction === "reprioritize") task.priority = priority;
+      if (boardAction === "allow_red_exception") {
+        if (commit !== boardHandoffs[id]?.test_report?.commit || !reason?.trim()) {
+          return json({ error: { code: "conflict", message: "The RED report changed or needs a reason." } }, 409);
+        }
+        boardHandoffs[id].red_exception = reason;
+      }
       if (boardAction === "archive_task" || boardAction === "restore_task") {
         task.archived = boardAction === "archive_task";
         const events = boardEvents.get(id) ?? [];
@@ -2016,6 +2022,39 @@ test("archives all Done tickets in the selected Board project", browserOnly, asy
   assert.equal(await browser.evaluate(`(${button("Archive all done")}).disabled`), true);
   await browser.evaluate(`(${button("Archived")}).click()`);
   await browser.until(`!!${card("atlas-4")}`);
+});
+
+test("shows test-writer evidence and requires a reason for recording a RED exception", browserOnly, async (t) => {
+  const redTicket = {
+    ...ticket, id: "atlas-4", project: "atlas", title: "Write the regression test", state: "review",
+    creator: "user", acceptance: "Prove the regression", body: "Check the approved behavior", ready: false,
+  };
+  const handoff = {
+    role: "red", base_commit: "a".repeat(40), test_writer: "test-writer", red_exception: null,
+    test_report: { commit: "b".repeat(40), actor: "test-writer", command: "pytest -q", result: "green",
+      details: "The baseline already satisfies the new assertion." },
+  };
+  const { url } = await serveUi(t, { extraBoardTasks: [redTicket], boardHandoffs: { [redTicket.id]: handoff } });
+  const browser = await openDashboard(t, url);
+  await browser.evaluate(`${nav("board")}.click()`);
+  const card = 'document.querySelector(\'[data-ticket="atlas-4"]\')';
+  await browser.until(`!!${card}`);
+  await browser.evaluate(`${card}.click()`);
+  const drawer = "document.querySelector('.board .drawer')";
+  await browser.until(hasText(drawer, /pytest -q/));
+  await browser.evaluate(`${drawer}.querySelector('button[aria-label="Status"]').click()`);
+  const save = `[...${drawer}.querySelectorAll("button")].find(button => button.textContent.trim() === "Record RED exception")`;
+  await browser.until(`(${save})?.disabled === true`);
+  await browser.evaluate(`(() => {
+    const input = ${drawer}.querySelector('textarea[aria-label="RED exception reason"]');
+    input.value = "  This change documents behavior already covered.  ";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  await browser.until(`(${save})?.disabled === false`);
+  await browser.evaluate(`(${save}).click()`);
+  await browser.until(hasText(drawer, /This change documents behavior already covered/));
+  assert.equal(handoff.red_exception, "This change documents behavior already covered.");
+  assert.equal(await browser.evaluate(`!!(${save})`), false);
 });
 
 test("archives and restores closed Board tickets while keeping their history and links", browserOnly, async (t) => {

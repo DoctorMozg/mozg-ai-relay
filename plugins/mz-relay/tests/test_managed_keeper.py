@@ -103,6 +103,26 @@ def request_for(client: KeeperClient, workspace: Path, *, account: str = "ok") -
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_keeper_preserves_optional_launch_grants(
+    keeper: KeeperClient, tmp_path: Path, enabled: bool
+) -> None:
+    request = request_for(keeper, tmp_path)
+    request = replace(
+        request,
+        profile=replace(request.profile, harness=Harness.CLAUDE),
+        peer_requests=enabled,
+        web_research=enabled,
+    )
+    auth = keeper.prepare(request)
+    with keeper.open_directory() as directory:
+        record = json.loads((directory / "launch.json").read_text())
+        assert ("peer_requests" in record) is enabled
+        assert ("web_research" in record) is enabled
+        assert keeper.read_launch(directory) == replace(request, auth_file=keeper.auth_file)
+    assert keeper.prepare(request) == auth
+
+
 @pytest.fixture
 def native_child() -> Iterator[subprocess.Popen[bytes]]:
     with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:

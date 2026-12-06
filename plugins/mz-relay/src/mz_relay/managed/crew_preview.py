@@ -82,6 +82,9 @@ _DESCRIPTIONS = {
     ),
 }
 
+TASK_ADVISOR = ("task-crew", "advisor")
+TASK_WEB_RESEARCHER = ("task-crew", "web-researcher")
+
 
 def crew_tool_catalog() -> list[dict[str, object]]:
     return [
@@ -258,12 +261,12 @@ class CrewPreview:
         self.scope.require(self._selection(project))
         return project
 
-    def query(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+    def query(self, tool: str, args: dict[str, object], *, plan: bool = False) -> dict[str, object]:
         schema = _SCHEMAS.get(tool)
         if schema is None or args.keys() - wire_object(schema["properties"]).keys():
             raise RelayError("invalid_args", "unsupported crew template tool or arguments")
         try:
-            result = self._query(tool, args)
+            result = self._query(tool, args, plan=plan)
             if len(json.dumps(result).encode()) > _LIMIT_BYTES:
                 raise ValueError("crew template result exceeds the response size limit")
             return result
@@ -271,7 +274,7 @@ class CrewPreview:
             message = "crew dependency cycle" if isinstance(exc, CycleError) else str(exc)
             raise RelayError("invalid_args", message) from None
 
-    def _query(self, tool: str, args: dict[str, object]) -> dict[str, object]:
+    def _query(self, tool: str, args: dict[str, object], *, plan: bool) -> dict[str, object]:
         project = (
             self._project(_name(args["project"]))
             if tool in {"crew_template_profiles", "crew_template_preview"}
@@ -322,10 +325,15 @@ class CrewPreview:
                 "next_cursor": result["next_cursor"],
                 "blocker": "blind isolation is unavailable" if slot.isolation == "blind" else None,
             }
-        return self._preview(project, catalog, args)
+        return self._preview(project, catalog, args, plan=plan)
 
     def _preview(
-        self, project: ManagedProject, catalog: TemplateCatalog, args: dict[str, object]
+        self,
+        project: ManagedProject,
+        catalog: TemplateCatalog,
+        args: dict[str, object],
+        *,
+        plan: bool,
     ) -> dict[str, object]:
         revision = args["expected_revision"]
         if type(revision) is not int or revision < 0:
@@ -356,8 +364,8 @@ class CrewPreview:
         base = self._base_ref(project, args.get("base_ref", "HEAD"))
         cards: list[dict[str, object]] = []
         for entry in selected:
-            worker, profile = self._worker(project, entry, base)
-            if decisions.get(entry.key) == "keep" and existing[entry.key] != worker:
+            worker, profile = self._worker(project, entry, base, plan=plan)
+            if not plan and decisions.get(entry.key) == "keep" and existing[entry.key] != worker:
                 raise ValueError(f"{entry.key}: existing worker does not match the selected role")
             change = str(decisions.get(entry.key, "add"))
             cards.append(
@@ -400,7 +408,7 @@ class CrewPreview:
             raise ValueError("base_ref must identify an unambiguous local commit") from None
 
     def _worker(
-        self, project: ManagedProject, entry: Selection, base: str
+        self, project: ManagedProject, entry: Selection, base: str, *, plan: bool
     ) -> tuple[WorkerSpec, HarnessProfile]:
         self.scope.require(self._selection(project, entry.profile_id))
         profile = self.config.profiles.get(entry.profile_id)
@@ -412,6 +420,21 @@ class CrewPreview:
             raise ValueError(f"{entry.key}: selected profile is unavailable or incompatible")
         if entry.slot.isolation == "blind":
             raise RelayError("not_allowed", f"{entry.key}: verified blind isolation is unavailable")
+        prompt = (
+            f"Wait for a Relay assignment from {self.scope.principal} before starting work. "
+            f"Send your report directly to {self.scope.principal} through Relay."
+        )
+        if plan:
+            prompt = (
+                f"Wait for a Board assignment from {self.scope.principal} "
+                f"before starting a ticket. Send your ticket report to "
+                f"{self.scope.principal} through Relay."
+            )
+        if plan and (entry.template.id, entry.slot.slot_key) in (TASK_ADVISOR, TASK_WEB_RESEARCHER):
+            prompt = (
+                "Wait for a request from an authorized crew peer or the orchestrator. "
+                "Reply through Relay to the requester and include any relevant Board ticket."
+            )
         worker = WorkerSpec(
             entry.key,
             profile.harness,
@@ -419,9 +442,7 @@ class CrewPreview:
             entry.slot.role,
             GrantSet(send_peers=frozenset({self.scope.principal})),
             WorkspaceSpec(WorkspaceMode.WORKTREE, base),
-            f"Wait for a Relay assignment from {self.scope.principal} before starting work. "
-            f"Send your report directly to {self.scope.principal} through Relay.\n\n"
-            f"{entry.slot.brief}",
+            f"{prompt}\n\n{entry.slot.brief}",
         )
         try:
             self.config.resolve_profile(worker, zone=project.spec.zone)

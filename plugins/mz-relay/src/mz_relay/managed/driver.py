@@ -81,6 +81,8 @@ class LaunchRequest:
     probe_timeout_s: float = 30.0
     auth_file: Path | None = field(default=None, repr=False)
     executable_identity: ExecutableIdentity | None = None
+    peer_requests: bool = field(default=False, kw_only=True)
+    web_research: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if not self.attempt.worker_id.startswith(MANAGED_PREFIX):
@@ -98,6 +100,10 @@ class LaunchRequest:
             raise ValueError("probe timeout must be in (0, 300] seconds")
         if self.auth_file is not None and not self.auth_file.is_absolute():
             raise ValueError("attempt capability path must be absolute")
+        if not isinstance(self.peer_requests, bool) or not isinstance(self.web_research, bool):
+            raise ValueError("keeper launch grants must be booleans")
+        if self.web_research and self.profile.harness is not Harness.CLAUDE:
+            raise ValueError("managed web research requires Claude Code")
 
     def check_executable(self) -> None:
         expected = self.executable_identity
@@ -350,6 +356,10 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
     local = profile["local"]
     if not isinstance(local, bool):
         raise ValueError("invalid keeper local profile setting")
+    peer_requests = req.get("peer_requests", False)
+    web_research = req.get("web_research", False)
+    if not isinstance(peer_requests, bool) or not isinstance(web_research, bool):
+        raise ValueError("invalid keeper launch grants")
     warnings = tuple(
         ResourceWarning(wire_text(item["reference"]), wire_text(item["reason"]))
         for item in map(wire_object, wire_items(resources["warnings"]))
@@ -389,4 +399,6 @@ def load_launch_request(data: object, auth_file: Path) -> LaunchRequest:
             if "executable_identity" in req
             else None
         ),
+        peer_requests=peer_requests,
+        web_research=web_research,
     )

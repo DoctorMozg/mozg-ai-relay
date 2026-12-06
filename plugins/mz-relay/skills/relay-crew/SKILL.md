@@ -16,6 +16,7 @@ Build a crew with the Relay MCP tools, show the exact plan, and run the approved
 - Plan managed workers for a specific repository and candidate revision.
 
 For missing Relay connectivity or managed authority, use the companion `relay-setup` skill.
+For a crew that needs assignment, review, or on-demand collaboration routes, use `relay-plan` to have the crew builder propose the roster and the interactions together.
 
 ## Core Process
 

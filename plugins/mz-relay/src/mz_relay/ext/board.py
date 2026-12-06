@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Sequence
 
 from mz_relay.ext import board_data as data
-from mz_relay.ext import board_observation, board_planner, board_watchers, item_links
+from mz_relay.ext import board_handoff, board_observation, board_planner, board_watchers, item_links
 from mz_relay.ext.board_admin import BoardAdmin
 from mz_relay.ext.board_data import board_args
 from mz_relay.ext.board_review_request import REVIEWER_ROLE, request_review
@@ -40,7 +40,7 @@ _POSITIVE_INT = {"type": "integer", "minimum": 1}
 
 class Board:
     name = "board"
-    schema_version = 14
+    schema_version = 15
 
     def __init__(self) -> None:
         self._admin = BoardAdmin()
@@ -51,6 +51,8 @@ class Board:
         if from_version in (12, 13):
             board_observation.migrate_event_tracking(db)
             board_watchers.migrate(db)
+        if from_version in (12, 13, 14):
+            board_handoff.migrate(db)
             return
         if from_version:
             raise RuntimeError("Board zone schema requires a new Board database")
@@ -59,6 +61,7 @@ class Board:
         board_observation.migrate(db)
         board_planner.migrate_origin(db)
         board_watchers.migrate(db)
+        board_handoff.migrate(db)
 
     def tools(self) -> Sequence[ExtTool]:
         return [
@@ -208,11 +211,29 @@ class Board:
                         "note": _STR,
                         "state": {"enum": ["review", "open"]},
                         "links": item_links.LINKS_SCHEMA,
+                        "candidate_commit": board_handoff.COMMIT_SCHEMA,
+                        "green_report": board_handoff.GREEN_REPORT_SCHEMA,
+                        "test_report": board_handoff.TEST_REPORT_SCHEMA,
                     },
                     ["id"],
                 ),
                 mutates=True,
                 handler=self.update,
+            ),
+            ExtTool(
+                "request_test",
+                "Record a test handoff for a planned implementation ticket you hold. "
+                "Send the returned request ID and details to your orchestrator through Relay.",
+                object_schema(
+                    {
+                        "id": _TASK_ID,
+                        "candidate_commit": board_handoff.COMMIT_SCHEMA,
+                        "expected_behavior": _STR,
+                    },
+                    ["id", "candidate_commit", "expected_behavior"],
+                ),
+                mutates=True,
+                handler=self.request_test,
             ),
             ExtTool(
                 "comment",
@@ -255,7 +276,12 @@ class Board:
                 "review",
                 "Reviewers only: approve a task in review (done) or reject it back to its holder.",
                 object_schema(
-                    {"id": _TASK_ID, "decision": {"enum": ["approve", "reject"]}, "note": _STR},
+                    {
+                        "id": _TASK_ID,
+                        "decision": {"enum": ["approve", "reject"]},
+                        "note": _STR,
+                        "candidate_commit": board_handoff.COMMIT_SCHEMA,
+                    },
                     ["id", "decision"],
                 ),
                 mutates=True,
@@ -344,6 +370,12 @@ class Board:
             watchers = board_watchers.membership(call.db, task_id)
             if watchers:
                 text += "\n\nWatchers: " + ", ".join(watchers)
+            handoff = board_handoff.evidence(call.db, task_id)
+            if handoff:
+                text += "\n\nTest handoff evidence\n" + json.dumps(handoff, indent=2)
+                return self._answer(
+                    call, text, links=links, watchers=watchers, test_handoff=handoff
+                )
             return self._answer(call, text, links=links, watchers=watchers)
 
     def post(self, call: ToolCall) -> dict[str, object]:
@@ -488,10 +520,16 @@ class Board:
                 if top is None and call.managed is not None:
                     top = schedule_board.assignment(db, call.managed.attempt)
                 if top is None:
-                    top = data.top_ready(db, str(project), me.name)
+                    top = data.top_ready(db, str(project), me.name, call.managed)
                 if top is None:
                     return self._answer(call, f"no ready task in {project}")
                 task = top
+            board_handoff.require_claim(call, task["id"])
+            if not data.claim_is_eligible(db, task, me.name, call.managed):
+                raise ExtensionError(
+                    "not_allowed", "a planned ticket requires its admitted dispatch"
+                )
+            baseline = board_handoff.claim_baseline(db, task["id"])
             reservation = data.require_wake_claim(
                 db, task["id"], call.managed.attempt if call.managed is not None else None
             )
@@ -532,10 +570,15 @@ class Board:
             data.add_event(db, task["id"], call.now, me.name, "claimed")
             log.info("%s claimed %s", me.name, task["id"])
             text = f"claimed {task['id']}: {task['title']}\nacceptance: {task['acceptance']}"
+            if baseline is not None:
+                text += f"\npinned work baseline: {baseline}"
             return self._answer(call, text, id=task["id"])
 
     def update(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"id", "note", "state", "links"})
+        args = board_args(
+            call.args,
+            {"id", "note", "state", "links", "candidate_commit", "green_report", "test_report"},
+        )
         note = args.optional_text("note")
         state = args.optional_choice("state", ["review", "open"])
         links = item_links.parse_links(call.args.get("links", []))
@@ -552,6 +595,14 @@ class Board:
                 or task["attempt_id"] != attempt_id
             ):
                 raise ExtensionError("conflict", f"{task['id']} is not in progress with you")
+            board_handoff.record_submission(
+                call,
+                task["id"],
+                state=state,
+                candidate=args.optional_text("candidate_commit"),
+                green_report=call.args.get("green_report"),
+                test_report=call.args.get("test_report"),
+            )
             schedule_board.report(db, task["id"], me.name, attempt_id, state, note)
             if state is not None or (note is not None and attempt_id is not None):
                 data.set_state(
@@ -573,6 +624,18 @@ class Board:
                 call, f"updated {task['id']}" + (f": now {state}" if state else ""), **result
             )
 
+    def request_test(self, call: ToolCall) -> dict[str, object]:
+        args = board_args(call.args, {"id", "candidate_commit", "expected_behavior"})
+        with data.transaction(call.db):
+            self._tick(call, WorkerAction.UPDATE)
+            task = data.task_for(call, args.text("id"), "write")
+            request_id = board_handoff.request_test(call, task)
+            return self._answer(
+                call,
+                f"recorded test handoff request {request_id} for {task['id']}",
+                request_id=request_id,
+            )
+
     def comment(self, call: ToolCall) -> dict[str, object]:
         args = board_args(call.args, {"id", "comment"})
         task_id, comment = args.text("id"), args.text("comment")
@@ -585,9 +648,10 @@ class Board:
             return self._answer(call, f"commented on {task_id}", id=task_id)
 
     def review(self, call: ToolCall) -> dict[str, object]:
-        args = board_args(call.args, {"id", "decision", "note"})
+        args = board_args(call.args, {"id", "decision", "note", "candidate_commit"})
         decision = args.choice("decision", ["approve", "reject"])
         note = args.optional_text("note")
+        candidate = args.optional_text("candidate_commit")
         db, me = call.db, call.caller
         if call.managed is None and me.role != REVIEWER_ROLE:
             raise ExtensionError(
@@ -604,7 +668,14 @@ class Board:
                 raise ExtensionError("not_allowed", f"{me.name} cannot review its own work")
             if decision == "approve":
                 schedule_board.approve(db, task, me.name, call.now)
-                data.set_state(db, task["id"], "done", call.now, keep_assignee=True)
+                approval = board_handoff.ReviewApproval(me.name, candidate or "", note or "")
+                data.set_state(
+                    db, task["id"], "done", call.now, keep_assignee=True, approval=approval
+                )
+                if candidate is not None:
+                    data.add_event(
+                        db, task["id"], call.now, me.name, "reviewed_candidate", candidate
+                    )
             elif data.can_resume_claim(db, task, call.static_agents):
                 db.execute(
                     "UPDATE tasks SET state = 'in_progress', lease_until = ?, "

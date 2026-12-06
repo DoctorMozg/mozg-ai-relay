@@ -262,6 +262,333 @@ def test_scoped_tools_retry_and_page_over_stdio(
             assert "project_create" in catalog(mcp)
 
 
+def test_plan_approval_binds_exact_preview_and_applies_once(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+        files.client() as operator,
+    ):
+        assert "project_plan_preview" in catalog(mcp)
+        create(mcp)
+        dev = call(mcp, "crew_template_get", template_id="development-crew")
+        slots = (
+            ("researcher", "research", "claude"),
+            ("test-writer", "tests", "claude"),
+            ("code-writer", "coder", "claude"),
+            ("reviewer", "review", "codex"),
+        )
+        args: dict[str, object] = {
+            "crew": {
+                "project": "team",
+                "expected_revision": 0,
+                "template_digests": {"development-crew": dev["sha256"]},
+                "slots": [
+                    {
+                        "template_id": "development-crew",
+                        "source_slot": source,
+                        "slot_key": slot,
+                        "profile_id": profile,
+                    }
+                    for source, slot, profile in slots
+                ],
+            },
+            "tickets": [
+                {
+                    "key": "implement",
+                    "slot": "coder",
+                    **TICKET,
+                    "verify": "pytest",
+                    "after": ["red"],
+                    "red_ticket": "red",
+                    "reviewer_slot": "review",
+                    "owned_paths": ["src"],
+                },
+                {
+                    "key": "red",
+                    "slot": "tests",
+                    **TICKET,
+                    "verify": "pytest",
+                    "after": ["investigate"],
+                    "owned_paths": ["tests"],
+                },
+                {
+                    "key": "investigate",
+                    "slot": "research",
+                    **TICKET,
+                    "verify": "Read the pinned source",
+                    "after": [],
+                },
+            ],
+            "answers": [{"question": "Which revision?", "answer": "Current HEAD"}],
+            "interactions": [
+                {
+                    "from_slot": "coder",
+                    "to_slot": "tests",
+                    "when": "The candidate introduces a new seam",
+                    "request": "Assess whether the seam is testable using the pinned candidate.",
+                }
+            ],
+        }
+        preview = call(mcp, "project_plan_preview", **args)
+        assert preview["order"] == ["investigate", "red", "implement"]
+        assert preview["interactions"] == args["interactions"]
+        cards = {card["slot_key"]: card for card in rows(preview, "slots")}
+        assert cards["coder"]["send_to_slots"] == ["tests"]
+        assert cards["tests"]["send_to_slots"] == ["coder"]
+        assert cards["review"]["send_to_slots"] == []
+        interaction = rows(args, "interactions")[0]
+        for invalid_slot in ("outsider", "coder"):
+            invalid = {**args, "interactions": [{**interaction, "to_slot": invalid_slot}]}
+            assert mcp.tool_result("project_plan_preview", **invalid)["isError"]
+        unresolved = {**args, "answers": [{"question": "Which revision?", "answer": ""}]}
+        assert mcp.tool_result("project_plan_preview", **unresolved)["isError"]
+        requested = call(mcp, "project_plan_request", **args, operation_id="board-plan-1")
+        assert requested["plan_digest"] == preview["digest"]
+        with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
+            assert db.execute("SELECT COUNT(*) FROM tasks").fetchone() == (0,)
+        apply_args = {**args, "operation_id": "board-plan-1", "decision_id": requested["id"]}
+        pending = mcp.request("tools/call", {"name": "project_plan_apply", "arguments": apply_args})
+        assert pending["result"]["isError"]
+        operator.call(
+            "managed_human",
+            {
+                "action": "decision_answer",
+                "operator_credential": OPERATOR,
+                "args": {"id": requested["id"], "status": "approved"},
+            },
+        )
+        edited = {**apply_args, "answers": [{"question": "Which revision?", "answer": "Any"}]}
+        refusal = mcp.request("tools/call", {"name": "project_plan_apply", "arguments": edited})
+        assert refusal["result"]["isError"]
+        edited = {**apply_args, "interactions": [{**interaction, "request": "Change the tests."}]}
+        assert mcp.tool_result("project_plan_apply", **edited)["isError"]
+        receipt = call(mcp, "project_plan_apply", **apply_args)
+        assert receipt["ticket_ids"] == {
+            "investigate": "team-1",
+            "red": "team-2",
+            "implement": "team-3",
+        }
+        assert len(wire_items(receipt["jobs"])) == 4
+        assert call(mcp, "project_plan_apply", **apply_args) == receipt
+        team = ManagedRecords(files.paths.state_dir / "ext" / "board.db").team("team")
+        prompts = {}
+        peers = {}
+        ids = {member.slot_key: member.worker_id for member in team}
+        for member in team:
+            assert member.spec is not None
+            prompts[member.slot_key] = member.spec.initial_prompt
+            peers[member.slot_key] = member.spec.grants.send_peers
+            assert all(peer.worker_id in prompts[member.slot_key] for peer in team)
+        assert f"Ask tests ({ids['tests']})" in prompts["coder"]
+        assert f"When coder ({ids['coder']})" in prompts["tests"]
+        assert ids["tests"] in peers["coder"]
+        assert ids["coder"] in peers["tests"]
+        assert ids["review"] not in peers["coder"]
+        assert str(interaction["request"]) in prompts["coder"]
+        assert str(interaction["request"]) in prompts["tests"]
+        assert str(interaction["request"]) not in prompts["review"]
+        assert "through the orchestrator" in prompts["review"]
+        assert "board_request_test" in prompts["coder"]
+        with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
+            assert db.execute(
+                "SELECT task, depends_on FROM task_deps ORDER BY task"
+            ).fetchall() == [
+                ("team-2", "team-1"),
+                ("team-3", "team-2"),
+            ]
+            coder, tester = db.execute(
+                "SELECT coder, test_writer FROM board_acceptance_policy WHERE ticket='team-3'"
+            ).fetchone()
+            db.execute(
+                "INSERT INTO board_test_requests(ticket,actor,candidate_commit,expected_behavior) "
+                "VALUES(?,?,?,?)",
+                ("team-3", coder, preview["base_ref"], "Handle the empty case"),
+            )
+            db.commit()
+        blocked = mcp.tool_result(
+            "project_dispatch",
+            project="team",
+            worker_id=coder,
+            ticket_id="team-3",
+            operation_id="dispatch-too-early",
+        )
+        assert blocked["isError"]
+        assert "conflict" in str(blocked["content"])
+        with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
+            assert db.execute(
+                "SELECT designated_worker FROM tasks WHERE id='team-3'"
+            ).fetchone() == (None,)
+        followup = {
+            "project": "team",
+            "operation_id": "test-handoff-1",
+            "implementation_ticket": "team-3",
+            "request_id": 1,
+            **TICKET,
+        }
+        linked = call(mcp, "project_plan_test_ticket", **followup)
+        assert linked == {"project": "team", "ticket_id": "team-4", "worker_id": tester}
+        assert call(mcp, "project_plan_test_ticket", **followup) == linked
+        with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
+            assert db.execute(
+                "SELECT test_ticket FROM board_test_requests WHERE id=1"
+            ).fetchone() == ("team-4",)
+
+
+def test_specialists_and_shared_helpers_in_an_adaptive_plan(
+    managed_files: ManagedFiles, relay_env: dict[str, str]
+) -> None:
+    files = managed_files
+    files.edit_config("[orchestrators.alice]", "[orchestrators.alice]\nhuman_decisions = true")
+    with (
+        running_daemon(files.paths, roster_text=files.roster),
+        files.mcp(files.orchestrator(relay_env)) as mcp,
+        files.client() as operator,
+    ):
+        assert "project_plan_preview" in catalog(mcp)
+        create(mcp)
+        task_crew = call(mcp, "crew_template_get", template_id="task-crew")
+        slots = (
+            ("analyst", "indexing", "codex"),
+            ("analyst", "content", "codex"),
+            ("reviewer", "evidence-review", "codex"),
+            ("advisor", "advisor", "codex"),
+            ("web-researcher", "sources", "claude"),
+        )
+        args: dict[str, object] = {
+            "crew": {
+                "project": "team",
+                "expected_revision": 0,
+                "template_digests": {"task-crew": task_crew["sha256"]},
+                "slots": [
+                    {
+                        "template_id": "task-crew",
+                        "source_slot": role,
+                        "slot_key": slot,
+                        "profile_id": profile,
+                    }
+                    for role, slot, profile in slots
+                ],
+            },
+            "tickets": [
+                {
+                    "key": "indexing",
+                    "slot": "indexing",
+                    **TICKET,
+                    "verify": "Check canonical URLs",
+                    "after": [],
+                    "reviewer_slot": "evidence-review",
+                },
+                {
+                    "key": "content",
+                    "slot": "content",
+                    **TICKET,
+                    "verify": "Sample page content",
+                    "after": [],
+                    "reviewer_slot": "evidence-review",
+                },
+            ],
+            "answers": [],
+            "interactions": [
+                {
+                    "from_slot": "@orchestrator",
+                    "to_slot": "advisor",
+                    "when": "After launch, before assigning the first audit ticket",
+                    "request": "Review the audit plan for missing evidence.",
+                },
+            ],
+        }
+        preview = call(mcp, "project_plan_preview", **args)
+        cards = {card["slot_key"]: card for card in rows(preview, "slots")}
+        assert cards["indexing"]["send_to_slots"] == ["advisor", "sources"]
+        assert cards["advisor"]["send_to_slots"] == [
+            "content",
+            "evidence-review",
+            "indexing",
+            "sources",
+        ]
+        assert wire_object(cards["evidence-review"]["grants"])["actions"] == ["review"]
+        assert cards["sources"]["web_research"] is True
+        decision = call(mcp, "project_plan_request", **args, operation_id="seo-plan-1")
+        human(operator, "decision_answer", id=decision["id"], status="approved")
+        receipt = call(
+            mcp, "project_plan_apply", **args, operation_id="seo-plan-1", decision_id=decision["id"]
+        )
+        workers = wire_object(receipt["worker_ids"])
+        assert len(wire_items(receipt["jobs"])) == len(slots)
+        with closing(sqlite3.connect(files.paths.state_dir / "ext" / "board.db")) as db:
+            grants = db.execute(
+                "SELECT limits FROM managed_workers WHERE worker_id=?", (workers["indexing"],)
+            ).fetchone()
+            assert set(json.loads(grants[0])["send_peers"]) == {
+                "alice",
+                workers["advisor"],
+                workers["sources"],
+            }
+            grants = db.execute(
+                "SELECT limits FROM managed_workers WHERE worker_id=?", (workers["advisor"],)
+            ).fetchone()
+            assert set(json.loads(grants[0])["send_peers"]) == {
+                "alice",
+                *(value for key, value in workers.items() if key != "advisor"),
+            }
+            assert db.execute("SELECT worker_id FROM managed_plan_web_profiles").fetchall() == [
+                (workers["sources"],)
+            ]
+            assert db.execute("SELECT COUNT(*) FROM board_acceptance_policy").fetchone() == (0,)
+
+        records = ManagedRecords(files.paths.state_dir / "ext" / "board.db")
+        identity = ManagedIdentity(records, lambda: load_managed_config(files.paths))
+        roster = identity.roster(parse_roster(files.roster, pw_home=files.paths.config_dir))
+        policy = Policy(roster)
+        for source, recipient in (
+            ("indexing", "advisor"),
+            ("indexing", "sources"),
+            ("advisor", "indexing"),
+        ):
+            request = SendRequest(
+                new_id(),
+                roster.agents[str(workers[source])],
+                str(workers[recipient]),
+                Kind.INFORM,
+                "Confirm the evidence",
+                None,
+                None,
+            )
+            assert policy.check(request, PolicyFacts(None)).status is Status.QUEUED
+        blocked = SendRequest(
+            new_id(),
+            roster.agents[str(workers["indexing"])],
+            str(workers["content"]),
+            Kind.INFORM,
+            "Confirm the evidence",
+            None,
+            None,
+        )
+        with pytest.raises(PolicyViolation, match="may not send"):
+            policy.check(blocked, PolicyFacts(None))
+        for member in records.team("team"):
+            assert member.spec is not None
+            if member.slot_key in {"advisor", "sources"}:
+                assert "request from an authorized crew peer" in member.spec.initial_prompt
+            if member.slot_key == "advisor":
+                assert "Review the audit plan for missing evidence." in member.spec.initial_prompt
+        kept = {
+            **args,
+            "crew": {
+                **wire_object(args["crew"]),
+                "expected_revision": receipt["revision"],
+                "existing_slots": dict.fromkeys(workers, "keep"),
+            },
+        }
+        assert {
+            card["change"] for card in rows(call(mcp, "project_plan_preview", **kept), "slots")
+        } == {"keep"}
+
+
 def test_composed_crew_preview_over_stdio(
     managed_files: ManagedFiles, relay_env: dict[str, str]
 ) -> None:
@@ -306,6 +633,7 @@ def test_composed_crew_preview_over_stdio(
                 "development-crew",
                 "review-panel",
                 "local-review",
+                "task-crew",
             }
             profiles = call(
                 mcp,
@@ -622,7 +950,7 @@ def test_crew_catalog_paginates_and_filters_profiles(
         assert last["next_cursor"] is None
         assert [
             row["template_id"] for page in (first, last) for row in rows(page, "templates")
-        ] == [*names, "development-crew", "review-panel"]
+        ] == [*names, "development-crew", "review-panel", "task-crew"]
 
         profile_args = {
             "project": "team",

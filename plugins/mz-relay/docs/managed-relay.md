@@ -93,10 +93,12 @@ Every profile needs a `zone`. Relay applies the roster's directional zone rules 
 
 | Harness     | What the managed driver expects                                                                                                                                                                                             |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | CLI `2.1.332`, `account = "env"`, an exact model ID and the allowlisted `ANTHROPIC_API_KEY`. The driver checks the first-party API-key source.                                                                              |
+| Claude Code | CLI `2.1.332` or `2.1.337` and an exact model ID. Use an absolute signed-in Claude config directory as `account`, or use `account = "env"` with `ANTHROPIC_API_KEY` in the profile's environment allowlist.                 |
 | Codex       | An existing absolute account directory, used as `CODEX_HOME`, and an exact model ID. The App Server checks the account, model and workspace sandbox. Native preload depends on the harness catalog for the worker checkout. |
 | Pi          | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                       |
 | OpenCode    | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                 |
+
+For a native Claude login, set `account` to the directory that `claude auth status` reports as `configDirectory`, such as `/srv/relay/accounts/claude/.claude`. Relay checks the login and uses a fresh worker session in its assigned workspace. Keep the home in the same trust zone as the project. Managed Claude has a scoped tool list without shell execution. Choose a shell-capable profile for roles that must run tests or create Git commits.
 
 ### Restrict who can send to an agent
 
@@ -230,7 +232,7 @@ Resolve `guides` relative to the configured guide roots and use skill IDs such a
 
 ## Compose a crew from templates
 
-Relay ships two crew templates. **Development crew** splits research, test writing, implementation, review and blind review. **Independent review panel** gives Claude Code, Codex and Pi with OpenRouter the same review brief and pinned revision. Reviewers work separately and report to the orchestrator, who compares their findings after all reviews are in.
+Relay ships three crew templates. **Development crew** splits research, test writing, implementation, review and blind review. **Independent review panel** gives Claude Code, Codex and Pi with OpenRouter the same review brief and pinned revision. Reviewers work separately and report to the orchestrator, who compares their findings after all reviews are in. **Task crew** provides repeatable analyst, producer and reviewer slots, plus an advisor and a web researcher for shared help.
 
 The template MCP tools are available to managed orchestrators with existing `team_save` authority. Use `crew_template_list` to discover templates and `crew_template_get` to read the guides, source slots and content digest. Call `crew_template_profiles` with the project, template and slot to see compatible profiles within your scope. Pick the profile and model for each worker based on the task and the operator's preferences. For a Pi slot constrained to OpenRouter, choose a matching local Pi profile with the requested model.
 
@@ -239,6 +241,16 @@ Call `crew_template_preview` with the project, current `expected_revision`, `tem
 For example, give the development code writer the crew key `dev-code`, then add `after: ["dev-code"]` to a reviewer selected from the independent panel. Use `dependency_bindings` to map an existing source prerequisite to another selected slot or to declare a completed handoff with an `evidence` reference. The orchestrator uses the preview order to send each worker a direct Relay assignment when its inputs are ready. For independent code review, wait for the candidate commit and set the review crew's `base_ref` to that commit so each reviewer starts from identical code in a separate worktree.
 
 Review the proposed workers, models, handoffs, grants, and changes to the existing team. Use the `existing_slots` map to mark matching slots `keep` or explicitly `replace` a conflicting definition. Resolve any blockers and preview again. Blind review requires a separately verified context boundary. A fresh session or worktree alone does not establish that boundary. Preview does not save workers or start attempts. After reviewing the preview, pass its `workers` list to `project_team_save`, with the preview's `revision` as `expected_revision` and a new `operation_id`. Start the saved team separately with `project_start`. Preview again if a selected profile changes before saving or launching.
+
+### Plan a task on the Board
+
+Use `relay-plan` from a static orchestrator with `team_save`, `start`, and `dispatch` authority over an existing managed project. Enable `human_decisions` for that orchestrator. The workflow proposes a crew from authorized profiles, resolves the user's questions, and previews the pinned revision, roles, grants and ticket prerequisites. Approve the exact preview in **Held for you**. Relay saves the team, creates the graph and queues worker launches together. Use the normal Board dispatch flow for each ready handoff.
+
+For non-code work, research the task first and select the lenses and verification criteria that fit it. Give repeated roles distinct slot keys and describe their outputs in their tickets. Use `reviewer_slot` to grant the selected reviewer project-level Board review access, then verify their verdict on the agreed deliverable. A shared advisor or web researcher can launch without a ticket. The preview lists each member's routes to those helpers and each helper's routes back to the crew. Relay installs the routes and enables native Claude web tools for the approved web researcher when the plan is applied. Confirm the selected account can use those tools before dispatching web research.
+
+For development-crew implementation, the selected test writer claims the RED prerequisite and reports the test commit, command, and observed result. The coder works within its approved paths and requests a linked test ticket through Relay for changes to accepted tests or new tests. The test writer claims that ticket and supplies evidence. The coder submits the pinned candidate and GREEN result, and the independent reviewer approves that exact commit. Relay checks the pinned diff and recorded evidence before moving the implementation ticket to Done. When a meaningful RED result is unavailable, an operator can record a reason using **Record RED exception** in the test ticket’s **Status** panel.
+
+Downstream RED work uses the accepted predecessor commit returned by `board_claim`. Divergent accepted code prerequisites block the next protected claim until there is a shared accepted baseline. Projects containing plan tickets require an archive format that preserves the approvals and evidence. The current save and export commands refuse those projects.
 
 ### Install a local template
 

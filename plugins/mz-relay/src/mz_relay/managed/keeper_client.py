@@ -301,6 +301,9 @@ def _request_bytes(request: LaunchRequest) -> bytes:
     data.pop("auth_file")
     if request.executable_identity is None:
         data.pop("executable_identity")
+    for grant in ("peer_requests", "web_research"):
+        if not data[grant]:
+            data.pop(grant)
     return encode(data)
 
 

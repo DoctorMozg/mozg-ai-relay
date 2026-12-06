@@ -4,6 +4,14 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-06
+
+### Added
+
+- `relay-plan` previews a Board ticket graph and a proposed crew for operator approval. Development-crew implementation tickets require test-writer handoff evidence and an independent review of the pinned candidate and owned paths.
+- The crew builder proposes task-specific Relay interactions alongside the crew. After approval, workers start with the crew directory, direct contact permissions, and their planned requests and replies.
+- Managed Claude Code workers can use a signed-in Claude config directory for native authentication.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

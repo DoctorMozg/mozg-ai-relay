@@ -13,7 +13,7 @@ MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_MANIFEST = ROOT / "plugins" / "mz-relay" / ".claude-plugin" / "plugin.json"
 CODEX_MANIFEST = PLUGIN_MANIFEST.parent.parent / ".codex-plugin" / "plugin.json"
 WHEEL_PROJECT = ROOT / "plugins" / "mz-relay" / "pyproject.toml"
-EXPECTED = "0.5.0"
+EXPECTED = "0.6.0"
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -72,6 +72,7 @@ class TestVersions:
         assert {path.parent.name for path in skills.glob("*/SKILL.md")} == {
             "relay-setup",
             "relay-crew",
+            "relay-plan",
             "relay-task",
             "relay-notes",
             "relay-report",

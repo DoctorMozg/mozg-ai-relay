@@ -201,6 +201,17 @@ class ProjectArchive:
                 scope.require(selection)
                 revision = mutation.replay(board)
                 if revision is None:
+                    if (
+                        board.execute(
+                            "SELECT 1 FROM managed_plan_tickets m JOIN tasks t ON t.id=m.ticket "
+                            "WHERE t.project=? LIMIT 1",
+                            (project,),
+                        ).fetchone()
+                        is not None
+                    ):
+                        raise RelayError(
+                            "conflict", "this archive format cannot preserve plan handoff evidence"
+                        )
                     data = capture_board(board, project)
                     self.deps.stage("snapshot_board", "after")
                     with self.notes.connect() as notes:
