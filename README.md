@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/version-0.4.1-blue" alt="version 0.4.1">
   <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license">
+  <img src="https://img.shields.io/badge/license-AGPL--3.0--only-green" alt="AGPL-3.0-only license">
 </p>
 
 A plugin marketplace for Claude Code and Codex with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
@@ -793,4 +793,7 @@ The Claude Code and Codex marketplace manifests point at `plugins/mz-relay/`. Th
 
 ## License
 
-[MIT](LICENSE)
+Relay is available under the [GNU Affero General Public License v3.0 only](LICENSE) or a separate [commercial license](LICENSE-COMMERCIAL.md).
+Earlier releases distributed under MIT retain their [original licence terms](LICENSE-MIT).
+
+Contributors sign the [Contributor License Agreement](CLA.md) once. See the [signing instructions](CONTRIBUTING.md).

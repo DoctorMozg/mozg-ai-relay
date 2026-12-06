@@ -5,7 +5,7 @@
   "author": {
     "name": "Stanislav Gonorovskii"
   },
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "homepage": "https://github.com/DoctorMozg/mozg-ai-relay",
   "repository": "https://github.com/DoctorMozg/mozg-ai-relay",
   "keywords": [

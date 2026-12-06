@@ -24,4 +24,4 @@ plugins/mz-relay/bin/mz-relay version
 plugins/mz-relay/bin/mz-relay doctor
 ```
 
-Changes are in [CHANGELOG.md](CHANGELOG.md). License: [MIT](../../LICENSE).
+See the [changelog](CHANGELOG.md) and the [AGPL-3.0-only licence](../../LICENSE).
