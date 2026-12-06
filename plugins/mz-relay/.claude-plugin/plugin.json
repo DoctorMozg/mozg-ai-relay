@@ -1,6 +1,6 @@
 {
   "name": "mz-relay",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Cross-harness agent messaging with trust zones and wake-up for Claude, Codex, Pi and OpenCode",
   "author": {
     "name": "Stanislav Gonorovskii"

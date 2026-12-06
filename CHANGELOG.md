@@ -4,6 +4,14 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-06
+
+### Changed
+
+- Relay crew plans name who owns each check, the revision or artifact it covers, and the evidence needed before the next assignment.
+- Development crews use the same check and inputs for RED and GREEN. Their briefs call for realistic user workflows, checks of affected contracts, and comparable benchmarks where performance matters.
+- Independent reviews use the same pinned inputs and rubric. Handoffs record unresolved checks and flag evidence affected by later changes.
+
 ## [0.7.0] - 2026-12-06
 
 ### Added
