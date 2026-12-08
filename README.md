@@ -3,10 +3,12 @@
 # mozg-ai-relay
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.1-blue" alt="version 0.7.1">
-  <img src="https://img.shields.io/badge/python-3.12%2B-3776ab" alt="Python 3.12 or newer">
-  <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Linux">
-  <img src="https://img.shields.io/badge/license-AGPL--3.0--only-green" alt="AGPL-3.0-only license">
+  <a href="https://github.com/DoctorMozg/mozg-ai-relay/releases"><img src="https://img.shields.io/github/v/release/DoctorMozg/mozg-ai-relay?sort=semver&amp;logo=github&amp;label=release&amp;style=flat" alt="GitHub release" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12%2B-1D5EAA?style=flat&amp;logo=python" alt="Python: 3.12+" /></a>
+  <a href="#quick-start"><img src="https://img.shields.io/badge/Linux-505C69?style=flat&amp;logo=linux" alt="platform: Linux" /></a>
+  <a href="#tested-versions"><img src="https://img.shields.io/badge/harnesses-4-6445A3?style=flat" alt="harnesses: 4" /></a>
+  <a href="#hold-and-approve"><img src="https://img.shields.io/badge/Approvals-126B67?style=flat" alt="Message approvals" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-1D5EAA?style=flat" alt="License: AGPL-3.0-only" /></a>
 </p>
 
 A plugin marketplace for Claude Code and Codex with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
