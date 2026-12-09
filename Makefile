@@ -1,4 +1,4 @@
-LIVE := claude codex pi opencode demo board ui
+LIVE := claude codex pi opencode agy demo board ui
 
 .PHONY: help fmt lint types test js validate hooks static check live-managed $(LIVE:%=live-%)
 

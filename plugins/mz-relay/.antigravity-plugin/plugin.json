@@ -1,0 +1,10 @@
+{
+  "author": {
+    "name": "Stanislav Gonorovskii"
+  },
+  "description": "Cross-harness agent messaging with trust zones and wake-up for Claude, Codex, Pi, OpenCode and Antigravity CLI",
+  "homepage": "https://github.com/DoctorMozg/mozg-ai-relay",
+  "name": "mz-relay",
+  "repository": "https://github.com/DoctorMozg/mozg-ai-relay",
+  "version": "0.7.1"
+}

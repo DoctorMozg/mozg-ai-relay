@@ -29,7 +29,7 @@ from mz_relay.errors import (
 )
 from mz_relay.hooks import run_hook
 from mz_relay.ids import new_id
-from mz_relay.install import Installer, codex_snippet, opencode_snippet, plugin_bin
+from mz_relay.install import Installer, agy_snippet, codex_snippet, opencode_snippet, plugin_bin
 from mz_relay.launcher import PLUGIN_DIR, DaemonLauncher
 from mz_relay.managed.config import load_managed_config
 from mz_relay.managed.contracts import AttemptRef
@@ -61,6 +61,9 @@ AGENT_ENV_MARKERS = (
     "CODEX_THREAD_ID",
     "OPENCODE",
     "PI_CODING_AGENT",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_LS_ADDRESS",
+    "ANTIGRAVITY_PROJECT_ID",
 )
 SOURCE_HELP = "the sender, when held messages from several senders share the id"
 REFUSAL = "approve, deny and context extend must be run by the user in a terminal, not by an agent"
@@ -226,7 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
     enroll.add_argument("--profile", required=True, help="authorized local account profile")
     enroll.add_argument("--session", required=True, help="existing native session ID")
     enroll.add_argument(
-        "--orchestrator-auth-file", type=Path, help="named proof file for an OpenCode planner"
+        "--orchestrator-auth-file",
+        type=Path,
+        help="named proof file for an OpenCode or Antigravity planner",
     )
     for action in ("stop", "enable"):
         toggle = wake_actions.add_parser(action, help=f"{action} automatic launch for one identity")
@@ -320,7 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true", help="overwrite a file that is not an mz-relay adapter"
     )
     snippet = commands.add_parser("snippet", help="print harness config entries for mz-relay")
-    snippet.add_argument("kind", choices=["opencode", "codex"])
+    snippet.add_argument("kind", choices=["opencode", "codex", "agy"])
     snippet.add_argument("--name", required=True, metavar="N", help="the agent's roster name")
     commands.add_parser("doctor", help="check the setup without starting relayd")
     for ext, examples in (
@@ -529,6 +534,8 @@ def _snippet(kind: str, name: str) -> int:
         launcher = plugin_bin(PLUGIN_DIR)
         if kind == "codex":
             text = codex_snippet(launcher, name)
+        elif kind == "agy":
+            text = json.dumps(agy_snippet(launcher, name), indent=2) + "\n"
         else:
             text = json.dumps(opencode_snippet(launcher, name), indent=2) + "\n"
     except PathError as exc:

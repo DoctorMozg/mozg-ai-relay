@@ -149,6 +149,10 @@ READ_ONLY_LINES: Mapping[Harness, str] = {
         "- Your role is read-only; mz-relay cannot limit Codex per turn and relies on "
         'sandbox_mode = "read-only" in your config.toml.'
     ),
+    Harness.AGY: (
+        "- Your role is read-only; mz-relay relies on the Antigravity PreToolUse gate "
+        "and ACP permission policy to block writes and shell commands."
+    ),
 }
 
 

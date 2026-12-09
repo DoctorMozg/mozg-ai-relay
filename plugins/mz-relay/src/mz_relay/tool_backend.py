@@ -50,7 +50,7 @@ from mz_relay.roster import MANAGED_PREFIX, Harness
 
 log = logging.getLogger(__name__)
 
-MCP_HARNESSES = (Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE, Harness.PI)
+MCP_HARNESSES = (Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE, Harness.PI, Harness.AGY)
 LOG_FORMAT = "%(asctime)s mz-relay-mcp[%(process)d] %(levelname)s %(name)s: %(message)s"
 CONTROL_TOOLS = {
     f"project_{action.value}": action

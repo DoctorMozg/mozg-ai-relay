@@ -1,4 +1,4 @@
-"""Installs the Pi and OpenCode adapters and builds the OpenCode and Codex config snippets."""
+"""Installs the Pi and OpenCode adapters and builds OpenCode, Codex and Antigravity snippets."""
 
 from __future__ import annotations
 
@@ -187,6 +187,20 @@ def opencode_snippet(bin_path: Path, name: str) -> dict[str, object]:
                 "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny", "task": "deny"},
             }
         },
+    }
+
+
+def agy_snippet(bin_path: Path, name: str) -> dict[str, object]:
+    """The mcp_config.json entry that connects an Antigravity CLI session to mz-relay."""
+    _check_snippet_args(bin_path, name)
+    return {
+        "mcpServers": {
+            MCP_SERVER_NAME: {
+                "command": str(bin_path),
+                "args": ["mcp", "--harness", "agy"],
+                "env": {"MZ_RELAY_NAME": name},
+            }
+        }
     }
 
 

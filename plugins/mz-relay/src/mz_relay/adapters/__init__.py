@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from mz_relay.adapters.agy import AgyAdapter
 from mz_relay.adapters.claude import ClaudeAdapter
 from mz_relay.adapters.codex import CodexAdapter
 from mz_relay.adapters.socket_adapter import SocketAdapter
@@ -35,6 +36,7 @@ def build_adapters(ctx: AdapterContext) -> dict[Harness, HarnessAdapter]:
         Harness.CODEX: CodexAdapter(pw_home=ctx.pw_home, base_env=ctx.base_env),
         Harness.PI: SocketAdapter(Harness.PI, ctx.paths),
         Harness.OPENCODE: SocketAdapter(Harness.OPENCODE, ctx.paths),
+        Harness.AGY: AgyAdapter(),
     }
     log.info("built %d delivery adapters", len(adapters))
     return adapters

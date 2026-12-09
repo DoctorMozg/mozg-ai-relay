@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
+from mz_relay.agy_wake import launch_agy_wake
 from mz_relay.clock import Clock
 from mz_relay.errors import RelayError
 from mz_relay.install import toml_string
@@ -24,7 +25,12 @@ from mz_relay.managed.keeper_client import ProcessIdentity, write_record
 from mz_relay.opencode_wake import launch_wake
 from mz_relay.paths import Paths
 from mz_relay.roster import BOARD_SIGNAL_SOURCE, NAME_RE, AgentSpec, Harness, Roster
-from mz_relay.wake_enrollment import NativeBinding, native_command, start_opencode
+from mz_relay.wake_enrollment import (
+    NativeBinding,
+    build_agy_wake,
+    native_command,
+    start_opencode,
+)
 
 log = logging.getLogger(__name__)
 
@@ -352,6 +358,27 @@ def launch_static(paths: Paths, spec: AgentSpec, argv: tuple[str, ...]) -> Proce
             message,
             planner=enrollment.native.orchestrator_auth is not None,
         )
+    if spec.harness is Harness.AGY:
+        executable, session, kind = argv
+        enrollment = _enrollments(
+            _read_private(paths.config_dir / "wake.toml", "wake.toml", CONFIG_LIMIT)
+        ).get(spec.name)
+        if (
+            enrollment is None
+            or enrollment.stopped
+            or enrollment.native is None
+            or enrollment.native.session != session
+            or spec.cwd is None
+        ):
+            raise OSError("Antigravity wake enrollment changed")
+        wake_config = build_agy_wake(
+            paths,
+            spec,
+            enrollment.native,
+            Path(executable),
+            watcher=kind == "watcher",
+        )
+        return launch_agy_wake(wake_config)
     env = daemon_env(os.environ, paths.pw_home)
     env["MZ_RELAY_NAME"] = spec.name
     if spec.codex_home is not None:
@@ -546,8 +573,9 @@ class MessageWake:
             spec = roster.agents.get(name)
             if (
                 spec is None
-                or spec.harness not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE}
-                or (spec.harness is Harness.OPENCODE and enrollment.native is None)
+                or spec.harness
+                not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE, Harness.AGY}
+                or (spec.harness in {Harness.OPENCODE, Harness.AGY} and enrollment.native is None)
                 or spec.cwd is None
             ):
                 continue

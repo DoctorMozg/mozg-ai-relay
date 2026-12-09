@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
 PLUGIN_MANIFEST = ROOT / "plugins" / "mz-relay" / ".claude-plugin" / "plugin.json"
 CODEX_MANIFEST = PLUGIN_MANIFEST.parent.parent / ".codex-plugin" / "plugin.json"
+AGY_MANIFEST = PLUGIN_MANIFEST.parent.parent / ".antigravity-plugin" / "plugin.json"
 WHEEL_PROJECT = ROOT / "plugins" / "mz-relay" / "pyproject.toml"
 EXPECTED = "0.7.1"
 
@@ -39,6 +40,7 @@ def version_fields() -> dict[str, object]:
         "marketplace entry": marketplace_entry()["version"],
         "plugin.json": read_json(PLUGIN_MANIFEST)["version"],
         "Codex plugin manifest": read_json(CODEX_MANIFEST)["version"],
+        "Antigravity plugin manifest": read_json(AGY_MANIFEST)["version"],
         "mz_relay.__version__": importlib.import_module("mz_relay").__version__,
     }
 
@@ -52,6 +54,7 @@ class TestVersions:
             "marketplace entry": EXPECTED,
             "plugin.json": EXPECTED,
             "Codex plugin manifest": EXPECTED,
+            "Antigravity plugin manifest": EXPECTED,
             "mz_relay.__version__": EXPECTED,
         }
 
@@ -82,3 +85,24 @@ class TestVersions:
         launcher, *args = relay["args"]
         assert (plugin / relay["cwd"] / launcher).is_file()
         assert args == ["mcp", "--harness", "codex"]
+
+    def test_antigravity_plugin_uses_the_same_skills_and_mcp(self) -> None:
+        manifest = read_json(AGY_MANIFEST)
+        assert manifest["name"] == "mz-relay"
+        plugin = AGY_MANIFEST.parent.parent
+        assert {path.parent.name for path in (plugin / "skills").glob("*/SKILL.md")} == {
+            "relay-setup",
+            "relay-crew",
+            "relay-plan",
+            "relay-task",
+            "relay-notes",
+            "relay-report",
+        }
+        servers = read_json(plugin / "mcp_config.json")["mcpServers"]
+        relay = servers["mz-relay"]
+        assert (plugin / relay["command"]).is_file()
+        assert relay["args"] == ["mcp", "--harness", "agy"]
+        hooks = read_json(plugin / "hooks.json")["mz-relay-gate"]["PreToolUse"]
+        assert len(hooks) == 1
+        assert hooks[0]["matcher"] == "*"
+        assert hooks[0]["hooks"][0]["command"] == "./bin/mz-relay hook agy-gate"

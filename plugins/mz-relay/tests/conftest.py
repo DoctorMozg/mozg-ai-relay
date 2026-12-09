@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 __all__ = ["BIN", "PLUGIN", "SRC", "TESTS"]
 
 # Variables of a surrounding agent session would leak its identity into the code under test.
-FOREIGN_PREFIXES = ("CLAUDE", "CODEX", "OPENCODE", "PI_CODING_AGENT", "MZ_RELAY")
+FOREIGN_PREFIXES = ("ANTIGRAVITY_", "CLAUDE", "CODEX", "OPENCODE", "PI_CODING_AGENT", "MZ_RELAY")
 
 
 @pytest.fixture

@@ -79,10 +79,21 @@ environment = ["ANTHROPIC_API_KEY"]
 tools = "full"
 scope = "workspace"
 
+[profiles.agy-dev]
+harness = "agy"
+executable = "/srv/relay/bin/agy"
+account = "env"
+model = "gemini-4-neon-high"
+label = "corporate"
+zone = "company-a"
+environment = ["GEMINI_API_KEY"]
+tools = "full"
+scope = "workspace"
+
 [orchestrators.planner]
 capability = "planner.key"
 projects = ["demo-*"]
-profiles = ["claude-dev", "codex-review", "pi-dev", "opencode-dev"]
+profiles = ["claude-dev", "codex-review", "pi-dev", "opencode-dev", "agy-dev"]
 repositories = ["local"]
 actions = ["create", "team_save", "start", "status", "dispatch", "save", "export"]
 ```
@@ -91,12 +102,13 @@ These profiles illustrate the config format. Check each account, CLI and model o
 
 Every profile needs a `zone`. Relay applies the roster's directional zone rules to managed workers using their profile's zone, alongside the existing peer grants. Use a separate profile and worker for each employer or tenant. For local inference, two profiles can select the same provider and model and declare `local = true`, with separate zones and native sessions. Keep the default `local = false` for cloud providers, including the Pi profile above. See [Trust zones](../../../README.md#trust-zones).
 
-| Harness     | What the managed driver expects                                                                                                                                                                                             |
-| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude Code | CLI `2.1.332` or `2.1.337` and an exact model ID. Use an absolute signed-in Claude config directory as `account`, or use `account = "env"` with `ANTHROPIC_API_KEY` in the profile's environment allowlist.                 |
-| Codex       | An existing absolute account directory, used as `CODEX_HOME`, and an exact model ID. The App Server checks the account, model and workspace sandbox. Native preload depends on the harness catalog for the worker checkout. |
-| Pi          | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                       |
-| OpenCode    | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                 |
+| Harness         | What the managed driver expects                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code     | CLI `2.1.332` or `2.1.337` and an exact model ID. Use an absolute signed-in Claude config directory as `account`, or use `account = "env"` with `ANTHROPIC_API_KEY` in the profile's environment allowlist.                                                                                                                                                                                                                                                                                                                     |
+| Codex           | An existing absolute account directory, used as `CODEX_HOME`, and an exact model ID. The App Server checks the account, model and workspace sandbox. Native preload depends on the harness catalog for the worker checkout.                                                                                                                                                                                                                                                                                                     |
+| Pi              | The provider ID in `account` and the exact model ID in `model`. The managed driver rejects `read_only` for either `tools` or `scope`.                                                                                                                                                                                                                                                                                                                                                                                           |
+| OpenCode        | V2 CLI `2.4.2`, `account = "env"`, scoped provider environment and a `provider/model` selector with an optional `#variant`.                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Antigravity CLI | CLI `1.5.27` or newer driven over `agy acp`. Use an existing absolute `.gemini` directory for a signed-in account (verified live in `make live-agy`), or `account = "env"` with `GEMINI_API_KEY` (or `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`) for an isolated per-attempt directory (live `account = "env"` runs are UNTESTED). Supports full model slugs and optional `#effort` on `model`; `read_only` profiles enforce a per-attempt fail-closed `PreToolUse` hook (`agy-managed-ro`) plus ACP permission denial. |
 
 For a native Claude login, set `account` to the directory that `claude auth status` reports as `configDirectory`, such as `/srv/relay/accounts/claude/.claude`. Relay checks the login and uses a fresh worker session in its assigned workspace. Keep the home in the same trust zone as the project. Managed Claude has a scoped tool list without shell execution. Choose a shell-capable profile for roles that must run tests or create Git commits.
 
@@ -157,6 +169,15 @@ verifies the session ID, workspace and profile model, then connects the
 workspace's Relay MCP before starting the turn on a private loopback server.
 A missing session leaves the Board notices pending. Relay reads the current
 enrollment and planner capability before each launch.
+
+Antigravity CLI (`agy`) wake supports `1.5.27`. Use a canonical conversation UUID
+present in `<agy_home>/antigravity-cli/conversation_summaries.db` for the roster
+workspace, with either `account = "env"` (and `GEMINI_API_KEY` or GCP ADC env vars)
+or an absolute `.gemini` account matching `agy_home`. Named planners can pass
+`--orchestrator-auth-file`. On wake, Relay resumes the conversation over a private
+`agy acp` process with the scoped Relay MCP server, permission policy and
+(for `read_only` agents) an isolated per-turn `PreToolUse` hook. Verified live
+against a signed-in Antigravity CLI `1.5.27` account in `make live-agy`.
 
 For push delivery to an open OpenCode V2 session, install the adapter as
 `index.ts` in a dedicated plugin directory using `mz-relay install opencode --dest`.
@@ -222,6 +243,14 @@ This is the `workers` array for the sample team. Put the required review skill a
     "workspace": {"mode": "worktree"},
     "grants": {"actions": ["update", "claim", "note"]},
     "skills": [{"skill_id": "research", "mode": "request", "required": false}]
+  },
+  {
+    "slot_key": "analyst",
+    "harness": "agy",
+    "profile_id": "agy-dev",
+    "role": "analyst",
+    "workspace": {"mode": "worktree"},
+    "grants": {"actions": ["claim", "update", "note"]}
   }
 ]
 ```

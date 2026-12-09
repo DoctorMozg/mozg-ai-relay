@@ -690,8 +690,8 @@ def test_composed_crew_preview_over_stdio(
         "operator_capability", f'template_roots = ["{local_root}"]\noperator_capability'
     )
     files.edit_config(
-        'profiles = ["claude", "codex", "pi", "opencode"]',
-        'profiles = ["claude", "codex", "pi", "opencode", "alternate"]',
+        'profiles = ["claude", "codex", "pi", "opencode", "agy"]',
+        'profiles = ["claude", "codex", "pi", "opencode", "agy", "alternate"]',
     )
     files.edit_config(
         "[profiles.pi]",
@@ -1010,7 +1010,7 @@ def test_crew_catalog_paginates_and_filters_profiles(
             '[[slots]]\nslot_key = "review"\nrole = "Reviewer"\nbrief = "guide.md"\n'
         )
     files.edit_config("operator_capability", f'template_roots = ["{root}"]\noperator_capability')
-    allowed = ["claude", "codex", "pi", "opencode"]
+    allowed = ["claude", "codex", "pi", "opencode", "agy"]
     files.edit_config(
         f"profiles = {json.dumps(allowed)}", f"profiles = {json.dumps([*allowed, *names])}"
     )

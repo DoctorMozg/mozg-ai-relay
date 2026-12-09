@@ -16,11 +16,14 @@ SOURCE = ROOT / "src"
 NATIVE = "mz_relay/native"
 TAG = "py3-none-any"
 NATIVE_FILES = (
+    ".antigravity-plugin/plugin.json",
     ".claude-plugin/plugin.json",
     ".mcp.json",
     "adapters/opencode/mz_relay.ts",
     "adapters/pi/mz_relay.ts",
+    "hooks.json",
     "hooks/hooks.json",
+    "mcp_config.json",
 )
 
 # Claude's manifest dispatches this file directly. Prefer the owning venv even

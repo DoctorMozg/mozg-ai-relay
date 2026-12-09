@@ -15,9 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
+from mz_relay.agy_wake import AgyWakeConfig, verify_conversation
+from mz_relay.envelope import PLANNER_NOTICE_PROMPT
 from mz_relay.errors import RelayError
 from mz_relay.install import toml_string
 from mz_relay.launcher import daemon_env, relay_command
+from mz_relay.managed.agy_driver import _env_auth_method
 from mz_relay.managed.config import HarnessProfile, ManagedConfig, ProfileScope, load_managed_config
 from mz_relay.opencode_wake import SESSION as OPENCODE_SESSION
 from mz_relay.opencode_wake import WATCHER_WAKE_PROMPT, OpenCodeServer, RelayMcpConfig, session_path
@@ -29,6 +32,7 @@ from mz_relay.roster import MANAGED_PREFIX, NAME_RE, AgentSpec, Harness, ToolMod
 CLAUDE_WAKE_VERSION = "2.1.332"
 CODEX_WAKE_VERSION = "0.173.0"
 OPENCODE_WAKE_VERSION = "2.4.4"
+AGY_WAKE_VERSION = "1.5.27"
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 SESSION_LINE_LIMIT = 256 * 1024
 WAKE_PROMPT = "Check your Relay Board reservation and inbox. Claim reserved work by exact ID."
@@ -95,10 +99,16 @@ def _target(
 ) -> tuple[HarnessProfile, Path]:
     if (
         spec.name.startswith(MANAGED_PREFIX)
-        or spec.harness not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE}
-        or (spec.harness is not Harness.OPENCODE and config.is_protected_orchestrator(spec.name))
+        or spec.harness not in {Harness.CLAUDE, Harness.CODEX, Harness.OPENCODE, Harness.AGY}
+        or (
+            spec.harness not in {Harness.OPENCODE, Harness.AGY}
+            and config.is_protected_orchestrator(spec.name)
+        )
     ):
-        raise _refuse("wake enrollment requires an unprotected static agent or OpenCode planner")
+        raise _refuse(
+            "wake enrollment requires an unprotected static agent or "
+            "an OpenCode/Antigravity planner"
+        )
     profile = config.profiles.get(profile_id)
     workspace = config.repositories.get(repository)
     if workspace is None or workspace != spec.cwd or not workspace.is_dir():
@@ -116,11 +126,18 @@ def _target(
         if profile.account != "env":
             raise _refuse("OpenCode wake requires an env profile", code="wake_account_unavailable")
         account = workspace
+    elif spec.harness is Harness.AGY:
+        account = spec.agy_home
+        if profile.account != "env" and (account is None or str(account) != profile.account):
+            raise _refuse(
+                "authorized profile account must match an available roster account",
+                code="wake_account_unavailable",
+            )
     else:
         account = spec.codex_home if spec.harness is Harness.CODEX else spec.claude_config_dir
     if (
         account is None
-        or (spec.harness is not Harness.OPENCODE and str(account) != profile.account)
+        or (spec.harness not in {Harness.OPENCODE, Harness.AGY} and str(account) != profile.account)
         or not account.is_dir()
         or account.resolve() != account
     ):
@@ -177,6 +194,10 @@ def _check_session(spec: AgentSpec, account: Path, session: str) -> None:
 
     if not _canonical_session(session):
         raise _refuse("native session ID must be a canonical UUID")
+    if spec.harness is Harness.AGY:
+        assert spec.cwd is not None
+        verify_conversation(account, spec.cwd, session)
+        return
     codex = spec.harness is Harness.CODEX
     try:
         path = (
@@ -220,7 +241,7 @@ def _check_session(spec: AgentSpec, account: Path, session: str) -> None:
 def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Runner) -> None:
     codex = profile.harness is Harness.CODEX
     env = daemon_env(os.environ, paths.pw_home)
-    if profile.harness is not Harness.OPENCODE:
+    if profile.harness in {Harness.CLAUDE, Harness.CODEX}:
         env["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = str(account)
     executable = str(profile.executable)
     try:
@@ -234,6 +255,7 @@ def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Run
         Harness.CLAUDE: CLAUDE_WAKE_VERSION,
         Harness.CODEX: CODEX_WAKE_VERSION,
         Harness.OPENCODE: OPENCODE_WAKE_VERSION,
+        Harness.AGY: AGY_WAKE_VERSION,
     }[profile.harness]
     if result.returncode or VERSION_RE.findall(result.stdout) != [expected]:
         raise _refuse(
@@ -242,6 +264,26 @@ def _check_native(paths: Paths, profile: HarnessProfile, account: Path, run: Run
         )
     if profile.harness is Harness.OPENCODE:
         return
+    if profile.harness is Harness.AGY:
+        if profile.account == "env":
+            try:
+                _env_auth_method(profile, _agy_wake_env(paths, profile))
+            except ValueError as exc:
+                raise _refuse(str(exc), code="wake_account_unavailable") from None
+            return
+        check_env = dict(env)
+        if "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+            check_env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        try:
+            status = run([executable, "usage", "--json"], check_env, 8)
+            if status.returncode == 0:
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        raise _refuse(
+            "native CLI could not verify a signed-in local account",
+            code="wake_account_unavailable",
+        )
     args = ["login", "status"] if codex else ["auth", "status", "--json"]
     try:
         status = run([executable, *args], env, 8)
@@ -329,6 +371,9 @@ def _require_uncontested_session(
     if spec.harness is Harness.OPENCODE:
         _require_opencode_owner(rows, spec.name, session)
         return
+    if spec.harness is Harness.AGY:
+        _require_agy_owner(rows, spec.name, session)
+        return
     codex = spec.harness is Harness.CODEX
     for name, online, raw, _ in rows:
         try:
@@ -393,6 +438,27 @@ def _require_opencode_owner(
         raise _refuse("a pull-only registration has an unverified online OpenCode session")
 
 
+def _require_agy_owner(
+    rows: list[tuple[str, int, str | None, str]], name: str, session: str
+) -> None:
+    for registered, online, raw, _ in rows:
+        if online:
+            raise _refuse(
+                "an online Antigravity registration could not be excluded from this session"
+            )
+        if raw is None:
+            continue
+        try:
+            binding = json.loads(raw)
+        except ValueError:
+            raise _refuse("cannot verify a manual Antigravity binding") from None
+        if not isinstance(binding, dict):
+            raise _refuse("cannot verify a manual Antigravity binding")
+        target = binding.get("session_id")
+        if target == session and registered != name:
+            raise _refuse("native session is already recorded under another Relay identity")
+
+
 def validate_binding(
     paths: Paths,
     config: ManagedConfig,
@@ -418,8 +484,23 @@ def validate_binding(
         binding = NativeBinding(repository, profile_id, session, authorization, orchestrator_auth)
         native_command(paths, spec, binding).check_executable()
         return binding
+    if spec.harness is Harness.AGY:
+        _planner_authority(paths, config, spec, orchestrator_auth)
+        _check_session(spec, account, session)
+        _require_session_owner(paths, spec, account, session)
+        _check_native(paths, profile, account, run)
+        current = load_managed_config(paths)
+        if current is None:
+            raise _refuse("authorized native wake configuration is no longer available")
+        current_profile, current_account = _target(current, spec, repository, profile_id)
+        if _authorization(spec, current_profile) != authorization:
+            raise _refuse("native wake authorization changed during validation; enroll again")
+        _planner_authority(paths, current, spec, orchestrator_auth)
+        _check_session(spec, current_account, session)
+        _require_session_owner(paths, spec, current_account, session)
+        return NativeBinding(repository, profile_id, session, authorization, orchestrator_auth)
     if orchestrator_auth is not None:
-        raise _refuse("only an OpenCode planner can enroll with a named proof")
+        raise _refuse("only an OpenCode or Antigravity planner can enroll with a named proof")
     _check_session(spec, account, session)
     _require_session_owner(paths, spec, account, session)
     _check_native(paths, profile, account, run)
@@ -478,10 +559,105 @@ def native_command(
             digest = hashlib.sha256(f"{spec.name}\0{binding.session}\0{operation}".encode())
             message = f"msg_{digest.hexdigest()[:32]}"
         return NativeCommand((str(profile.executable), binding.session, message), executable)
+    if spec.harness is Harness.AGY:
+        _planner_authority(paths, config, spec, binding.orchestrator_auth)
+        _check_session(spec, account, binding.session)
+        _require_session_owner(paths, spec, account, binding.session)
+        kind = (
+            "watcher"
+            if operation is not None and operation.startswith("watcher-notice:")
+            else "wake"
+        )
+        return NativeCommand((str(profile.executable), binding.session, kind), executable)
     _check_session(spec, account, binding.session)
     _require_session_owner(paths, spec, account, binding.session)
     watcher = operation is not None and operation.startswith("watcher-notice:")
     return NativeCommand(_native_argv(spec, profile, binding.session, watcher=watcher), executable)
+
+
+def _planner_authority(
+    paths: Paths, config: ManagedConfig, spec: AgentSpec, proof_file: Path | None
+) -> None:
+    roster = load_roster(paths.roster, pw_home=paths.pw_home)
+    is_planner = roster.planner is not None and roster.planner.principal == spec.name
+    if not is_planner and not config.is_protected_orchestrator(spec.name) and proof_file is None:
+        return
+    if (
+        not is_planner
+        or proof_file is None
+        or not config.authenticates_orchestrator(spec.name, read_orchestrator_proof(proof_file))
+    ):
+        raise _refuse("planner wake requires a matching named proof")
+
+
+def _agy_wake_env(paths: Paths, profile: HarnessProfile) -> dict[str, str]:
+    env = daemon_env(os.environ, paths.pw_home)
+    if profile.account != "env" and "DBUS_SESSION_BUS_ADDRESS" in os.environ:
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+    for name in profile.environment:
+        if name in os.environ and name not in env and not name.startswith("MZ_RELAY_"):
+            env[name] = os.environ[name]
+    env.pop(ORCHESTRATOR_AUTH_FILE, None)
+    return env
+
+
+def build_agy_wake(
+    paths: Paths,
+    spec: AgentSpec,
+    binding: NativeBinding,
+    executable: Path,
+    *,
+    watcher: bool = False,
+) -> AgyWakeConfig:
+    config = load_managed_config(paths)
+    if config is None:
+        raise _refuse("authorized native wake configuration is no longer available")
+    profile, account = _target(config, spec, binding.repository, binding.profile)
+    _planner_authority(paths, config, spec, binding.orchestrator_auth)
+    stamp = profile.executable.lstat()
+    if (
+        executable != profile.executable
+        or _authorization(spec, profile, stamp) != binding.authorization
+    ):
+        raise _refuse("native wake authorization changed; enroll the identity again")
+    if spec.cwd is None:
+        raise _refuse("Antigravity wake requires a roster workspace")
+    env = _agy_wake_env(paths, profile)
+    auth_method = _env_auth_method(profile, env) if profile.account == "env" else None
+    relay_env = daemon_env(os.environ, paths.pw_home)
+    relay_env["MZ_RELAY_NAME"] = spec.name
+    if binding.orchestrator_auth is not None:
+        relay_env[ORCHESTRATOR_AUTH_FILE] = str(binding.orchestrator_auth)
+    launcher, *args = relay_command("mcp", "--harness", "agy")
+    mcp_server: dict[str, object] = {
+        "name": "relay",
+        "command": launcher,
+        "args": args,
+        "env": [{"name": key, "value": value} for key, value in sorted(relay_env.items())],
+    }
+    read_only = (
+        spec.tools is ToolMode.READ_ONLY
+        or profile.tools is ToolMode.READ_ONLY
+        or profile.scope is ProfileScope.READ_ONLY
+    )
+    if binding.orchestrator_auth is not None:
+        prompt = PLANNER_NOTICE_PROMPT
+    elif watcher:
+        prompt = WATCHER_WAKE_PROMPT
+    else:
+        prompt = WAKE_PROMPT
+    return AgyWakeConfig(
+        executable=profile.executable,
+        workspace=spec.cwd,
+        gemini_dir=account,
+        env=env,
+        model=profile.model,
+        session_id=binding.session,
+        mcp_server=mcp_server,
+        read_only=read_only,
+        auth_method=auth_method,
+        prompt=prompt,
+    )
 
 
 def _opencode_authority(

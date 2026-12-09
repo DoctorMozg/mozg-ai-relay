@@ -32,6 +32,7 @@ TESTED_VERSIONS: Mapping[str, str] = {
     "codex": "0.169.0",
     "pi": "1.5.2",
     "opencode": "1.19.5",
+    "agy": "1.5.27",
 }
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 VERSION_TIMEOUT_S = 10.0
@@ -147,6 +148,13 @@ class Doctor:
             yield self._claude(spec.name, spec.claude_config_dir)
         elif spec.harness is Harness.CODEX and spec.codex_home is not None:
             yield from self._codex(spec, spec.codex_home)
+        elif spec.harness is Harness.AGY and spec.agy_home is not None:
+            yield self._agy(spec.name, spec.agy_home)
+
+    def _agy(self, name: str, home: Path) -> Finding:
+        if not home.is_dir():
+            return Finding("warn", name, f"Antigravity home {home} does not exist")
+        return Finding("ok", name, f"Antigravity home {home}")
 
     def _claude(self, name: str, config_dir: Path) -> Finding:
         if not config_dir.is_dir():

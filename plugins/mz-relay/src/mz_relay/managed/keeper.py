@@ -193,7 +193,7 @@ class _Keeper:
         )
 
     def _has_cached_inspection(self) -> bool:
-        return self.request.profile.harness in (Harness.CODEX, Harness.CLAUDE)
+        return self.request.profile.harness in (Harness.CODEX, Harness.CLAUDE, Harness.AGY)
 
     def _terminal(self, driver: HarnessDriver | None, phase: KeeperPhase) -> None:
         state = replace(self.status, phase=phase, idle_generation=None)

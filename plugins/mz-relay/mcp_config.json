@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "mz-relay": {
+      "args": [
+        "mcp",
+        "--harness",
+        "agy"
+      ],
+      "command": "./bin/mz-relay"
+    }
+  }
+}

@@ -176,7 +176,8 @@ def test_no_config_keeps_peer_messaging_available(
         assert runner.result(PROC_WAIT_S) == EXIT_OK
 
 
-def test_production_registry_has_four_distinct_driver_factories() -> None:
+def test_production_registry_has_distinct_driver_factories() -> None:
+    from mz_relay.managed.agy_driver import AgyDriver
     from mz_relay.managed.claude_driver import ClaudeDriver
     from mz_relay.managed.codex_driver import CodexDriver
     from mz_relay.managed.compose import keeper_drivers
@@ -188,6 +189,7 @@ def test_production_registry_has_four_distinct_driver_factories() -> None:
         Harness.CODEX: CodexDriver,
         Harness.PI: PiDriver,
         Harness.OPENCODE: OpenCodeDriver,
+        Harness.AGY: AgyDriver,
     }
 
 

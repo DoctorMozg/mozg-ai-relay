@@ -35,6 +35,7 @@ class Harness(StrEnum):
     CODEX = "codex"
     PI = "pi"
     OPENCODE = "opencode"
+    AGY = "agy"
 
 
 class Label(StrEnum):
@@ -87,6 +88,7 @@ HARNESS_KEYS: Mapping[Harness, frozenset[str]] = {
     Harness.CODEX: frozenset({"codex_home", "codex_thread", "codex_bin"}),
     Harness.PI: frozenset(),
     Harness.OPENCODE: frozenset(),
+    Harness.AGY: frozenset({"agy_home"}),
 }
 AGENT_KEYS = COMMON_AGENT_KEYS.union(*HARNESS_KEYS.values())
 
@@ -107,6 +109,7 @@ class AgentSpec:
     codex_thread: str | None
     codex_bin: str
     local: bool = False
+    agy_home: Path | None = None
 
     def card(self) -> dict[str, str | bool]:
         """The fields every peer may see about this agent."""
@@ -361,6 +364,7 @@ class _RosterParser:
             key = f"{prefix}.{foreign[0]}"
             raise self.error(key, f"{key} does not apply to a {harness} agent")
         codex = harness is Harness.CODEX
+        agy = harness is Harness.AGY
         zone = self.text(raw, prefix, "zone", required=True)
         self.validate_zone(f"{prefix}.zone", zone)
         local = raw.get("local", False)
@@ -388,6 +392,9 @@ class _RosterParser:
             codex_thread=self.text(raw, prefix, "codex_thread", required=codex) or None,
             codex_bin=self.codex_bin(raw, prefix),
             local=local,
+            agy_home=self.path(
+                raw, prefix, "agy_home", default=self.pw_home / ".gemini" if agy else None
+            ),
         )
 
     def choice[E: StrEnum](

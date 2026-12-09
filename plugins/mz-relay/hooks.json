@@ -1,0 +1,16 @@
+{
+  "mz-relay-gate": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "./bin/mz-relay hook agy-gate",
+            "timeout": 10,
+            "type": "command"
+          }
+        ],
+        "matcher": "*"
+      }
+    ]
+  }
+}

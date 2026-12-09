@@ -11,7 +11,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-1D5EAA?style=flat" alt="License: AGPL-3.0-only" /></a>
 </p>
 
-A plugin marketplace for Claude Code and Codex with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi and OpenCode send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
+A plugin marketplace for Claude Code, Codex and Antigravity CLI with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi, OpenCode and Antigravity CLI (`agy`) send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
 
 ```mermaid
 flowchart LR
@@ -28,7 +28,7 @@ flowchart LR
 
 Every delivered message starts with a header that names the sender and says the text is untrusted peer input, not the user's approval. The example roster puts work and personal agents in separate trust zones and holds messages between them until the user approves them.
 
-- **One roster, four harnesses.** Claude Code on several accounts, Codex, Pi and OpenCode reach each other by name, role and description from one TOML file.
+- **One roster, five harnesses.** Claude Code on several accounts, Codex, Pi, OpenCode and Antigravity CLI (`agy`) reach each other by name, role and description from one TOML file.
 - **No per-message prompt.** A message wakes the receiver through its harness: the Claude inbox socket or wait hook, `codex queue`, or the Pi and OpenCode adapters.
 - **Guards in one place.** Allowed routes, a hop budget, a turn cap per context, an inbox cap and a TTL all live in `relayd`, so a client cannot skip them.
 - **Trust zones.** Separate employers, tenants or accounts by zone. Cross-zone routes are denied by default. An operator can configure a route that waits for `mz-relay approve <id>` in a terminal.
@@ -118,12 +118,13 @@ flowchart TB
 | store  | `$STATE/mz-relay/relay.db`      | SQLite in WAL mode                           |
 | ext    | `$STATE/mz-relay/ext/<name>.db` | one SQLite file per [extension](#extensions) |
 
-| Harness  | Wake-up                                                                                      | Confirmed by      |
-| -------- | -------------------------------------------------------------------------------------------- | ----------------- |
-| Claude   | a frame to the session's inbox socket; fallback: the `asyncRewake` waiter leases the message | the transcript    |
-| Codex    | `codex queue --thread <id> --message <text>`                                                 | the rollout file  |
-| Pi       | `{"op":"deliver"}` to `$RUNTIME/mz-relay/pi-<pid>.sock`                                      | the adapter's ack |
-| OpenCode | `{"op":"deliver"}` to `$RUNTIME/mz-relay/oc-<pid>.sock`                                      | the adapter's ack |
+| Harness         | Wake-up                                                                                      | Confirmed by      |
+| --------------- | -------------------------------------------------------------------------------------------- | ----------------- |
+| Claude          | a frame to the session's inbox socket; fallback: the `asyncRewake` waiter leases the message | the transcript    |
+| Codex           | `codex queue --thread <id> --message <text>`                                                 | the rollout file  |
+| Pi              | `{"op":"deliver"}` to `$RUNTIME/mz-relay/pi-<pid>.sock`                                      | the adapter's ack |
+| OpenCode        | `{"op":"deliver"}` to `$RUNTIME/mz-relay/oc-<pid>.sock`                                      | the adapter's ack |
+| Antigravity CLI | static: MCP `inbox` pull (or enrolled ACP wake); managed: keeper-owned `agy acp`             | ACP turn result   |
 
 `relayd` is the only place where policy lives, so an old or modified client cannot bypass it. State survives a restart, and retries continue after the sender exits. `relayd` starts on demand, on the first command that needs it, and exits after 600 s without connections (`mz-relay daemon --idle-exit-s N` changes that for a foreground daemon).
 
@@ -135,12 +136,13 @@ The agent-facing tools are `send`, `inbox`, `ack` and `peers`. Claude, Codex and
 
 `mz-relay doctor` compares each harness's `--version` with these (`doctor.TESTED_VERSIONS`) and warns on a difference.
 
-| Harness  | Tested  |
-| -------- | ------- |
-| Claude   | 2.1.325 |
-| Codex    | 0.169.0 |
-| Pi       | 1.5.2   |
-| OpenCode | 1.19.5  |
+| Harness         | Tested  |
+| --------------- | ------- |
+| Claude          | 2.1.325 |
+| Codex           | 0.169.0 |
+| Pi              | 1.5.2   |
+| OpenCode        | 1.19.5  |
+| Antigravity CLI | 1.5.27  |
 
 > [!NOTE]
 > Native Claude delivery needs Claude 2.1.322 or newer. An older session falls back to the waiter.
@@ -245,6 +247,24 @@ mz-relay snippet opencode --name helper
 ```
 
 The snippet holds an `mcp.mz-relay` local server entry (with `MZ_RELAY_NAME` in `environment`) and the `agent.mz-relay-peer` entry with `edit`, `bash`, `webfetch` and `task` set to `deny`.
+
+### Antigravity CLI (`agy`)
+
+Install the bundled plugin directly from the plugin directory:
+
+```bash
+agy plugin install /path/to/mozg-ai-relay/plugins/mz-relay
+```
+
+The plugin bundles `.antigravity-plugin/plugin.json`, `mcp_config.json` (running `mz-relay mcp --harness agy`), `hooks.json` (enforcing `read_only` roster roles through `mz-relay hook agy-gate`) and the six Relay skills. Set `MZ_RELAY_NAME` in the environment that launches `agy`, or let the roster match the session by `cwd`.
+
+For manual MCP configuration in `~/.gemini/config/mcp_config.json` or `<workspace>/.agents/mcp_config.json`, generate the entry directly:
+
+```bash
+mz-relay snippet agy --name builder
+```
+
+Static Antigravity CLI sessions pull messages through the MCP `inbox` tool, or resume enrolled conversations through `mz-relay wake enroll` over `agy acp`. Managed `agy acp` sessions (start, MCP `peers` readiness probe, refresh, read-only `PreToolUse` enforcement, usage tracking, idle release and stop) and static wake enrollment plus ACP resume are verified live against Antigravity CLI `1.5.27` (`make live-agy`). `account = "env"` with `GEMINI_API_KEY` or Vertex AI is UNTESTED live.
 
 After installing, run `mz-relay doctor`.
 
@@ -805,7 +825,7 @@ Enable it with `enabled = ["counter"]`. The agent tool is `counter_hit`. The ter
 uv sync                         # mypy, pre-commit, pytest, pytest-xdist, ruff
 uv run make check               # ruff, mypy, all test suites, claude plugin validate --strict, pre-commit
 make js                         # node --test on the TS adapters and plugins/mz-relay/tests/ui/*.test.js (Node with type stripping, no npm)
-make live-claude                # also live-codex, live-pi, live-opencode, live-demo, live-board, live-ui
+make live-claude                # also live-codex, live-pi, live-opencode, live-agy, live-demo, live-board, live-ui
 ```
 
 The live targets drive the real harness and are excluded from `check`. Each reads its own environment (for example `MZ_RELAY_LIVE_DEMO`), and the test files under `plugins/mz-relay/tests/live/` say which.

@@ -59,6 +59,7 @@ TRANSPORTS = {
     "codex": ("relay_mcp",),
     "pi": ("pi_native", "pi_bridge"),
     "opencode": ("opencode_v2",),
+    "agy": ("relay_mcp",),
 }
 PROVIDER_FLAGS = (
     "mcp_initialized",
@@ -291,6 +292,10 @@ UNSUPPORTED_PROFILES = {
         "account",
         "OpenCode requires account='env' and scoped environment credentials",
     ),
+    Harness.AGY: (
+        "account",
+        "Antigravity account must be env or an existing absolute config directory",
+    ),
 }
 
 SKILL_MECHANISMS = {
@@ -298,6 +303,7 @@ SKILL_MECHANISMS = {
     Harness.CODEX: ("typed_catalog", "typed_initial_turn"),
     Harness.PI: ("scoped_guidance", "appended_system_prompt"),
     Harness.OPENCODE: ("v2_catalog", "v2_prompt_receipt"),
+    Harness.AGY: ("acp_system_prompt", "acp_turn_receipt"),
 }
 
 
@@ -494,6 +500,7 @@ def live_profiles(name: str, codex_provider: str) -> dict[Harness, LiveProfile]:
             Harness.CODEX: codex_provider,
             Harness.PI: profile.account,
             Harness.OPENCODE: profile.model.partition("/")[0] if "/" in profile.model else "",
+            Harness.AGY: "google",
         }[harness]
         if not safe_identifier(provider, 80):
             raise ValueError(f"{harness.value}: invalid provider selector")

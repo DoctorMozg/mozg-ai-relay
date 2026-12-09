@@ -57,7 +57,10 @@ EXIT_QUIET = 0
 NATIVE_MESSAGING_ENV = "CLAUDE_CODE_MESSAGING_SOCKET"
 # asyncRewake: exit 2 wakes Claude with stderr as the prompt.
 EXIT_WAKE = 2
-USAGE = "usage: mz-relay hook wait <SessionStart|Stop> | mz-relay hook gate"
+USAGE = (
+    "usage: mz-relay hook wait <SessionStart|Stop> | mz-relay hook gate"
+    " | mz-relay hook agy-gate | mz-relay hook agy-managed-ro --workspace <dir>"
+)
 LOG_FORMAT = "%(asctime)s mz-relay-hook[%(process)d] %(levelname)s %(name)s: %(message)s"
 
 
@@ -443,16 +446,18 @@ def _hook_log(path: Path, level: int) -> Iterator[None]:
 def run_hook(
     argv: Sequence[str], stdin: TextIO, stdout: TextIO, stderr: TextIO, env: Mapping[str, str]
 ) -> int:
-    """`mz-relay hook ...`; advisory, so every failure is logged to hooks.log and exits 0."""
+    """`mz-relay hook ...`; advisory hooks fail open, managed read-only gate fails closed."""
+    args = list(argv)
+    if args[:1] == ["agy-managed-ro"]:
+        return _run_agy_managed_ro(args[1:], HookIO(stdin, stdout, stderr, env))
     try:
         paths = Paths.from_env(env, uid=os.getuid(), pw_home=user_home())
         paths.ensure_dirs()
     except PathError as exc:
         stderr.write(f"mz-relay: {exc.code}: {exc.message}\n")
         return EXIT_QUIET
-    args = list(argv)
     # The gate runs before every tool call and hooks.log is never rotated: denials and errors only.
-    level = logging.WARNING if args[:1] == ["gate"] else logging.INFO
+    level = logging.WARNING if args[:1] in (["gate"], ["agy-gate"]) else logging.INFO
     with _hook_log(paths.hooks_log, level):
         try:
             return _dispatch(args, HookIO(stdin, stdout, stderr, env), paths)
@@ -461,6 +466,36 @@ def run_hook(
         except Exception:
             # A crashing hook must not wake Claude with a traceback on every Stop.
             log.exception("hook %s failed", " ".join(args))
+    return EXIT_QUIET
+
+
+def _run_agy_managed_ro(rest: list[str], streams: HookIO) -> int:
+    """Fail-closed PreToolUse gate for read-only Antigravity ACP workers."""
+    from mz_relay.gate import managed_agy_read_only_decision, parse_agy_hook_input
+
+    def deny(reason: str) -> int:
+        streams.stdout.write(json.dumps({"decision": "deny", "reason": reason}) + "\n")
+        streams.stdout.flush()
+        return EXIT_QUIET
+
+    web_research = False
+    match rest:
+        case ["--workspace", raw_workspace]:
+            pass
+        case ["--workspace", raw_workspace, "--web-research"]:
+            web_research = True
+        case _:
+            return deny("mz-relay: invalid read-only gate arguments")
+    workspace = Path(raw_workspace)
+    if not workspace.is_absolute():
+        return deny("mz-relay: read-only gate workspace must be an absolute path")
+    try:
+        hook = parse_agy_hook_input(streams.stdin.read())
+        decision = managed_agy_read_only_decision(hook, workspace, web_research=web_research)
+    except Exception:
+        return deny("mz-relay: read-only gate could not validate tool call")
+    streams.stdout.write(json.dumps(decision) + "\n")
+    streams.stdout.flush()
     return EXIT_QUIET
 
 
@@ -474,6 +509,8 @@ def _dispatch(argv: list[str], streams: HookIO, paths: Paths) -> int:
             return waiter.run(event, hook, streams.stderr)
         case ["gate"]:
             return _gate(parse_hook_input(streams.stdin.read()), streams, paths)
+        case ["agy-gate"]:
+            return _agy_gate(streams, paths)
         case _:
             log.warning("unknown hook command %r", argv)
             streams.stderr.write(f"mz-relay: {USAGE}\n")
@@ -497,4 +534,24 @@ def _gate(hook: HookInput, streams: HookIO, paths: Paths) -> int:
     if decision is not None:
         streams.stdout.write(json.dumps(decision) + "\n")
         streams.stdout.flush()
+    return EXIT_QUIET
+
+
+def _agy_gate(streams: HookIO, paths: Paths) -> int:
+    """Emit strict protojson PreToolUse decision for Antigravity CLI."""
+    from mz_relay.gate import AgyGate, agy_always_allowed, parse_agy_hook_input
+
+    hook = parse_agy_hook_input(streams.stdin.read())
+    if agy_always_allowed(hook.tool_name, hook.tool_args):
+        decision: dict[str, object] = {"decision": "allow"}
+    else:
+        try:
+            roster = RosterCache(paths.roster, paths.pw_home)
+        except RosterError as exc:
+            log.warning("agy gate allows %s: %s", hook.tool_name, exc.message)
+            decision = {"decision": "allow"}
+        else:
+            decision = AgyGate(roster, env=streams.env).decide(hook)
+    streams.stdout.write(json.dumps(decision) + "\n")
+    streams.stdout.flush()
     return EXIT_QUIET

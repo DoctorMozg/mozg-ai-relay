@@ -43,6 +43,7 @@ type KeeperFactory = Callable[[Path, AttemptRef], KeeperClient]
 
 
 def keeper_drivers() -> DriverRegistry:
+    from mz_relay.managed.agy_driver import AgyDriver
     from mz_relay.managed.claude_driver import ClaudeDriver
     from mz_relay.managed.codex_driver import CodexDriver
     from mz_relay.managed.opencode_driver import OpenCodeDriver
@@ -53,6 +54,7 @@ def keeper_drivers() -> DriverRegistry:
         Harness.CODEX: CodexDriver,
         Harness.PI: PiDriver,
         Harness.OPENCODE: OpenCodeDriver,
+        Harness.AGY: AgyDriver,
     }
 
 

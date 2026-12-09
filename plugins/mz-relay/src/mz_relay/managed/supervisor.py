@@ -463,7 +463,7 @@ class ManagedSupervisor:
         if snapshot.keeper is None or not snapshot.keeper.is_current() or snapshot.native is None:
             if native_dead:
                 usage = snapshot.usage
-                if harness in (Harness.CODEX, Harness.CLAUDE):
+                if harness in (Harness.CODEX, Harness.CLAUDE, Harness.AGY):
                     usage = incomplete_usage(usage)
                 return replace(snapshot, phase=KeeperPhase.EXITED, usage=usage), harness
             raise KeeperError("keeper process or native session is unverified")
@@ -518,7 +518,10 @@ class ManagedSupervisor:
                         in (KeeperPhase.EXITED, KeeperPhase.STOPPED, KeeperPhase.RELEASED)
                         and native is not None
                         and owner is not None
-                        and (process is not None or harness not in (Harness.CODEX, Harness.CLAUDE))
+                        and (
+                            process is not None
+                            or harness not in (Harness.CODEX, Harness.CLAUDE, Harness.AGY)
+                        )
                         and native.pid == (process.pid if process is not None else None)
                     ):
                         # Bind first so reconciliation can resume after an interrupted ledger write.

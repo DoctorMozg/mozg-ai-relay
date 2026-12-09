@@ -241,13 +241,16 @@ class TestRoster:
 
 
 class TestApprove:
-    def test_agent_markers_are_the_documented_five(self) -> None:
+    def test_agent_markers_are_the_documented_set(self) -> None:
         assert AGENT_ENV_MARKERS == (
             "CLAUDECODE",
             "CLAUDE_CODE_MESSAGING_SOCKET",
             "CODEX_THREAD_ID",
             "OPENCODE",
             "PI_CODING_AGENT",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_LS_ADDRESS",
+            "ANTIGRAVITY_PROJECT_ID",
         )
 
     @pytest.mark.parametrize("command", ["approve", "deny"])

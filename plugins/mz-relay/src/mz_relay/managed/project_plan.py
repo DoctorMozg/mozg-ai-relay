@@ -502,6 +502,15 @@ def _review_vendor(profile: HarnessProfile) -> str:
         return "anthropic"
     if profile.harness is Harness.CODEX:
         return "openai"
+    if profile.harness is Harness.AGY:
+        base_model = profile.model.partition("#")[0].lower()
+        if base_model.startswith("claude-"):
+            return "anthropic"
+        if "/" in base_model:
+            vendor, _, _ = base_model.partition("/")
+            if vendor:
+                return vendor
+        return "google"
     vendor, separator, model = profile.model.partition("/")
     if profile.harness is Harness.OPENCODE and vendor == "openrouter":
         vendor, separator, model = model.partition("/")

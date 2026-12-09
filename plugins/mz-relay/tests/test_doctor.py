@@ -36,6 +36,7 @@ TESTED_OUTPUT = {
     "codex": "codex-cli 0.169.0\n",
     "pi": "1.5.2\n",
     "opencode": "1.19.5\n",
+    "agy": "1.5.27\n",
 }
 CLI_LINE = re.compile(r"(ok|warn|error)  [^:\n]+: \S.*")
 BIN_DIR = "/opt/harness/bin"
@@ -254,6 +255,7 @@ class TestTestedVersions:
             "codex": "0.169.0",
             "pi": "1.5.2",
             "opencode": "1.19.5",
+            "agy": "1.5.27",
         }
 
 

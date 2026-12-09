@@ -29,7 +29,7 @@ from mz_relay.managed.keeper_client import ProcessIdentity
 from mz_relay.roster import Harness, Label, ToolMode
 
 ROOT = Path(__file__).resolve().parents[3]
-HARNESSES = ("claude", "codex", "pi", "opencode")
+HARNESSES = ("claude", "codex", "pi", "opencode", "agy")
 
 
 @pytest.fixture
@@ -65,6 +65,7 @@ def test_live_profiles_read_managed_toml(release_config: Path) -> None:
         "codex": "openai",
         "pi": "openrouter",
         "opencode": "anthropic",
+        "agy": "google",
     }
     assert profiles[Harness.CODEX].fields["environment"] == ["RELEASE_FIXTURE_KEY"]
     assert profiles[Harness.CODEX].fields["model"] == "fixture"
