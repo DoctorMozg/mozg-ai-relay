@@ -1,5 +1,5 @@
 .agent-group + .agent-group {
-  margin-block-start: 12px;
+  margin-block-start: var(--s-3);
 }
 
 .agent-group > h3 {
@@ -7,18 +7,19 @@
 }
 
 .agent-group .agents {
-  padding-inline-start: 17px;
+  padding-inline-start: var(--s-4);
 }
 
 .agent-link {
   text-align: start;
+  font-family: var(--font-display);
   font-weight: 700;
   overflow-wrap: anywhere;
 }
 
 .agent-role {
-  font-size: 12px;
-  margin-block: 2px 6px;
+  font-size: var(--fs-label);
+  margin-block: 2px var(--s-2);
 }
 
 .agent-page {
@@ -26,36 +27,36 @@
 }
 
 .agent-page > .view-title {
-  margin-block: 8px 16px;
+  margin-block: var(--s-2) var(--s-4);
 }
 
 .agent-page-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
   align-items: start;
-  gap: 16px;
+  gap: var(--s-4);
 }
 
 .agent-page-main,
 .agent-page-side {
   display: grid;
-  gap: 16px;
-  min-width: 0;
+  gap: var(--s-4);
+  min-inline-size: 0;
 }
 
 .agent-facts {
   display: grid;
-  gap: 8px;
+  gap: var(--s-2);
 }
 
 .agent-facts > div {
   display: grid;
-  grid-template-columns: minmax(90px, 1fr) minmax(0, 2fr);
-  gap: 8px;
+  grid-template-columns: minmax(96px, 1fr) minmax(0, 2fr);
+  gap: var(--s-2);
 }
 
 .agent-facts dt {
-  color: var(--muted);
+  color: var(--ink-dim);
 }
 
 .agent-facts dd {
@@ -65,28 +66,29 @@
 
 .agent-permissions fieldset {
   display: grid;
-  gap: 6px;
-  margin: 0 0 12px;
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  min-width: 0;
+  gap: var(--s-2);
+  margin: 0 0 var(--s-3);
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-print);
+  min-inline-size: 0;
 }
 
 .agent-permissions fieldset label,
 .agent-events li {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--s-2);
   overflow-wrap: anywhere;
 }
 
 .agent-events li + li {
-  border-block-start: 1px solid var(--line);
+  border-block-start: 1px solid var(--rule);
 }
 
 .agent-events li {
   justify-content: space-between;
-  padding-block: 6px;
+  padding-block: var(--s-2);
 }
 
 @container (max-width: 660px) {

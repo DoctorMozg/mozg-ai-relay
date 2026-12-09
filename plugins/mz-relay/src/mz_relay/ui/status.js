@@ -42,7 +42,7 @@ export function StatusValue({ status, kind = "delivery", text }) {
   return html`
     <span class="status status-value tone-${tone}" data-ticket-state=${kind === "ticket" ? status : null}>
       ${icon && html`<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d=${paths[icon]} /></svg>`}
+        stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true" focusable="false"><path d=${paths[icon]} /></svg>`}
       <span>${text ?? status?.replaceAll("_", " ") ?? "Unavailable"}</span>
     </span>`;
 }

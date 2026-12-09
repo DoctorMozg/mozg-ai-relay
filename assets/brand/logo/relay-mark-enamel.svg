@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 98 98" role="img" aria-label="relay">
+  <path d="M56 26 L44 14 L24 14 L14 24 L14 44 L26 56 M38 68 L50 80 L70 80 L80 70 L80 50 L68 38 M62 8 L86 8 L86 32 M8 62 L8 86 L32 86" fill="none" stroke="#f3f4f2" stroke-width="10" stroke-linecap="butt" stroke-linejoin="miter"/>
+  <polygon points="47,33 61,47 47,61 33,47" fill="#cba344"/>
+</svg>

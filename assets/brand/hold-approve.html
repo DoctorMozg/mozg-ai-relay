@@ -1,0 +1,147 @@
+<!doctype html>
+<!-- Hold and approve, 14 s + hold: a cross-zone reply stops at a zone_routes hold gate until
+     a human approves on /dev/tty with mz-relay approve 01J9H2. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay hold and approve</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="gif.css">
+<style>
+  .node { top: 12px; block-size: 212px; display: flex; flex-direction: column; justify-content: space-between; }
+  .line { display: flex; align-items: center; gap: 16px; }
+  .gate-panel {
+    left: 0; top: 280px; inline-size: 1792px; block-size: 444px; padding: 32px 40px;
+    display: flex; flex-direction: column; justify-content: space-between; opacity: 0;
+  }
+  .gate-panel .head { display: flex; align-items: center; gap: 16px; }
+  .gate-panel .tty { margin-inline-start: auto; font-family: var(--font-code); font-size: 26px; color: var(--ink-dim); }
+  .gate-panel .route { font-family: var(--font-code); font-size: 38px; font-weight: 600; color: var(--ink); }
+  .gate-panel .preview {
+    padding: 18px 24px; background: var(--surface); border: 2px solid var(--rule);
+    border-radius: 2px; font-family: var(--font-code); font-size: 30px; color: var(--ink-soft);
+  }
+  .gate-panel .foot-row { display: flex; align-items: center; gap: 24px; min-block-size: 68px; }
+  .gate-panel .turn-slot { position: relative; inline-size: 360px; block-size: 44px; }
+  .gate-panel .turn-slot > span { position: absolute; inset-inline-start: 0; inset-block-start: 6px; }
+  .gate-panel .g-verdict { margin-inline-start: auto; font-size: 36px; padding: 10px 24px; opacity: 0; }
+</style>
+</head>
+<body>
+<div class="g-stage">
+  <div class="g-body">
+    <svg class="g-draw" viewBox="0 0 1792 744" width="1792" height="744">
+      <path d="M480 118 H636 M1156 118 H1312" stroke="var(--rule-strong)" stroke-width="4" fill="none"/>
+      <path id="w-left" d="M480 118 H636" stroke="var(--signal)" stroke-width="6" fill="none"/>
+      <path id="w-right" d="M1156 118 H1312" stroke="var(--signal)" stroke-width="6" fill="none"/>
+      <circle id="bead" r="14" fill="var(--signal)" stroke="var(--bg)" stroke-width="4" opacity="0"/>
+    </svg>
+
+    <div class="g-box node" id="n-build" style="left:0;inline-size:480px">
+      <span class="g-pin plum">zone · client-a</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">builder</span></div>
+      <span class="g-code" style="font-size:26px;color:var(--ink-dim)">reply · 01J9H2</span>
+    </div>
+
+    <div class="g-box node" id="n-gate" style="left:636px;inline-size:520px">
+      <span class="g-status idle" id="g-st">Zone gate</span>
+      <div class="line"><i data-icon="lock"></i><span class="g-title">client-a → core</span></div>
+      <span class="g-code" id="g-rule" style="font-size:26px;color:var(--ink-dim)">zone_routes: hold</span>
+    </div>
+
+    <div class="g-box node" id="n-arch" style="left:1312px;inline-size:480px">
+      <span class="g-pin read">zone · core</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">architect</span></div>
+      <span class="g-status idle" id="arch-st">Waiting</span>
+    </div>
+
+    <div class="g-box gate-panel is-turn" id="panel">
+      <div class="head">
+        <i data-icon="shield-check"></i>
+        <span class="g-label" style="color:var(--ink)">01J9H2 · held cross-zone message</span>
+        <span class="tty">/dev/tty required</span>
+      </div>
+      <div class="route">builder (client-a) → architect (core)</div>
+      <div class="preview">Diff for the retry fix: see commit 4f2a19c</div>
+      <div class="foot-row">
+        <i data-icon="user"></i>
+        <span class="g-code" id="ask">Approve? [y/N] </span>
+        <div class="turn-slot">
+          <span class="g-status live" id="turn-wait">Your turn</span>
+          <span class="g-status ok" id="turn-ok" style="opacity:0">Approved 01J9H2</span>
+        </div>
+        <span class="g-verdict" id="verdict">DELIVERED</span>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="gif.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+
+G.start({
+  cmds: [
+    { at: 0.3, text: 'mz-relay send architect "Diff for retry fix" --kind reply' },
+    { at: 8.4, text: "mz-relay approve 01J9H2" },
+  ],
+  duration: 14,
+  steps: [
+    { at: 0, caption: "builder replies across trust zones: client-a to core" },
+    { at: 2.6, caption: "zone_routes holds the message at the gate" },
+    { at: 5.4, caption: "Delivery pauses until a human approves on /dev/tty" },
+    { at: 8.6, caption: "mz-relay approve 01J9H2 releases the held message" },
+    { at: 11.4, caption: "relayd delivers 01J9H2 to architect" },
+  ],
+  render(t) {
+    const { seg, show, draw, DUR, EASE } = G;
+    ["n-build", "n-gate", "n-arch"].forEach((id, i) => show($(id), t, 0.25 + i * DUR.dash));
+
+    const kL = seg(t, 1.0, DUR.phrase * 0.8, EASE.track);
+    const ptL = draw($("w-left"), kL);
+    const held = t >= 2.6 && t < 9.8;
+    const approved = t >= 9.8;
+    const delivered = t >= 11.4;
+
+    $("n-gate").classList.toggle("is-turn", held);
+    $("n-gate").classList.toggle("is-ok", approved);
+    $("g-st").textContent = held ? "Held for user" : approved ? "Approved" : "Zone gate";
+    $("g-st").className = "g-status " + (held ? "live" : approved ? "ok" : "idle");
+    $("g-rule").textContent = held ? "awaiting mz-relay approve" : approved ? "queued for delivery" : "zone_routes: hold";
+
+    const kR = seg(t, 10.0, DUR.phrase * 0.9, EASE.track);
+    const ptR = draw($("w-right"), kR);
+    $("w-left").style.stroke = approved ? "var(--rule-strong)" : "var(--signal)";
+    $("w-right").style.stroke = delivered ? "var(--ok)" : "var(--signal)";
+    $("w-right").style.opacity = t >= 10.0 ? 1 : 0;
+
+    const bead = $("bead");
+    if (t >= 10.0 && !delivered) {
+      bead.setAttribute("cx", ptR.x);
+      bead.setAttribute("cy", ptR.y);
+      bead.style.opacity = 1;
+    } else if (t >= 1.0 && t < 2.8) {
+      bead.setAttribute("cx", ptL.x);
+      bead.setAttribute("cy", ptL.y);
+      bead.style.opacity = 1;
+    } else {
+      bead.style.opacity = 0;
+    }
+
+    $("arch-st").textContent = delivered ? "Delivered · 01J9H2" : t >= 10.0 ? "Receiving…" : "Waiting";
+    $("arch-st").className = "g-status " + (delivered ? "ok" : t >= 10.0 ? "live" : "idle");
+    $("n-arch").classList.toggle("is-ok", delivered);
+
+    show($("panel"), t, 2.8);
+    $("panel").classList.toggle("is-turn", !approved);
+    $("panel").classList.toggle("is-ok", approved);
+    $("ask").textContent = t >= 9.6 ? "Approve? [y/N] y" : "Approve? [y/N] ";
+    const ap = seg(t, 9.8, DUR.dash);
+    $("turn-wait").style.opacity = 1 - ap;
+    $("turn-ok").style.opacity = ap;
+    show($("verdict"), t, 11.6);
+  },
+});
+</script>
+</body>
+</html>

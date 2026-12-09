@@ -1,0 +1,63 @@
+<!doctype html>
+<!-- README hero banner, 1280x440 at 2x. ?theme=paper|enamel picks the ground; render.py writes both. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay hero</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--font-body); font-variant-numeric: tabular-nums; overflow: hidden; }
+  body { inline-size: 1280px; block-size: 440px; padding: 0; display: grid; grid-template-columns: 1.05fr 1fr; align-items: center; }
+  .label { font-family: var(--font-display); font-weight: 600; font-size: 12px; line-height: 16px; letter-spacing: 0.08em; font-variation-settings: "wdth" 88; text-transform: uppercase; color: var(--ink-dim); }
+  .lockup { display: inline-flex; align-items: center; gap: 22px; --mark: 92px; }
+  .lockup .mark { inline-size: var(--mark); block-size: var(--mark); flex: none; background: url("logo/relay-mark-paper.svg") center / contain no-repeat; }
+  [data-theme="enamel"] .lockup .mark { background-image: url("logo/relay-mark-enamel.svg"); }
+  .lockup b { font-family: var(--font-display); font-weight: 800; font-size: 86px; letter-spacing: -0.035em; line-height: 0.85; color: var(--ink); }
+  .lockup .label { font-size: 13px; margin-inline-start: 2px; align-self: flex-end; padding-block-end: 8px; }
+  .frame { position: absolute; inset: 28px 36px; pointer-events: none; z-index: 2; }
+  .frame .tick { position: absolute; inline-size: 18px; block-size: 18px; border: 0 solid var(--ink); }
+  .frame .tl { inset-block-start: 0; inset-inline-start: 0; border-block-start-width: 2px; border-inline-start-width: 2px; }
+  .frame .tr { inset-block-start: 0; inset-inline-end: 0; border-block-start-width: 2px; border-inline-end-width: 2px; }
+  .frame .bl { inset-block-end: 0; inset-inline-start: 0; border-block-end-width: 2px; border-inline-start-width: 2px; }
+  .frame .br { inset-block-end: 0; inset-inline-end: 0; border-block-end-width: 2px; border-inline-end-width: 2px; }
+
+  .copy { position: relative; z-index: 1; padding-inline: 68px 24px; display: grid; gap: 18px; align-content: center; }
+  .tagline { margin: 0; font-family: var(--font-body); font-size: 21px; line-height: 30px; color: var(--ink-soft); max-inline-size: 26ch; }
+  .coord { position: absolute; inset-block-end: 40px; inset-inline-start: 68px; z-index: 2; }
+
+  .plate-wrap { position: relative; z-index: 1; padding: 36px 56px 36px 8px; display: grid; place-items: center; }
+  .plate {
+    inline-size: auto;
+    max-inline-size: 100%;
+    max-block-size: 360px;
+    display: block;
+    border-radius: var(--r-print);
+  }
+  [data-theme="paper"] .plate {
+    mix-blend-mode: multiply;
+  }
+  [data-theme="enamel"] .plate {
+    border: 1px solid var(--rule-strong);
+  }
+</style>
+</head>
+<body>
+<div class="frame"><i class="tick tl"></i><i class="tick tr"></i><i class="tick bl"></i><i class="tick br"></i></div>
+<div class="copy">
+  <span class="lockup" aria-label="relay, by SGON.AI"><span class="mark"></span><b>relay</b><span class="label">by SGON.AI</span></span>
+  <p class="tagline">Agents message each other across harnesses</p>
+</div>
+<div class="plate-wrap">
+  <img class="plate" src="plate-drafting.webp" alt="">
+</div>
+<span class="label coord">Python 3.12 · Claude, Codex, Pi, OpenCode, agy</span>
+<script>
+  const theme = new URLSearchParams(location.search).get("theme");
+  if (theme) document.documentElement.dataset.theme = theme;
+  const img = document.querySelector(".plate");
+  Promise.all([document.fonts.ready, img.decode().catch(() => {})]).then(() => { window.__ready = true; });
+</script>
+</body>
+</html>

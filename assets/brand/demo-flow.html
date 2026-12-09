@@ -1,0 +1,145 @@
+<!doctype html>
+<!-- Demo flow, 14 s + hold: architect, builder and reviewer exchange request, reply and done
+     through relayd across Claude and Codex until the context closes. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay demo flow</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="gif.css">
+<style>
+  .node { inline-size: 520px; block-size: 176px; top: 0; display: flex; flex-direction: column; justify-content: space-between; }
+  .line { display: flex; align-items: center; gap: 16px; }
+  .meta { display: flex; align-items: center; justify-content: space-between; }
+  .hub {
+    left: 676px; top: 212px; inline-size: 440px; block-size: 76px; padding: 0 24px;
+    display: flex; align-items: center; justify-content: center; gap: 16px;
+    border-color: var(--ink); border-block-start: 4px solid var(--signal);
+  }
+  .hub .g-label { font-size: 24px; white-space: nowrap; }
+  .row {
+    left: 0; inline-size: 1792px; block-size: 88px; padding: 0 28px;
+    display: flex; align-items: center; gap: 28px; opacity: 0;
+  }
+  .row .route { inline-size: 410px; font-weight: 500; white-space: nowrap; }
+  .row .kind { inline-size: 310px; white-space: nowrap; }
+  .row .msg { color: var(--ink-soft); }
+  .row .end { margin-inline-start: auto; }
+  .row .g-verdict { font-size: 28px; padding: 8px 18px; }
+</style>
+</head>
+<body>
+<div class="g-stage">
+  <div class="g-body">
+    <svg class="g-draw" viewBox="0 0 1792 744" width="1792" height="744">
+      <path d="M260 176 V250 H1532 V176 M896 176 V212" stroke="var(--rule-strong)" stroke-width="4" fill="none"/>
+      <path id="hop-wire" d="" stroke="var(--signal)" stroke-width="6" fill="none"/>
+      <circle id="bead" r="14" fill="var(--signal)" stroke="var(--bg)" stroke-width="4" opacity="0"/>
+    </svg>
+
+    <div class="g-box node" id="n-arch" style="left:0">
+      <span class="g-pin read">Claude · full</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">architect</span></div>
+      <div class="meta"><span class="g-code" style="font-size:26px;color:var(--ink-dim)">ctx 01J9A</span><span class="g-status ok">Online</span></div>
+    </div>
+
+    <div class="g-box node" id="n-build" style="left:636px">
+      <span class="g-pin plum">Claude · full</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">builder</span></div>
+      <div class="meta"><span class="g-code" style="font-size:26px;color:var(--ink-dim)">worktree</span><span class="g-status ok">Online</span></div>
+    </div>
+
+    <div class="g-box node" id="n-rev" style="left:1272px">
+      <span class="g-pin read">Codex · read_only</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">reviewer</span></div>
+      <div class="meta"><span class="g-code" style="font-size:26px;color:var(--ink-dim)">codex thread</span><span class="g-status ok">Online</span></div>
+    </div>
+
+    <div class="g-box hub" id="hub">
+      <i data-icon="radar"></i>
+      <span class="g-code" style="font-weight:600">relayd</span>
+      <span class="g-label">SQLite WAL</span>
+    </div>
+
+    <div class="g-box row is-ok" id="r0" style="top:324px">
+      <span class="g-code route">architect → builder</span>
+      <span class="g-code kind" style="color:var(--signal-text)">request · hop 0</span>
+      <span class="g-code msg">make test_slug.py pass</span>
+      <span class="g-status ok end">Finished</span>
+    </div>
+    <div class="g-box row is-ok" id="r1" style="top:428px">
+      <span class="g-code route">builder → reviewer</span>
+      <span class="g-code kind" style="color:var(--signal-text)">request</span>
+      <span class="g-code msg">review commit 4f2a19c</span>
+      <span class="g-status ok end">Finished</span>
+    </div>
+    <div class="g-box row is-ok" id="r2" style="top:532px">
+      <span class="g-code route">reviewer → builder</span>
+      <span class="g-code kind" style="color:var(--read-text)">reply</span>
+      <span class="g-code msg">approve · edge cases covered</span>
+      <span class="g-status ok end">Acked</span>
+    </div>
+    <div class="g-box row is-turn" id="r3" style="top:636px">
+      <span class="g-code route">builder → architect</span>
+      <span class="g-code kind">done</span>
+      <span class="g-code msg">slug fix green and reviewed</span>
+      <span class="g-verdict end">CONTEXT CLOSED</span>
+    </div>
+  </div>
+</div>
+<script src="gif.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const HOPS = [
+  { at: 2.6, d: "M260 176 V250 H896 V176", row: "r0", box: "n-build" },
+  { at: 5.4, d: "M896 176 V250 H1532 V176", row: "r1", box: "n-rev" },
+  { at: 8.6, d: "M1532 176 V250 H896 V176", row: "r2", box: "n-build" },
+  { at: 11.4, d: "M896 176 V250 H260 V176", row: "r3", box: "n-arch" },
+];
+
+G.start({
+  cmds: [
+    { at: 0.3, text: 'mz-relay send builder "make test_slug.py pass"' },
+    { at: 5.4, text: 'mz-relay send reviewer "review commit 4f2a19c"' },
+    { at: 11.4, text: 'mz-relay send architect "slug fix green" --kind done' },
+  ],
+  duration: 14,
+  steps: [
+    { at: 0, caption: "Three agents across Claude and Codex connect to relayd" },
+    { at: 2.6, caption: "architect sends a request to builder at hop 0" },
+    { at: 5.4, caption: "builder asks reviewer to check commit 4f2a19c" },
+    { at: 8.6, caption: "reviewer replies with approval and acks" },
+    { at: 11.4, caption: "builder sends done and closes the context" },
+  ],
+  render(t) {
+    const { seg, show, draw, DUR, EASE } = G;
+    ["n-arch", "n-build", "n-rev"].forEach((id, i) => show($(id), t, 0.3 + i * DUR.dash));
+    show($("hub"), t, 0.9);
+
+    const active = [...HOPS].reverse().find((h) => t >= h.at);
+    const wire = $("hop-wire");
+    const bead = $("bead");
+    if (active) {
+      wire.setAttribute("d", active.d);
+      const k = seg(t, active.at, DUR.phrase, EASE.track);
+      const pt = draw(wire, k);
+      bead.setAttribute("cx", pt.x);
+      bead.setAttribute("cy", pt.y);
+      const fade = 1 - seg(t, active.at + DUR.phrase + 0.4, DUR.dash * 2);
+      wire.style.opacity = fade;
+      bead.style.opacity = k < 1 ? 1 : fade;
+    } else {
+      wire.setAttribute("d", "");
+      bead.style.opacity = 0;
+    }
+
+    HOPS.forEach((h) => show($(h.row), t, h.at + DUR.phrase));
+    $("n-build").classList.toggle("is-ok", t >= HOPS[0].at + DUR.phrase);
+    $("n-rev").classList.toggle("is-ok", t >= HOPS[1].at + DUR.phrase);
+    $("n-arch").classList.toggle("is-ok", t >= HOPS[3].at + DUR.phrase);
+  },
+});
+</script>
+</body>
+</html>

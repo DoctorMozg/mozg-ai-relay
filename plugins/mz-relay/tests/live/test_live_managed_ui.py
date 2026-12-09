@@ -1008,7 +1008,7 @@ def test_signed_in_team_activity_and_recovery(
             ui.until("document.fonts.check('700 20px Archivo')")
             assert (
                 ui.await_js(
-                    "fetch('/static/archivo-700-latin.woff2').then(r => "
+                    "fetch('/static/archivo-latin-wdth-normal.woff2').then(r => "
                     "r.ok && r.headers.get('Content-Type') === 'font/woff2')"
                 )
                 is True

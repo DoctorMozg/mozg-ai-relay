@@ -18,8 +18,8 @@ export function IconAction({ icon, label, onClick, disabled, expanded, pressed, 
     <button type="button" class="icon-action" aria-label=${label} title=${iconOnly ? label : undefined}
       aria-expanded=${expanded} aria-pressed=${pressed} aria-controls=${controls}
       disabled=${disabled} onClick=${onClick}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${icon === "more" ? "2.5" : "1.6"}
-        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width=${icon === "more" ? "2.5" : "1.75"}
+        stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
         <path d=${ICONS[icon]} />
       </svg>
       ${!iconOnly && html`<span>${label}</span>`}

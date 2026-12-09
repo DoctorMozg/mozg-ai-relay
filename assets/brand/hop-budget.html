@@ -1,0 +1,162 @@
+<!doctype html>
+<!-- Hop budget, 14 s + hold: initial request starts at hop 0; replies add one hop through hop 4
+     (hop_budget = 4); hop 5 is refused with mz-relay error hop_exceeded. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay hop budget</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="gif.css">
+<style>
+  .agent { top: 20px; inline-size: 440px; block-size: 196px; display: flex; flex-direction: column; justify-content: space-between; }
+  .line { display: flex; align-items: center; gap: 16px; }
+  .guard {
+    left: 596px; top: 0; inline-size: 600px; block-size: 236px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .figure { font-family: var(--font-display); font-weight: 800; font-size: 60px; line-height: 64px; letter-spacing: -0.02em; }
+  .figure small { font-size: 32px; font-weight: 600; color: var(--ink-dim); }
+  .bars { display: flex; gap: 10px; }
+  .bars i { flex: 1; block-size: 12px; background: var(--rule-strong); }
+  .bars i.is-done { background: var(--ink); }
+  .bars i.is-hit { background: var(--danger); }
+
+  .hop {
+    inline-size: 572px; block-size: 120px; padding: 14px 24px;
+    display: flex; flex-direction: column; justify-content: space-between; opacity: 0;
+  }
+  .hop .top { display: flex; align-items: center; justify-content: space-between; }
+  .hop .route { font-size: 28px; color: var(--ink-soft); }
+  .payoff {
+    left: 0; top: 604px; inline-size: 1792px; block-size: 116px; padding: 0 28px;
+    display: flex; align-items: center; gap: 20px; opacity: 0;
+  }
+  .payoff .g-verdict { margin-inline-start: auto; font-size: 32px; padding: 10px 22px; }
+</style>
+</head>
+<body>
+<div class="g-stage">
+  <div class="g-body">
+    <svg class="g-draw" viewBox="0 0 1792 744" width="1792" height="744">
+      <path d="M440 118 H596 M1196 118 H1352" stroke="var(--rule-strong)" stroke-width="4" fill="none"/>
+      <path id="w-l2r" d="M440 118 H1352" stroke="var(--signal)" stroke-width="6" fill="none" opacity="0"/>
+      <path id="w-r2l" d="M1352 118 H440" stroke="var(--signal)" stroke-width="6" fill="none" opacity="0"/>
+      <path id="w-blk" d="M1352 118 H1202" stroke="var(--danger)" stroke-width="6" fill="none" opacity="0"/>
+      <circle id="bead" r="14" fill="var(--signal)" stroke="var(--bg)" stroke-width="4" opacity="0"/>
+    </svg>
+
+    <div class="g-box agent" id="n-arch" style="left:0">
+      <span class="g-pin read">Claude · architect</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">architect</span></div>
+      <span class="g-code" style="font-size:26px;color:var(--ink-dim)">reply chain</span>
+    </div>
+
+    <div class="g-box guard" id="guard">
+      <span class="g-label">relayd guard · hop_budget = 4</span>
+      <div class="figure">hop <span id="hop-n">0</span><small> / 4</small></div>
+      <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i></div>
+      <span class="g-status idle" id="g-st">Ready</span>
+    </div>
+
+    <div class="g-box agent" id="n-build" style="left:1352px">
+      <span class="g-pin plum">Claude · builder</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">builder</span></div>
+      <span class="g-code" style="font-size:26px;color:var(--ink-dim)">reply chain</span>
+    </div>
+
+    <div class="g-box hop is-ok" id="h0" style="left:0;top:292px">
+      <div class="top"><span class="g-code" style="font-weight:600">hop 0 · request</span><span class="g-status ok">Passed</span></div>
+      <span class="g-code route">architect → builder</span>
+    </div>
+    <div class="g-box hop is-ok" id="h1" style="left:610px;top:292px">
+      <div class="top"><span class="g-code" style="font-weight:600">hop 1 · reply</span><span class="g-status ok">Passed</span></div>
+      <span class="g-code route">builder → architect</span>
+    </div>
+    <div class="g-box hop is-ok" id="h2" style="left:1220px;top:292px">
+      <div class="top"><span class="g-code" style="font-weight:600">hop 2 · reply</span><span class="g-status ok">Passed</span></div>
+      <span class="g-code route">architect → builder</span>
+    </div>
+    <div class="g-box hop is-ok" id="h3" style="left:0;top:436px">
+      <div class="top"><span class="g-code" style="font-weight:600">hop 3 · reply</span><span class="g-status ok">Passed</span></div>
+      <span class="g-code route">builder → architect</span>
+    </div>
+    <div class="g-box hop is-ok" id="h4" style="left:610px;top:436px">
+      <div class="top"><span class="g-code" style="font-weight:600">hop 4 · reply</span><span class="g-status ok">Passed</span></div>
+      <span class="g-code route">architect → builder</span>
+    </div>
+    <div class="g-box hop is-fail" id="h5" style="left:1220px;top:436px">
+      <div class="top"><span class="g-code" style="font-weight:600;color:var(--danger)">hop 5 · reply</span><span class="g-status danger">Refused</span></div>
+      <span class="g-code route" style="color:var(--danger)">hop_exceeded</span>
+    </div>
+
+    <div class="g-box payoff is-fail" id="payoff">
+      <i data-icon="siren" style="color:var(--danger)"></i>
+      <span class="g-code" style="color:var(--danger);font-weight:600">mz-relay error hop_exceeded</span>
+      <span class="g-text">start a new context</span>
+      <span class="g-verdict">REFUSED</span>
+    </div>
+  </div>
+</div>
+<script src="gif.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const MOVES = [
+  { at: 1.4, hop: 0, dir: "l2r", card: "h0" },
+  { at: 3.0, hop: 1, dir: "r2l", card: "h1" },
+  { at: 4.6, hop: 2, dir: "l2r", card: "h2" },
+  { at: 6.4, hop: 3, dir: "r2l", card: "h3" },
+  { at: 7.8, hop: 4, dir: "l2r", card: "h4" },
+  { at: 9.6, hop: 5, dir: "blk", card: "h5" },
+];
+
+G.start({
+  cmd: 'mz-relay send architect "next reply" --reply-to 01J9H',
+  duration: 14,
+  steps: [
+    { at: 0, caption: "A new request starts at hop 0 under hop_budget = 4" },
+    { at: 2.8, caption: "Each reply along the chain adds one hop" },
+    { at: 6.2, caption: "Hops 1 through 4 pass between architect and builder" },
+    { at: 9.4, caption: "Hop 5 exceeds the budget; relayd blocks the send" },
+    { at: 11.6, caption: "hop_exceeded stops the loop; start a new context" },
+  ],
+  render(t) {
+    const { seg, show, draw, DUR, EASE } = G;
+    ["n-arch", "guard", "n-build"].forEach((id, i) => show($(id), t, 0.25 + i * DUR.dash));
+
+    const passed = MOVES.slice(0, 5).filter((m) => t >= m.at + DUR.word).length;
+    const blocked = t >= 9.6 + DUR.word;
+    $("hop-n").textContent = blocked ? "5" : passed ? String(passed - 1) : "0";
+    [...$("bars").children].forEach((bar, i) => {
+      bar.className = blocked ? "is-hit" : i < passed ? "is-done" : "";
+    });
+    $("guard").classList.toggle("is-fail", blocked);
+    $("guard").classList.toggle("is-ok", passed > 0 && !blocked);
+    $("g-st").textContent = blocked ? "Refused · hop_exceeded" : passed ? "Allowing replies" : "Ready";
+    $("g-st").className = "g-status " + (blocked ? "danger" : passed ? "ok" : "idle");
+
+    ["w-l2r", "w-r2l", "w-blk"].forEach((id) => { $(id).style.opacity = 0; });
+    const bead = $("bead");
+    const active = [...MOVES].reverse().find((m) => t >= m.at);
+    if (active) {
+      const path = $(`w-${active.dir}`);
+      const dur = active.dir === "blk" ? DUR.word : DUR.word * 1.8;
+      const k = seg(t, active.at, dur, EASE.track);
+      const pt = draw(path, k);
+      const keep = active.dir === "blk" ? 1 : 1 - seg(t, active.at + dur + 0.2, DUR.dash);
+      path.style.opacity = keep;
+      bead.setAttribute("cx", pt.x);
+      bead.setAttribute("cy", pt.y);
+      bead.setAttribute("fill", active.dir === "blk" ? "var(--danger)" : "var(--signal)");
+      bead.style.opacity = k < 1 ? 1 : keep;
+    } else {
+      bead.style.opacity = 0;
+    }
+
+    MOVES.forEach((m) => show($(m.card), t, m.at + DUR.word));
+    show($("payoff"), t, 11.6);
+  },
+});
+</script>
+</body>
+</html>

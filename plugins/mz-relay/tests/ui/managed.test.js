@@ -935,7 +935,7 @@ async function serveUi(t, { paginated = false, catalogError = null, catalogEmpty
     next_cursor: "7:mz-worker-b",
   }]]);
   let heldSnapshot;
-  const mime = { html: "text/html", js: "text/javascript", css: "text/css", woff2: "font/woff2" };
+  const mime = { html: "text/html", js: "text/javascript", css: "text/css", svg: "image/svg+xml", woff2: "font/woff2" };
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://fixture");
     const json = (data, status = 200) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));

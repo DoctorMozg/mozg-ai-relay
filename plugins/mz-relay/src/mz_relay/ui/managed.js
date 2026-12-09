@@ -456,7 +456,7 @@ function DispatchTrace({ messages, tickets, workers, openTicket }) {
               </button>
             </li>`)}
         </ul>
-        <section class="trace-surface" aria-label="Selected handoff">
+        <section class="trace-surface" data-theme="enamel" aria-label="Selected handoff">
           <h3>${openTicket && message.ticketId ? html`
             <button class="link" onClick=${() => openTicket(message.ticketId)}>${ticket?.title ?? message.ticketId}</button>
           ` : ticket?.title ?? message.ticketId ?? "Dispatch"}</h3>

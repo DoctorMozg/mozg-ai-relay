@@ -42,6 +42,12 @@ async function api(path, body, signal) {
 
 const messageUrl = (m) => `/api/message?source=${encodeURIComponent(m.source)}&id=${encodeURIComponent(m.id)}`;
 
+const THEMES = ["auto", "enamel", "paper"];
+const initialTheme = () => {
+  const param = new URLSearchParams(window.location.search).get("theme");
+  return THEMES.includes(param) ? param : "auto";
+};
+
 function Route({ m, label }) {
   const name = (who) => (who === USER ? html`<b class="user">you</b>` : label(who));
   return html`<span class="route">${name(m.source)} → ${name(m.to)}</span>`;
@@ -150,7 +156,7 @@ function Timeline({ log, agents, history, headingId, openRelay, label }) {
         ${openRelay && html`<button class="link" onClick=${openRelay}>Open Relay</button>`}
       </h2>
       ${history?.id && html`
-        <section id="relay-history-message" class="trace-surface" tabindex="-1" aria-label="Selected historical message">
+        <section id="relay-history-message" class="trace-surface" data-theme="enamel" tabindex="-1" aria-label="Selected historical message">
           <h3>Selected message</h3>
           <${Body} key=${`${history.source}/${history.id}`} m=${history} label=${label} history />
         </section>`}
@@ -180,7 +186,7 @@ function Timeline({ log, agents, history, headingId, openRelay, label }) {
                 ${openRelay && html`<span class="preview">${m.preview}</span>`}
                 <${StatusValue} status=${m.status} />
               </button>
-              ${open ? html`<div class="trace-surface message-trace">
+              ${open ? html`<div class="trace-surface message-trace" data-theme="enamel">
                 <dl class="trace-stops">
                   <div><dt>From</dt><dd>${label(m.source)}</dd></div>
                   <div><dt>To</dt><dd>${label(m.to)}</dd></div>
@@ -251,7 +257,7 @@ function Composer({ agents, replyTo, onClearReply, fixedTo, label }) {
             <button type="button" class="link" onClick=${onClearReply}>clear</button></p>`}
         <textarea aria-label="Message" rows="5" placeholder="Write as yourself; the agent sees it comes from you."
           value=${body} onInput=${(e) => setBody(e.target.value)}></textarea>
-        <button type="submit" disabled=${sending || !target || (!body.trim() && kind !== "done")}>Send</button>
+        <button type="submit" class="btn-primary" disabled=${sending || !target || (!body.trim() && kind !== "done")}>Send</button>
         ${note && html`<p class=${note.ok ? "muted" : "error"} role="status">${note.text}</p>`}
       </form>
     </section>`;
@@ -338,6 +344,11 @@ function App() {
   const [error, setError] = useState(null);
   const [stateFailure, setStateFailure] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
+  const [theme, setTheme] = useState(initialTheme);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  const cycleTheme = () => setTheme((current) => THEMES[(THEMES.indexOf(current) + 1) % THEMES.length]);
   const [tab, setTab] = useState("dashboard");
   const [agentTarget, setAgentTarget] = useState(null);
   const returningAgent = useRef(null);
@@ -579,7 +590,8 @@ function App() {
   return html`
     <div class="app-shell">
     <${AppNavigation} tabs=${tabs} tab=${tab} onSelect=${showTab} stream=${stream} relay=${model.relay}
-      onHeld=${() => openStatisticsTarget({ view: "held" })} heldCount=${heldCount} />
+      onHeld=${() => openStatisticsTarget({ view: "held" })} heldCount=${heldCount}
+      theme=${theme} onTheme=${cycleTheme} />
     <div class="app-content">
     ${error && html`<p class="banner error" role="alert">${error}</p>`}
     ${stateFailure && html`<p class="banner error" role="alert">${stateFailure}

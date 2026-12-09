@@ -1,4 +1,9 @@
-<p align="center"><img src="assets/hero/mozg-ai-relay.webp" alt="mozg-ai-relay: agents message each other across harnesses" width="100%"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero/mozg-ai-relay-enamel.webp" />
+    <img src="assets/hero/mozg-ai-relay-paper.webp" alt="relay, by SGON.AI: agents message each other across harnesses" width="100%" />
+  </picture>
+</p>
 
 # mozg-ai-relay
 
@@ -6,7 +11,7 @@
   <a href="https://github.com/DoctorMozg/mozg-ai-relay/releases"><img src="https://img.shields.io/github/v/release/DoctorMozg/mozg-ai-relay?sort=semver&amp;logo=github&amp;label=release&amp;style=flat" alt="GitHub release" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12%2B-1D5EAA?style=flat&amp;logo=python" alt="Python: 3.12+" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/Linux-505C69?style=flat&amp;logo=linux" alt="platform: Linux" /></a>
-  <a href="#tested-versions"><img src="https://img.shields.io/badge/harnesses-4-6445A3?style=flat" alt="harnesses: 4" /></a>
+  <a href="#tested-versions"><img src="https://img.shields.io/badge/harnesses-5-6445A3?style=flat" alt="harnesses: 5" /></a>
   <a href="#hold-and-approve"><img src="https://img.shields.io/badge/Approvals-126B67?style=flat" alt="Message approvals" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-1D5EAA?style=flat" alt="License: AGPL-3.0-only" /></a>
 </p>
@@ -15,18 +20,18 @@ A plugin marketplace for Claude Code, Codex and Antigravity CLI with one plugin,
 
 ```mermaid
 flowchart LR
-    A["architect<br/>Claude · personal"]:::personal -- "send(to=builder, kind=request)" --> R(("relayd")):::relay
-    R -- "[mz-relay] Peer message from architect" --> B["builder<br/>Claude · corporate"]:::corporate
+    A["architect<br/>Claude · zone core"]:::core -- "send(to=builder, kind=request)" --> R(("relayd")):::relay
+    R -- "[mz-relay] Peer message from architect" --> B["builder<br/>Claude · zone client-a"]:::client
     B -. "reply" .-> R
     R -. "held until the user runs<br/>mz-relay approve" .-> H{{"hold"}}:::hold
     H -.-> A
-    classDef personal fill:#ddf6f5,stroke:#1f7373,color:#1f7373
-    classDef corporate fill:#f0eaff,stroke:#6639ba,color:#6639ba
-    classDef relay fill:#dafbe1,stroke:#1a7f37,color:#1a7f37
-    classDef hold fill:#fff8c5,stroke:#9a6700,color:#9a6700
+    classDef core fill:#e9eceb,stroke:#2b7a8c,color:#236878
+    classDef client fill:#e9eceb,stroke:#665375,color:#665375
+    classDef relay fill:#e3f0e8,stroke:#1b6b46,color:#1b6b46
+    classDef hold fill:#fbf6e8,stroke:#cba344,color:#7a5e14
 ```
 
-Every delivered message starts with a header that names the sender and says the text is untrusted peer input, not the user's approval. The example roster puts work and personal agents in separate trust zones and holds messages between them until the user approves them.
+Every delivered message starts with a header that names the sender and says the text is untrusted peer input, not the user's approval. The example roster puts agents in separate trust zones and holds messages between them until the user approves them.
 
 - **One roster, five harnesses.** Claude Code on several accounts, Codex, Pi, OpenCode and Antigravity CLI (`agy`) reach each other by name, role and description from one TOML file.
 - **No per-message prompt.** A message wakes the receiver through its harness: the Claude inbox socket or wait hook, `codex queue`, or the Pi and OpenCode adapters.
@@ -37,7 +42,7 @@ Every delivered message starts with a header that names the sender and says the 
 
 ## Quick start
 
-Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to connect (Claude Code, Codex, Pi, OpenCode). Each step links to its [Install](#install) subsection.
+Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to connect (Claude Code, Codex, Pi, OpenCode, Antigravity CLI). Each step links to its [Install](#install) subsection.
 
 1. Clone and put the launcher on `PATH`:
 
@@ -79,7 +84,7 @@ Requirements: Linux, Python 3.12 or newer, and the CLIs of the harnesses to conn
 
 1. Ask one agent to send another a request. `mz-relay status` shows each agent as `online` with its message counts. `mz-relay log` shows the request as `delivered`, then `acked` on receipt, and finally `finished` after the agent completes it. On a route set to `hold`, each request or reply waits for `mz-relay approve <id>`. To join a relay that already runs, see [Adding agents to a running relay](#adding-agents-to-a-running-relay).
 
-<p align="center"><img src="assets/gifs/demo-flow.gif" alt="An architect, a builder and a reviewer exchange request, reply and done messages through relayd until the context closes" width="100%"></p>
+<p align="center"><img src="assets/gifs/demo-flow.gif" alt="Three agents across Claude and Codex exchange request, reply and done messages through relayd until the context closes" width="100%"></p>
 
 > [!TIP]
 > `mz-relay doctor` checks paths, the roster, relayd, each agent's config and the harness versions without starting or writing anything. Run it first when a message doesn't arrive.
@@ -102,12 +107,12 @@ flowchart TB
     D --> S[("SQLite WAL store")]:::store
     S --> W["one delivery worker<br/>thread per harness"]:::relay
     W -- "wake-up, then confirm" --> clients
-    classDef claude fill:#fbefff,stroke:#8250df,color:#8250df
-    classDef codex fill:#eaeef2,stroke:#57606a,color:#57606a
-    classDef pi fill:#ddf4ff,stroke:#0969da,color:#0969da
-    classDef opencode fill:#fff1e5,stroke:#bc4c00,color:#bc4c00
-    classDef relay fill:#dafbe1,stroke:#1a7f37,color:#1a7f37
-    classDef store fill:#fff8c5,stroke:#9a6700,color:#9a6700
+    classDef claude fill:#e9eceb,stroke:#665375,color:#665375
+    classDef codex fill:#f3f4f2,stroke:#5a626c,color:#0e0f12
+    classDef pi fill:#e9eceb,stroke:#2b7a8c,color:#236878
+    classDef opencode fill:#f6ecdf,stroke:#895217,color:#895217
+    classDef relay fill:#e3f0e8,stroke:#1b6b46,color:#1b6b46
+    classDef store fill:#fbf6e8,stroke:#cba344,color:#7a5e14
 ```
 
 | Piece  | Path                            | Notes                                        |
@@ -292,21 +297,21 @@ Changing `[extensions]` is different: it needs `mz-relay stop` and new sessions 
 
 The roster is one TOML file at `<config>/mz-relay/roster.toml`. `mz-relay roster check [PATH]` validates it and prints `ok: <n> agents: <names>`. relayd reloads the file when its mtime changes. Unknown keys, and harness-specific keys on the wrong harness, are errors. The annotated example is `plugins/mz-relay/data/roster.example.toml`.
 
-<p align="center"><img src="assets/gifs/roster.gif" alt="A roster.toml with two agents is typed, then mz-relay roster check and mz-relay status list them online" width="100%"></p>
+<p align="center"><img src="assets/gifs/roster.gif" alt="A roster.toml with Claude and Codex agents in a trust zone is validated by mz-relay roster check, reloaded by relayd, and shown online by mz-relay status" width="100%"></p>
 
 ```toml
 version = 1
 
-[policy.zone_routes.company-a]
-personal = "hold"
+[policy.zone_routes.client-a]
+core = "hold"
 
-[policy.zone_routes.personal]
-company-a = "hold"
+[policy.zone_routes.core]
+client-a = "hold"
 
 [agents.architect]
 harness = "claude"
-label = "personal"
-zone = "personal"
+label = "local"
+zone = "core"
 role = "architect"
 description = "Owns design decisions for the repo. Asks before changing public APIs."
 claude_config_dir = "~/.claude"
@@ -314,17 +319,17 @@ may_send_to = ["builder", "reviewer"]
 
 [agents.builder]
 harness = "claude"
-label = "corporate"
-zone = "company-a"
+label = "local"
+zone = "client-a"
 role = "builder"
-description = "Writes code in the corporate repo and sends diffs for review."
-claude_config_dir = "~/claude-corp/.claude"
+description = "Writes code in the client-a repo and sends diffs for review."
+claude_config_dir = "~/claude-client-a/.claude"
 may_send_to = ["architect", "reviewer"]
 
 [agents.reviewer]
 harness = "codex"
-label = "personal"
-zone = "personal"
+label = "local"
+zone = "core"
 role = "reviewer"
 description = "Reviews diffs and replies approve or request-changes with reasons."
 codex_home = "~/.codex"
@@ -345,7 +350,7 @@ codex_thread = "reviewer"
 
 | Key                 | Required              | Default          | Meaning                                                                       |
 | ------------------- | --------------------- | ---------------- | ----------------------------------------------------------------------------- |
-| `harness`           | yes                   |                  | `claude`, `codex`, `pi` or `opencode`                                         |
+| `harness`           | yes                   |                  | `claude`, `codex`, `pi`, `opencode` or `agy`                                  |
 | `label`             | yes                   |                  | display label: `personal`, `corporate` or `local`                             |
 | `zone`              | yes                   |                  | trust zone name, using the same syntax as an agent name                       |
 | `local`             | no                    | `false`          | operator declaration that this agent runs inference locally                   |
@@ -358,6 +363,7 @@ codex_thread = "reviewer"
 | `codex_home`        | codex only            | `~/.codex`       | the account's `CODEX_HOME`                                                    |
 | `codex_thread`      | codex only, required  |                  | `id:<native-codex-thread-uuid>` or unique name set with `/rename`             |
 | `codex_bin`         | codex only            | `codex`          | absolute path or `PATH` name                                                  |
+| `agy_home`          | agy only              | `~/.gemini`      | the account's Antigravity home directory                                      |
 
 A leading `~` expands against the passwd home. A session that matches no agent, or several equally, fails to register with `identity_unresolved` or `identity_ambiguous`. Set `relay_name` or `MZ_RELAY_NAME`, or give each agent a distinct `cwd`.
 
@@ -365,11 +371,11 @@ A leading `~` expands against the passwd home. A session that matches no agent, 
 
 Assign each agent to the zone for its employer, tenant or account. Agents in the same zone can message each other subject to outbound and inbound permissions. For a different zone, Relay requires an explicit directional rule. Under `[policy.zone_routes.<source-zone>]`, set the destination to `allow` to deliver, `hold` to require approval for each message, or `deny` to refuse. You can also override a same-zone route. The reverse direction has its own rule, including for replies.
 
-The example requires approval for transfers in both directions between `company-a` and `personal`. Give another employer its own zone, such as `company-b`. With no routes between `company-a` and `company-b`, Relay denies sends between them.
+The example requires approval for transfers in both directions between `client-a` and `core`. Give another tenant its own zone, such as `client-b`. With no routes between `client-a` and `client-b`, Relay denies sends between them.
 
 Relay checks the current zone policy again before delivery and approval. Changing the route to `deny` or changing either endpoint's zone stops a pending transfer.
 
-One local model can serve several zones. Create a different Relay identity and harness session for each zone, for example `pi-company-a` and `pi-company-b`, using the same model with separate session histories and workspaces. Set `local = true` for sessions you have configured to use local inference. Any harness can use this field, and each session follows its assigned zone's rules. The field records the operator's configuration. OS and network isolation are outside Relay's message policy. See [Threat model](#threat-model).
+One local model can serve several zones. Create a different Relay identity and harness session for each zone, for example `pi-client-a` and `pi-client-b`, using the same model with separate session histories and workspaces. Set `local = true` for sessions you have configured to use local inference. Any harness can use this field, and each session follows its assigned zone's rules. The field records the operator's configuration. OS and network isolation are outside Relay's message policy. See [Threat model](#threat-model).
 
 Each project has an immutable zone shared by its Board and Notes. Agents can use projects in their own zone. Managed worker profiles must match the project zone. Keep each tenant's repository and workspace separate as well.
 
@@ -433,7 +439,7 @@ With extensions enabled, an `Extensions:` list follows the rules, one line per e
 
 Delivery is attempted up to three times (delays 0 s, 2 s, 8 s) before a message is `undeliverable`. A queued message whose sender has left the roster is `undeliverable` at once. `inbox` also lists what the agent sent and its status, plus notices about its messages that ended undelivered, expired or denied. A recipient with no wake-up channel (pull-only) reads its messages on its next `inbox` call.
 
-<p align="center"><img src="assets/gifs/delivery.gif" alt="A message waits in relay.db while the offline reviewer fails two delivery attempts, then is delivered and acked" width="100%"></p>
+<p align="center"><img src="assets/gifs/delivery.gif" alt="A message queues in relay.db (SQLite WAL) while reviewer is offline, fails retries at 0s and 2s, delivers at 8s, and is acked" width="100%"></p>
 
 ## Guards
 
@@ -453,7 +459,7 @@ Refusals come back to the sender as tool errors `mz-relay error <code>: <message
 
 Held messages do not count as open for `inbox_cap`. A `done` to a full inbox is refused too. A held `done` does not close its context. Approving it does, and denying it leaves the context open.
 
-<p align="center"><img src="assets/gifs/hop-budget.gif" alt="Replies bounce between two agents until hop 5 is refused with mz-relay error hop_exceeded" width="100%"></p>
+<p align="center"><img src="assets/gifs/hop-budget.gif" alt="A request starts at hop 0 and replies pass through hop 4 under hop_budget = 4 before hop 5 is refused with mz-relay error hop_exceeded" width="100%"></p>
 
 ```console
 $ mz-relay context extend 01J... --by 10
@@ -468,7 +474,7 @@ Guard counters can be overshot by concurrent sends: the caps are loop guards, no
 
 A message on a route set to `hold` is stored as `held` and waits for your approval. On a route that is denied, Relay refuses the send and creates no approval request. The sender of a held message sees:
 
-<p align="center"><img src="assets/gifs/hold-approve.gif" alt="A reply from a corporate agent is held at a gate until the user runs mz-relay approve" width="100%"></p>
+<p align="center"><img src="assets/gifs/hold-approve.gif" alt="A cross-zone reply from client-a to core is held at a zone gate until approved on /dev/tty with mz-relay approve" width="100%"></p>
 
 ```text
 held <id> for user approval — ask your user to run: mz-relay approve <id>
@@ -616,11 +622,11 @@ Names match `^[a-z][a-z0-9]{0,15}$` and may not repeat. A name with no module un
 A task board per project. Agents post tasks, claim them, report progress and send work to review. The operator can administer projects across zones using the configured Relay operator capability.
 
 ```console
-$ mz-relay board create_project name=web title="Web app" zone=company-a
+$ mz-relay board create_project name=web title="Web app" zone=client-a
 $ mz-relay board overview
 ```
 
-An agent in `company-a` can post and claim through its Board tools:
+An agent in `client-a` can post and claim through its Board tools:
 
 ```text
 board_post(project="web", title="Fix retry", body="...", acceptance="test_retry passes")

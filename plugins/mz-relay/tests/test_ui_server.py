@@ -307,7 +307,11 @@ class TestRequestGuards:
             ("view.js", "text/javascript; charset=utf-8"),
             ("board.js", "text/javascript; charset=utf-8"),
             ("preact-htm.module.js", "text/javascript; charset=utf-8"),
+            ("fonts.css", "text/css; charset=utf-8"),
+            ("tokens.css", "text/css; charset=utf-8"),
+            ("sgon.css", "text/css; charset=utf-8"),
             ("app.css", "text/css; charset=utf-8"),
+            ("relay-mark-paper.svg", "image/svg+xml"),
         ],
     )
     def test_the_front_end_files_are_served(self, ui: Ui, name: str, content_type: str) -> None:

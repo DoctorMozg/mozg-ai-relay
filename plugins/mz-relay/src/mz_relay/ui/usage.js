@@ -139,7 +139,7 @@ export function WorkerUsage({ usage, online }) {
         return html`<div key=${key} tabindex="0" aria-label=${description}>
           <dt>
             <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor"
-              stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
+              stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter">
               <path d=${usageIcons[key]} />
             </svg>
             <span class="worker-usage-hidden">${label}</span>

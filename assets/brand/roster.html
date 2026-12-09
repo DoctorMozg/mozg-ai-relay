@@ -1,0 +1,167 @@
+<!doctype html>
+<!-- Roster, 13.6 s + hold: roster.toml defines Claude and Codex agents in a trust zone;
+     mz-relay roster check validates it, relayd reloads on save, and mz-relay status lists both online. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay roster</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="gif.css">
+<style>
+  .editor { left: 0; top: 0; inline-size: 836px; block-size: 744px; padding: 0; display: flex; flex-direction: column; }
+  .ed-head {
+    display: flex; align-items: center; gap: 14px; padding: 18px 28px;
+    border-block-end: 2px solid var(--rule);
+  }
+  .ed-head .path { margin-inline-start: auto; font-family: var(--font-code); font-size: 24px; color: var(--ink-dim); }
+  .editor pre {
+    margin: 0; padding: 20px 28px; font-family: var(--font-code); font-size: 28px; line-height: 44px;
+    color: var(--ink); white-space: pre;
+  }
+  .editor .sec { color: var(--signal-text); font-weight: 600; }
+  .editor .k { color: var(--ink-dim); }
+  .editor .v { color: var(--read-text); }
+
+  .card { left: 912px; inline-size: 880px; opacity: 0; }
+  .line { display: flex; align-items: center; gap: 16px; }
+  .check { top: 0; block-size: 160px; display: flex; flex-direction: column; justify-content: space-between; }
+  .daemon { top: 188px; block-size: 112px; display: flex; align-items: center; gap: 18px; padding: 0 28px; }
+  .agent { block-size: 128px; display: flex; align-items: center; gap: 20px; padding: 0 28px; }
+  .agent .meta { display: flex; flex-direction: column; gap: 4px; }
+  .agent .end { margin-inline-start: auto; }
+  .payoff { left: 912px; top: 642px; opacity: 0; }
+</style>
+</head>
+<body>
+<div class="g-stage">
+  <div class="g-body">
+    <svg class="g-draw" viewBox="0 0 1792 744" width="1792" height="744">
+      <path d="M836 80 H912 M836 244 H912" stroke="var(--rule-strong)" stroke-width="3" fill="none"/>
+      <path id="w-check" d="M836 80 H912" stroke="var(--ok)" stroke-width="5" fill="none"/>
+      <path id="w-reload" d="M836 244 H912" stroke="var(--signal)" stroke-width="6" fill="none"/>
+      <circle id="bead" r="12" fill="var(--signal)" stroke="var(--bg)" stroke-width="4" opacity="0"/>
+    </svg>
+
+    <section class="g-box editor" id="ed">
+      <div class="ed-head">
+        <i data-icon="file-text"></i>
+        <span class="g-label" style="color:var(--ink)">roster.toml</span>
+        <span class="path">~/.config/mz-relay</span>
+      </div>
+      <pre id="toml"></pre>
+    </section>
+
+    <div class="g-box card check is-ok" id="c-check">
+      <div class="line"><i data-icon="shield-check"></i><span class="g-label">mz-relay roster check</span><span class="g-status ok" style="margin-inline-start:auto">Valid</span></div>
+      <div class="g-code" style="color:var(--ok)">ok: 2 agents: architect, reviewer</div>
+    </div>
+
+    <div class="g-box card daemon" id="c-daemon">
+      <i data-icon="radar"></i>
+      <span class="g-code">relayd pid 4210 · v0.7.1</span>
+      <span class="g-status live" id="d-st" style="margin-inline-start:auto">Reloading</span>
+    </div>
+
+    <div class="g-box card agent" id="a1" style="top:328px">
+      <i data-icon="bot"></i>
+      <div class="meta">
+        <span class="g-title">architect</span>
+        <span class="g-pin read" style="font-size:24px">Claude · zone core</span>
+      </div>
+      <span class="g-status idle end" id="a1-st">Offline</span>
+    </div>
+
+    <div class="g-box card agent" id="a2" style="top:480px">
+      <i data-icon="bot"></i>
+      <div class="meta">
+        <span class="g-title">reviewer</span>
+        <span class="g-pin read" style="font-size:24px">Codex · zone core</span>
+      </div>
+      <span class="g-status idle end" id="a2-st">Offline</span>
+    </div>
+
+    <div class="g-verdict abs payoff" id="done">2 AGENTS ONLINE</div>
+  </div>
+</div>
+<script src="gif.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const TOML_LINES = [
+  "version = 1",
+  "",
+  "[agents.architect]",
+  'harness = "claude"',
+  'zone = "core"',
+  'role = "architect"',
+  'may_send_to = ["reviewer"]',
+  "",
+  "[agents.reviewer]",
+  'harness = "codex"',
+  'zone = "core"',
+  'role = "reviewer"',
+  'codex_thread = "reviewer"',
+];
+const FULL = TOML_LINES.join("\n");
+
+function colorize(raw) {
+  return raw.split("\n").map((line) => {
+    if (line.startsWith("[")) return `<span class="sec">${line}</span>`;
+    const eq = line.indexOf(" = ");
+    if (eq > 0) return `<span class="k">${line.slice(0, eq)}</span> = <span class="v">${line.slice(eq + 3)}</span>`;
+    return line;
+  }).join("\n");
+}
+
+G.start({
+  cmds: [
+    { at: 0.3, text: "mz-relay roster check" },
+    { at: 7.0, text: "mz-relay status" },
+  ],
+  duration: 13.6,
+  steps: [
+    { at: 0, caption: "Declare every agent and trust zone in one roster.toml" },
+    { at: 3.8, caption: "mz-relay roster check validates harnesses and routes" },
+    { at: 7.0, caption: "relayd reloads on save and tracks live sessions" },
+    { at: 10.2, caption: "mz-relay status shows every agent online" },
+  ],
+  render(t) {
+    const { seg, show, draw, DUR, EASE } = G;
+    const shown = FULL.slice(0, Math.floor(FULL.length * seg(t, 0.3, 3.0, EASE.linear)));
+    $("toml").innerHTML = colorize(shown);
+
+    draw($("w-check"), seg(t, 3.8, DUR.word, EASE.track));
+    show($("c-check"), t, 4.1);
+
+    const kRel = seg(t, 7.0, DUR.word * 1.4, EASE.track);
+    const pt = draw($("w-reload"), kRel);
+    $("bead").setAttribute("cx", pt.x);
+    $("bead").setAttribute("cy", pt.y);
+    $("bead").style.opacity = t >= 7.0 && t < 10.2 ? 1 : 0;
+
+    show($("c-daemon"), t, 7.3);
+    const synced = t >= 9.6;
+    $("c-daemon").classList.toggle("is-turn", t >= 7.3 && !synced);
+    $("c-daemon").classList.toggle("is-ok", synced);
+    $("d-st").textContent = synced ? "2 connected" : "Reloading";
+    $("d-st").className = "g-status " + (synced ? "ok" : "live");
+
+    show($("a1"), t, 8.0);
+    show($("a2"), t, 8.4);
+
+    const on1 = t >= 10.2;
+    $("a1").classList.toggle("is-ok", on1);
+    $("a1-st").textContent = on1 ? "Online" : "Offline";
+    $("a1-st").className = "g-status end " + (on1 ? "ok" : "idle");
+
+    const on2 = t >= 10.8;
+    $("a2").classList.toggle("is-ok", on2);
+    $("a2-st").textContent = on2 ? "Online" : "Offline";
+    $("a2-st").className = "g-status end " + (on2 ? "ok" : "idle");
+
+    show($("done"), t, 11.6);
+  },
+});
+</script>
+</body>
+</html>

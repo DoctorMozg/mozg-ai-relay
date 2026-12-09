@@ -1,0 +1,151 @@
+<!doctype html>
+<!-- Delivery, 14 s + hold: a message queues in SQLite WAL while reviewer is offline, retries on
+     0s / 2s / 8s backoff, delivers when reviewer comes online, and gets acked. -->
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<title>relay delivery</title>
+<link rel="stylesheet" href="kit/fonts.css">
+<link rel="stylesheet" href="kit/tokens.css">
+<link rel="stylesheet" href="gif.css">
+<style>
+  .node { top: 12px; block-size: 224px; display: flex; flex-direction: column; justify-content: space-between; }
+  .line { display: flex; align-items: center; gap: 16px; }
+  .att {
+    top: 300px; inline-size: 568px; block-size: 248px;
+    display: flex; flex-direction: column; justify-content: space-between; opacity: 0;
+  }
+  .receipt {
+    left: 0; top: 612px; inline-size: 1792px; block-size: 112px; padding: 0 28px;
+    display: flex; align-items: center; gap: 20px; opacity: 0;
+  }
+  .receipt .g-verdict { margin-inline-start: auto; font-size: 32px; padding: 10px 22px; }
+</style>
+</head>
+<body>
+<div class="g-stage">
+  <div class="g-body">
+    <svg class="g-draw" viewBox="0 0 1792 744" width="1792" height="744">
+      <path d="M480 124 H636 M1156 124 H1312" stroke="var(--rule-strong)" stroke-width="4" fill="none"/>
+      <path id="w-in" d="M480 124 H636" stroke="var(--ink)" stroke-width="5" fill="none"/>
+      <path id="w-fail" d="M1156 124 H1284" stroke="var(--danger)" stroke-width="5" stroke-dasharray="10 8" fill="none"/>
+      <path id="w-ok" d="M1156 124 H1312" stroke="var(--signal)" stroke-width="6" fill="none"/>
+      <circle id="bead" r="14" fill="var(--signal)" stroke="var(--bg)" stroke-width="4" opacity="0"/>
+    </svg>
+
+    <div class="g-box node" id="n-arch" style="left:0;inline-size:480px">
+      <span class="g-pin read">Claude · sender</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">architect</span></div>
+      <span class="g-code" style="font-size:26px;color:var(--ink-dim)">send("reviewer")</span>
+    </div>
+
+    <div class="g-box node" id="n-db" style="left:636px;inline-size:520px">
+      <span class="g-pin signal">SQLite WAL</span>
+      <div class="line"><i data-icon="layers"></i><span class="g-title">relay.db</span></div>
+      <span class="g-code" id="q-state" style="font-size:28px;color:var(--ink-dim)">idle</span>
+    </div>
+
+    <div class="g-box node" id="n-rev" style="left:1312px;inline-size:480px">
+      <span class="g-status idle" id="rev-st">Offline</span>
+      <div class="line"><i data-icon="bot"></i><span class="g-title">reviewer</span></div>
+      <span class="g-code" style="font-size:26px;color:var(--ink-dim)">Codex · queue</span>
+    </div>
+
+    <div class="g-box att is-fail" id="att1" style="left:0">
+      <span class="g-label">Attempt 1 · 0s</span>
+      <div class="line"><i data-icon="clock"></i><span class="g-title">wake reviewer</span></div>
+      <span class="g-status danger">Offline · retry in 2s</span>
+    </div>
+
+    <div class="g-box att is-fail" id="att2" style="left:612px">
+      <span class="g-label">Attempt 2 · 2s</span>
+      <div class="line"><i data-icon="clock"></i><span class="g-title">wake reviewer</span></div>
+      <span class="g-status danger">Offline · retry in 8s</span>
+    </div>
+
+    <div class="g-box att is-ok" id="att3" style="left:1224px">
+      <span class="g-label">Attempt 3 · 8s</span>
+      <div class="line"><i data-icon="zap"></i><span class="g-title">wake confirmed</span></div>
+      <span class="g-status ok">Delivered</span>
+    </div>
+
+    <div class="g-box receipt is-ok" id="receipt">
+      <i data-icon="check"></i>
+      <span class="g-code">ack(id="01J9M4")</span>
+      <span class="g-text">durable delivery confirmed</span>
+      <span class="g-verdict">ACKED</span>
+    </div>
+  </div>
+</div>
+<script src="gif.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+
+G.start({
+  cmd: 'mz-relay send reviewer "review commit 4f2a19c"',
+  duration: 14,
+  steps: [
+    { at: 0, caption: "architect sends a message while reviewer is offline" },
+    { at: 2.4, caption: "relayd writes 01J9M4 to SQLite WAL and queues delivery" },
+    { at: 5.0, caption: "Attempts at 0s and 2s fail while reviewer stays offline" },
+    { at: 8.6, caption: "reviewer comes online; attempt 3 at 8s delivers" },
+    { at: 11.4, caption: 'reviewer confirms receipt with ack(id="01J9M4")' },
+  ],
+  render(t) {
+    const { seg, show, draw, DUR, EASE } = G;
+    ["n-arch", "n-db", "n-rev"].forEach((id, i) => show($(id), t, 0.3 + i * DUR.dash));
+
+    draw($("w-in"), seg(t, 2.2, DUR.word, EASE.track));
+
+    const online = t >= 8.6;
+    $("rev-st").textContent = online ? "Online" : "Offline";
+    $("rev-st").className = "g-status " + (online ? "ok" : "idle");
+    $("n-rev").classList.toggle("is-ok", t >= 10.4);
+
+    const queued = t >= 2.6 && t < 10.4;
+    const acked = t >= 11.8;
+    $("n-db").classList.toggle("is-turn", queued);
+    $("n-db").classList.toggle("is-ok", acked);
+    if (t < 2.6) $("q-state").textContent = "idle";
+    else if (t < 10.4) $("q-state").textContent = "01J9M4 · queued";
+    else if (!acked) $("q-state").textContent = "01J9M4 · delivered";
+    else $("q-state").textContent = "01J9M4 · acked";
+
+    // Failed attempts at 5.0s and 6.8s draw red dashed stubs; attempt 3 at 9.0s carries the gold bead across.
+    const wFail = $("w-fail");
+    const wOk = $("w-ok");
+    const bead = $("bead");
+    if (t >= 9.0) {
+      wFail.style.opacity = 0;
+      const k = seg(t, 9.0, DUR.phrase, EASE.track);
+      const pt = draw(wOk, k);
+      wOk.style.stroke = acked ? "var(--ok)" : "var(--signal)";
+      wOk.style.opacity = 1;
+      bead.setAttribute("cx", pt.x);
+      bead.setAttribute("cy", pt.y);
+      bead.style.opacity = acked ? 0 : 1;
+    } else if (t >= 6.8) {
+      wOk.style.opacity = 0;
+      bead.style.opacity = 0;
+      wFail.style.opacity = 1;
+      draw(wFail, seg(t, 6.8, DUR.word, EASE.track));
+    } else if (t >= 5.0) {
+      wOk.style.opacity = 0;
+      bead.style.opacity = 0;
+      wFail.style.opacity = 1;
+      draw(wFail, seg(t, 5.0, DUR.word, EASE.track));
+    } else {
+      wFail.style.opacity = 0;
+      wOk.style.opacity = 0;
+      bead.style.opacity = 0;
+    }
+
+    show($("att1"), t, 5.4);
+    show($("att2"), t, 7.2);
+    show($("att3"), t, 10.2);
+    show($("receipt"), t, 11.6);
+  },
+});
+</script>
+</body>
+</html>
