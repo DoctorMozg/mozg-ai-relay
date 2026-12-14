@@ -8,6 +8,10 @@ All notable changes are listed here. The format follows Keep a Changelog, and ve
 
 - Relicense from AGPL-3.0-only to MIT and drop the commercial license and CLA ([#12](https://github.com/DoctorMozg/mozg-ai-relay/pull/12))
 
+### Fixes
+
+- `make validate` no longer fails on the claude.ai `bin/` folder warning, and still fails on every other warning and error ([#13](https://github.com/DoctorMozg/mozg-ai-relay/pull/13))
+
 ## [0.7.1] - 2026-12-06
 
 ### Changes
