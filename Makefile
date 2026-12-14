@@ -17,7 +17,7 @@ help:
 	@echo "  types   mypy --strict on tools, tests and plugin sources"
 	@echo "  test    pytest on the repo tests and each plugin, side by side, each in its own process (live_* excluded)"
 	@echo "  js      node --test on the TS adapter tests"
-	@echo "  validate   claude plugin validate --strict on the marketplace and every plugin"
+	@echo "  validate   claude plugin validate --strict everywhere, bin/ warning accepted"
 	@echo "  hooks   pre-commit on all tracked and untracked files"
 	@echo "  static  lint + types + js + validate + hooks, in parallel"
 	@echo "  check   static, then test"
@@ -64,7 +64,7 @@ endif
 validate: validate/. $(PLUGINS:%=validate/%)
 
 validate/%:
-	claude plugin validate $* --strict
+	python3 tools/validate_plugin.py $*
 
 # Untracked files count too, so a tree with nothing committed or staged isn't a false green.
 hooks:

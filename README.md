@@ -829,7 +829,7 @@ Enable it with `enabled = ["counter"]`. The agent tool is `counter_hit`. The ter
 
 ```bash
 uv sync                         # mypy, pre-commit, pytest, pytest-xdist, ruff
-uv run make check               # ruff, mypy, all test suites, claude plugin validate --strict, pre-commit
+uv run make check               # ruff, mypy, all test suites, claude plugin validate --strict (bin/ warning accepted), pre-commit
 make js                         # node --test on the TS adapters and plugins/mz-relay/tests/ui/*.test.js (Node with type stripping, no npm)
 make live-claude                # also live-codex, live-pi, live-opencode, live-agy, live-demo, live-board, live-ui
 ```
