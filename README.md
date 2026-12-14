@@ -13,7 +13,7 @@
   <a href="#quick-start"><img src="https://img.shields.io/badge/Linux-505C69?style=flat&amp;logo=linux" alt="platform: Linux" /></a>
   <a href="#tested-versions"><img src="https://img.shields.io/badge/harnesses-5-6445A3?style=flat" alt="harnesses: 5" /></a>
   <a href="#hold-and-approve"><img src="https://img.shields.io/badge/Approvals-126B67?style=flat" alt="Message approvals" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-1D5EAA?style=flat" alt="License: AGPL-3.0-only" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1D5EAA?style=flat" alt="License: MIT" /></a>
 </p>
 
 A plugin marketplace for Claude Code, Codex and Antigravity CLI with one plugin, `mz-relay`. Agents in Claude Code (one or more accounts), Codex, Pi, OpenCode and Antigravity CLI (`agy`) send each other messages by roster name. A local broker, `relayd`, holds the roster, queues every message in SQLite, applies the guards and wakes the receiving agent by whatever channel its harness offers.
@@ -844,7 +844,4 @@ The Claude Code and Codex marketplace manifests point at `plugins/mz-relay/`. Th
 
 ## License
 
-Relay is available under the [GNU Affero General Public License v3.0 only](LICENSE) or a separate [commercial license](LICENSE-COMMERCIAL.md).
-Earlier releases distributed under MIT retain their [original licence terms](LICENSE-MIT).
-
-Contributors sign the [Contributor License Agreement](CLA.md) once. See the [signing instructions](CONTRIBUTING.md).
+[MIT](LICENSE)
