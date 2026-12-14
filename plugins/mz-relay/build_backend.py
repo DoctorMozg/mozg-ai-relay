@@ -93,7 +93,7 @@ def build_wheel(
     stem = f"{project['name'].replace('-', '_')}-{project['version']}"
     dist_info = f"{stem}.dist-info"
     name = f"{stem}-{TAG}.whl"
-    license_files = ("LICENSE", "LICENSE-MIT")
+    license_files = ("LICENSE",)
     license_metadata = "".join(f"License-File: {path}\n" for path in license_files)
     metadata = (
         "Metadata-Version: 2.4\n"

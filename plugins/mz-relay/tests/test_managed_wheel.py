@@ -377,9 +377,9 @@ def test_wheel_ships_relay_and_ui_licenses(installed_wheel: InstalledWheel) -> N
         names = wheel.namelist()
         (metadata_path,) = [name for name in names if name.endswith(".dist-info/METADATA")]
         metadata = wheel.read(metadata_path).decode().splitlines()
-        assert "License-Expression: AGPL-3.0-only" in metadata
+        assert "License-Expression: MIT" in metadata
         dist_info = Path(metadata_path).parent.as_posix()
-        for license_file in ("LICENSE", "LICENSE-MIT"):
+        for license_file in ("LICENSE",):
             assert f"License-File: {license_file}" in metadata
             expected = (REPO / license_file).read_bytes()
             assert wheel.read(f"{dist_info}/licenses/{license_file}") == expected
